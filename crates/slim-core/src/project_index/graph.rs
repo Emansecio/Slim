@@ -73,6 +73,9 @@ pub struct SemanticGraph {
     symbol_index: HashMap<String, Vec<(String, usize)>>,
     symbol_lower_index: HashMap<String, Vec<(String, usize)>>,
     importers_index: HashMap<String, Vec<String>>,
+    importers_outgoing: HashMap<String, Vec<String>>,
+    by_stem: HashMap<String, Vec<String>>,
+    by_index_dir: HashMap<String, Vec<String>>,
     callers_index: HashMap<String, Vec<(String, usize)>>,
     ready: bool,
     dirty_since_save: usize,
@@ -132,13 +135,18 @@ impl SemanticGraph {
             self.remove_rel(rel_path);
             return;
         };
+        let existed = self.nodes.contains_key(rel_path);
         self.remove_from_indexes(rel_path);
         self.add_to_indexes(&node);
         self.nodes.insert(rel_path.to_owned(), node);
         self.dirty_since_save = self.dirty_since_save.saturating_add(1);
-        self.importers_dirty = true;
-        if self.ready {
-            self.rebuild_importers_index();
+        if self.ready && existed && !self.importers_dirty {
+            self.update_importers_for_existing_node(rel_path);
+        } else {
+            self.importers_dirty = true;
+            if self.ready {
+                self.rebuild_importers_index();
+            }
         }
     }
 
@@ -830,79 +838,146 @@ impl SemanticGraph {
         }
     }
 
+    fn resolve_targets_for_node(&self, importing_rel: &str, node: &FileGraphNode) -> Vec<String> {
+        if node.raw_imports.is_empty() {
+            return Vec::new();
+        }
+        let mut targets: BTreeSet<String> = BTreeSet::new();
+        let importing_dir = Path::new(importing_rel).parent();
+        for imp in &node.raw_imports {
+            // 1) Relative import (`./foo`, `../bar`)
+            if imp.starts_with('.') {
+                if let Some(dir) = importing_dir {
+                    let joined = normalize_rel_join(dir, imp);
+                    for suffix in [
+                        "",
+                        ".ts",
+                        ".tsx",
+                        ".js",
+                        ".jsx",
+                        ".rs",
+                        ".py",
+                        "/index.ts",
+                        "/index.js",
+                        "/mod.rs",
+                    ] {
+                        let cand = format!("{joined}{suffix}");
+                        if self.nodes.contains_key(&cand) && cand != importing_rel {
+                            targets.insert(cand);
+                        }
+                    }
+                }
+                continue;
+            }
+            // 2) Suffix/segment resolution (`crate::tools::outline` or `crate::engine::Planner` -> `src/engine.rs`)
+            let slash_imp = imp.replace("::", "/").replace('.', "/");
+            let mut candidates_to_check: Vec<&str> = Vec::with_capacity(2);
+            let tail = slash_imp.rsplit('/').next().unwrap_or(&slash_imp);
+            if !tail.is_empty() {
+                candidates_to_check.push(tail);
+            }
+            if let Some((parent_imp, _)) = slash_imp.rsplit_once('/') {
+                let parent_tail = parent_imp.rsplit('/').next().unwrap_or(parent_imp);
+                if !parent_tail.is_empty() && parent_tail != tail {
+                    candidates_to_check.push(parent_tail);
+                }
+            }
+            for cand_stem in &candidates_to_check {
+                if let Some(cands) = self.by_stem.get(*cand_stem) {
+                    for target_rel in cands {
+                        if target_rel == importing_rel {
+                            continue;
+                        }
+                        if cands.len() == 1 || path_matches_import(target_rel, &slash_imp) {
+                            targets.insert(target_rel.clone());
+                        }
+                    }
+                }
+                // Check `dir/mod.rs` or `dir/index.ts` via O(1) directory index lookup.
+                if let Some(dir_cands) = self.by_index_dir.get(*cand_stem) {
+                    for target_rel in dir_cands {
+                        if target_rel != importing_rel {
+                            targets.insert(target_rel.clone());
+                        }
+                    }
+                }
+            }
+        }
+        targets.into_iter().collect()
+    }
+
+    fn update_importers_for_existing_node(&mut self, importing_rel: &str) {
+        if let Some(old_targets) = self.importers_outgoing.remove(importing_rel) {
+            for target in old_targets {
+                if let Some(list) = self.importers_index.get_mut(&target) {
+                    if let Ok(pos) = list.binary_search_by(|s| s.as_str().cmp(importing_rel)) {
+                        list.remove(pos);
+                    }
+                    if list.is_empty() {
+                        self.importers_index.remove(&target);
+                    }
+                }
+            }
+        }
+        let Some(node) = self.nodes.get(importing_rel) else {
+            return;
+        };
+        let new_targets = self.resolve_targets_for_node(importing_rel, node);
+        if !new_targets.is_empty() {
+            for target in &new_targets {
+                let list = self.importers_index.entry(target.clone()).or_default();
+                if let Err(pos) = list.binary_search_by(|s| s.as_str().cmp(importing_rel)) {
+                    list.insert(pos, importing_rel.to_owned());
+                }
+            }
+            self.importers_outgoing
+                .insert(importing_rel.to_owned(), new_targets);
+        }
+    }
+
     fn rebuild_importers_index(&mut self) {
         let mut by_stem: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_index_dir: HashMap<String, Vec<String>> = HashMap::new();
         for rel in self.nodes.keys() {
-            if let Some(stem) = Path::new(rel).file_stem().and_then(|s| s.to_str()) {
+            let p = Path::new(rel);
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                 if !matches!(stem, "mod" | "index" | "lib" | "__init__" | "main") {
                     by_stem.entry(stem.to_owned()).or_default().push(rel.clone());
                 }
             }
+            if let Some(file_name) = p.file_name().and_then(|s| s.to_str()) {
+                if matches!(
+                    file_name,
+                    "mod.rs" | "index.ts" | "index.tsx" | "index.js" | "__init__.py"
+                ) {
+                    if let Some(dir_name) = p
+                        .parent()
+                        .and_then(|parent| parent.file_name())
+                        .and_then(|s| s.to_str())
+                    {
+                        by_index_dir
+                            .entry(dir_name.to_owned())
+                            .or_default()
+                            .push(rel.clone());
+                    }
+                }
+            }
         }
+        self.by_stem = by_stem;
+        self.by_index_dir = by_index_dir;
 
         let mut importers: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut outgoing: HashMap<String, Vec<String>> = HashMap::new();
         for (importing_rel, node) in &self.nodes {
-            if node.raw_imports.is_empty() {
-                continue;
-            }
-            let importing_dir = Path::new(importing_rel).parent();
-            for imp in &node.raw_imports {
-                // 1) Relative import (`./foo`, `../bar`)
-                if imp.starts_with('.') {
-                    if let Some(dir) = importing_dir {
-                        let joined = normalize_rel_join(dir, imp);
-                        for suffix in ["", ".ts", ".tsx", ".js", ".jsx", ".rs", ".py", "/index.ts", "/index.js", "/mod.rs"] {
-                            let cand = format!("{joined}{suffix}");
-                            if self.nodes.contains_key(&cand) && &cand != importing_rel {
-                                importers
-                                    .entry(cand)
-                                    .or_default()
-                                    .insert(importing_rel.clone());
-                            }
-                        }
-                    }
-                    continue;
+            let targets = self.resolve_targets_for_node(importing_rel, node);
+            if !targets.is_empty() {
+                for target in &targets {
+                    importers
+                        .entry(target.clone())
+                        .or_default()
+                        .insert(importing_rel.clone());
                 }
-                // 2) Suffix/segment resolution (`crate::tools::outline` or `crate::engine::Planner` -> `src/engine.rs`)
-                let slash_imp = imp.replace("::", "/").replace('.', "/");
-                let mut candidates_to_check: Vec<&str> = Vec::with_capacity(2);
-                let tail = slash_imp.rsplit('/').next().unwrap_or(&slash_imp);
-                if !tail.is_empty() {
-                    candidates_to_check.push(tail);
-                }
-                if let Some((parent_imp, _)) = slash_imp.rsplit_once('/') {
-                    let parent_tail = parent_imp.rsplit('/').next().unwrap_or(parent_imp);
-                    if !parent_tail.is_empty() && parent_tail != tail {
-                        candidates_to_check.push(parent_tail);
-                    }
-                }
-                for cand_stem in &candidates_to_check {
-                    if let Some(cands) = by_stem.get(*cand_stem) {
-                        for target_rel in cands {
-                            if target_rel == importing_rel {
-                                continue;
-                            }
-                            if cands.len() == 1 || path_matches_import(target_rel, &slash_imp) {
-                                importers
-                                    .entry(target_rel.clone())
-                                    .or_default()
-                                    .insert(importing_rel.clone());
-                            }
-                        }
-                    }
-                    // Check `dir/mod.rs` or `dir/index.ts` when segment matches directory name.
-                    for idx_file in ["mod.rs", "index.ts", "index.tsx", "index.js", "__init__.py"] {
-                        let cand_suffix = format!("/{cand_stem}/{idx_file}");
-                        for target_rel in self.nodes.keys() {
-                            if target_rel != importing_rel && target_rel.ends_with(&cand_suffix) {
-                                importers
-                                    .entry(target_rel.clone())
-                                    .or_default()
-                                    .insert(importing_rel.clone());
-                            }
-                        }
-                    }
-                }
+                outgoing.insert(importing_rel.clone(), targets);
             }
         }
 
@@ -910,6 +985,7 @@ impl SemanticGraph {
             .into_iter()
             .map(|(k, set)| (k, set.into_iter().collect()))
             .collect();
+        self.importers_outgoing = outgoing;
         self.importers_dirty = false;
     }
 }

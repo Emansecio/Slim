@@ -203,6 +203,31 @@ impl JobOutput {
                 }
             }
         }
+        // Fast path: when no credential/JSON key marker appears in complete lines,
+        // flush all complete lines in one pass instead of O(lines^2) per-line drains.
+        if !self.json_value[stream] && !self.suppress[stream] {
+            let pending = &self.text_pending[stream];
+            let end_opt = if eof && !pending.is_empty() {
+                Some(pending.len())
+            } else {
+                pending.rfind('\n').map(|at| at + 1)
+            };
+            if let Some(end) = end_opt {
+                let slice = &pending[..end];
+                if crate::redaction::job_credential_value_start(slice).is_none()
+                    && crate::redaction::job_pending_key_start(slice).is_none()
+                {
+                    let safe = stream_normalizer::take_redacted_stream_chunk(
+                        &mut self.exact_pending[stream],
+                        slice,
+                        &self.secrets,
+                        false,
+                    );
+                    self.text_pending[stream].drain(..end);
+                    self.publish(&safe)?;
+                }
+            }
+        }
         loop {
             let pending = &self.text_pending[stream];
             if self.json_value[stream] {
@@ -312,12 +337,16 @@ impl JobOutput {
                     break;
                 }
                 // Hold only credential-name prefixes; normal no-newline output is live.
+                static HEADER_COLON_NAMES: std::sync::OnceLock<Vec<String>> =
+                    std::sync::OnceLock::new();
+                let names = HEADER_COLON_NAMES.get_or_init(|| {
+                    crate::redaction::SENSITIVE_HEADER_NAMES
+                        .iter()
+                        .map(|s| format!("{s}:"))
+                        .collect()
+                });
                 let lower = pending.to_ascii_lowercase();
-                let names: Vec<_> = crate::redaction::SENSITIVE_HEADER_NAMES
-                    .iter()
-                    .map(|s| format!("{s}:"))
-                    .collect();
-                let mut end = stream_normalizer::safe_stream_split(&lower, &names);
+                let mut end = stream_normalizer::safe_stream_split(&lower, names);
                 if let Some(at) = pending_key {
                     end = end.min(at);
                 }

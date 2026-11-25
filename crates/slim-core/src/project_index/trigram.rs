@@ -72,6 +72,13 @@ impl TrigramIndex {
             self.remove_path(&abs_path);
             return;
         }
+        let Some(trigrams) = extract_unique_trigrams(bytes) else {
+            // File exceeds MAX_UNIQUE_TRIGRAMS_PER_FILE (e.g. minified JS/JSON):
+            // do not keep a partial document in the index or searches would suffer
+            // silent false negatives; let disk fallback scan it instead.
+            self.remove_path(&abs_path);
+            return;
+        };
         if let Some(&old_id) = self.path_to_id.get(&abs_path) {
             if let Some(doc) = self.docs.get_mut(old_id as usize) {
                 if doc.alive {
@@ -97,7 +104,6 @@ impl TrigramIndex {
         self.live_docs = self.live_docs.saturating_add(1);
         self.dirty_since_save = self.dirty_since_save.saturating_add(1);
 
-        let trigrams = extract_unique_trigrams(bytes);
         for tri in trigrams {
             let list = self.postings.entry(tri).or_default();
             if list.last().copied() != Some(doc_id) {
@@ -155,7 +161,9 @@ impl TrigramIndex {
         if !self.ready || needle.len() < 3 {
             return None;
         }
-        let query_tris = extract_unique_trigrams(needle.as_bytes());
+        let Some(query_tris) = extract_unique_trigrams(needle.as_bytes()) else {
+            return None;
+        };
         if query_tris.is_empty() {
             return None;
         }
@@ -399,9 +407,9 @@ pub(crate) fn extract_mtime_parts(meta: &fs::Metadata) -> (u64, u32) {
         .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
 }
 
-fn extract_unique_trigrams(bytes: &[u8]) -> Vec<[u8; 3]> {
+fn extract_unique_trigrams(bytes: &[u8]) -> Option<Vec<[u8; 3]>> {
     if bytes.len() < 3 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let mut set: HashSet<[u8; 3]> = HashSet::with_capacity((bytes.len() / 2).min(4096));
     for win in bytes.windows(3) {
@@ -412,10 +420,10 @@ fn extract_unique_trigrams(bytes: &[u8]) -> Vec<[u8; 3]> {
         ];
         set.insert(tri);
         if set.len() >= MAX_UNIQUE_TRIGRAMS_PER_FILE {
-            break;
+            return None;
         }
     }
-    set.into_iter().collect()
+    Some(set.into_iter().collect())
 }
 
 fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {

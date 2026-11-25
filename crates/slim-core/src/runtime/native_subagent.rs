@@ -483,6 +483,7 @@ pub(super) struct ConcreteSubagentSpawner<A: ProviderAdapter + Send + Sync + 'st
     pub initial_workspace_snapshot: Option<String>,
     pub skill_discovery: Option<(PathBuf, Option<crate::skills::DiscoveryResult>)>,
     pub parent_tools: Option<Arc<[Value]>>,
+    pub parent_tool_registry: crate::tools::ToolRegistry,
 }
 
 impl<A: ProviderAdapter + Send + Sync + 'static> SubagentSpawner for ConcreteSubagentSpawner<A> {
@@ -518,6 +519,7 @@ impl<A: ProviderAdapter + Send + Sync + 'static> SubagentSpawner for ConcreteSub
         let initial_workspace_snapshot = self.initial_workspace_snapshot.clone();
         let skill_discovery = self.skill_discovery.clone();
         let parent_tools = self.parent_tools.clone();
+        let parent_tool_registry = self.parent_tool_registry.clone();
 
         Box::pin(async move {
             let mut active_worktree = args.existing_worktree;
@@ -537,6 +539,9 @@ impl<A: ProviderAdapter + Send + Sync + 'static> SubagentSpawner for ConcreteSub
             }
 
             let mut runtime = Runtime::new();
+            if active_worktree.is_none() {
+                runtime.tools = parent_tool_registry;
+            }
             runtime.subagent_depth = 1;
             runtime.artifact_store = artifact_store.clone();
             runtime.sensitive_values = sensitive_values;

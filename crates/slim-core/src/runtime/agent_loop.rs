@@ -1101,6 +1101,7 @@ impl Runtime {
                             .and_then(|handle| handle.initial_workspace_snapshot()),
                         skill_discovery: self.skill_discovery_cache.clone(),
                         parent_tools: Some(parent_tools),
+                        parent_tool_registry: self.tools.clone(),
                     }),
                     ctx.mode,
                 );
