@@ -545,6 +545,7 @@ fn parse_provider(value: &str) -> Option<OAuthProvider> {
         "anthropic" => Some(OAuthProvider::Anthropic),
         "openai-codex" => Some(OAuthProvider::OpenAiCodex),
         "xai" => Some(OAuthProvider::Xai),
+        "antigravity-cli" => Some(OAuthProvider::AntigravityCli),
         _ => None,
     }
 }

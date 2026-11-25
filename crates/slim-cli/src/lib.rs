@@ -1,3 +1,4 @@
+pub mod antigravity_catalog;
 mod auth;
 mod cli;
 mod code_intel;
@@ -84,6 +85,7 @@ pub(crate) fn provider_compatible_model(
         ProviderKind::Xai => slim_core::provider::is_xai_model_id(model),
         ProviderKind::OpenDesign => slim_core::provider::is_open_design_model_id(model),
         ProviderKind::Devin => slim_core::provider::is_devin_model_id(model),
+        ProviderKind::AntigravityCli => slim_core::provider::is_antigravity_model_id(model),
         ProviderKind::Anthropic | ProviderKind::OpenAiCompatible => true,
     }
 }

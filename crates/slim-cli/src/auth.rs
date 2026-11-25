@@ -129,6 +129,13 @@ struct AuthProviders {
         skip_serializing_if = "Option::is_none"
     )]
     devin: Option<AuthProvider>,
+    #[serde(
+        rename = "antigravity-cli",
+        alias = "antigravity",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    antigravity_cli: Option<AuthProvider>,
     /// Legacy controller credential. Slim no longer reads or writes it, but the
     /// entry is preserved so existing auth files keep parsing under
     /// `deny_unknown_fields` and no stored model credential is lost.
@@ -270,6 +277,7 @@ pub(crate) fn resolve_env_credential(kind: ProviderKind) -> Option<ProviderCrede
         ProviderKind::Xai => "XAI_API_KEY",
         ProviderKind::OpenDesign => "OPEN_DESIGN_API_KEY",
         ProviderKind::Devin => "DEVIN_API_KEY",
+        ProviderKind::AntigravityCli => "ANTIGRAVITY_CLI_TOKEN",
     };
     if let Some(value) = non_empty_environment_value("SLIM_API_KEY") {
         return Some(env_credential(value));
@@ -326,6 +334,7 @@ impl AuthSnapshot {
             crate::oauth::OAuthProvider::Anthropic => ProviderKind::Anthropic,
             crate::oauth::OAuthProvider::OpenAiCodex => ProviderKind::OpenAiCodex,
             crate::oauth::OAuthProvider::Xai => ProviderKind::Xai,
+            crate::oauth::OAuthProvider::AntigravityCli => ProviderKind::AntigravityCli,
         };
         let Some(entry) = provider_slot(&document.providers, kind) else {
             return Ok(None);
@@ -349,6 +358,7 @@ impl AuthSnapshot {
             Some("anthropic") => crate::oauth::OAuthProvider::Anthropic,
             Some("openai-codex") => crate::oauth::OAuthProvider::OpenAiCodex,
             Some("xai") => crate::oauth::OAuthProvider::Xai,
+            Some("antigravity-cli") => crate::oauth::OAuthProvider::AntigravityCli,
             _ => return Ok(None),
         };
         Ok(self
@@ -544,6 +554,7 @@ fn provider_name(kind: ProviderKind) -> &'static str {
         ProviderKind::Xai => "xai",
         ProviderKind::OpenDesign => "open-design",
         ProviderKind::Devin => "devin",
+        ProviderKind::AntigravityCli => "antigravity-cli",
     }
 }
 
@@ -559,6 +570,7 @@ fn provider_slot(providers: &AuthProviders, kind: ProviderKind) -> Option<&AuthP
         ProviderKind::Xai => providers.xai.as_ref(),
         ProviderKind::OpenDesign => providers.open_design.as_ref(),
         ProviderKind::Devin => providers.devin.as_ref(),
+        ProviderKind::AntigravityCli => providers.antigravity_cli.as_ref(),
     }
 }
 
@@ -577,6 +589,7 @@ fn provider_slot_mut(
         ProviderKind::Xai => &mut providers.xai,
         ProviderKind::OpenDesign => &mut providers.open_design,
         ProviderKind::Devin => &mut providers.devin,
+        ProviderKind::AntigravityCli => &mut providers.antigravity_cli,
     }
 }
 

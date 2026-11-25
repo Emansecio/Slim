@@ -912,6 +912,7 @@ impl ModelOverlay {
                 // xAI tem grupo próprio adiado no /models; cai no grupo 0.
                 LoginProvider::Xai => 0,
                 LoginProvider::Devin => 6,
+                LoginProvider::AntigravityCli => 0,
             })
         };
         let mut overlay = Self {

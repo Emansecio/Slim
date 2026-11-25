@@ -1,0 +1,457 @@
+//! Isolated `agy` consumer OAuth credentials: URL parsing, export from a
+//! temporary login directory, staging into a per-account `--gemini-dir`, and
+//! OAuth2 refresh.
+
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// Public installed-application client ID matching `agy`'s consumer OAuth branch.
+pub const AGY_OAUTH_CLIENT_ID: &str = match option_env!("SLIM_AGY_OAUTH_CLIENT_ID") {
+    Some(v) => v,
+    None => "",
+};
+const AGY_OAUTH_CLIENT_SECRET_B64: &str = match option_env!("SLIM_AGY_OAUTH_CLIENT_SECRET_B64") {
+    Some(v) => v,
+    None => "",
+};
+const TOKEN_REL_PATH: &str = "antigravity-cli/antigravity-oauth-token";
+const EXPIRY_SKEW_MS: u64 = 60_000;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AgyCredential {
+    pub access: String,
+    pub refresh: String,
+    /// Expiration timestamp in Unix milliseconds.
+    pub expires_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+}
+
+/// Environment overrides forcing `agy` to use file-backed auth instead of OS keychain.
+pub fn agy_credential_env() -> [(&'static str, &'static str); 2] {
+    [
+        ("AGY_CLI_DISABLE_KEYRING", "1"),
+        ("AGY_CLI_DISABLE_AUTO_UPDATE", "1"),
+    ]
+}
+
+/// Stable, non-secret directory key isolating one Google account's `--gemini-dir`.
+pub fn agy_credential_key(cred: &AgyCredential) -> String {
+    let seed = cred
+        .account_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(cred.email.as_deref().filter(|s| !s.is_empty()))
+        .unwrap_or(&cred.refresh);
+    let hash = Sha256::digest(seed.as_bytes());
+    let mut out = String::with_capacity(24);
+    for b in &hash[..12] {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Non-secret revision fingerprint; changes when `access` or `expires_ms` rotates.
+pub fn agy_credential_version(cred: &AgyCredential) -> String {
+    let mut h = Sha256::new();
+    h.update(cred.access.as_bytes());
+    h.update(b":");
+    h.update(cred.expires_ms.to_le_bytes());
+    let digest = h.finalize();
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Streaming parser for `agy acp --login` stdout/stderr to extract and validate
+/// the Google OAuth URL.
+#[derive(Default)]
+pub struct AgyAuthUrlParser {
+    pending: String,
+}
+
+impl AgyAuthUrlParser {
+    pub fn push(&mut self, chunk: &str, end: bool) -> Result<Option<String>, String> {
+        self.pending.push_str(chunk);
+        if self.pending.len() > 64 * 1024 {
+            return Err("Antigravity CLI sign-in output exceeded its limit".into());
+        }
+        let search_buf = if end {
+            format!("{}\n", self.pending)
+        } else {
+            self.pending.clone()
+        };
+        if let Some(start) = search_buf.find("https://accounts.google.com/") {
+            let rest = &search_buf[start..];
+            if let Some(end_idx) = rest.find(|c: char| c.is_whitespace() || c == '\x1b') {
+                let raw = &rest[..end_idx];
+                let parsed = reqwest::Url::parse(raw)
+                    .map_err(|_| "Antigravity CLI returned an invalid authorization URL".to_owned())?;
+                let client_id = parsed
+                    .query_pairs()
+                    .find(|(k, _)| k == "client_id")
+                    .map(|(_, v)| v.into_owned());
+                if client_id.as_deref() != Some(AGY_OAUTH_CLIENT_ID) {
+                    return Err("Antigravity CLI returned an unexpected OAuth client".into());
+                }
+                return Ok(Some(parsed.to_string()));
+            }
+        }
+        if let Some(nl) = self.pending.rfind('\n') {
+            self.pending.drain(..=nl);
+        }
+        Ok(None)
+    }
+}
+
+/// Extracts an OAuth authorization code from either a raw code or a callback URL.
+pub fn agy_authorization_code(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    let code = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        reqwest::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| {
+                u.query_pairs()
+                    .find(|(k, _)| k == "code")
+                    .map(|(_, v)| v.into_owned())
+            })
+            .unwrap_or_default()
+    } else {
+        trimmed.to_owned()
+    };
+    if code.is_empty() || code.contains(['\r', '\n']) {
+        return Err("Paste the authorization code or a callback URL containing a code".into());
+    }
+    Ok(code)
+}
+
+/// Parses `agy`'s native consumer token file (`antigravity-cli/antigravity-oauth-token`).
+pub fn parse_agy_stored_credentials(value: &Value) -> Result<AgyCredential, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "Antigravity CLI credential data is not a JSON object".to_owned())?;
+    if obj.get("auth_method").and_then(Value::as_str) != Some("consumer") {
+        return Err(
+            "Antigravity CLI requires a consumer OAuth login; sign in with Google again".into(),
+        );
+    }
+    let token = obj
+        .get("token")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "Antigravity CLI did not export a token object".to_owned())?;
+    let access = token
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Antigravity CLI did not export a valid access_token".to_owned())?
+        .to_owned();
+    let refresh = token
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Antigravity CLI did not export a refresh_token".to_owned())?
+        .to_owned();
+    let expiry_str = token
+        .get("expiry")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Antigravity CLI did not export a token expiry".to_owned())?;
+    let expires_ms = parse_rfc3339_ms(expiry_str)
+        .ok_or_else(|| "Antigravity CLI exported an invalid token expiry".to_owned())?;
+
+    let (jwt_email, jwt_sub) = obj
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(extract_jwt_identity)
+        .unwrap_or((None, None));
+    let email = jwt_email.or_else(|| {
+        obj.get("id_token_email")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+
+    Ok(AgyCredential {
+        access,
+        refresh,
+        expires_ms,
+        email,
+        account_id: jwt_sub,
+    })
+}
+
+pub fn export_agy_credentials(gemini_dir: &Path) -> Result<AgyCredential, String> {
+    let path = gemini_dir.join(TOKEN_REL_PATH);
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|_| "Antigravity CLI did not write a token file during sign-in".to_owned())?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|_| "Antigravity CLI token file is not valid JSON".to_owned())?;
+    parse_agy_stored_credentials(&val)
+}
+
+/// Writes an isolated `agy` consumer token file with `0o600` permissions.
+pub fn stage_agy_credentials(cred: &AgyCredential, gemini_dir: &Path) -> Result<(), String> {
+    let file = gemini_dir.join(TOKEN_REL_PATH);
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create agy credential directory: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(gemini_dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let payload = json!({
+        "token": {
+            "access_token": cred.access,
+            "refresh_token": cred.refresh,
+            "expiry": format_rfc3339_ms(cred.expires_ms),
+        },
+        "auth_method": "consumer",
+        "id_token_email": cred.email,
+    });
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("Failed to serialize agy credential: {e}"))?;
+    let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("Failed to write agy credential: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &file).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Failed to stage agy credential: {e}")
+    })
+}
+
+/// Refreshes an expired `agy` consumer OAuth token via Google's token endpoint.
+pub async fn refresh_agy_credentials(
+    client: &Client,
+    cred: &AgyCredential,
+) -> Result<AgyCredential, String> {
+    if cred.refresh.trim().is_empty() {
+        return Err("Antigravity CLI credential has no refresh_token".into());
+    }
+    let client_secret = decode_b64_std(AGY_OAUTH_CLIENT_SECRET_B64)
+        .ok_or_else(|| "Internal OAuth secret decode error".to_owned())?;
+    let resp = client
+        .post("https://oauth2.googleapis.com/token")
+        .timeout(Duration::from_secs(30))
+        .form(&[
+            ("client_id", AGY_OAUTH_CLIENT_ID),
+            ("client_secret", client_secret.as_str()),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", cred.refresh.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Antigravity CLI credential refresh failed: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let err_code = body.get("error").and_then(Value::as_str).unwrap_or("");
+        let safe = matches!(status.as_u16(), 400 | 401)
+            && matches!(
+                err_code,
+                "invalid_grant" | "invalid_client" | "unauthorized_client"
+            );
+        return Err(if safe {
+            format!(
+                "Antigravity CLI credential refresh failed: HTTP {} {err_code}",
+                status.as_u16()
+            )
+        } else {
+            format!(
+                "Antigravity CLI credential refresh failed: HTTP {}",
+                status.as_u16()
+            )
+        });
+    }
+    let access = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Antigravity CLI refresh returned empty access_token".to_owned())?
+        .to_owned();
+    let expires_in = body
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .filter(|&s| s > 0 && s <= 365 * 24 * 60 * 60)
+        .ok_or_else(|| "Antigravity CLI refresh returned invalid expires_in".to_owned())?;
+    let refresh = body
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(|| cred.refresh.clone(), str::to_owned);
+    let (next_email, next_sub) = body
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(extract_jwt_identity)
+        .unwrap_or((None, None));
+    if let (Some(prev), Some(next)) = (cred.account_id.as_deref(), next_sub.as_deref()) {
+        if prev != next {
+            return Err("Antigravity CLI credential refresh changed account identity".into());
+        }
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let skew = EXPIRY_SKEW_MS.min(expires_in.saturating_mul(100));
+    Ok(AgyCredential {
+        access,
+        refresh,
+        expires_ms: now_ms
+            .saturating_add(expires_in.saturating_mul(1000))
+            .saturating_sub(skew),
+        email: next_email.or_else(|| cred.email.clone()),
+        account_id: next_sub.or_else(|| cred.account_id.clone()),
+    })
+}
+
+fn extract_jwt_identity(jwt: &str) -> (Option<String>, Option<String>) {
+    let mut parts = jwt.split('.');
+    let _header = parts.next();
+    let Some(payload_b64) = parts.next() else {
+        return (None, None);
+    };
+    let Some(decoded) = decode_b64_url(payload_b64) else {
+        return (None, None);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&decoded) else {
+        return (None, None);
+    };
+    let email = val
+        .get("email")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let sub = val
+        .get("sub")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (email, sub)
+}
+
+fn decode_b64_std(s: &str) -> Option<String> {
+    decode_b64_bytes(s, false).and_then(|b| String::from_utf8(b).ok())
+}
+
+fn decode_b64_url(s: &str) -> Option<String> {
+    decode_b64_bytes(s, true).and_then(|b| String::from_utf8(b).ok())
+}
+
+fn decode_b64_bytes(input: &str, url_safe: bool) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' if !url_safe => 62,
+            b'/' if !url_safe => 63,
+            b'-' if url_safe => 62,
+            b'_' if url_safe => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1u32 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// Parses RFC-3339 UTC timestamps (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`) into Unix ms.
+pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (date, rest) = s.split_once('T')?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    let time_part = rest
+        .strip_suffix('Z')
+        .or_else(|| rest.strip_suffix('z'))
+        .or_else(|| rest.split_once('+').map(|(t, _)| t))?;
+    let (hms, frac) = time_part.split_once('.').map_or((time_part, ""), |(a, b)| (a, b));
+    let mut t = hms.split(':');
+    let hour: u64 = t.next()?.parse().ok()?;
+    let min: u64 = t.next()?.parse().ok()?;
+    let sec: u64 = t.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let ms: u64 = if frac.is_empty() {
+        0
+    } else {
+        let mut digits = frac.bytes().take(3).collect::<Vec<_>>();
+        while digits.len() < 3 {
+            digits.push(b'0');
+        }
+        std::str::from_utf8(&digits).ok()?.parse().ok()?
+    };
+    let total_secs = days.checked_mul(86_400)? + hour * 3600 + min * 60 + sec;
+    Some(total_secs.saturating_mul(1000).saturating_add(ms))
+}
+
+/// Formats Unix milliseconds as `YYYY-MM-DDTHH:MM:SSZ`.
+pub(crate) fn format_rfc3339_ms(ms: u64) -> String {
+    let secs = ms / 1000;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> Option<u64> {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = i64::from(m) + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days).ok()
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + i64::from(m <= 2);
+    (y, m as u32, d as u32)
+}

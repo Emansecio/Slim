@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::context::{AdaptiveTokenEstimator, SUMMARIZATION_SYSTEM_PROMPT};
 use crate::events::ReasoningClassification;
 
+mod antigravity;
 mod catalog_fetch;
 mod clinepass;
 mod codex;
@@ -28,6 +29,15 @@ mod opencode_zen;
 mod performance;
 mod wire;
 mod xai;
+pub use antigravity::{
+    agy_authorization_code, agy_credential_env, agy_credential_key, agy_credential_version,
+    agy_gemini_dir, agy_model_value, agy_platform_key, agy_root_dir, antigravity_model,
+    antigravity_models, export_agy_credentials, is_antigravity_model_id,
+    parse_agy_stored_credentials, probe_antigravity_models, quota_notice_error,
+    refresh_agy_credentials, resolve_agy_binary, stage_agy_credentials, AgyAuthUrlParser,
+    AgyCredential, AntigravityCatalogEntry, AntigravityCliAdapter, AntigravityModel,
+    AGY_OAUTH_CLIENT_ID, ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL,
+};
 pub use clinepass::{
     clinepass_model, clinepass_models, fetch_clinepass_catalog, is_clinepass_model_id,
     parse_clinepass_catalog, ClinePassAdapter, ClinePassCatalogEntry, ClinePassModel,
@@ -701,6 +711,7 @@ pub enum ProviderKind {
     Xai,
     OpenDesign,
     Devin,
+    AntigravityCli,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1862,6 +1873,8 @@ pub struct PreparedProviderRequest {
     turn_routing: Option<TurnRouting>,
     /// Anthropic wire: what a thinking block of the response is bound to.
     thinking_binding: Option<u64>,
+    /// The body asks for reasoning/thinking output (never response-cacheable).
+    requests_reasoning: bool,
     /// Per-request identifier for stateful Connect adapters (e.g. Devin).
     pub(crate) connect_request_id: Option<u64>,
 }
@@ -1976,6 +1989,7 @@ impl PreparedProviderRequest {
         let thinking_binding = body_value
             .filter(|_| adapter.wire_kind() == ProviderKind::Anthropic)
             .map(thinking_binding_of_request);
+        let requests_reasoning = body_value.is_some_and(body_requests_reasoning);
         Self {
             url: request.url,
             headers: request.headers,
@@ -1992,6 +2006,7 @@ impl PreparedProviderRequest {
             input_item_hashes,
             turn_routing: None,
             thinking_binding,
+            requests_reasoning,
             connect_request_id: None,
         }
     }
@@ -2301,6 +2316,7 @@ pub(crate) fn override_request_model<A: ProviderAdapter + ?Sized>(
 pub enum StreamWire {
     Sse,
     Connect,
+    Acp,
 }
 
 /// Stateful per-stream Connect frame decoder so concurrent runs or parallel
@@ -2357,6 +2373,19 @@ pub trait ProviderAdapter {
         _request: &PreparedProviderRequest,
     ) -> Option<Box<dyn ConnectFrameParser>> {
         None
+    }
+    /// Streams a turn over an ACP subprocess (`StreamWire::Acp`).
+    fn stream_acp<'a>(
+        &'a self,
+        _client: &'a Client,
+        _request: PreparedProviderRequest,
+        _events_tx: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool, ProviderError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(ProviderError::InvalidResponse {
+                message: "adapter does not speak the ACP protocol".into(),
+            })
+        })
     }
     /// Notifies the adapter when the HTTP response failed with a non-2xx status
     /// so adapters with cached short-lived auth tokens can evict them.
@@ -3936,7 +3965,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         let request = self
             .adapter
             .prepare_messages_request_with_tools_checked(messages, &[])?;
-        if self.adapter.stream_wire() == StreamWire::Connect {
+        if matches!(self.adapter.stream_wire(), StreamWire::Connect | StreamWire::Acp) {
             return Ok(request);
         }
         let mut body: Value =
@@ -3998,7 +4027,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         let request = self
             .adapter
             .prepare_messages_request_with_tools_checked(messages, tools)?;
-        if self.adapter.stream_wire() == StreamWire::Connect {
+        if matches!(self.adapter.stream_wire(), StreamWire::Connect | StreamWire::Acp) {
             return Ok(request);
         }
         let mut body: Value =
@@ -4079,7 +4108,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         request: PreparedProviderRequest,
         output_cap: u64,
     ) -> Result<PreparedProviderRequest, ProviderError> {
-        if self.adapter.stream_wire() == StreamWire::Connect {
+        if matches!(self.adapter.stream_wire(), StreamWire::Connect | StreamWire::Acp) {
             return Ok(request);
         }
         let mut body: Value =
@@ -4139,7 +4168,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         model_override: Option<&str>,
     ) -> Result<PreparedProviderRequest, ProviderError> {
         let request = self.adapter.prepare_compaction_request_checked(messages)?;
-        if self.adapter.stream_wire() == StreamWire::Connect {
+        if matches!(self.adapter.stream_wire(), StreamWire::Connect | StreamWire::Acp) {
             return Ok(request);
         }
         let mut body: Value =
@@ -4231,7 +4260,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         limit: u64,
         raise: bool,
     ) -> Result<PreparedProviderRequest, ProviderError> {
-        if self.adapter.stream_wire() == StreamWire::Connect {
+        if matches!(self.adapter.stream_wire(), StreamWire::Connect | StreamWire::Acp) {
             return Ok(request);
         }
         let mut body: Value =
@@ -4276,6 +4305,9 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             ProviderKind::Anthropic | ProviderKind::CommandCode => claude_max_output_tokens(model),
             ProviderKind::OpenAiCompatible => None,
             ProviderKind::Devin => devin::devin_model(model).map(|m| m.max_output_tokens),
+            ProviderKind::AntigravityCli => {
+                antigravity::antigravity_model(model).map(|m| m.max_output_tokens)
+            }
         }
         .map(u64::from)
     }
@@ -4316,7 +4348,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         } else {
             &[]
         };
-        if adapter.stream_wire() == StreamWire::Connect {
+        if matches!(adapter.stream_wire(), StreamWire::Connect | StreamWire::Acp) {
             return adapter.prepare_messages_request_with_tools_checked(messages, kept_tools);
         }
         let request = adapter.build_messages_request_with_tools_checked(messages, kept_tools)?;
@@ -4496,10 +4528,15 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         tokio::pin!(cancellation);
         let mut request = request;
         let cache_key = request.response_cache_key.take();
+        let cache_shape = response_cache_shape(self.adapter.kind(), self.adapter.model(), &request);
+        // The SHA-256 key and the SQLite lookup are skipped while this request
+        // shape keeps producing uncacheable responses (tool calls, reasoning),
+        // which is the normal agent-loop turn.
         let persistent_key = self.cache.as_ref().and_then(|cache| {
             if !cache.has_persistent_backing()
                 || cache_key.is_none()
                 || request_is_zero_data_retention(&request)
+                || !cache.should_probe_persistent(cache_shape, request.requests_reasoning)
             {
                 return None;
             }
@@ -4509,12 +4546,17 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                 &request,
             ))
         });
-        if let Some(events) = self
-            .cache
-            .as_ref()
-            .zip(cache_key.as_deref())
-            .and_then(|(cache, key)| cache.get_with_persistent(key, persistent_key.as_deref()))
-        {
+        let cached = match self.cache.as_ref().zip(cache_key.as_deref()) {
+            Some((cache, key)) => {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancellation => return Err(ProviderError::Cancelled),
+                    events = cache.lookup_with_persistent(key, persistent_key.as_deref()) => events,
+                }
+            }
+            None => None,
+        };
+        if let Some(events) = cached {
             let mut marked_cache_hit = false;
             for event in events {
                 tokio::select! {
@@ -4578,6 +4620,11 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                     completed_normally = reason == "completed";
                 }
                 _ => {}
+            }
+            // Tool calls and reasoning items make the whole response
+            // uncacheable: stop retaining it at the first one.
+            if captured_events.is_some() && is_uncacheable_response_event(&event) {
+                captured_events = None;
             }
             // Nothing is being retained (no cache, or the entry already
             // overflowed): deliver without measuring the event.
@@ -4801,16 +4848,17 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             })?;
         }
         let _saw_done = result?;
-        if let (Some(cache), Some(key), Some(events)) = (&self.cache, cache_key, captured_events) {
-            if !events.iter().any(is_tool_call_event) {
-                cache.insert_with_persistent(
+        if let (Some(cache), Some(key)) = (&self.cache, cache_key) {
+            let stored = captured_events.is_some_and(|events| {
+                cache.insert_with_persistent_detached(
                     key,
                     persistent_key.as_deref(),
                     provider_kind_name(self.adapter.kind()),
                     self.adapter.model(),
                     events,
-                );
-            }
+                )
+            });
+            cache.record_cacheable_outcome(cache_shape, stored);
         }
         Ok(())
     }
@@ -4836,6 +4884,28 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             phase: ProviderPhase::Connecting,
             elapsed_ms: 0,
         });
+        if self.adapter.stream_wire() == StreamWire::Acp {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProviderEvent>();
+            let fut = self.adapter.stream_acp(&self.client, request, tx);
+            tokio::pin!(fut);
+            let outcome = loop {
+                tokio::select! {
+                    biased;
+                    maybe_ev = rx.recv() => {
+                        if let Some(ev) = maybe_ev {
+                            on_speculative(&ev);
+                            on_event(ev);
+                        }
+                    }
+                    res = &mut fut => break res,
+                }
+            };
+            while let Ok(ev) = rx.try_recv() {
+                on_speculative(&ev);
+                on_event(ev);
+            }
+            return outcome;
+        }
         if self.adapter.stream_wire() == StreamWire::Connect {
             // Connect adapters need a unary pre-request (Devin's GetUserJwt /
             // AssignModel) that splices fresh auth into the prepared body.
@@ -5005,6 +5075,8 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         let mut scanned = 0;
         let mut sse_data = String::new();
         let mut event_redactor = ProviderEventRedactor::new(sensitive_values.clone());
+        // Reused for every event the redactor releases.
+        let mut redacted_events: Vec<ProviderEvent> = Vec::new();
         let mut received_bytes = 0_usize;
         let mut saw_first_byte = false;
         let mut saw_first_semantic = false;
@@ -5046,8 +5118,9 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                 on_speculative(&event);
                 let has_semantic =
                     provider_events_have_semantic_output(std::slice::from_ref(&event));
-                let events = event_redactor.push(event);
-                if has_semantic || provider_events_have_semantic_output(&events) {
+                redacted_events.clear();
+                event_redactor.push_into(event, &mut redacted_events);
+                if has_semantic || provider_events_have_semantic_output(&redacted_events) {
                     semantic_idle_deadline = Instant::now()
                         .checked_add(self.timeouts.idle)
                         .unwrap_or(started);
@@ -5059,7 +5132,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                         saw_first_semantic = true;
                     }
                 }
-                for event in events {
+                for event in redacted_events.drain(..) {
                     on_event(event);
                 }
             };
@@ -5365,23 +5438,34 @@ fn accumulate_sse_line<A: ProviderAdapter, F: FnMut(ProviderEvent)>(
     Ok(false)
 }
 
+/// Capacity the SSE event buffer keeps between events; one unusually large
+/// event does not pin its allocation for the rest of the stream.
+const SSE_DATA_RETAINED_CAPACITY: usize = 256 * 1024;
+
 fn dispatch_sse_data<A: ProviderAdapter, F: FnMut(ProviderEvent)>(
     adapter: &A,
     data: &mut String,
     on_event: &mut F,
 ) -> Result<bool, ProviderError> {
-    let payload = std::mem::take(data);
-    let data = payload.trim();
-    if data == "[DONE]" {
-        return Ok(true);
+    // Parse from the borrowed buffer and clear it afterwards: the buffer
+    // keeps its capacity for the next event instead of reallocating per event.
+    let payload = data.trim();
+    let parsed = match payload {
+        "[DONE]" => None,
+        "" => Some(None),
+        payload => Some(Some(serde_json::from_str::<Value>(payload))),
+    };
+    data.clear();
+    if data.capacity() > SSE_DATA_RETAINED_CAPACITY {
+        data.shrink_to(SSE_DATA_RETAINED_CAPACITY);
     }
-    if data.is_empty() {
-        return Ok(false);
-    }
-    let value: Value =
-        serde_json::from_str(data).map_err(|error| ProviderError::InvalidResponse {
+    let value = match parsed {
+        None => return Ok(true),
+        Some(None) => return Ok(false),
+        Some(Some(parsed)) => parsed.map_err(|error| ProviderError::InvalidResponse {
             message: format!("invalid SSE JSON: {error}"),
-        })?;
+        })?,
+    };
     for event in adapter.parse_event(&value)? {
         on_event(event);
     }
@@ -5567,11 +5651,19 @@ impl ProviderEventRedactor {
         }
     }
 
+    #[cfg(test)]
     fn push(&mut self, event: ProviderEvent) -> Vec<ProviderEvent> {
         let mut output = Vec::new();
+        self.push_into(event, &mut output);
+        output
+    }
+
+    /// Appends the events `event` releases to `output` (a buffer the stream
+    /// reuses across events).
+    fn push_into(&mut self, event: ProviderEvent, output: &mut Vec<ProviderEvent>) {
         match event {
             ProviderEvent::TextDelta(text) => {
-                self.flush_reasoning(&mut output);
+                self.flush_reasoning(output);
                 let ready = crate::runtime::take_redacted_stream_chunk(
                     &mut self.text_pending,
                     &text,
@@ -5583,7 +5675,7 @@ impl ProviderEventRedactor {
                 }
             }
             ProviderEvent::ReasoningDelta(text) => {
-                self.flush_text(&mut output);
+                self.flush_text(output);
                 let ready = crate::runtime::take_redacted_stream_chunk(
                     &mut self.reasoning_pending,
                     &text,
@@ -5595,11 +5687,11 @@ impl ProviderEventRedactor {
                 }
             }
             ProviderEvent::ReasoningStarted => {
-                self.flush_text(&mut output);
+                self.flush_text(output);
                 output.push(ProviderEvent::ReasoningStarted);
             }
             ProviderEvent::ReasoningEnded => {
-                self.flush_reasoning(&mut output);
+                self.flush_reasoning(output);
                 output.push(ProviderEvent::ReasoningEnded);
             }
             event @ (ProviderEvent::ToolCallDelta { .. }
@@ -5608,8 +5700,8 @@ impl ProviderEventRedactor {
             | ProviderEvent::ToolCallInputDelta { .. }
             | ProviderEvent::ContentBlockStop { .. }
             | ProviderEvent::ToolCall { .. }) => {
-                self.flush_reasoning(&mut output);
-                self.note_tool_progress(&event, &mut output);
+                self.flush_reasoning(output);
+                self.note_tool_progress(&event, output);
                 self.tool_pending.push(event);
             }
             ProviderEvent::Stopped { reason } => {
@@ -5624,8 +5716,8 @@ impl ProviderEventRedactor {
                 } else {
                     output.extend(pending);
                 }
-                self.flush_text(&mut output);
-                self.flush_reasoning(&mut output);
+                self.flush_text(output);
+                self.flush_reasoning(output);
                 output.push(ProviderEvent::Stopped {
                     reason: redact_values(&reason, &self.sensitive_values),
                 });
@@ -5641,7 +5733,6 @@ impl ProviderEventRedactor {
             | ProviderEvent::ChatReasoning(_)
             | ProviderEvent::ThinkingBlock { .. } => output.push(event),
         }
-        output
     }
 
     fn flush_text(&mut self, output: &mut Vec<ProviderEvent>) {
@@ -5780,6 +5871,7 @@ pub fn provider_kind_name(kind: ProviderKind) -> &'static str {
         ProviderKind::Xai => "xai",
         ProviderKind::OpenDesign => "open-design",
         ProviderKind::Devin => "devin",
+        ProviderKind::AntigravityCli => "antigravity-cli",
     }
 }
 
@@ -6790,6 +6882,62 @@ fn is_tool_call_event(event: &ProviderEvent) -> bool {
     )
 }
 
+/// Events that make a whole response ineligible for the response cache
+/// (see [`prepare_cached_events`]).
+fn is_uncacheable_response_event(event: &ProviderEvent) -> bool {
+    is_tool_call_event(event)
+        || matches!(
+            event,
+            ProviderEvent::ResponsesReasoning(_)
+                | ProviderEvent::ChatReasoning(_)
+                | ProviderEvent::ThinkingBlock { .. }
+        )
+}
+
+/// Whether a request body asks the model for reasoning/thinking output.
+/// Such responses usually carry reasoning items, which are never cached.
+fn body_requests_reasoning(body: &Value) -> bool {
+    let Some(object) = body.as_object() else {
+        return false;
+    };
+    let disabled = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|value| matches!(value, "none" | "disabled"))
+    };
+    let enabled = |value: Option<&Value>, mode: &str| {
+        value.is_some_and(|value| !value.is_null() && !value.get(mode).is_some_and(disabled))
+    };
+    enabled(object.get("thinking"), "type")
+        || enabled(object.get("reasoning"), "effort")
+        || object
+            .get("reasoning_effort")
+            .is_some_and(|value| !value.is_null() && !disabled(value))
+        || object
+            .get("include")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.as_str() == Some("reasoning.encrypted_content"))
+            })
+}
+
+/// Identity of a "kind" of request for the response cache's ineligibility
+/// streaks: provider, model, tool set and whether reasoning was requested.
+/// Agent-loop turns (tools + reasoning) and one-shot completions such as
+/// titles land in different shapes.
+fn response_cache_shape(kind: ProviderKind, model: &str, request: &PreparedProviderRequest) -> u64 {
+    let mut hash = Fnv1a64::new();
+    hash.write(provider_kind_name(kind).as_bytes());
+    hash.write(&[0]);
+    hash.write(model.as_bytes());
+    hash.write(&[0]);
+    hash.write(&request.stable_prefixes.tools.to_le_bytes());
+    hash.write(&[u8::from(request.requests_reasoning)]);
+    hash.finish()
+}
+
 fn is_cacheable_stop_reason(reason: &str) -> bool {
     matches!(
         reason.trim().to_ascii_lowercase().as_str(),
@@ -6854,15 +7002,7 @@ fn compact_provider_event(event: &mut ProviderEvent) {
 
 fn prepare_cached_events(events: Vec<ProviderEvent>) -> Option<Vec<ProviderEvent>> {
     if events.len() > MAX_CACHED_PROVIDER_EVENTS
-        || events.iter().any(|event| {
-            is_tool_call_event(event)
-                || matches!(
-                    event,
-                    ProviderEvent::ResponsesReasoning(_)
-                        | ProviderEvent::ChatReasoning(_)
-                        | ProviderEvent::ThinkingBlock { .. }
-                )
-        })
+        || events.iter().any(is_uncacheable_response_event)
     {
         return None;
     }
@@ -7082,7 +7222,28 @@ pub struct ProviderCache {
     stats: Mutex<ProviderCacheStats>,
     capacity: usize,
     backing: Option<Arc<crate::cache_db::CacheDb>>,
+    /// Consecutive uncacheable responses per request shape
+    /// ([`response_cache_shape`]); gates the persistent key and lookup.
+    ineligible_streaks: Mutex<HashMap<u64, IneligibleStreak>>,
 }
+
+#[derive(Clone, Copy, Debug, Default)]
+struct IneligibleStreak {
+    /// Uncacheable responses in a row.
+    misses: u32,
+    /// Persistent lookups skipped since the last probe.
+    skipped: u32,
+}
+
+/// Uncacheable responses in a row after which a shape stops paying for the
+/// persistent key and SQLite lookup (one is enough when reasoning was asked).
+const PERSISTENT_SKIP_AFTER_MISSES: u32 = 3;
+const PERSISTENT_SKIP_AFTER_MISSES_REASONING: u32 = 1;
+/// While skipping, every Nth request of the shape still probes the persistent
+/// cache, so a shape that becomes cacheable again is relearned.
+const PERSISTENT_PROBE_EVERY: u32 = 16;
+/// Bound on tracked shapes (a handful per process in practice).
+const MAX_INELIGIBLE_SHAPES: usize = 256;
 
 impl Default for ProviderCache {
     fn default() -> Self {
@@ -7101,6 +7262,7 @@ impl ProviderCache {
             stats: Mutex::new(ProviderCacheStats::default()),
             capacity: capacity.max(1),
             backing: None,
+            ineligible_streaks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -7111,6 +7273,7 @@ impl ProviderCache {
             stats: Mutex::new(ProviderCacheStats::default()),
             capacity: capacity.max(1),
             backing: Some(db),
+            ineligible_streaks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -7132,6 +7295,76 @@ impl ProviderCache {
 
     pub fn has_persistent_backing(&self) -> bool {
         self.backing.is_some()
+    }
+
+    /// Whether a request of `shape` should compute its persistent key and
+    /// query the SQLite cache. False while the shape is on an uncacheable
+    /// streak, except for a periodic probe.
+    fn should_probe_persistent(&self, shape: u64, requests_reasoning: bool) -> bool {
+        let threshold = if requests_reasoning {
+            PERSISTENT_SKIP_AFTER_MISSES_REASONING
+        } else {
+            PERSISTENT_SKIP_AFTER_MISSES
+        };
+        let mut streaks = self
+            .ineligible_streaks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(streak) = streaks.get_mut(&shape) else {
+            return true;
+        };
+        if streak.misses < threshold {
+            return true;
+        }
+        streak.skipped = streak.skipped.saturating_add(1);
+        if streak.skipped >= PERSISTENT_PROBE_EVERY {
+            streak.skipped = 0;
+            return true;
+        }
+        false
+    }
+
+    /// Records whether a completed response of `shape` could be cached.
+    fn record_cacheable_outcome(&self, shape: u64, cacheable: bool) {
+        if self.backing.is_none() {
+            return;
+        }
+        let mut streaks = self
+            .ineligible_streaks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if cacheable {
+            streaks.remove(&shape);
+            return;
+        }
+        if !streaks.contains_key(&shape) && streaks.len() >= MAX_INELIGIBLE_SHAPES {
+            streaks.clear();
+        }
+        let streak = streaks.entry(shape).or_default();
+        streak.misses = streak.misses.saturating_add(1);
+    }
+
+    /// [`Self::get_with_persistent`] for async callers: the SQLite lookup and
+    /// payload decoding run on the blocking pool, off the async worker.
+    async fn lookup_with_persistent(
+        &self,
+        ram_key: &str,
+        persistent_key: Option<&str>,
+    ) -> Option<Vec<ProviderEvent>> {
+        if let Some(hit) = self.get(ram_key) {
+            return Some(hit);
+        }
+        let db = Arc::clone(self.backing.as_ref()?);
+        let pkey = persistent_key?.to_owned();
+        let events = tokio::task::spawn_blocking(move || {
+            let payload = db.get_provider_response(&pkey)?;
+            deserialize_cached_events(&payload)
+        })
+        .await
+        .ok()
+        .flatten()?;
+        self.insert(ram_key.to_owned(), events.clone());
+        Some(events)
     }
 
     pub fn get_with_persistent(
@@ -7172,6 +7405,45 @@ impl ProviderCache {
             }
         }
         self.insert(ram_key, clean);
+    }
+
+    /// [`Self::insert_with_persistent`] for the streaming path: the in-memory
+    /// entry lands immediately, the SQLite write (and its pruning) runs on the
+    /// blocking pool without being awaited. Returns whether the response was
+    /// cacheable at all.
+    fn insert_with_persistent_detached(
+        &self,
+        ram_key: impl Into<String>,
+        persistent_key: Option<&str>,
+        provider: &str,
+        model: &str,
+        events: Vec<ProviderEvent>,
+    ) -> bool {
+        let Some(clean) = prepare_cached_events(events) else {
+            return false;
+        };
+        if let (Some(db), Some(pkey)) = (&self.backing, persistent_key) {
+            if let Some(payload) = serialize_cached_events(&clean) {
+                let db = Arc::clone(db);
+                let (pkey, provider, model) =
+                    (pkey.to_owned(), provider.to_owned(), model.to_owned());
+                let write = move || {
+                    db.put_provider_response(
+                        &pkey,
+                        &provider,
+                        &model,
+                        &payload,
+                        crate::cache_db::DEFAULT_PROVIDER_TTL_SECS,
+                    );
+                };
+                match tokio::runtime::Handle::try_current() {
+                    Ok(handle) => drop(handle.spawn_blocking(write)),
+                    Err(_) => write(),
+                }
+            }
+        }
+        self.insert(ram_key, clean);
+        true
     }
 
     pub fn get(&self, key: &str) -> Option<Vec<ProviderEvent>> {
@@ -8638,17 +8910,15 @@ impl ProviderAdapter for AnthropicAdapter {
                             id: id.into(),
                             name: name.into(),
                         });
+                        // A serialized `Value` is always valid JSON: no clone
+                        // of the input and no re-parse to validate it.
                         let arguments = block
                             .get("input")
-                            .cloned()
-                            .unwrap_or_else(|| json!({}))
-                            .to_string();
-                        if serde_json::from_str::<Value>(&arguments).is_ok() {
-                            events.push(ProviderEvent::ToolCall {
-                                name: name.into(),
-                                arguments,
-                            });
-                        }
+                            .map_or_else(|| "{}".to_owned(), Value::to_string);
+                        events.push(ProviderEvent::ToolCall {
+                            name: name.into(),
+                            arguments,
+                        });
                     }
                 }
             }
@@ -11696,5 +11966,221 @@ mod continuation_scope_tests {
         // Explicitly resetting delta chain disables delta on subsequent turn.
         routing.reset_delta_chain();
         assert!(!routing.has_active_delta_chain());
+    }
+}
+
+#[cfg(test)]
+mod response_cache_and_sse_perf_tests {
+    use super::*;
+
+    fn anthropic() -> AnthropicAdapter {
+        AnthropicAdapter::new(ProviderConfig::anthropic(
+            "https://api.anthropic.com/v1/messages",
+            "claude-opus-4-8",
+            "test-key",
+        ))
+        .unwrap()
+    }
+
+    fn cacheable_events(text: &str) -> Vec<ProviderEvent> {
+        vec![
+            ProviderEvent::TextDelta(text.into()),
+            ProviderEvent::Stopped {
+                reason: "end_turn".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn sse_dispatch_parses_in_place_and_keeps_the_buffer_capacity() {
+        let adapter = anthropic();
+        let payload =
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#;
+        let mut data = String::new();
+        let mut events = Vec::new();
+        accumulate_sse_line(&adapter, &format!("data: {payload}"), &mut data, &mut |event| {
+            events.push(event)
+        })
+        .unwrap();
+        let capacity = data.capacity();
+        assert!(capacity > 0);
+        assert!(!dispatch_sse_data(&adapter, &mut data, &mut |event| events.push(event)).unwrap());
+        assert!(data.is_empty());
+        assert_eq!(data.capacity(), capacity, "the buffer is reused, not reallocated");
+        let direct = adapter
+            .parse_event(&serde_json::from_str(payload).unwrap())
+            .unwrap();
+        assert_eq!(events, direct, "same events as parsing an owned payload");
+        assert_eq!(events, vec![ProviderEvent::TextDelta("hi".into())]);
+
+        data.push_str("{not json\n");
+        assert!(dispatch_sse_data(&adapter, &mut data, &mut |_| {}).is_err());
+        assert!(data.is_empty(), "a rejected payload is still consumed");
+        data.push_str(" [DONE] \n");
+        assert!(dispatch_sse_data(&adapter, &mut data, &mut |_| {}).unwrap());
+        assert!(data.is_empty());
+        data.push_str("  \n");
+        assert!(!dispatch_sse_data(&adapter, &mut data, &mut |_| {}).unwrap());
+
+        data.push_str(&"x".repeat(SSE_DATA_RETAINED_CAPACITY * 2));
+        assert!(dispatch_sse_data(&adapter, &mut data, &mut |_| {}).is_err());
+        assert!(
+            data.capacity() <= SSE_DATA_RETAINED_CAPACITY,
+            "one oversized event does not pin its allocation"
+        );
+    }
+
+    #[test]
+    fn anthropic_tool_use_start_serializes_its_input_once() {
+        let adapter = anthropic();
+        let input = json!({ "path": "a.rs", "lines": [1, 2], "nested": { "k": null } });
+        let events = adapter
+            .parse_event(&json!({
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": { "type": "tool_use", "id": "toolu_1", "name": "read", "input": input }
+            }))
+            .unwrap();
+        assert!(events.contains(&ProviderEvent::ToolCall {
+            name: "read".into(),
+            arguments: input.to_string(),
+        }));
+        let events = adapter
+            .parse_event(&json!({
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": { "type": "tool_use", "id": "toolu_2", "name": "list" }
+            }))
+            .unwrap();
+        assert!(events.contains(&ProviderEvent::ToolCall {
+            name: "list".into(),
+            arguments: "{}".into(),
+        }));
+    }
+
+    #[test]
+    fn reasoning_requests_are_detected_from_the_body() {
+        for body in [
+            json!({ "thinking": { "type": "enabled", "budget_tokens": 1024 } }),
+            json!({ "thinking": { "type": "adaptive" } }),
+            json!({ "reasoning": { "effort": "high" } }),
+            json!({ "reasoning_effort": "low" }),
+            json!({ "include": ["reasoning.encrypted_content"] }),
+        ] {
+            assert!(body_requests_reasoning(&body), "{body}");
+        }
+        for body in [
+            json!({}),
+            json!({ "thinking": { "type": "disabled" } }),
+            json!({ "reasoning": { "effort": "none" } }),
+            json!({ "reasoning_effort": "none" }),
+            json!({ "thinking": null, "include": ["message.output_text.logprobs"] }),
+        ] {
+            assert!(!body_requests_reasoning(&body), "{body}");
+        }
+        for event in [
+            ProviderEvent::ToolCall {
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+            ProviderEvent::ThinkingBlock {
+                index: 0,
+                fragment: ThinkingFragment::Thinking("t".into()),
+            },
+        ] {
+            assert!(is_uncacheable_response_event(&event));
+            assert_eq!(prepare_cached_events(vec![event]), None);
+        }
+        assert!(!is_uncacheable_response_event(&ProviderEvent::TextDelta("x".into())));
+    }
+
+    #[test]
+    fn uncacheable_streak_skips_persistent_lookups_and_probes_periodically() {
+        let db = Arc::new(crate::cache_db::CacheDb::open_in_memory().unwrap());
+        let cache = ProviderCache::with_sqlite(8, db);
+        let shape = 42;
+        for _ in 0..PERSISTENT_SKIP_AFTER_MISSES {
+            assert!(cache.should_probe_persistent(shape, false));
+            cache.record_cacheable_outcome(shape, false);
+        }
+        let probes = (0..PERSISTENT_PROBE_EVERY * 2)
+            .filter(|_| cache.should_probe_persistent(shape, false))
+            .count();
+        assert_eq!(probes, 2, "one probe per window while the streak lasts");
+        assert!(cache.should_probe_persistent(7, false), "other shapes are unaffected");
+        cache.record_cacheable_outcome(shape, true);
+        assert!(cache.should_probe_persistent(shape, false), "a cacheable answer resets");
+
+        cache.record_cacheable_outcome(9, false);
+        assert!(
+            !cache.should_probe_persistent(9, true),
+            "reasoning shapes stop after one uncacheable response"
+        );
+
+        let ram_only = ProviderCache::new();
+        for _ in 0..5 {
+            ram_only.record_cacheable_outcome(1, false);
+        }
+        assert!(ram_only.should_probe_persistent(1, true));
+    }
+
+    #[test]
+    fn detached_insert_and_async_lookup_round_trip_through_sqlite() {
+        let db = Arc::new(crate::cache_db::CacheDb::open_in_memory().unwrap());
+        let writer = ProviderCache::with_sqlite(8, Arc::clone(&db));
+        // Outside a runtime the write is synchronous.
+        assert!(writer.insert_with_persistent_detached(
+            "ram-1",
+            Some("pkey-1"),
+            "anthropic",
+            "m",
+            cacheable_events("cached"),
+        ));
+        let mut with_tool = cacheable_events("x");
+        with_tool.insert(
+            0,
+            ProviderEvent::ToolCall {
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+        );
+        assert!(!writer.insert_with_persistent_detached(
+            "ram-2",
+            Some("pkey-2"),
+            "anthropic",
+            "m",
+            with_tool,
+        ));
+        assert_eq!(db.get_provider_response("pkey-2"), None);
+
+        let reader = ProviderCache::with_sqlite(8, Arc::clone(&db));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let hit = runtime.block_on(reader.lookup_with_persistent("ram-other", Some("pkey-1")));
+        assert_eq!(hit, writer.get("ram-1"));
+        assert!(hit.is_some());
+        assert_eq!(reader.get("ram-other"), hit, "a persistent hit warms the RAM tier");
+        assert_eq!(
+            runtime.block_on(reader.lookup_with_persistent("none", Some("missing"))),
+            None
+        );
+        assert_eq!(runtime.block_on(reader.lookup_with_persistent("none", None)), None);
+
+        // Inside a runtime the SQLite write is detached but still lands, and
+        // the RAM entry is there immediately.
+        runtime.block_on(async {
+            assert!(writer.insert_with_persistent_detached(
+                "ram-3",
+                Some("pkey-3"),
+                "anthropic",
+                "m",
+                cacheable_events("later"),
+            ));
+            assert!(writer.get("ram-3").is_some());
+        });
+        runtime.shutdown_timeout(Duration::from_secs(10));
+        assert!(db.get_provider_response("pkey-3").is_some());
     }
 }

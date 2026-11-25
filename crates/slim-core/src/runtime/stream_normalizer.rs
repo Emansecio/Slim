@@ -35,7 +35,9 @@ enum Wire {
 impl Wire {
     fn of(kind: ProviderKind) -> Self {
         match kind {
-            ProviderKind::OpenAiCompatible | ProviderKind::Devin => Self::Chat,
+            ProviderKind::OpenAiCompatible
+            | ProviderKind::Devin
+            | ProviderKind::AntigravityCli => Self::Chat,
             ProviderKind::OpenAiCodex => Self::Responses,
             ProviderKind::Anthropic => Self::Anthropic,
             _ => Self::Other,

@@ -896,15 +896,15 @@ async fn run_provider_resume_with_preflight_events_inner(
     // async executor while preserving the expected-prefix check under its lock.
     let (history, repo, preflight) = tokio::task::spawn_blocking(move || {
         let history = durable_provider_history(&preflight)?;
-        let repo = JsonlRepo::open_no_repair_expected(
-            &preflight.path,
-            preflight
-                .header
-                .as_ref()
-                .ok_or_else(|| resume_error("missing durable session header"))?,
-            &preflight.records,
-        )
-        .map_err(|error| resume_error(error.to_string()))?;
+        if preflight.header.is_none() {
+            return Err(resume_error("missing durable session header"));
+        }
+        // A snapshot handed back by this process's previous run reopens an
+        // unchanged file without parsing it again; any change takes the full
+        // expected-prefix check.
+        let repo = preflight
+            .open_expected()
+            .map_err(|error| resume_error(error.to_string()))?;
         Ok::<_, ProviderError>((history, repo, preflight))
     })
     .await
@@ -1024,22 +1024,34 @@ async fn run_provider_resume_with_preflight_events_inner(
     let journal = std::sync::Arc::new(std::sync::Mutex::new(
         ManualRunJournal::start(repo, spec).map_err(|error| resume_error(error.to_string()))?,
     ));
-    if let Some(workspace_dir) = options.workspace_root.as_deref().filter(|p| p.is_dir()) {
-        if let Ok(cp) = slim_core::checkpoint::capture_turn_checkpoint(
-            workspace_dir,
-            &session_id_for_checkpoint,
-            first_seq,
-        ) {
-            if let Ok(value) = serde_json::to_value(&cp) {
-                if let Ok(mut guard) = journal.lock() {
-                    let _ = guard.record_fact(slim_core::session::DurableFact {
-                        namespace: slim_core::checkpoint::TURN_CHECKPOINT_NAMESPACE.to_owned(),
-                        key: first_seq.to_string(),
-                        value,
-                    });
-                }
-            }
+    // The turn checkpoint is captured on a blocking thread while the request
+    // streams instead of ahead of the first token. The journal records it
+    // before the first tool batch and before the run's terminal records, so
+    // it still describes the workspace before any tool effect.
+    if let Some(workspace_dir) = options
+        .workspace_root
+        .clone()
+        .filter(|p| p.is_dir())
+    {
+        let (checkpoint_tx, checkpoint_rx) = std::sync::mpsc::channel();
+        if let Ok(mut guard) = journal.lock() {
+            guard.defer_fact(checkpoint_rx);
         }
+        tokio::task::spawn_blocking(move || {
+            let fact = slim_core::checkpoint::capture_turn_checkpoint(
+                &workspace_dir,
+                &session_id_for_checkpoint,
+                first_seq,
+            )
+            .ok()
+            .and_then(|cp| serde_json::to_value(&cp).ok())
+            .map(|value| slim_core::session::DurableFact {
+                namespace: slim_core::checkpoint::TURN_CHECKPOINT_NAMESPACE.to_owned(),
+                key: first_seq.to_string(),
+                value,
+            });
+            let _ = checkpoint_tx.send(fact);
+        });
     }
     let mut executor = DurableProviderExecutor::new(
         request,
@@ -1049,7 +1061,11 @@ async fn run_provider_resume_with_preflight_events_inner(
         interaction_route,
         journal.clone(),
     );
-    let drive_result = match executor.execute_async().await {
+    let executed = executor.execute_async().await;
+    // A run that reached no tool batch still records its checkpoint; wait for
+    // it off the executor rather than inside the terminal append.
+    settle_deferred_checkpoint(&journal).await;
+    let drive_result = match executed {
         Ok(response) => journal
             .lock()
             .map_err(|_| resume_error("durable run lock poisoned"))?
@@ -1121,6 +1137,25 @@ async fn run_provider_resume_with_preflight_events_inner(
             Err(error)
         }
         Err(other) => Err(resume_error(format!("{other:?}"))),
+    }
+}
+
+/// Waits on a blocking thread for the turn checkpoint the journal still
+/// expects, then records it. A capture that failed records nothing, as before.
+async fn settle_deferred_checkpoint(journal: &std::sync::Arc<std::sync::Mutex<ManualRunJournal>>) {
+    let pending = journal
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take_deferred_fact());
+    let Some(pending) = pending else {
+        return;
+    };
+    let fact = tokio::task::spawn_blocking(move || pending.recv().ok().flatten())
+        .await
+        .ok()
+        .flatten();
+    if let (Some(fact), Ok(mut guard)) = (fact, journal.lock()) {
+        let _ = guard.record_fact(fact);
     }
 }
 
@@ -2108,6 +2143,7 @@ fn provider_kind_name(provider: ProviderKind) -> &'static str {
         ProviderKind::Xai => "xai",
         ProviderKind::OpenDesign => "open-design",
         ProviderKind::Devin => "devin",
+        ProviderKind::AntigravityCli => "antigravity-cli",
     }
 }
 
@@ -3012,6 +3048,18 @@ async fn dispatch_bound_adapter(
                 None => adapter,
             };
             run_loop!(adapter, DevinAdapter)
+        }
+        ProviderKind::AntigravityCli => {
+            use slim_core::provider::AntigravityCliAdapter;
+            let cred = AntigravityCliAdapter::credential_from_api_key(&api_key)
+                .map_err(|message| ProviderError::InvalidResponse { message })?;
+            let mut config = ProviderConfig::openai(endpoint, model, "")
+                .with_max_output_tokens(max_output_tokens);
+            if let Some(effort) = reasoning_effort {
+                config = config.with_reasoning_effort(effort);
+            }
+            let adapter = AntigravityCliAdapter::new(config, cred, cwd.to_path_buf());
+            run_loop!(adapter, AntigravityCliAdapter)
         }
     }
 }
@@ -4164,6 +4212,11 @@ fn known_model_context_window(
         ProviderKind::Xai => xai_model(model).map(|model| model.context_window),
         ProviderKind::OpenDesign => open_design_context_window(model),
         ProviderKind::Devin => devin_context_window(model),
+        ProviderKind::AntigravityCli => crate::antigravity_catalog::AntigravityCatalog::production()
+            .ok()
+            .and_then(|c| c.load_or_fallback().find(model).map(|m| m.context_window))
+            .or_else(|| slim_core::provider::antigravity_model(model).map(|m| m.context_window))
+            .or(Some(200_000)),
         ProviderKind::Anthropic => command_code_model(model)
             .map(|model| model.context_window)
             .or_else(|| claude_context_window(model)),
@@ -4292,6 +4345,11 @@ fn known_model_max_output_tokens(kind: ProviderKind, model: &str) -> Option<u32>
         ProviderKind::Xai => xai_model(model).map(|model| model.max_output_tokens),
         ProviderKind::OpenDesign => open_design_max_output_tokens(model),
         ProviderKind::Devin => devin_max_output_tokens(model),
+        ProviderKind::AntigravityCli => crate::antigravity_catalog::AntigravityCatalog::production()
+            .ok()
+            .and_then(|c| c.load_or_fallback().find(model).map(|m| m.max_output_tokens))
+            .or_else(|| slim_core::provider::antigravity_model(model).map(|m| m.max_output_tokens))
+            .or(Some(64_000)),
         // Claude's documented limits; a Command Code model that is not Claude
         // keeps the default.
         ProviderKind::Anthropic | ProviderKind::CommandCode => claude_max_output_tokens(model),

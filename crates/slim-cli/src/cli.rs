@@ -594,6 +594,7 @@ fn refresh_headless_oauth(kind: ProviderKind) -> Result<HeadlessOAuthContext, St
         ProviderKind::Anthropic => OAuthProvider::Anthropic,
         ProviderKind::OpenAiCodex => OAuthProvider::OpenAiCodex,
         ProviderKind::Xai => OAuthProvider::Xai,
+        ProviderKind::AntigravityCli => OAuthProvider::AntigravityCli,
         _ => return Err("OAuth is not available for this provider".into()),
     };
     let oauth = OAuthService::production().map_err(|error| error.to_string())?;
@@ -644,9 +645,22 @@ pub(crate) fn refresh_headless_oauth_with_service(
         },
         OAuthProvider::Anthropic => Some(fresh.credential.account_id.clone().unwrap_or_default()),
         OAuthProvider::Xai => None,
+        OAuthProvider::AntigravityCli => fresh.credential.account_id.clone(),
+    };
+    let access = if provider == OAuthProvider::AntigravityCli {
+        serde_json::to_string(&slim_core::provider::AgyCredential {
+            access: fresh.credential.access,
+            refresh: fresh.credential.refresh,
+            expires_ms: fresh.credential.expires,
+            email: fresh.credential.account_id.clone(),
+            account_id: fresh.credential.account_id,
+        })
+        .unwrap_or_default()
+    } else {
+        fresh.credential.access
     };
     Ok(HeadlessOAuthContext {
-        access: fresh.credential.access,
+        access,
         account_id,
         oauth,
     })
@@ -698,6 +712,7 @@ pub(crate) fn parse_provider_kind(name: &str) -> Result<ProviderKind, &'static s
         "xai" | "grok" => Ok(ProviderKind::Xai),
         "open-design" | "opendesign" | "od" => Ok(ProviderKind::OpenDesign),
         "devin" | "devin-agent" | "swe" => Ok(ProviderKind::Devin),
+        "antigravity-cli" | "antigravity" | "agy" => Ok(ProviderKind::AntigravityCli),
         _ => Err(UNSUPPORTED_PROVIDER_MESSAGE),
     }
 }
@@ -724,6 +739,7 @@ pub(crate) fn default_provider_endpoint(kind: ProviderKind) -> &'static str {
         ProviderKind::Xai => slim_core::provider::XAI_BASE_URL,
         ProviderKind::OpenDesign => slim_core::provider::OPEN_DESIGN_BASE_URL,
         ProviderKind::Devin => slim_core::provider::DEVIN_DEFAULT_BASE_URL,
+        ProviderKind::AntigravityCli => slim_core::provider::ANTIGRAVITY_DEFAULT_BASE_URL,
     }
 }
 
@@ -739,6 +755,7 @@ pub(crate) fn default_provider_model(kind: ProviderKind) -> &'static str {
         ProviderKind::Xai => slim_core::provider::XAI_DEFAULT_MODEL,
         ProviderKind::OpenDesign => slim_core::provider::OPEN_DESIGN_DEFAULT_MODEL,
         ProviderKind::Devin => slim_core::provider::DEVIN_DEFAULT_MODEL,
+        ProviderKind::AntigravityCli => slim_core::provider::ANTIGRAVITY_DEFAULT_MODEL,
     }
 }
 

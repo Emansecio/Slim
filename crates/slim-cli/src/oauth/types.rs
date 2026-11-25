@@ -7,6 +7,7 @@ pub enum OAuthProvider {
     Anthropic,
     OpenAiCodex,
     Xai,
+    AntigravityCli,
 }
 
 impl OAuthProvider {
@@ -15,6 +16,7 @@ impl OAuthProvider {
             Self::Anthropic => "anthropic",
             Self::OpenAiCodex => "openai-codex",
             Self::Xai => "xai",
+            Self::AntigravityCli => "antigravity-cli",
         }
     }
 
@@ -23,6 +25,7 @@ impl OAuthProvider {
             Self::Anthropic => "Anthropic — Claude Pro/Max",
             Self::OpenAiCodex => "OpenAI Codex — ChatGPT Plus/Pro",
             Self::Xai => "xAI — Grok/X subscription",
+            Self::AntigravityCli => "Antigravity CLI — Google account (agy acp)",
         }
     }
 }

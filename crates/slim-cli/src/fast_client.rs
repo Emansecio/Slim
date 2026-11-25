@@ -73,6 +73,7 @@ pub fn resolve_fast_provider_auth(provider: ProviderKind) -> Result<ResolvedFast
         ProviderKind::Anthropic => OAuthProvider::Anthropic,
         ProviderKind::OpenAiCodex => OAuthProvider::OpenAiCodex,
         ProviderKind::Xai => OAuthProvider::Xai,
+        ProviderKind::AntigravityCli => OAuthProvider::AntigravityCli,
         _ => return Err("login OAuth não disponível para este provedor".into()),
     };
 
@@ -89,7 +90,18 @@ pub fn resolve_fast_provider_auth(provider: ProviderKind) -> Result<ResolvedFast
             .map_err(|e| format!("não consegui renovar o login: {e}"));
         service.shutdown().await;
         let fresh = fresh?;
-        let access = fresh.credential.access;
+        let access = if provider == ProviderKind::AntigravityCli {
+            serde_json::to_string(&slim_core::provider::AgyCredential {
+                access: fresh.credential.access,
+                refresh: fresh.credential.refresh,
+                expires_ms: fresh.credential.expires,
+                email: fresh.credential.account_id.clone(),
+                account_id: fresh.credential.account_id.clone(),
+            })
+            .unwrap_or_default()
+        } else {
+            fresh.credential.access
+        };
         let account_id = match provider {
             ProviderKind::OpenAiCodex => fresh
                 .credential
@@ -234,6 +246,19 @@ pub fn run_fast_micro_completion(
                 if let Some(entry) = devin_entry(&model) {
                     adapter = adapter.with_catalog_entry(&entry)?;
                 }
+                execute_adapter(adapter, &prompt, timeout, cancel).await
+            }
+            ProviderKind::AntigravityCli => {
+                let cred = slim_core::provider::AntigravityCliAdapter::credential_from_api_key(
+                    &api_key,
+                )
+                .map_err(|message| ProviderError::InvalidResponse { message })?;
+                let config = ProviderConfig::openai(endpoint, model, "")
+                    .with_max_output_tokens(max_output_tokens)
+                    .with_system_prompt(system_prompt);
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+                let adapter =
+                    slim_core::provider::AntigravityCliAdapter::new(config, cred, cwd);
                 execute_adapter(adapter, &prompt, timeout, cancel).await
             }
         }

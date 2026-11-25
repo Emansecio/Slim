@@ -14,6 +14,7 @@ pub enum LoginProvider {
     Xai,
     OpenDesign,
     Devin,
+    AntigravityCli,
 }
 
 impl LoginProvider {
@@ -28,6 +29,7 @@ impl LoginProvider {
             Self::Xai => "xAI — Grok/X subscription",
             Self::OpenDesign => "Open Design — API key",
             Self::Devin => "Devin — Cognition account",
+            Self::AntigravityCli => "Antigravity CLI — Google account (agy acp)",
         }
     }
 }
@@ -1677,6 +1679,10 @@ pub enum UiCommand {
         effort: ReasoningEffort,
     },
     SetDevinModel {
+        model: String,
+        effort: Option<ReasoningEffort>,
+    },
+    SetAntigravityModel {
         model: String,
         effort: Option<ReasoningEffort>,
     },

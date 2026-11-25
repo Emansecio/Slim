@@ -1045,6 +1045,19 @@ fn prepare_tui_in(
     oauth: &OAuthService,
     workspace: Option<&Path>,
 ) -> Result<TuiStartup, TuiError> {
+    prepare_tui_in_with(args, oauth, workspace, true)
+}
+
+/// [`prepare_tui_in`] for a host that may already hold the application's code
+/// intelligence: with `build_code_intelligence` false the startup leaves
+/// `options.code_intelligence` empty for the host to fill, instead of building
+/// an LSP manager that would be discarded.
+fn prepare_tui_in_with(
+    args: Vec<String>,
+    oauth: &OAuthService,
+    workspace: Option<&Path>,
+    build_code_intelligence: bool,
+) -> Result<TuiStartup, TuiError> {
     let parsed = parse_cli_args(&args)
         .map_err(|output| TuiError::new(output.code, output.stderr.trim_end().to_owned()))?;
     if parsed.format == OutputFormat::Jsonl {
@@ -1104,8 +1117,9 @@ fn prepare_tui_in(
         parsed.trust_project,
         &mut cached_trust,
     );
-    let application_code_intelligence =
-        crate::code_intel::build_code_intelligence(&layered_config.lsp, lsp_trust.trusted);
+    let application_code_intelligence = build_code_intelligence
+        .then(|| crate::code_intel::build_code_intelligence(&layered_config.lsp, lsp_trust.trusted))
+        .flatten();
     let timeout = resolve_timeout_secs(layered_config.timeout_secs).map_err(|error| {
         TuiError::new(
             ExitCode::InputRequired,
@@ -1983,14 +1997,27 @@ fn oauth_request(
                 TuiError::new(ExitCode::Auth, "Codex OAuth account id is missing")
             })?),
             OAuthProvider::Xai => None,
+            OAuthProvider::AntigravityCli => credential.account_id.clone(),
         };
+    let api_key = if provider == OAuthProvider::AntigravityCli {
+        serde_json::to_string(&slim_core::provider::AgyCredential {
+            access: credential.access.clone(),
+            refresh: credential.refresh.clone(),
+            expires_ms: credential.expires,
+            email: credential.account_id.clone(),
+            account_id: credential.account_id.clone(),
+        })
+        .unwrap_or_else(|_| credential.access.clone())
+    } else {
+        credential.access.clone()
+    };
     Ok(ProviderRequest {
         prompt: String::new(),
         mode,
         kind,
         endpoint: endpoint.unwrap_or(default_endpoint).into(),
         model,
-        api_key: credential.access.clone(),
+        api_key,
         account_id,
         timeout: Duration::from_secs(120),
     })
@@ -2001,6 +2028,7 @@ fn provider_kind_for_oauth(provider: OAuthProvider) -> ProviderKind {
         OAuthProvider::Anthropic => ProviderKind::Anthropic,
         OAuthProvider::OpenAiCodex => ProviderKind::OpenAiCodex,
         OAuthProvider::Xai => ProviderKind::Xai,
+        OAuthProvider::AntigravityCli => ProviderKind::AntigravityCli,
     }
 }
 
@@ -2278,7 +2306,14 @@ pub fn spawn_embedded_runtime_deferred_with_extras(
     let oauth = OAuthService::production()
         .map_err(|error| TuiError::new(ExitCode::Auth, error.to_string()))?;
     let workspace_root = workspace_root.into();
-    let mut startup = prepare_tui_in(args, &oauth, Some(&workspace_root))?;
+    // A host-provided code intelligence replaces the startup's below, so the
+    // startup does not build one.
+    let mut startup = prepare_tui_in_with(
+        args,
+        &oauth,
+        Some(&workspace_root),
+        extras.shared_code_intelligence.is_none(),
+    )?;
     startup.options.workspace_root = Some(workspace_root);
     if startup.options.adaptive_reasoning.is_none()
         && std::env::var_os("SLIM_ADAPTIVE_REASONING").is_none()
@@ -2663,10 +2698,26 @@ async fn persist_job_metadata(startup: &mut TuiStartup) -> Result<(), String> {
         return Ok(());
     }
     let retry_jobs = jobs.clone();
+    // The snapshot of the previous run reopens an unchanged file without a
+    // reparse; a changed one is read and accepted as `open_no_repair` does.
+    // It moves to the worker and comes back when the append fails.
+    let known = match startup.resume_preflight.take() {
+        Some(preflight) if preflight.path == path && preflight.resident.is_some() => {
+            Some(preflight)
+        }
+        other => {
+            startup.resume_preflight = other;
+            None
+        }
+    };
     let result = tokio::task::spawn_blocking(move || {
         let retry = infos.clone();
         let result = (|| {
-            let mut repo = JsonlRepo::open_no_repair(path).map_err(|e| e.to_string())?;
+            let mut repo = match known.as_ref() {
+                Some(preflight) => preflight.reopen_no_repair(),
+                None => JsonlRepo::open_no_repair(path),
+            }
+            .map_err(|e| e.to_string())?;
             let mut seq = repo.next_seq().map_err(|e| e.to_string())?;
             let mut records = Vec::new();
             for info in infos {
@@ -2687,17 +2738,22 @@ async fn persist_job_metadata(startup: &mut TuiStartup) -> Result<(), String> {
         if result.is_err() {
             retry_jobs.return_metadata(retry);
         }
-        result
+        result.map_err(|error: String| (error, known))
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| (e.to_string(), None))
     .and_then(|r| r);
     match result {
         Ok(preflight) => {
             startup.resume_preflight = Some(preflight);
             Ok(())
         }
-        Err(error) => Err(format!("Metadados de jobs ainda não gravados: {error}")),
+        Err((error, known)) => {
+            if known.is_some() {
+                startup.resume_preflight = known;
+            }
+            Err(format!("Metadados de jobs ainda não gravados: {error}"))
+        }
     }
 }
 async fn receive_tui_command(
@@ -4914,6 +4970,42 @@ fn run_worker(
                 UiCommand::SetDevinModel { model, effort } => {
                     switch_api_key_model(LoginProvider::Devin, &mut startup, &oauth, &sink, model, effort);
                 }
+                UiCommand::SetAntigravityModel { model, effort } => {
+                    let resolved_model = if model.trim().is_empty() {
+                        crate::cli::resolve_provider_model(ProviderKind::AntigravityCli, None)
+                    } else {
+                        model.trim().to_owned()
+                    };
+                    let switching_provider = !startup
+                        .request
+                        .as_ref()
+                        .is_some_and(|request| request.kind == ProviderKind::AntigravityCli);
+                    if switching_provider {
+                        if let Ok(Some(credential)) = oauth.credential(OAuthProvider::AntigravityCli)
+                        {
+                            if let Ok(req) = oauth_request(
+                                OAuthProvider::AntigravityCli,
+                                &credential,
+                                startup.mode,
+                                None,
+                                Some(&resolved_model),
+                            ) {
+                                let _ = oauth.activate(OAuthProvider::AntigravityCli, &credential);
+                                startup.request = Some(req);
+                                startup.oauth_session =
+                                    Some((OAuthProvider::AntigravityCli, credential));
+                            }
+                        }
+                    } else if let Some(req) = startup.request.as_mut() {
+                        req.model = resolved_model.clone();
+                    }
+                    if let Some(eff) = effort {
+                        startup.options.reasoning_effort = Some(eff.id().to_owned());
+                    }
+                    let _ = sink.send(UiEvent::ModelChanged {
+                        model: resolved_model,
+                    });
+                }
                 UiCommand::SetXaiModel { model, effort } => {
                     switch_api_key_model(LoginProvider::Xai, &mut startup, &oauth, &sink, model, Some(effort));
                 }
@@ -6530,6 +6622,7 @@ fn oauth_provider(provider: LoginProvider) -> Option<OAuthProvider> {
         LoginProvider::Anthropic => Some(OAuthProvider::Anthropic),
         LoginProvider::OpenAiCodex => Some(OAuthProvider::OpenAiCodex),
         LoginProvider::Xai => Some(OAuthProvider::Xai),
+        LoginProvider::AntigravityCli => Some(OAuthProvider::AntigravityCli),
         LoginProvider::OpenCodeGo
         | LoginProvider::OpenCodeZen
         | LoginProvider::ClinePass
@@ -6544,6 +6637,7 @@ fn login_provider(provider: OAuthProvider) -> LoginProvider {
         OAuthProvider::Anthropic => LoginProvider::Anthropic,
         OAuthProvider::OpenAiCodex => LoginProvider::OpenAiCodex,
         OAuthProvider::Xai => LoginProvider::Xai,
+        OAuthProvider::AntigravityCli => LoginProvider::AntigravityCli,
     }
 }
 
@@ -7335,6 +7429,7 @@ fn cancels_speculative_job(command: &UiCommand) -> bool {
             | UiCommand::SetCommandCodeModel { .. }
             | UiCommand::SetOpenDesignModel { .. }
             | UiCommand::SetDevinModel { .. }
+            | UiCommand::SetAntigravityModel { .. }
             | UiCommand::SetXaiModel { .. }
             | UiCommand::SetThinkingDisplay { .. }
             | UiCommand::ResumePrevious

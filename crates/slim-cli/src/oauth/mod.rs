@@ -1,4 +1,5 @@
 mod anthropic;
+mod antigravity_cli;
 pub mod browser;
 pub mod callback;
 mod codex;
@@ -100,10 +101,10 @@ struct OAuthWorker {
     endpoints: OAuthEndpoints,
     browser: Arc<dyn BrowserLauncher>,
     store: OAuthStore,
-    refresh_gate: Arc<[AsyncMutex<()>; 3]>,
+    refresh_gate: Arc<[AsyncMutex<()>; 4]>,
     shared: Arc<Mutex<OAuthSharedState>>,
     warning_notify: Arc<tokio::sync::Notify>,
-    background_inflight: Arc<[AtomicBool; 3]>,
+    background_inflight: Arc<[AtomicBool; 4]>,
     lifecycle: Arc<OAuthLifecycle>,
 }
 
@@ -151,12 +152,24 @@ impl OAuthService {
         browser: Arc<dyn BrowserLauncher>,
         store: OAuthStore,
     ) -> Result<Self, OAuthError> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| OAuthError::Transport("OAuth HTTP client creation failed".into()))?;
+        // Every service uses the same transport policy, so the process builds
+        // the client (TLS configuration and root store) once and each service,
+        // one per embedded engine, shares it.
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let client = match CLIENT.get() {
+            Some(client) => client.clone(),
+            None => {
+                let client = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(15))
+                    .timeout(Duration::from_secs(30))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|_| {
+                        OAuthError::Transport("OAuth HTTP client creation failed".into())
+                    })?;
+                CLIENT.get_or_init(|| client).clone()
+            }
+        };
         let lifecycle = Arc::new(OAuthLifecycle::new());
         let worker = OAuthWorker {
             client,
@@ -167,10 +180,12 @@ impl OAuthService {
                 AsyncMutex::new(()),
                 AsyncMutex::new(()),
                 AsyncMutex::new(()),
+                AsyncMutex::new(()),
             ]),
             shared: Arc::new(Mutex::new(OAuthSharedState::new())),
             warning_notify: Arc::new(tokio::sync::Notify::new()),
             background_inflight: Arc::new([
+                AtomicBool::new(false),
                 AtomicBool::new(false),
                 AtomicBool::new(false),
                 AtomicBool::new(false),
@@ -287,8 +302,33 @@ impl OAuthService {
                 )
                 .await?
             }
+            OAuthProvider::AntigravityCli => {
+                return Err(OAuthError::Callback(
+                    "Antigravity CLI requires manual code paste; use login_antigravity_cli".into(),
+                ));
+            }
         };
         self.activate(provider, &credential)?;
+        Ok(credential)
+    }
+
+    /// Interactive sign-in for Antigravity CLI (`agy acp --login`), receiving the
+    /// pasted authorization code / callback URL through `manual_code_rx`.
+    pub async fn login_antigravity_cli(
+        &self,
+        progress: mpsc::UnboundedSender<OAuthProgress>,
+        cancel: watch::Receiver<bool>,
+        manual_code_rx: oneshot::Receiver<String>,
+    ) -> Result<OAuthCredential, OAuthError> {
+        let credential = antigravity_cli::login(
+            &self.worker.client,
+            self.worker.browser.clone(),
+            &progress,
+            cancel,
+            manual_code_rx,
+        )
+        .await?;
+        self.activate(OAuthProvider::AntigravityCli, &credential)?;
         Ok(credential)
     }
 
@@ -609,24 +649,24 @@ struct VolatileCredential {
 }
 
 struct OAuthSharedState {
-    pending: [Option<PendingRefresh>; 3],
-    volatile: [Option<VolatileCredential>; 3],
-    generations: [u64; 3],
-    store_credential_seen: [bool; 3],
-    refresh_windows: [RefreshWindow; 3],
-    reconciling: [bool; 3],
+    pending: [Option<PendingRefresh>; 4],
+    volatile: [Option<VolatileCredential>; 4],
+    generations: [u64; 4],
+    store_credential_seen: [bool; 4],
+    refresh_windows: [RefreshWindow; 4],
+    reconciling: [bool; 4],
     warnings: Vec<String>,
 }
 
 impl OAuthSharedState {
     fn new() -> Self {
         Self {
-            pending: [None, None, None],
-            volatile: [None, None, None],
-            generations: [0; 3],
-            store_credential_seen: [false; 3],
-            refresh_windows: [None, None, None],
-            reconciling: [false; 3],
+            pending: [None, None, None, None],
+            volatile: [None, None, None, None],
+            generations: [0; 4],
+            store_credential_seen: [false; 4],
+            refresh_windows: [None, None, None, None],
+            reconciling: [false; 4],
             warnings: Vec::new(),
         }
     }
@@ -641,7 +681,7 @@ struct SelectedCredential {
 }
 
 struct BackgroundRefreshFinish {
-    inflight: Arc<[AtomicBool; 3]>,
+    inflight: Arc<[AtomicBool; 4]>,
     shared: Arc<Mutex<OAuthSharedState>>,
     warning_notify: Arc<tokio::sync::Notify>,
     slot: usize,
@@ -975,6 +1015,13 @@ impl OAuthWorker {
             OAuthProvider::Xai => {
                 let control = Arc::clone(&control);
                 xai::refresh_with_dispatch(&self.client, &self.endpoints, credential, move || {
+                    control.begin_dispatch()
+                })
+                .await
+            }
+            OAuthProvider::AntigravityCli => {
+                let control = Arc::clone(&control);
+                antigravity_cli::refresh_with_dispatch(&self.client, credential, move || {
                     control.begin_dispatch()
                 })
                 .await
@@ -1560,6 +1607,7 @@ fn background_inflight_slot(provider: OAuthProvider) -> usize {
         OAuthProvider::Anthropic => 0,
         OAuthProvider::OpenAiCodex => 1,
         OAuthProvider::Xai => 2,
+        OAuthProvider::AntigravityCli => 3,
     }
 }
 
