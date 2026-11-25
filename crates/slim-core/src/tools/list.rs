@@ -26,10 +26,19 @@ struct ListSnapshotCache {
     snapshots: HashMap<String, ListSnapshot>,
 }
 
+/// A sorted directory listing with each entry's kind, captured once per scan
+/// so pages do not stat every entry again.
+#[derive(Debug, Default)]
+struct ListedEntries {
+    paths: Vec<PathBuf>,
+    /// `directories[i]` is `paths[i].is_dir()` at scan time (symlinks followed).
+    directories: Vec<bool>,
+}
+
 #[derive(Debug)]
 struct ListSnapshot {
     path: PathBuf,
-    entries: Arc<Vec<PathBuf>>,
+    entries: Arc<ListedEntries>,
     stamp: FastStamp,
     expires_at: Instant,
     last_used: Instant,
@@ -63,14 +72,17 @@ impl ListPage {
     }
 
     pub(crate) fn present(&self, max_bytes: usize, display_root: &Path) -> super::ToolPresentation {
-        let render = |count: usize| {
-            let mut text = (0..count)
-                .map(|index| self.label(index, display_root))
-                .collect::<Vec<_>>()
-                .join("\n");
+        let labels = (0..self.entries.len())
+            .map(|index| self.label(index, display_root))
+            .collect::<Vec<_>>();
+        let notice = |count: usize| {
             let next = self.first.saturating_add(count);
-            if next <= self.total {
-                text.push_str(&format!("\n\n[showing entries {}-{} of {}; pass \"cursor\": \"{}:{next:x}\" for the next page]", self.first, next.saturating_sub(1), self.total, self.snapshot_id));
+            (next <= self.total).then(|| format!("\n\n[showing entries {}-{} of {}; pass \"cursor\": \"{}:{next:x}\" for the next page]", self.first, next.saturating_sub(1), self.total, self.snapshot_id))
+        };
+        let render = |count: usize| {
+            let mut text = labels[..count].join("\n");
+            if let Some(notice) = notice(count) {
+                text.push_str(&notice);
             }
             text
         };
@@ -83,10 +95,21 @@ impl ListPage {
                 oversized_record: false,
             };
         }
+        // Probes only need the rendered length: labels are formatted once and
+        // summed, instead of joining the whole prefix again at every step.
+        let mut prefix_bytes = Vec::with_capacity(labels.len() + 1);
+        prefix_bytes.push(0usize);
+        for label in &labels {
+            prefix_bytes.push(prefix_bytes[prefix_bytes.len() - 1] + label.len());
+        }
+        let rendered_len = |count: usize| {
+            prefix_bytes[count] + count.saturating_sub(1) + notice(count).map_or(0, |n| n.len())
+        };
         let low = super::execution::fit_count(self.entries.len(), |count| {
-            render(count).len() <= max_bytes
+            rendered_len(count) <= max_bytes
         });
         let mut text = render(low);
+        debug_assert_eq!(text.len(), rendered_len(low));
         if low == 0 {
             text.insert_str(0, "[entry and continuation exceed presentation budget; no entry delivered; narrow the path or use the continuation]");
         }
@@ -100,7 +123,7 @@ impl ListPage {
 }
 
 struct DirectoryScan {
-    entries: Vec<PathBuf>,
+    entries: ListedEntries,
     stamp: FastStamp,
     bytes_read: u64,
 }
@@ -113,7 +136,7 @@ fn directory_entry_safety_limit_message() -> String {
 
 pub fn list_directory(path: impl AsRef<Path>) -> Result<Vec<PathBuf>, ToolError> {
     collect_directory(path.as_ref(), None)
-        .map(|scan| scan.entries)
+        .map(|scan| scan.entries.paths)
         .map_err(|failure| failure.error)
 }
 
@@ -224,7 +247,7 @@ impl ListService {
 
     /// Latest live snapshot for the same directory, if any. No I/O,
     /// TTL-bounded; mirrors `page_from_cursor` bookkeeping.
-    fn reuse_snapshot(&self, path: &Path) -> Option<(String, Arc<Vec<PathBuf>>, FastStamp)> {
+    fn reuse_snapshot(&self, path: &Path) -> Option<(String, Arc<ListedEntries>, FastStamp)> {
         let canonical = path.to_path_buf();
         let now = Instant::now();
         let mut cache = lock_mutex(&self.snapshots);
@@ -244,25 +267,22 @@ impl ListService {
 
 fn build_page(
     id: &str,
-    entries: &[PathBuf],
+    listed: &ListedEntries,
     offset: usize,
     max_entries: usize,
     path: &Path,
     stamp: FastStamp,
     bytes_read: u64,
 ) -> ListPage {
+    let entries = &listed.paths;
     let first_index = offset.saturating_sub(1).min(entries.len());
-    let page_entries = entries
-        .iter()
-        .skip(first_index)
-        .take(max_entries)
-        .cloned()
-        .collect::<Vec<_>>();
-    let next_index = first_index.saturating_add(page_entries.len());
+    let last_index = first_index.saturating_add(max_entries).min(entries.len());
+    let page_entries = entries[first_index..last_index].to_vec();
+    let next_index = last_index;
     let next_cursor =
         (next_index < entries.len()).then(|| format!("{id}:{:x}", next_index.saturating_add(1)));
     ListPage {
-        directories: page_entries.iter().map(|entry| entry.is_dir()).collect(),
+        directories: listed.directories[first_index..last_index].to_vec(),
         entries: page_entries,
         first: first_index.saturating_add(1),
         total: entries.len(),
@@ -296,6 +316,7 @@ fn collect_directory(
     cancellation: Option<&CancellationToken>,
 ) -> Result<DirectoryScan, ToolExecutionError> {
     let mut entries = Vec::new();
+    let mut directories = Vec::new();
     if let Err(error) = check_cancellation(cancellation) {
         return Err(observed_directory_failure(path, &entries, error));
     }
@@ -315,15 +336,28 @@ fn collect_directory(
         }
         let entry = entry
             .map_err(|error| observed_directory_failure(path, &entries, ToolError::from(error)))?;
-        entries.push(entry.path());
+        let entry_path = entry.path();
+        // The directory entry's type needs no extra stat; a symlink (or a
+        // type error) is resolved like `Path::is_dir`, following the link.
+        let is_dir = match entry.file_type() {
+            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+            _ => entry_path.is_dir(),
+        };
+        entries.push(entry_path);
+        directories.push(is_dir);
     }
     if let Err(error) = check_cancellation(cancellation) {
         return Err(observed_directory_failure(path, &entries, error));
     }
-    entries.sort();
+    let mut listed: Vec<(PathBuf, bool)> = entries.into_iter().zip(directories).collect();
+    listed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let (entries, directories): (Vec<PathBuf>, Vec<bool>) = listed.into_iter().unzip();
     let (stamp, bytes_read) = directory_stamp(path, &entries);
     Ok(DirectoryScan {
-        entries,
+        entries: ListedEntries {
+            paths: entries,
+            directories,
+        },
         stamp,
         bytes_read,
     })
@@ -411,9 +445,13 @@ mod tests {
         let entries = (0..30)
             .map(|n| std::path::PathBuf::from(format!("folder/{n:03}-{}.txt", "á".repeat(40))))
             .collect::<Vec<_>>();
+        let listed = super::ListedEntries {
+            directories: vec![false; entries.len()],
+            paths: entries,
+        };
         let page = super::build_page(
             "list-test",
-            &entries,
+            &listed,
             8,
             500,
             std::path::Path::new("folder"),

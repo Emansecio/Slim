@@ -29,6 +29,33 @@ pub(super) fn image_payload_discount_chars(messages: &[ProviderMessage]) -> u64 
         })
 }
 
+/// Bytes of text and attachments `messages` carry: a cheap size bound (no
+/// per-byte scan) for deciding whether preparing their request is heavy.
+pub(super) fn message_payload_bytes(messages: &[ProviderMessage]) -> usize {
+    messages
+        .iter()
+        .map(|message| {
+            let blocks = message
+                .content_blocks
+                .iter()
+                .map(|block| match block {
+                    crate::provider::ProviderContentBlock::Text(text) => text.len(),
+                    crate::provider::ProviderContentBlock::Image { data, .. }
+                    | crate::provider::ProviderContentBlock::Audio { data, .. }
+                    | crate::provider::ProviderContentBlock::File { data, .. } => data.len(),
+                    crate::provider::ProviderContentBlock::Unsupported { kind } => kind.len(),
+                })
+                .sum::<usize>();
+            let calls = message
+                .tool_calls
+                .iter()
+                .map(|call| call.arguments.len())
+                .sum::<usize>();
+            message.content.len() + blocks + calls
+        })
+        .sum()
+}
+
 pub(super) fn estimate_unprepared_request_chars<A: ProviderAdapter>(
     adapter: &A,
     messages: &[ProviderMessage],
@@ -166,6 +193,42 @@ mod tests {
     use crate::provider::{
         OpenAiCompatibleAdapter, ProviderConfig, ProviderContentBlock, ProviderMessage,
     };
+
+    #[test]
+    fn payload_bytes_sum_text_attachments_and_call_arguments() {
+        let messages = [
+            ProviderMessage::user("abc").with_content_blocks(vec![
+                ProviderContentBlock::text("de"),
+                ProviderContentBlock::image("image/png", "A".repeat(10)),
+            ]),
+            ProviderMessage::assistant(
+                "f",
+                vec![crate::provider::ProviderToolCall {
+                    id: "id".into(),
+                    name: "read".into(),
+                    arguments: "{\"p\":1}".into(),
+                }],
+            ),
+        ];
+        assert_eq!(message_payload_bytes(&messages), 3 + 2 + 10 + 1 + 7);
+        assert_eq!(message_payload_bytes(&[]), 0);
+    }
+
+    #[test]
+    fn cpu_bound_work_runs_on_both_runtime_flavors() {
+        // `block_in_place` panics on a current-thread runtime; the helper
+        // only hands the worker over on a multi-thread one.
+        let current = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert_eq!(current.block_on(async { super::super::events::cpu_bound(|| 7) }), 7);
+        let multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        let borrowed = String::from("borrowed");
+        let len = multi.block_on(async { super::super::events::cpu_bound(|| borrowed.len()) });
+        assert_eq!(len, 8);
+        assert_eq!(super::super::events::cpu_bound(|| 1), 1, "outside any runtime");
+    }
 
     #[test]
     fn an_image_costs_a_fixed_figure_whatever_its_base64_length() {

@@ -30,6 +30,10 @@ const CLOSE_WAIT_LIMIT: Duration = Duration::from_millis(900);
 const REAPER_WAIT_LIMIT: Duration = Duration::from_millis(800);
 /// How long a crashed server's stderr may take to reach the diagnostics.
 const DIAGNOSTIC_GRACE: Duration = Duration::from_millis(250);
+/// Stdout read size: a 1 MiB response takes 16 reads instead of 128.
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+/// The writer keeps its frame buffer between messages up to this size.
+const MAX_RETAINED_FRAME: usize = 1024 * 1024;
 
 /// One framed stdout line: a protocol message or a non-JSON line. Real-world
 /// servers sometimes pollute stdout with log lines; those become `Noise`
@@ -98,6 +102,8 @@ enum OutboundMessage {
     /// A message the sender waits to see written (cancellation notices that
     /// must reach the server before the transport is closed).
     Flushed(Value, tokio::sync::oneshot::Sender<()>),
+    /// Sent by `close_once` so the writer, blocked on `recv`, exits promptly.
+    Close,
 }
 
 struct RequestEnvelope {
@@ -332,6 +338,8 @@ struct CloseControl {
     cleanup: Mutex<Option<McpCleanupStatus>>,
     cleanup_started_at: Mutex<Option<Instant>>,
     cleanup_notify: Notify,
+    /// Wakes the writer on close; taken (and dropped) by the first `close_once`.
+    writer_wake: Mutex<Option<mpsc::SyncSender<OutboundMessage>>>,
 }
 
 struct RequestGuard {
@@ -364,6 +372,11 @@ impl CloseControl {
         };
         if !changed {
             return;
+        }
+        if let Some(wake) = lock_mutex(&self.writer_wake).take() {
+            // A full queue still wakes the writer: it checks `closed` after
+            // every message it takes.
+            let _ = wake.try_send(OutboundMessage::Close);
         }
         fail_pending(&self.pending);
         let resources = lock_mutex(&self.resources).take();
@@ -575,6 +588,7 @@ impl StdioConnection {
             cleanup: Mutex::new(Some(McpCleanupStatus::NotRequired)),
             cleanup_started_at: Mutex::new(None),
             cleanup_notify: Notify::new(),
+            writer_wake: Mutex::new(Some(outbound_tx.clone())),
         });
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
         let stdout_noise = Arc::new(Mutex::new(String::new()));
@@ -879,16 +893,14 @@ fn spawn_writer(
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         start.wait();
+        // One buffer per writer: message plus newline go out in a single write.
+        let mut frame = Vec::with_capacity(4096);
         loop {
-            let message = match outbound_rx.recv_timeout(Duration::from_millis(50)) {
+            // Blocks without polling: `close_once` sends `Close`, and dropping
+            // every sender disconnects.
+            let message = match outbound_rx.recv() {
+                Ok(OutboundMessage::Close) | Err(_) => break,
                 Ok(message) => message,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if close.closed.load(Ordering::Acquire) {
-                        break;
-                    }
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             if close.closed.load(Ordering::Acquire) {
                 break;
@@ -916,16 +928,21 @@ fn spawn_writer(
                     written_ack = Some(ack);
                     (message, None)
                 }
+                OutboundMessage::Close => break,
             };
-            let Ok(bytes) = serde_json::to_vec(&message) else {
+            frame.clear();
+            if serde_json::to_writer(&mut frame, &message).is_err() {
                 close.close_once();
                 break;
-            };
+            }
+            frame.push(b'\n');
             let failed = stdin
-                .write_all(&bytes)
-                .and_then(|_| stdin.write_all(b"\n"))
+                .write_all(&frame)
                 .and_then(|_| stdin.flush())
                 .is_err();
+            if frame.capacity() > MAX_RETAINED_FRAME {
+                frame = Vec::with_capacity(4096);
+            }
             if failed {
                 close.close_once();
                 break;
@@ -952,7 +969,7 @@ fn spawn_reader(
     std::thread::spawn(move || {
         start.wait();
         let mut framer = JsonLineFramer::default();
-        let mut chunk = [0u8; 8192];
+        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
         loop {
             let read = match stdout.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
@@ -1119,6 +1136,7 @@ mod tests {
             cleanup: Mutex::new(Some(McpCleanupStatus::NotRequired)),
             cleanup_started_at: Mutex::new(None),
             cleanup_notify: Notify::new(),
+            writer_wake: Mutex::new(None),
         })
     }
 
@@ -2056,6 +2074,8 @@ mod tests {
         let close = close_control(pending);
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let (outbound, receiver) = mpsc::sync_channel(4);
+        // As `connect` wires it: closing wakes the writer blocked on `recv`.
+        *lock_mutex(&close.writer_wake) = Some(outbound.clone());
         let barrier = Arc::new(Barrier::new(2));
         let writer = spawn_writer(
             RecordingWriter(Arc::clone(&bytes)),

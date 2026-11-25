@@ -176,6 +176,8 @@ fn restored_codemode_reconstructs_child_steps_from_journal_facts() {
                 },
             },
         ],
+        resident: None,
+        rebuilt: None,
     };
     let messages = session_transcript(&preflight, false).unwrap();
     assert_eq!(messages.len(), 3);

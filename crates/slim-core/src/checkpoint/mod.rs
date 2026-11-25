@@ -69,7 +69,7 @@ pub fn capture_turn_checkpoint(
     // otherwise an ancestor `.git` (e.g. ~/Documents/.git) would run `git add -A`
     // across unrelated sibling folders. Subdirectories fall back to scoped file_backup.
     if let Some(repo_root) =
-        git_shadow::git_repo_root(&canonical_cwd).filter(|root| *root == canonical_cwd)
+        git_shadow::cached_repo_root(&canonical_cwd).filter(|root| *root == canonical_cwd)
     {
         let payload = git_shadow::capture(&repo_root, session_id, first_seq)?;
         return Ok(TurnCheckpoint {

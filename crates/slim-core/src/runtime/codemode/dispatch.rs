@@ -1,6 +1,7 @@
 //! Concurrent dispatch of a cell's tool calls. Snapshot reads, glob,
 //! code_intel and MCP calls run in parallel, up to the scheduler's limit
-//! ([`MAX_PARALLEL_CALLS`] in Code mode; Auto keeps one at a time); native
+//! ([`MAX_PARALLEL_CALLS`] in Code mode; Auto runs read-only MCP calls up to
+//! its own limit and every other MCP call alone); native
 //! file mutations on distinct paths run in parallel waves once prior reads
 //! finish; `shell`, `then_run` mutations, and same-path mutations wait their
 //! turn and run alone. Calls start in request order.
@@ -68,6 +69,8 @@ pub(super) enum Target {
         tool: String,
         arguments: Value,
         read_only: bool,
+        /// Runs alone (Auto) instead of alongside other calls.
+        exclusive: bool,
     },
     /// Prepared at request time; run guards admit it when it starts.
     Native {
@@ -149,6 +152,9 @@ pub(super) enum Target {
 impl Job {
     fn concurrency(&self) -> Concurrency {
         match &self.target {
+            Target::Mcp {
+                exclusive: true, ..
+            } => Concurrency::Exclusive,
             Target::Mcp { .. } => Concurrency::Shared {
                 coalesce_key: None,
                 read_paths: Vec::new(),
@@ -215,7 +221,7 @@ pub(super) struct Running {
     pub effect_target: Option<String>,
     pub mutation_epoch: u64,
     pub global_mutation_epoch: u64,
-    pub daemon_epoch: (u64, u64, u64),
+    pub daemon_epoch: (u64, u64, u64, super::LocalWriteCursor),
     pub governor_pending: Option<super::governor::PendingCall>,
     pub cache_key: Option<String>,
     concurrency: Concurrency,
@@ -403,7 +409,7 @@ impl Scheduler {
         effect_target: Option<String>,
         mutation_epoch: u64,
         global_mutation_epoch: u64,
-        daemon_epoch: (u64, u64, u64),
+        daemon_epoch: (u64, u64, u64, super::LocalWriteCursor),
         governor_pending: Option<super::governor::PendingCall>,
     ) {
         let concurrency = job.concurrency();
@@ -749,7 +755,7 @@ impl Scheduler {
         prepared: Option<Arc<PreparedToolInvocation>>,
         mutation_epoch: u64,
         global_mutation_epoch: u64,
-        daemon_epoch: (u64, u64, u64),
+        daemon_epoch: (u64, u64, u64, super::LocalWriteCursor),
         governor_pending: Option<super::governor::PendingCall>,
         finished: Finished,
     ) {

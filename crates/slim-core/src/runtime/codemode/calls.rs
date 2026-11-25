@@ -75,6 +75,7 @@ impl Runtime {
                 tool: tool.to_owned(),
                 arguments,
                 read_only,
+                exclusive: scope.exclusive_mcp_writes && !read_only,
             };
             (target, 1)
         } else if scope.natives.is_empty() {
@@ -238,11 +239,20 @@ impl Runtime {
         governor: &mut CausalGovernor,
     ) -> Result<(), ProviderError> {
         let display_root = scope.workspace.as_ref().map_or(scope.cwd, PathBuf::as_path);
-        let daemon_epochs = crate::project_index::existing_for_workspace(display_root)
-            .or_else(|| crate::project_index::for_workspace(display_root).ok())
-            .map_or((0, 0, 0), |d| {
-                (d.fs_epoch(), d.git_dirty_epoch(), d.external_fs_epoch())
-            });
+        let daemon = crate::project_index::existing_for_workspace(display_root)
+            .or_else(|| crate::project_index::for_workspace(display_root).ok());
+        let local_writes = self
+            .codemode
+            .session_read_cache
+            .sync_local_writes(daemon.as_ref());
+        let daemon_epochs = daemon.as_ref().map_or((0, 0, 0, None), |d| {
+            (
+                d.fs_epoch(),
+                d.git_dirty_epoch(),
+                d.external_fs_epoch(),
+                local_writes,
+            )
+        });
         let ws_base_rev = self.tools.workspace_revision();
         let path_rev = (self.codemode.global_rev, daemon_epochs.2);
 
@@ -787,6 +797,14 @@ impl Runtime {
             if let Some(cloned) = value.clone_for_cache() {
                 state.read_cache.insert(key.to_owned(), (deps.clone(), cloned));
             }
+        }
+        if path_scoped
+            && !self
+                .codemode
+                .session_read_cache
+                .unwritten_since(running.daemon_epoch.3, &deps)
+        {
+            return;
         }
         if let Some(cloned) = value.clone_for_cache() {
             let rev = if path_scoped {

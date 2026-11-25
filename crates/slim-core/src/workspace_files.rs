@@ -256,11 +256,19 @@ fn listing_cache() -> &'static Mutex<VecDeque<CachedWorkspaceListing>> {
     WORKSPACE_LISTING_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(WORKSPACE_LISTING_CACHE_CAP)))
 }
 
-/// Drops any cached [`list_workspace_files`] results for `canonical_workspace`.
+/// Drops any cached [`list_workspace_files`] results for `canonical_workspace`
+/// and marks its whole index daemon dirty (opaque or uncertain mutations).
 pub fn invalidate_workspace_index(canonical_workspace: &Path) {
     if let Some(daemon) = crate::project_index::existing_for_workspace(canonical_workspace) {
         daemon.invalidate_workspace();
     }
+    invalidate_workspace_listing(canonical_workspace);
+}
+
+/// Drops only the cached [`list_workspace_files`] results for
+/// `canonical_workspace`, for mutations whose paths the index daemon already
+/// learned through `notify_local_write` / `notify_local_delete`.
+pub fn invalidate_workspace_listing(canonical_workspace: &Path) {
     let mut guard = match listing_cache().lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),

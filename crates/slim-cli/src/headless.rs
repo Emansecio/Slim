@@ -895,7 +895,11 @@ async fn run_provider_resume_with_preflight_events_inner(
     // Replay and validation can scan a large JSONL. Keep that work off the
     // async executor while preserving the expected-prefix check under its lock.
     let (history, repo, preflight) = tokio::task::spawn_blocking(move || {
-        let history = durable_provider_history(&preflight)?;
+        let mut preflight = preflight;
+        // This process's previous run hands back the history it rebuilt; the
+        // records it appended since extend it instead of a full replay.
+        let rebuilt = preflight.rebuilt.take();
+        let history = durable_provider_history_from(&preflight, rebuilt)?;
         if preflight.header.is_none() {
             return Err(resume_error("missing durable session header"));
         }
@@ -912,10 +916,12 @@ async fn run_provider_resume_with_preflight_events_inner(
     let DurableProviderHistory {
         messages: mut history,
         parent_entry_id,
-        entry_ids: _,
+        entry_ids,
         applied_checkpoint_id,
         skipped_checkpoints: mut warnings,
+        skipped,
     } = history;
+    let rebuilt_parent_entry_id = parent_entry_id.clone();
     let workspace = PathBuf::from(
         &preflight
             .header
@@ -985,7 +991,7 @@ async fn run_provider_resume_with_preflight_events_inner(
     // options.history empty and uses the JSONL reconstruction, restoring
     // `prefix.anchors.v1` so the cached wire prefix stays byte-identical
     // across restarts within the provider's TTL.
-    if !keep_live_history(&options.history, &history) {
+    let rebuilt_seed = if !keep_live_history(&options.history, &history) {
         restore_prefix_anchors(
             &preflight,
             &mut history,
@@ -1008,7 +1014,20 @@ async fn run_provider_resume_with_preflight_events_inner(
             );
         }
         options.history = history;
-    }
+        None
+    } else {
+        // The live history stands; the untouched rebuild seeds the next run.
+        Some(slim_core::session::RebuiltPrefix::new(
+            &preflight.records,
+            slim_core::session::RebuiltHistory {
+                messages: history,
+                parent_entry_id: rebuilt_parent_entry_id,
+                entry_ids,
+                applied_checkpoint_id: applied_checkpoint_id.clone(),
+                skipped_checkpoints: skipped,
+            },
+        ))
+    };
     options.task_facts = session_task_facts(&preflight);
     options.artifact_ids = session_artifact_ids(&preflight);
     if applied_checkpoint_id.is_some() {
@@ -1102,7 +1121,9 @@ async fn run_provider_resume_with_preflight_events_inner(
             let mut execution = executor
                 .execution
                 .ok_or_else(|| resume_error("durable provider execution produced no result"))?;
-            execution.resume_preflight = Some(SessionPreflight::from_open_repo(repo));
+            let mut snapshot = SessionPreflight::from_open_repo(repo);
+            snapshot.rebuilt = rebuilt_seed;
+            execution.resume_preflight = Some(snapshot);
             warnings.append(&mut execution.warnings);
             execution.warnings = warnings;
             Ok(execution)
@@ -1550,18 +1571,30 @@ struct DurableProviderHistory {
     applied_checkpoint_id: Option<String>,
     /// Checkpoints of the session that were not applied, as notices.
     skipped_checkpoints: Vec<String>,
+    /// The same checkpoints as the rebuild reported them.
+    skipped: Vec<slim_core::session::SkippedCheckpoint>,
 }
 
 fn durable_provider_history(
     preflight: &SessionPreflight,
 ) -> Result<DurableProviderHistory, ProviderError> {
-    let rebuilt =
-        slim_core::session::rebuild_provider_history(&preflight.records).map_err(resume_error)?;
+    durable_provider_history_from(preflight, None)
+}
+
+/// [`durable_provider_history`], extending `rebuilt` when it was rebuilt from
+/// the first records of `preflight` ([`slim_core::session::rebuild_provider_history_from`]).
+fn durable_provider_history_from(
+    preflight: &SessionPreflight,
+    rebuilt: Option<slim_core::session::RebuiltPrefix>,
+) -> Result<DurableProviderHistory, ProviderError> {
+    let rebuilt = slim_core::session::rebuild_provider_history_from(&preflight.records, rebuilt)
+        .map_err(resume_error)?;
     Ok(DurableProviderHistory {
         messages: rebuilt.messages,
         parent_entry_id: rebuilt.parent_entry_id,
         entry_ids: rebuilt.entry_ids,
         applied_checkpoint_id: rebuilt.applied_checkpoint_id,
+        skipped: rebuilt.skipped_checkpoints.clone(),
         skipped_checkpoints: rebuilt
             .skipped_checkpoints
             .into_iter()

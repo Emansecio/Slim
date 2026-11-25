@@ -299,6 +299,10 @@ impl<F: OpenCodeFlavor> ProviderAdapter for OpenCodeAdapter<F> {
     fn parse_event(&self, value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
         self.wire.parse_event(value)
     }
+
+    fn parse_hot_event(&self, payload: &str) -> Option<Vec<ProviderEvent>> {
+        self.wire.parse_hot_event(payload)
+    }
 }
 
 /// A fresh conversation identity for one adapter instance.

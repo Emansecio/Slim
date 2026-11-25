@@ -8,6 +8,7 @@ mod search;
 mod spec;
 mod sse;
 mod stdio;
+mod tools_cache;
 
 pub use catalog::McpCatalog;
 pub(crate) use client::skip_terminal_sequence;
@@ -42,6 +43,7 @@ pub use spec::{
     DEFAULT_MCP_TIMEOUT, MCP_PROTOCOL_VERSION,
 };
 pub use stdio::{FramedLine, JsonLineFramer};
+pub use tools_cache::default_tools_cache_dir;
 
 pub fn canonical_name(server: &str, tool: &str) -> String {
     format!("mcp.{server}.{tool}")

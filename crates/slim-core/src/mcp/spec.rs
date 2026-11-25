@@ -188,7 +188,7 @@ impl McpTransport {
     }
 }
 
-fn credential_key(key: &str) -> bool {
+pub(crate) fn credential_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase().replace('-', "_");
     key == "authorization"
         || key == "proxy_authorization"

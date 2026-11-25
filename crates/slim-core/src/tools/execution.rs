@@ -353,10 +353,12 @@ impl CodeIntelPresentation {
             return ToolPresentation::complete(self.full.clone());
         }
         // `full` is `render(records.len())` (see `sealed`) and did not fit above.
+        let rendered_len = self.rendered_len_fn();
         let low = fit_count(self.records.len(), |count| {
-            self.render(count).len() <= budget.max_bytes
+            rendered_len(count) <= budget.max_bytes
         });
         let mut text = self.render(low);
+        debug_assert_eq!(text.len(), rendered_len(low));
         if low == 0 && self.records.is_empty() {
             text.push_str("\n[semantic item and metadata exceed presentation budget; no item delivered; request a narrower page; not safe for patch.expected]");
         }
@@ -365,6 +367,55 @@ impl CodeIntelPresentation {
             delivered_records: low,
             complete: false,
             oversized_record: low == 0,
+        }
+    }
+
+    /// `|count| render(count).len()` without building the text: the record
+    /// lines (with their group lines, as `render` emits them) are summed once,
+    /// and each probe formats only the count-dependent header, continuation
+    /// and omission lines.
+    fn rendered_len_fn(&self) -> impl Fn(usize) -> usize + '_ {
+        // (bytes, lines) of the non-empty lines `render` keeps.
+        fn add(total: &mut (usize, usize), line: &str) {
+            if !line.is_empty() {
+                total.0 += line.len();
+                total.1 += 1;
+            }
+        }
+        let mut records = Vec::with_capacity(self.records.len() + 1);
+        records.push((0usize, 0usize));
+        let mut group: Option<&String> = None;
+        for record in &self.records {
+            let mut total = records[records.len() - 1];
+            if record.group.is_some() && record.group.as_ref() != group {
+                add(&mut total, record.group.as_deref().unwrap_or_default());
+            }
+            group = record.group.as_ref();
+            add(&mut total, &record.text);
+            records.push(total);
+        }
+        let mut fixed = (0usize, 0usize);
+        for line in self.notes.iter().chain(&self.trailer) {
+            add(&mut fixed, line);
+        }
+        add(&mut fixed, &self.meta);
+        move |count| {
+            let mut total = (records[count].0 + fixed.0, records[count].1 + fixed.1);
+            add(&mut total, &self.header_for_count(count));
+            if let Some(continuation) = self.continuation_for_count(count) {
+                add(&mut total, &continuation);
+            }
+            if count < self.records.len() && self.continuation.is_none() {
+                add(
+                    &mut total,
+                    if count == 0 {
+                        "[semantic item and metadata exceed presentation budget; no item delivered; request a narrower page; not safe for patch.expected]"
+                    } else {
+                        "[semantic items omitted by presentation budget; request a narrower page; not safe for patch.expected]"
+                    },
+                );
+            }
+            total.0 + total.1.saturating_sub(1)
         }
     }
 

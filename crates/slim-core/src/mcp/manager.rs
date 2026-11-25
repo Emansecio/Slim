@@ -15,6 +15,7 @@ use crate::mcp::spec::{
     McpToolSummary, McpTransport, DEFAULT_MCP_STARTUP_WAIT, MCP_PROTOCOL_VERSION,
 };
 use crate::mcp::stdio::StdioConnection;
+use crate::mcp::tools_cache::ToolsDiskCache;
 use crate::process::ExecutableResolver;
 use crate::sync::{lock_mutex, read_lock, write_lock};
 
@@ -222,6 +223,8 @@ pub struct McpManager {
     resource_cache: resources::ResourceCache,
     /// Shared LRU cache for read-only, non-destructive MCP tool calls.
     tool_call_cache: Mutex<McpToolCallCache>,
+    /// On-disk catalogs (see [`Self::with_tools_cache_dir`]); `None`: off.
+    tools_cache: Option<Arc<ToolsDiskCache>>,
 }
 
 struct ServerEntry {
@@ -234,6 +237,11 @@ struct ServerEntry {
     /// cancellation, so the request's tool set does not change under the
     /// prompt cache.
     last_tools: RwLock<Option<Arc<Vec<McpToolSummary>>>>,
+    /// Handshake instructions that go with `last_tools`, shown while no live
+    /// handshake exists.
+    last_instructions: RwLock<Option<String>>,
+    /// Digest of the catalog file this entry last read or wrote.
+    catalog_digest: Mutex<Option<[u8; 32]>>,
     connection: tokio::sync::Mutex<Option<Arc<dyn McpConnection>>>,
     generation: AtomicU64,
     /// A background connect for this entry was scheduled and has not ended.
@@ -280,6 +288,7 @@ impl McpManager {
             direct: Mutex::new(Default::default()),
             resource_cache: resources::ResourceCache::default(),
             tool_call_cache: Mutex::new(McpToolCallCache::default()),
+            tools_cache: None,
         }
     }
 
@@ -303,6 +312,7 @@ impl McpManager {
             direct: Mutex::new(Default::default()),
             resource_cache: resources::ResourceCache::default(),
             tool_call_cache: Mutex::new(McpToolCallCache::default()),
+            tools_cache: parent.tools_cache.clone(),
         })
     }
 
@@ -328,6 +338,108 @@ impl McpManager {
         self
     }
 
+    /// Keeps each server's last catalog in `dir` (see `tools_cache`): a new
+    /// process declares and searches a server's tools from it while the
+    /// handshake runs, the first model request does not wait for a direct
+    /// server that has one, and the live `tools/list` replaces it (bumping
+    /// the revision) when it arrives. Calls still connect first.
+    pub fn with_tools_cache_dir(mut self, dir: PathBuf) -> Self {
+        self.tools_cache = Some(Arc::new(ToolsDiskCache::new(dir)));
+        let entries: Vec<Arc<ServerEntry>> = read_lock(&self.servers).values().cloned().collect();
+        let mut problems = Vec::new();
+        for entry in &entries {
+            self.seed_from_disk(entry, &mut problems);
+        }
+        self.log_cache_problems(problems);
+        self
+    }
+
+    /// A configured entry, with its cached catalog when there is one. Read
+    /// errors go to `problems`: callers may hold the server table lock,
+    /// which the log's redaction reads.
+    fn new_entry(
+        &self,
+        spec: McpServerSpec,
+        problems: &mut Vec<(String, String)>,
+    ) -> Arc<ServerEntry> {
+        let entry = Arc::new(ServerEntry::new(spec));
+        self.seed_from_disk(&entry, problems);
+        entry
+    }
+
+    fn seed_from_disk(&self, entry: &ServerEntry, problems: &mut Vec<(String, String)>) {
+        let Some(cache) = &self.tools_cache else {
+            return;
+        };
+        if !entry.spec.enabled || entry.spec.options.block.is_some() {
+            return;
+        }
+        match cache.load(&entry.spec, &self.cwd) {
+            Ok(Some(catalog)) => {
+                *write_lock(&entry.last_tools) = Some(catalog.tools);
+                *write_lock(&entry.last_instructions) = catalog.instructions;
+                *lock_mutex(&entry.catalog_digest) = Some(catalog.digest);
+            }
+            Ok(None) => {}
+            Err(error) => problems.push((entry.spec.name.clone(), format!("ignored: {error}"))),
+        }
+    }
+
+    /// Cache read/write problems go to the MCP log (`<config>/logs/mcp.log`);
+    /// the server then simply connects uncached.
+    fn log_cache_problems(&self, problems: Vec<(String, String)>) {
+        let Some(log) = &self.log else {
+            return;
+        };
+        for (server, text) in problems {
+            log.write(
+                &server,
+                &json!({"level": "warning", "logger": "slim.tools-cache", "data": text}),
+            );
+        }
+    }
+
+    /// Records the catalog a live connection reported, in memory and (when
+    /// enabled and changed) on disk, off the async workers.
+    fn remember_catalog(
+        &self,
+        entry: &Arc<ServerEntry>,
+        tools: &Arc<Vec<McpToolSummary>>,
+        instructions: Option<String>,
+    ) {
+        *write_lock(&entry.last_instructions) = instructions.clone();
+        let Some(cache) = self.tools_cache.clone() else {
+            return;
+        };
+        let secrets = self.sensitive_values();
+        let entry = Arc::clone(entry);
+        let tools = Arc::clone(tools);
+        let workspace = self.cwd.clone();
+        let log = self.log.clone();
+        let job = move || {
+            let result = ToolsDiskCache::encode(&entry.spec, &tools, instructions.as_deref(), &secrets)
+                .and_then(|(bytes, digest)| {
+                    let mut current = lock_mutex(&entry.catalog_digest);
+                    if *current == Some(digest) {
+                        return Ok(());
+                    }
+                    cache.store(&entry.spec, &workspace, &bytes)?;
+                    *current = Some(digest);
+                    Ok(())
+                });
+            if let (Err(error), Some(log)) = (result, log) {
+                log.write(
+                    &entry.spec.name,
+                    &json!({"level": "warning", "logger": "slim.tools-cache", "data": format!("not saved: {error}")}),
+                );
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(job)),
+            Err(_) => job(),
+        }
+    }
+
     /// Test hook: registers a server backed by a prebuilt connection so the
     /// agent loop can be exercised without a real process or socket.
     pub fn insert_connection(
@@ -343,6 +455,8 @@ impl McpManager {
             }),
             handshake: RwLock::new(None),
             last_tools: RwLock::new(Some(tools)),
+            last_instructions: RwLock::new(None),
+            catalog_digest: Mutex::new(None),
             connection: tokio::sync::Mutex::new(Some(connection)),
             generation: AtomicU64::new(0),
             startup_pending: AtomicBool::new(false),
@@ -477,8 +591,11 @@ impl McpManager {
         let mut pending: Vec<String> = read_lock(&self.servers)
             .values()
             .filter(|entry| {
+                // A catalog from disk (or an earlier connection) already
+                // declares the server's direct tools; calls connect first.
                 entry.spec.options.has_direct_tools()
                     && entry.startup_pending.load(Ordering::Acquire)
+                    && read_lock(&entry.last_tools).is_none()
             })
             .map(|entry| entry.spec.name.clone())
             .collect();
@@ -585,6 +702,7 @@ impl McpManager {
             return;
         }
         let mut replaced: Vec<Arc<ServerEntry>> = Vec::new();
+        let mut problems = Vec::new();
         {
             let mut servers = write_lock(&self.servers);
             let current: Vec<String> = servers.keys().cloned().collect();
@@ -593,7 +711,7 @@ impl McpManager {
                     Some(spec) if servers[name].spec == *spec => {}
                     Some(spec) => {
                         if let Some(old) =
-                            servers.insert(name.clone(), Arc::new(ServerEntry::new(spec.clone())))
+                            servers.insert(name.clone(), self.new_entry(spec.clone(), &mut problems))
                         {
                             replaced.push(old);
                         }
@@ -606,11 +724,13 @@ impl McpManager {
                 }
             }
             for (name, spec) in specs {
-                servers
-                    .entry(name)
-                    .or_insert_with(|| Arc::new(ServerEntry::new(spec)));
+                if !servers.contains_key(&name) {
+                    let entry = self.new_entry(spec, &mut problems);
+                    servers.insert(name, entry);
+                }
             }
         }
+        self.log_cache_problems(problems);
         {
             let mut cache = lock_mutex(&self.tool_call_cache);
             for old in &replaced {
@@ -690,6 +810,10 @@ impl McpManager {
                         .as_ref()
                         .is_some_and(|current| Arc::ptr_eq(current, &connection))
                 {
+                    let instructions = read_lock(&entry.handshake)
+                        .as_ref()
+                        .and_then(|handshake| handshake.instructions.clone());
+                    self.remember_catalog(&entry, &tools, instructions);
                     Self::set_status(
                         &entry,
                         McpServerStatus::Ready {
@@ -1109,6 +1233,7 @@ impl McpManager {
     /// identical spec keeps its warm connection.
     pub fn upsert(&self, spec: McpServerSpec) {
         let replaced;
+        let mut problems = Vec::new();
         {
             let mut servers = write_lock(&self.servers);
             if servers
@@ -1117,8 +1242,9 @@ impl McpManager {
             {
                 return;
             }
-            replaced = servers.insert(spec.name.clone(), Arc::new(ServerEntry::new(spec)));
+            replaced = servers.insert(spec.name.clone(), self.new_entry(spec, &mut problems));
         }
+        self.log_cache_problems(problems);
         if let Some(old) = replaced {
             old.retire();
             drop_detached(old);
@@ -1230,6 +1356,7 @@ impl McpManager {
                         cleanup,
                     };
                 }
+                self.remember_catalog(entry, &tools, handshake.instructions.clone());
                 Self::set_status(entry, McpServerStatus::Ready { tools });
                 *write_lock(&entry.handshake) = Some(handshake);
                 *slot = Some(Arc::clone(&connection));
@@ -1341,6 +1468,8 @@ impl ServerEntry {
             status: RwLock::new(idle_status(&spec)),
             handshake: RwLock::new(None),
             last_tools: RwLock::new(None),
+            last_instructions: RwLock::new(None),
+            catalog_digest: Mutex::new(None),
             connection: tokio::sync::Mutex::new(None),
             generation: AtomicU64::new(0),
             startup_pending: AtomicBool::new(false),

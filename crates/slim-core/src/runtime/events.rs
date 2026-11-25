@@ -48,6 +48,17 @@ pub(super) fn journal_io<T>(append: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Runs CPU-bound work (encoding a large request) off the worker's task
+/// queue: on a multi-thread runtime the worker hands its other tasks over for
+/// the duration, as [`journal_io`] does for an fsync.
+pub(super) fn cpu_bound<T>(work: impl FnOnce() -> T) -> T {
+    if on_multi_thread_runtime() {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
 /// Whether blocking here would block other tasks of a multi-thread Tokio
 /// runtime; `block_in_place` panics on a current-thread one (tests).
 fn on_multi_thread_runtime() -> bool {

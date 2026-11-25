@@ -243,4 +243,10 @@ impl ProviderAdapter for XaiAdapter {
         }
         self.wire.parser.parse_event(value)
     }
+
+    /// `response.reasoning_text.delta`, the one event handled above, never
+    /// takes the parser's hot path (it only claims `response.output_text.delta`).
+    fn parse_hot_event(&self, payload: &str) -> Option<Vec<ProviderEvent>> {
+        self.wire.parser.parse_hot_event(payload)
+    }
 }

@@ -94,10 +94,18 @@ impl McpManager {
         read_lock(&self.servers).values().cloned().collect()
     }
 
+    /// The live handshake's instructions; while reconnecting (or before the
+    /// first handshake of the process), those that came with the last catalog.
     fn instructions_of(entry: &ServerEntry) -> Option<String> {
-        read_lock(&entry.handshake)
-            .as_ref()
-            .and_then(|handshake| handshake.instructions.clone())
+        if let Some(handshake) = read_lock(&entry.handshake).as_ref() {
+            return handshake.instructions.clone();
+        }
+        match *read_lock(&entry.status) {
+            McpServerStatus::Disconnected | McpServerStatus::Connecting => {
+                read_lock(&entry.last_instructions).clone()
+            }
+            _ => None,
+        }
     }
 
     /// Fails for a server none of whose tools the model may reach. Checked
@@ -464,8 +472,10 @@ impl McpManager {
         }
     }
 
-    /// Ready, reachable catalogs, and the reachable servers that have none
-    /// yet (connecting, failed, not started).
+    /// Ready, reachable catalogs (a server reconnecting or still in its first
+    /// handshake counts with its last catalog, like its direct tools), and
+    /// the reachable servers that have none yet (connecting, failed, not
+    /// started).
     fn ready_sources(&self) -> (Vec<SearchSource>, Vec<String>) {
         let mut sources = Vec::new();
         let mut unsearched = Vec::new();
@@ -475,11 +485,16 @@ impl McpManager {
                 continue;
             }
             let status = read_lock(&entry.status).clone();
-            match status {
-                McpServerStatus::Ready { tools } => {
-                    sources.push(Self::search_source(&entry, tools));
+            let tools = match status {
+                McpServerStatus::Ready { tools } => Some(tools),
+                McpServerStatus::Disconnected | McpServerStatus::Connecting => {
+                    read_lock(&entry.last_tools).clone()
                 }
-                _ => unsearched.push(entry.spec.name.clone()),
+                _ => None,
+            };
+            match tools {
+                Some(tools) => sources.push(Self::search_source(&entry, tools)),
+                None => unsearched.push(entry.spec.name.clone()),
             }
         }
         (sources, unsearched)

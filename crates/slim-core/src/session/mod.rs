@@ -40,7 +40,10 @@ pub use capabilities::{
 };
 pub use effects::{planned_provider_effects, Effect, EffectId, EffectPlanError};
 pub use event_log::SessionWriter;
-pub use history_rebuild::{rebuild_provider_history, RebuiltHistory, SkippedCheckpoint};
+pub use history_rebuild::{
+    rebuild_provider_history, rebuild_provider_history_from, RebuiltHistory, RebuiltPrefix,
+    SkippedCheckpoint,
+};
 pub use inspection::{inspect_session, SessionFormat, SessionInspection};
 pub use jsonl_repo::JsonlRepo;
 pub use manual_drive::{

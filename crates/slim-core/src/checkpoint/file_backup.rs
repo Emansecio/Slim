@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use ignore::WalkBuilder;
@@ -27,6 +28,30 @@ struct BackupManifest {
     files: BTreeMap<String, FileEntryMeta>,
 }
 
+/// Content hash of each file the previous capture of a project read, with the
+/// size and mtime it had then, so the next capture re-reads only what changed.
+struct PreviousScan {
+    /// When that capture started walking: a file modified within the mtime
+    /// granularity before it may have changed again without a new mtime.
+    started: SystemTime,
+    files: HashMap<String, (u64, SystemTime, String)>,
+}
+
+/// Keyed by the project's backup root (which also scopes the blob store).
+static PREVIOUS_SCANS: LazyLock<Mutex<HashMap<PathBuf, PreviousScan>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A file whose mtime is this close to the previous capture's start is
+/// re-hashed even when size and mtime match (coarse-timestamp filesystems).
+const MTIME_SAFETY_MARGIN: Duration = Duration::from_secs(2);
+
+struct WorkspaceFile {
+    rel: String,
+    full: PathBuf,
+    size: u64,
+    mtime: Option<SystemTime>,
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
@@ -43,7 +68,7 @@ fn project_backup_root(cwd: &Path) -> Result<PathBuf, String> {
     Ok(data.join("checkpoints").join(project_hash(&canon)))
 }
 
-fn walk_workspace_files(cwd: &Path) -> Vec<(String, PathBuf, u64)> {
+fn walk_workspace_files(cwd: &Path) -> Vec<WorkspaceFile> {
     let mut builder = WalkBuilder::new(cwd);
     builder
         .hidden(false)
@@ -77,9 +102,15 @@ fn walk_workspace_files(cwd: &Path) -> Vec<(String, PathBuf, u64)> {
         if !is_safe_workspace_rel_path(&rel) {
             continue;
         }
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+        let metadata = entry.metadata().ok();
+        let size = metadata.as_ref().map_or(u64::MAX, |m| m.len());
         if size <= MAX_FILE_BYTES {
-            out.push((rel, entry.path().to_path_buf(), size));
+            out.push(WorkspaceFile {
+                rel,
+                full: entry.path().to_path_buf(),
+                size,
+                mtime: metadata.and_then(|m| m.modified().ok()),
+            });
         }
     }
     out
@@ -98,29 +129,58 @@ fn capture_at(cwd: &Path, slot_name: &str) -> Result<CheckpointPayload, String> 
     std::fs::create_dir_all(&snap_dir)
         .map_err(|e| format!("failed to create checkpoint snap dir: {e}"))?;
 
+    let started = SystemTime::now();
+    let previous = PREVIOUS_SCANS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&proj_dir);
+    let mut scan = PreviousScan {
+        started,
+        files: HashMap::new(),
+    };
     let mut manifest = BackupManifest::default();
     let mut total_bytes = 0u64;
-    for (rel, full, size) in walk_workspace_files(cwd) {
-        if total_bytes.saturating_add(size) > MAX_TOTAL_BACKUP_BYTES {
+    for file in walk_workspace_files(cwd) {
+        if total_bytes.saturating_add(file.size) > MAX_TOTAL_BACKUP_BYTES {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&full) else {
-            continue;
+        // Same size and mtime as in the previous capture, modified safely
+        // before it started, and its blob is still stored: reuse the hash.
+        let reused = previous.as_ref().zip(file.mtime).and_then(|(prev, mtime)| {
+            let (size, seen_mtime, hash) = prev.files.get(&file.rel)?;
+            let settled = mtime
+                .checked_add(MTIME_SAFETY_MARGIN)
+                .is_some_and(|limit| limit < prev.started);
+            (*size == file.size
+                && *seen_mtime == mtime
+                && settled
+                && blobs_dir.join(hash).is_file())
+            .then(|| hash.clone())
+        });
+        let (hash, size) = match reused {
+            Some(hash) => (hash, file.size),
+            None => {
+                let Ok(bytes) = std::fs::read(&file.full) else {
+                    continue;
+                };
+                let hash = sha256_hex(&bytes);
+                let blob_path = blobs_dir.join(&hash);
+                if !blob_path.exists() {
+                    let _ = std::fs::write(&blob_path, &bytes);
+                }
+                (hash, bytes.len() as u64)
+            }
         };
-        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-        let hash = sha256_hex(&bytes);
-        let blob_path = blobs_dir.join(&hash);
-        if !blob_path.exists() {
-            let _ = std::fs::write(&blob_path, &bytes);
+        total_bytes = total_bytes.saturating_add(size);
+        if let Some(mtime) = file.mtime.filter(|_| size == file.size) {
+            scan.files.insert(file.rel.clone(), (size, mtime, hash.clone()));
         }
-        manifest.files.insert(
-            rel,
-            FileEntryMeta {
-                sha256: hash,
-                size: bytes.len() as u64,
-            },
-        );
+        manifest.files.insert(file.rel, FileEntryMeta { sha256: hash, size });
     }
+    PREVIOUS_SCANS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(proj_dir.clone(), scan);
 
     let manifest_path = snap_dir.join("manifest.json");
     let encoded = serde_json::to_vec(&manifest)
@@ -150,8 +210,8 @@ fn load_manifest(backup_dir: &Path) -> Result<(BackupManifest, PathBuf), String>
 
 fn compute_diff(cwd: &Path, manifest: &BackupManifest) -> (Vec<String>, Vec<String>) {
     let mut cur_map = BTreeMap::new();
-    for (rel, full, size) in walk_workspace_files(cwd) {
-        cur_map.insert(rel, (full, size));
+    for file in walk_workspace_files(cwd) {
+        cur_map.insert(file.rel, (file.full, file.size));
     }
     let mut restored_files = Vec::new();
     let mut removed_files = Vec::new();

@@ -209,3 +209,125 @@ fn subdir_inside_parent_git_repo_uses_scoped_file_backup_not_parent_git_shadow()
     std::env::remove_var("SLIM_HOME");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn manifest_hashes(cp: &TurnCheckpoint) -> serde_json::Map<String, serde_json::Value> {
+    let CheckpointPayload::FileBackup { backup_dir, .. } = &cp.payload else {
+        panic!("expected a file backup checkpoint");
+    };
+    let raw = std::fs::read(Path::new(backup_dir).join("manifest.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    manifest["files"].as_object().cloned().unwrap()
+}
+
+fn tree_of(cp: &TurnCheckpoint) -> String {
+    match &cp.payload {
+        CheckpointPayload::GitShadow { tree_sha, .. } => tree_sha.clone(),
+        other => panic!("expected a git shadow checkpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn persistent_shadow_index_matches_a_fresh_capture_across_turns() {
+    let root = std::env::temp_dir().join(format!("slim-cp-persist-{}", now_ms()));
+    let slim_home = root.join(".slim-home");
+    let repo = root.join("repo");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join(".slim")).unwrap();
+    run_git_ok(&repo, &["init"]);
+    std::fs::write(repo.join("src/a.rs"), "a1").unwrap();
+    std::fs::write(repo.join("src/b.rs"), "b1").unwrap();
+    std::fs::write(repo.join("notes [draft].txt"), "glob-like name").unwrap();
+    std::fs::write(repo.join(".slim/session.jsonl"), "journal").unwrap();
+    let _guard = lock_slim_home(&slim_home);
+    let repo = std::fs::canonicalize(&repo).unwrap();
+
+    let first = capture_turn_checkpoint(&repo, "persist", 1).expect("first capture");
+    assert_eq!(tree_of(&first), git_shadow::fresh_tree_for_tests(&repo).unwrap());
+    let index = slim_home
+        .join("checkpoints")
+        .join(project_hash(&repo))
+        .join("shadow.index");
+    assert!(index.is_file(), "the shadow index persists between captures");
+
+    // A turn edits, deletes and creates files; another file becomes ignored
+    // after the index already holds it.
+    std::fs::write(repo.join("src/a.rs"), "a2 changed").unwrap();
+    std::fs::remove_file(repo.join("src/b.rs")).unwrap();
+    std::fs::write(repo.join("src/c.rs"), "c1").unwrap();
+    std::fs::write(repo.join(".gitignore"), "notes*\n").unwrap();
+    std::fs::write(repo.join(".slim/session.jsonl"), "journal grew").unwrap();
+
+    let second = capture_turn_checkpoint(&repo, "persist", 2).expect("second capture");
+    assert_eq!(tree_of(&second), git_shadow::fresh_tree_for_tests(&repo).unwrap());
+    let listed = Command::new("git")
+        .args(["ls-tree", "-r", "--name-only", &tree_of(&second)])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let names = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(names.contains("src/a.rs") && names.contains("src/c.rs"));
+    assert!(!names.contains("src/b.rs"));
+    assert!(!names.contains("notes"), "a newly ignored file leaves the tree: {names}");
+    assert!(!names.contains(".slim"), "Slim's journals are never captured: {names}");
+
+    // A corrupt persistent index falls back to a full rebuild, not a wrong tree.
+    std::fs::write(&index, b"not an index").unwrap();
+    let third = capture_turn_checkpoint(&repo, "persist", 3).expect("capture after corruption");
+    assert_eq!(tree_of(&third), tree_of(&second));
+
+    // Restoring the first checkpoint brings its files back.
+    restore_turn_checkpoint(&repo, "persist", &first).expect("restore");
+    assert_eq!(std::fs::read_to_string(repo.join("src/a.rs")).unwrap(), "a1");
+    assert_eq!(std::fs::read_to_string(repo.join("src/b.rs")).unwrap(), "b1");
+    assert!(!repo.join("src/c.rs").exists());
+
+    std::env::remove_var("SLIM_HOME");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_backup_reuses_unchanged_hashes_and_rehashes_changed_files() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = std::env::temp_dir().join(format!("slim-cp-reuse-{}", now_ms()));
+    let slim_home = root.join(".slim-home");
+    let work = root.join("workspace");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&work).unwrap();
+    let old = SystemTime::now() - std::time::Duration::from_secs(3600);
+    for (name, body) in [("same.txt", "unchanged"), ("edit.txt", "before")] {
+        let path = work.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    let _guard = lock_slim_home(&slim_home);
+
+    let first = capture_turn_checkpoint(&work, "reuse", 1).expect("first capture");
+    let first_files = manifest_hashes(&first);
+
+    // An unreadable file can only stay in the manifest through the reused
+    // hash: same size and mtime as in the previous capture.
+    let same = work.join("same.txt");
+    std::fs::set_permissions(&same, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::write(work.join("edit.txt"), "after, longer").unwrap();
+
+    let second = capture_turn_checkpoint(&work, "reuse", 2).expect("second capture");
+    std::fs::set_permissions(&same, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let second_files = manifest_hashes(&second);
+    assert_eq!(second_files["same.txt"], first_files["same.txt"]);
+    assert_ne!(second_files["edit.txt"], first_files["edit.txt"]);
+
+    restore_turn_checkpoint(&work, "reuse", &first).expect("restore");
+    assert_eq!(std::fs::read_to_string(work.join("edit.txt")).unwrap(), "before");
+    assert_eq!(std::fs::read_to_string(&same).unwrap(), "unchanged");
+
+    std::env::remove_var("SLIM_HOME");
+    let _ = std::fs::remove_dir_all(&root);
+}

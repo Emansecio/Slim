@@ -377,6 +377,69 @@ impl LedgerBuilder {
     }
 }
 
+/// The run's token budget figure (uncached + cache write + cache read +
+/// output tokens of its provider turns), folded incrementally: each call
+/// applies only the events appended since the previous one, so checking the
+/// budget every turn no longer rescans the whole run. It equals the same sum
+/// over `UsageTotals::from_events` of the run's events.
+#[derive(Default)]
+pub(crate) struct BudgetMeter {
+    ledger: Option<LedgerBuilder>,
+    cursor: usize,
+}
+
+impl BudgetMeter {
+    /// Tokens spent by the events from `start` on.
+    pub(crate) fn spent(&mut self, events: &[SessionEvent], start: usize) -> u64 {
+        let ledger = self.ledger.get_or_insert_with(|| {
+            self.cursor = start;
+            LedgerBuilder::new(false)
+        });
+        if let Some(new) = events.get(self.cursor..) {
+            for event in new {
+                ledger.apply(&event.kind);
+            }
+            self.cursor = events.len();
+        }
+        ledger.budget_tokens()
+    }
+}
+
+impl LedgerBuilder {
+    /// The budget sum `finish()` would report, without settling the open
+    /// request: its usage is resolved the same way, on the side.
+    fn budget_tokens(&self) -> u64 {
+        let totals = &self.totals;
+        let mut fields = [
+            totals.uncached_input_tokens,
+            totals.cache_write_tokens,
+            totals.cache_read_tokens,
+            totals.output_tokens,
+        ];
+        if let Some(open) = self
+            .open
+            .as_ref()
+            .filter(|open| open.usage.request_kind != RequestKind::Compaction)
+        {
+            let (uncached, output) = if open.saw_breakdown {
+                (open.usage.uncached_input_tokens, open.usage.output_tokens)
+            } else {
+                (open.fallback_input_tokens, open.fallback_output_tokens)
+            };
+            let open_fields = [
+                uncached,
+                open.usage.cache_write_tokens,
+                open.usage.cache_read_tokens,
+                output,
+            ];
+            for (field, value) in fields.iter_mut().zip(open_fields) {
+                *field = field.saturating_add(value);
+            }
+        }
+        fields.into_iter().fold(0, u64::saturating_add)
+    }
+}
+
 impl UsageTotals {
     pub fn from_events(events: &[SessionEvent], validated_completion: bool) -> Self {
         let mut ledger = LedgerBuilder::new(validated_completion);
@@ -483,4 +546,86 @@ fn add(slot: &mut u64, value: u64, overflowed: &mut bool) {
 fn signed_difference(estimated: u64, actual: u64) -> i64 {
     let difference = i128::from(estimated) - i128::from(actual);
     difference.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+#[cfg(test)]
+mod budget_meter_tests {
+    use super::*;
+
+    fn snapshot(request_kind: RequestKind) -> EventKind {
+        EventKind::ContextSnapshot {
+            request_kind,
+            provider: "p".into(),
+            model: "m".into(),
+            system_bytes: 1,
+            tool_schema_bytes: 1,
+            history_bytes: 1,
+            tool_result_bytes: 0,
+            serialized_chars: 1,
+            estimated_tokens: 10,
+            context_window_tokens: 1_000,
+        }
+    }
+
+    fn breakdown(uncached: u64, write: u64, read: u64, output: u64) -> EventKind {
+        EventKind::UsageBreakdown {
+            usage: crate::UsageBreakdown {
+                uncached_input_tokens: uncached,
+                cache_write_tokens: write,
+                cache_read_tokens: read,
+                output_tokens: output,
+                reasoning_tokens: 0,
+                usage_unknown: false,
+            },
+        }
+    }
+
+    fn budget_by_rescan(events: &[SessionEvent], start: usize) -> u64 {
+        let spent = UsageTotals::from_events(&events[start..], false);
+        spent
+            .uncached_input_tokens
+            .saturating_add(spent.cache_write_tokens)
+            .saturating_add(spent.cache_read_tokens)
+            .saturating_add(spent.output_tokens)
+    }
+
+    #[test]
+    fn incremental_budget_equals_a_rescan_after_every_event() {
+        let kinds = vec![
+            breakdown(999, 0, 0, 999), // before the run: ignored
+            snapshot(RequestKind::ProviderTurn),
+            breakdown(100, 20, 300, 40),
+            snapshot(RequestKind::ProviderTurn),
+            EventKind::Usage {
+                input_tokens: 70,
+                output_tokens: 5,
+            },
+            snapshot(RequestKind::Compaction),
+            EventKind::Usage {
+                input_tokens: 5_000,
+                output_tokens: 500,
+            },
+            snapshot(RequestKind::ProviderTurn),
+            EventKind::Usage {
+                input_tokens: 11,
+                output_tokens: 1,
+            },
+            breakdown(8, 0, 2, 3),
+            snapshot(RequestKind::ProviderTurn),
+            breakdown(u64::MAX, 1, 0, 0),
+        ];
+        let events: Vec<SessionEvent> = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(seq, kind)| SessionEvent::new(seq as u64, kind))
+            .collect();
+        let mut meter = BudgetMeter::default();
+        for end in 1..=events.len() {
+            assert_eq!(
+                meter.spent(&events[..end], 1),
+                budget_by_rescan(&events[..end], 1),
+                "after {end} events"
+            );
+        }
+    }
 }

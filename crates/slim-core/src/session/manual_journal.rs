@@ -46,7 +46,18 @@ pub struct ManualRunJournal {
     failure: Option<String>,
     artifact_store: Option<ArtifactStore>,
     max_result_bytes: usize,
+    /// Calls of the open batch that only read (`tool_call_is_read_only`):
+    /// their results may be re-executed on replay, so they skip the data sync.
+    read_only_calls: BTreeSet<String>,
+    /// A fact still being computed off the critical path (the turn's
+    /// workspace checkpoint): recorded before the first tool batch and before
+    /// the run's terminal records, whichever comes first.
+    deferred_fact: Option<DeferredFact>,
 }
+
+/// The receiving end of a fact computed on another thread. A sender dropped
+/// without a value (the computation failed) records nothing.
+pub type DeferredFact = std::sync::mpsc::Receiver<Option<DurableFact>>;
 
 impl fmt::Debug for ManualRunJournal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -82,7 +93,33 @@ impl ManualRunJournal {
             failure: None,
             artifact_store: None,
             max_result_bytes: usize::MAX,
+            read_only_calls: BTreeSet::new(),
+            deferred_fact: None,
         })
+    }
+
+    /// Registers a fact that is still being computed. It is written by
+    /// [`Self::settle_deferred_fact`], which every tool batch and the run's
+    /// terminal records wait for, so it always lands before any tool effect.
+    pub fn defer_fact(&mut self, fact: DeferredFact) {
+        self.deferred_fact = Some(fact);
+    }
+
+    /// Takes the pending deferred fact, so an async caller can wait for it off
+    /// the executor and record it with [`Self::record_fact`].
+    pub fn take_deferred_fact(&mut self) -> Option<DeferredFact> {
+        self.deferred_fact.take()
+    }
+
+    /// Blocks until the deferred fact (if any) is computed and records it.
+    pub fn settle_deferred_fact(&mut self) -> io::Result<()> {
+        let Some(pending) = self.deferred_fact.take() else {
+            return Ok(());
+        };
+        match pending.recv() {
+            Ok(Some(fact)) => self.record_fact(fact),
+            Ok(None) | Err(_) => Ok(()),
+        }
     }
 
     pub fn repo(&self) -> &JsonlRepo {
@@ -119,6 +156,8 @@ impl ManualRunJournal {
         original_calls: &[ProviderToolCall],
     ) -> io::Result<()> {
         self.check()?;
+        // The turn checkpoint must describe the workspace before any effect.
+        self.settle_deferred_fact()?;
         if !self.pending.is_empty() {
             return Err(io::Error::other(
                 "previous durable tool batch is incomplete",
@@ -143,11 +182,22 @@ impl ManualRunJournal {
             .zip(&assistant.tool_calls)
             .map(|(original, redacted)| (original.id.clone(), redacted.id.clone()))
             .collect();
+        let read_only_calls: BTreeSet<String> = original_calls
+            .iter()
+            .zip(&assistant.tool_calls)
+            .filter(|(original, _)| crate::runtime::tool_call_is_read_only(&original.name))
+            .map(|(_, redacted)| redacted.id.clone())
+            .collect();
         // The only entry written ahead of external effects: it must reach
-        // stable storage (full sync), not just be ordered.
-        self.append_entry(assistant, true)?;
+        // stable storage (full sync), not just be ordered. A batch that only
+        // reads has no effect to protect: replay may re-run it, so ordering
+        // the entry (barrier) is enough.
+        let full_sync = read_only_calls.len() != original_calls.len();
+        self.append_entry(assistant, full_sync)?;
         self.batch_id = Some(batch_id.to_owned());
         self.pending = pending;
+        self.read_only_calls = read_only_calls;
+
         for (original, redacted) in &call_ids {
             self.event_call_ids
                 .insert((batch_id.to_owned(), original.clone()), redacted.clone());
@@ -226,8 +276,17 @@ impl ManualRunJournal {
                 // Model-facing projection is selected later by the aggregate
                 // planner, so a cursor or head/tail preview can never become
                 // the replay source of truth.
-                let entry_id =
-                    self.append(ProviderMessage::tool(name, &call_id, output.clone()))?;
+                // A read-only result is not synced on its own while other
+                // results of the batch are still due: the batch's last result
+                // (or any effectful one) is a barrier that flushes it too.
+                let defer_sync =
+                    self.read_only_calls.contains(&call_id) && self.pending.len() > 1;
+                let message = ProviderMessage::tool(name, &call_id, output.clone());
+                let entry_id = if defer_sync {
+                    self.append_entry_unsynced(message)?
+                } else {
+                    self.append(message)?
+                };
                 self.tool_entries.insert(call_id.clone(), entry_id);
                 self.pending.remove(&call_id);
                 if let Some(error) = artifact_error {
@@ -371,7 +430,9 @@ impl ManualRunJournal {
         let code = telemetry.code.as_deref().and_then(normalized_provider_code);
         let usage = telemetry.usage;
         let seq = self.repo.next_seq()?;
-        let result = self.repo.append(DurableRecord::Fact {
+        // Observability-only, like `tool.v1`: replay never reads it, so it
+        // skips the data sync; the next synced append flushes it.
+        let result = self.repo.append_unsynced(DurableRecord::Fact {
             seq,
             fact: DurableFact {
                 namespace: "provider.call.v1".into(),
@@ -394,10 +455,12 @@ impl ManualRunJournal {
                     "output_tokens": usage.map(|usage| usage.output_tokens),
                     "cache_read_tokens": usage.and_then(|usage| usage.cache_read_tokens),
                     "delta_transport": telemetry.delta_transport,
+                    "http_version": telemetry.http_version,
                     "cache_write_tokens": usage.and_then(|usage| usage.cache_write_tokens),
                     "input_items": telemetry.input_items,
                     "reused_input_items": telemetry.reused_input_items,
                     "turn_state": telemetry.turn_state,
+                    "request_encoding": telemetry.request_encoding,
                 }),
             },
         });
@@ -511,6 +574,7 @@ impl ManualRunJournal {
 
     pub fn finish(&mut self, mut response: ProviderResponse) -> io::Result<()> {
         self.check()?;
+        self.settle_deferred_fact()?;
         self.close_pending()?;
         if self.entries_written == 0 {
             self.append(ProviderMessage::assistant(
@@ -550,6 +614,7 @@ impl ManualRunJournal {
 
     pub fn fail_attempt(&mut self, error: super::DurableErrorClass) -> io::Result<()> {
         self.check()?;
+        self.settle_deferred_fact()?;
         let (outcome, stop) = match &error {
             super::DurableErrorClass::Cancelled => (DurableOutcome::Cancelled, "cancelled"),
             _ => (DurableOutcome::Failed, "provider_error"),
@@ -669,6 +734,21 @@ impl ManualRunJournal {
     }
 
     fn append_entry(&mut self, message: ProviderMessage, full_sync: bool) -> io::Result<String> {
+        self.append_entry_with(
+            message,
+            if full_sync {
+                EntrySync::Full
+            } else {
+                EntrySync::Barrier
+            },
+        )
+    }
+
+    fn append_entry_unsynced(&mut self, message: ProviderMessage) -> io::Result<String> {
+        self.append_entry_with(message, EntrySync::None)
+    }
+
+    fn append_entry_with(&mut self, message: ProviderMessage, sync: EntrySync) -> io::Result<String> {
         self.check()?;
         let seq = self.repo.next_seq()?;
         let entry_id = format!("{}-message-{seq}", self.spec.operation_id);
@@ -680,10 +760,10 @@ impl ManualRunJournal {
         )
         .map_err(io::Error::other)?;
         let record = DurableRecord::Entry { seq, entry };
-        let result = if full_sync {
-            self.repo.append_full_sync(record)
-        } else {
-            self.repo.append(record)
+        let result = match sync {
+            EntrySync::Full => self.repo.append_full_sync(record),
+            EntrySync::Barrier => self.repo.append(record),
+            EntrySync::None => self.repo.append_unsynced(record),
         };
         self.remember_failure(result)?;
         self.parent = entry_id;
@@ -706,6 +786,14 @@ impl ManualRunJournal {
         }
         Ok(())
     }
+}
+
+/// How an entry append reaches storage (see `jsonl_repo::AppendSync`).
+#[derive(Clone, Copy)]
+enum EntrySync {
+    None,
+    Barrier,
+    Full,
 }
 
 #[cfg(test)]
@@ -887,6 +975,8 @@ mod tests {
                 reused_input_items: None,
                 turn_state: Some("captured"),
                 delta_transport: None,
+                http_version: None,
+                request_encoding: None,
             })
             .unwrap();
         journal
@@ -910,6 +1000,8 @@ mod tests {
                 reused_input_items: Some(3),
                 turn_state: Some("replayed"),
                 delta_transport: None,
+                http_version: None,
+                request_encoding: None,
             })
             .unwrap();
         drop(journal);
@@ -1006,6 +1098,8 @@ mod tests {
             reused_input_items: None,
             turn_state: None,
             delta_transport: None,
+            http_version: None,
+            request_encoding: None,
         };
         let first = journal.record_provider_call(&telemetry).unwrap();
         let later = journal.record_provider_call(&telemetry).unwrap();
@@ -1607,7 +1701,10 @@ mod tests {
         use crate::session::jsonl_repo::take_append_full_sync_calls;
 
         let (root, mut journal) = fixture();
-        let calls = vec![call("a")];
+        let calls = vec![ProviderToolCall {
+            name: "write".into(),
+            ..call("a")
+        }];
         let _ = take_append_full_sync_calls();
         journal
             .begin_tools(
@@ -1680,6 +1777,111 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(contents(&projected), contents(&raw));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_batch_skips_the_full_sync_and_syncs_its_results_once() {
+        use crate::session::jsonl_repo::{take_append_full_sync_calls, take_append_sync_calls};
+
+        let (root, mut journal) = fixture();
+        let calls = vec![call("a"), call("b"), call("c")];
+        let _ = take_append_full_sync_calls();
+        let _ = take_append_sync_calls();
+        journal
+            .begin_tools(
+                "batch",
+                ProviderMessage::assistant("look", calls.clone()),
+                &calls,
+            )
+            .unwrap();
+        assert_eq!(take_append_full_sync_calls(), 0, "nothing to protect: no full sync");
+        assert_eq!(take_append_sync_calls(), 1, "the batch entry is still ordered");
+        for id in ["a", "b", "c"] {
+            journal.record_event(&output(id, "result")).unwrap();
+        }
+        assert_eq!(take_append_sync_calls(), 1, "one barrier for the whole batch");
+        journal
+            .record_message(ProviderMessage::assistant("done", Vec::new()))
+            .unwrap();
+        journal.finish(ProviderResponse::new("done", None)).unwrap();
+        drop(journal);
+
+        let report = preflight_session(root.join("session.jsonl")).unwrap();
+        let tool_entries = report
+            .records
+            .iter()
+            .filter(|record| matches!(record, DurableRecord::Entry { entry, .. } if entry.content == "result"))
+            .count();
+        assert_eq!(tool_entries, 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_deferred_fact_lands_before_the_first_tool_batch() {
+        let (root, mut journal) = fixture();
+        let (tx, rx) = std::sync::mpsc::channel();
+        journal.defer_fact(rx);
+        let worker = std::thread::spawn(move || {
+            tx.send(Some(DurableFact {
+                namespace: crate::checkpoint::TURN_CHECKPOINT_NAMESPACE.into(),
+                key: "0".into(),
+                value: serde_json::json!({"captured": true}),
+            }))
+            .unwrap();
+        });
+        let calls = vec![call("a")];
+        journal
+            .begin_tools(
+                "batch",
+                ProviderMessage::assistant("first", calls.clone()),
+                &calls,
+            )
+            .unwrap();
+        worker.join().unwrap();
+        journal.record_event(&output("a", "result")).unwrap();
+        journal.finish(ProviderResponse::new("done", None)).unwrap();
+        drop(journal);
+
+        let report = preflight_session(root.join("session.jsonl")).unwrap();
+        let position = |pred: &dyn Fn(&DurableRecord) -> bool| {
+            report.records.iter().position(|record| pred(record)).unwrap()
+        };
+        let fact = position(&|record| {
+            matches!(record, DurableRecord::Fact { fact, .. } if fact.namespace == crate::checkpoint::TURN_CHECKPOINT_NAMESPACE)
+        });
+        let batch = position(&|record| {
+            matches!(record, DurableRecord::Entry { entry, .. } if entry.content == "first")
+        });
+        assert!(fact < batch, "the checkpoint precedes the tool batch");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_deferred_fact_is_recorded_by_a_run_without_tools_and_a_failed_one_records_nothing() {
+        let (root, mut journal) = fixture();
+        let (tx, rx) = std::sync::mpsc::channel();
+        journal.defer_fact(rx);
+        tx.send(Some(DurableFact {
+            namespace: crate::checkpoint::TURN_CHECKPOINT_NAMESPACE.into(),
+            key: "0".into(),
+            value: serde_json::json!({"captured": true}),
+        }))
+        .unwrap();
+        journal.finish(ProviderResponse::new("done", None)).unwrap();
+        drop(journal);
+        let report = preflight_session(root.join("session.jsonl")).unwrap();
+        assert!(report.records.iter().any(|record| matches!(record, DurableRecord::Fact { fact, .. } if fact.namespace == crate::checkpoint::TURN_CHECKPOINT_NAMESPACE)));
+        fs::remove_dir_all(root).unwrap();
+
+        let (root, mut journal) = fixture();
+        let (tx, rx) = std::sync::mpsc::channel::<Option<DurableFact>>();
+        journal.defer_fact(rx);
+        drop(tx);
+        journal.finish(ProviderResponse::new("done", None)).unwrap();
+        drop(journal);
+        let report = preflight_session(root.join("session.jsonl")).unwrap();
+        assert!(!report.records.iter().any(|record| matches!(record, DurableRecord::Fact { fact, .. } if fact.namespace == crate::checkpoint::TURN_CHECKPOINT_NAMESPACE)));
         fs::remove_dir_all(root).unwrap();
     }
 }

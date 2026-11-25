@@ -124,7 +124,8 @@ use recovery::{is_context_overflow_error, provider_recovery_backoff, MAX_PROVIDE
 pub(crate) use redaction::redact_values;
 use redaction::{redact_task_value, SensitiveValues};
 use request_estimate::{
-    estimate_unprepared_request_chars, image_payload_discount_chars, messages_are_text_only,
+    estimate_unprepared_request_chars, image_payload_discount_chars, message_payload_bytes,
+    messages_are_text_only,
 };
 #[cfg(test)]
 use stream_normalizer::sensitive_tool_arguments;

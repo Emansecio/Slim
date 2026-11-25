@@ -276,6 +276,21 @@ fn codex_content(message: &ProviderMessage) -> Vec<Value> {
     content
 }
 
+fn responses_output_text_delta_tag<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(), D::Error> {
+    super::hot_expect_tag(deserializer, "response.output_text.delta")
+}
+
+/// Responses `response.output_text.delta`, the bulk of a visible answer.
+#[derive(serde::Deserialize)]
+struct ResponsesHotTextDelta {
+    #[serde(rename = "type", deserialize_with = "responses_output_text_delta_tag")]
+    _kind: (),
+    #[serde(default)]
+    delta: Option<String>,
+}
+
 impl ProviderAdapter for OpenAiCodexAdapter {
     fn kind(&self) -> ProviderKind {
         ProviderKind::OpenAiCodex
@@ -413,6 +428,12 @@ impl ProviderAdapter for OpenAiCodexAdapter {
             self,
             stable_prefixes,
         )
+    }
+
+    fn parse_hot_event(&self, payload: &str) -> Option<Vec<ProviderEvent>> {
+        let super::HotObject(hot) =
+            serde_json::from_str::<super::HotObject<ResponsesHotTextDelta>>(payload).ok()?;
+        Some(hot.delta.map(ProviderEvent::TextDelta).into_iter().collect())
     }
 
     fn parse_event(&self, value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {

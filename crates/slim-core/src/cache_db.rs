@@ -121,7 +121,18 @@ pub struct StoredCatalog {
 /// Thread-safe handle to the SQLite WAL L4 cache database.
 pub struct CacheDb {
     conn: Mutex<Connection>,
+    /// Provider-response writes so far; pruning is amortized over them.
+    provider_puts: AtomicU64,
+    /// Payload bytes written since the last provider-table prune.
+    provider_bytes_since_prune: AtomicU64,
 }
+
+/// The provider table is pruned on the first write, then once every this many
+/// writes...
+const PROVIDER_PRUNE_EVERY: u64 = 16;
+/// ...or as soon as this many payload bytes arrived since the last prune, so
+/// the table never exceeds its byte budget by more than this (plus one entry).
+const PROVIDER_PRUNE_BYTES: u64 = 8 * 1024 * 1024;
 
 impl std::fmt::Debug for CacheDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -195,17 +206,37 @@ impl CacheDb {
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         }
         configure_connection(&conn)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        Ok(Self::from_connection(conn))
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| format!("open memory db: {e}"))?;
         configure_connection(&conn)?;
-        Ok(Self {
+        Ok(Self::from_connection(conn))
+    }
+
+    fn from_connection(conn: Connection) -> Self {
+        Self {
             conn: Mutex::new(conn),
-        })
+            provider_puts: AtomicU64::new(0),
+            provider_bytes_since_prune: AtomicU64::new(0),
+        }
+    }
+
+    /// Whether this provider-response write (of `size` bytes) runs the prune:
+    /// TTL expiry plus the byte-budget eviction. Called with the connection
+    /// lock held, so the counters move together.
+    fn provider_prune_due(&self, size: u64) -> bool {
+        let puts = self.provider_puts.fetch_add(1, Ordering::Relaxed);
+        let bytes = self
+            .provider_bytes_since_prune
+            .fetch_add(size, Ordering::Relaxed)
+            .saturating_add(size);
+        if puts % PROVIDER_PRUNE_EVERY == 0 || bytes >= PROVIDER_PRUNE_BYTES {
+            self.provider_bytes_since_prune.store(0, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
 
     fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -271,7 +302,9 @@ impl CacheDb {
                ttl_secs = excluded.ttl_secs",
             params![cache_key, provider, model, payload_json, size, now, ttl_secs as i64],
         );
-        prune_provider_table(&conn, now);
+        if self.provider_prune_due(size as u64) {
+            prune_provider_table(&conn, now);
+        }
     }
 
     pub fn delete_provider_response(&self, cache_key: &str) {
@@ -466,20 +499,30 @@ fn prune_provider_table(conn: &Connection, now: i64) {
         "DELETE FROM provider_responses WHERE (?1 - created_at) > ttl_secs",
         params![now],
     );
-    let total: i64 = conn
-        .query_row(
-            "SELECT COALESCE(SUM(size_bytes), 0) FROM provider_responses",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    if total > MAX_PROVIDER_CACHE_BYTES {
-        let _ = conn.execute(
-            "DELETE FROM provider_responses WHERE cache_key IN (
-                SELECT cache_key FROM provider_responses ORDER BY last_hit_at ASC LIMIT 64
-             )",
-            [],
-        );
+    // Prunes are amortized over several writes, so evict in rounds until the
+    // byte budget holds again (bounded: one round already frees 64 entries).
+    for _ in 0..16 {
+        let total: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM provider_responses",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if total <= MAX_PROVIDER_CACHE_BYTES {
+            break;
+        }
+        let deleted = conn
+            .execute(
+                "DELETE FROM provider_responses WHERE cache_key IN (
+                    SELECT cache_key FROM provider_responses ORDER BY last_hit_at ASC LIMIT 64
+                 )",
+                [],
+            )
+            .unwrap_or(0);
+        if deleted == 0 {
+            break;
+        }
     }
 }
 
@@ -561,5 +604,56 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    fn insert_expired_row(db: &CacheDb, key: &str) {
+        let conn = db.lock_conn();
+        let past = now_unix_secs() as i64 - 1000;
+        conn.execute(
+            "INSERT INTO provider_responses(cache_key, provider, model, payload_json, size_bytes, created_at, last_hit_at, ttl_secs)
+             VALUES (?1, 'p', 'm', '[]', 2, ?2, ?2, 1)",
+            params![key, past],
+        )
+        .expect("insert expired row");
+    }
+
+    fn row_exists(db: &CacheDb, key: &str) -> bool {
+        db.lock_conn()
+            .query_row(
+                "SELECT 1 FROM provider_responses WHERE cache_key = ?1",
+                params![key],
+                |_| Ok(()),
+            )
+            .optional()
+            .expect("query")
+            .is_some()
+    }
+
+    #[test]
+    fn provider_pruning_runs_on_the_first_write_then_once_per_batch() {
+        let db = CacheDb::open_in_memory().expect("open db");
+        insert_expired_row(&db, "expired-0");
+        db.put_provider_response("k0", "p", "m", r#"["ok"]"#, 3600);
+        assert!(!row_exists(&db, "expired-0"), "first write prunes");
+
+        insert_expired_row(&db, "expired-1");
+        for index in 1..PROVIDER_PRUNE_EVERY {
+            db.put_provider_response(&format!("k{index}"), "p", "m", r#"["ok"]"#, 3600);
+            assert!(row_exists(&db, "expired-1"), "write {index} does not prune");
+        }
+        db.put_provider_response("k-next", "p", "m", r#"["ok"]"#, 3600);
+        assert!(!row_exists(&db, "expired-1"), "the next batch boundary prunes");
+        assert!(row_exists(&db, "k-next"));
+    }
+
+    #[test]
+    fn provider_pruning_is_forced_by_written_bytes() {
+        let db = CacheDb::open_in_memory().expect("open db");
+        assert!(db.provider_prune_due(10), "first write");
+        assert!(!db.provider_prune_due(10));
+        assert!(db.provider_prune_due(PROVIDER_PRUNE_BYTES), "byte budget reached");
+        assert!(!db.provider_prune_due(PROVIDER_PRUNE_BYTES - 1));
+        assert!(db.provider_prune_due(1), "accumulated bytes reach the budget");
+        assert!(!db.provider_prune_due(1));
     }
 }

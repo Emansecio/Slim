@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::attempts::{AttemptLedger, AttemptLedgerError};
-use super::jsonl_repo::{parse, ParsedJsonl};
+use super::jsonl_repo::{parse, FileStamp, ParsedJsonl, ResidentSession};
 use super::queue::{DurableQueue, DurableQueueError, QueueItem};
 use super::reducer::{restore_records, DurableState, ReduceError};
 use super::repository::{validate_durable_records, DurableRepo};
@@ -35,6 +35,16 @@ pub struct SessionPreflight {
     pub needs_separator: bool,
     pub summary: SessionSummary,
     pub records: Vec<DurableRecord>,
+    /// Set when this snapshot came from an open repository
+    /// ([`Self::from_open_repo`]): what that handle had written, so reopening
+    /// an unchanged file skips the full parse. Read-only preflights leave it
+    /// `None`.
+    pub resident: Option<ResidentSession>,
+    /// The provider history this process rebuilt from the first records of
+    /// this snapshot, so the next run extends it
+    /// ([`super::rebuild_provider_history_from`]) instead of replaying the
+    /// whole session. Only a run's own end-of-run snapshot carries one.
+    pub rebuilt: Option<super::RebuiltPrefix>,
 }
 
 impl SessionPreflight {
@@ -57,6 +67,40 @@ impl SessionPreflight {
             needs_separator: false,
             summary: summarize(repo.records()),
             records: repo.records().to_vec(),
+            resident: repo.resident(),
+            rebuilt: None,
+        }
+    }
+
+    /// Reopen the session for appending and require that it still holds
+    /// exactly this snapshot's header and records
+    /// ([`JsonlRepo::open_no_repair_expected`]). When the snapshot carries the
+    /// resident state of the handle that wrote it and the file is unchanged
+    /// since, the records and validator are reused without parsing the file.
+    pub fn open_expected(&self) -> io::Result<JsonlRepo> {
+        let header = self.header.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing durable session header")
+        })?;
+        JsonlRepo::open_no_repair_expected_resident(
+            &self.path,
+            header,
+            &self.records,
+            self.resident.as_ref(),
+        )
+    }
+
+    /// Reopen the session for appending without repair, accepting whatever
+    /// healthy content it now holds ([`JsonlRepo::open_no_repair`]). An
+    /// unchanged file is reused from this snapshot instead of parsed.
+    pub fn reopen_no_repair(&self) -> io::Result<JsonlRepo> {
+        match self.header.as_ref() {
+            Some(header) => JsonlRepo::open_no_repair_hinted(
+                &self.path,
+                header,
+                &self.records,
+                self.resident.as_ref(),
+            ),
+            None => JsonlRepo::open_no_repair(&self.path),
         }
     }
 
@@ -118,6 +162,7 @@ impl SessionSummary {
 pub fn preflight_session(path: impl AsRef<Path>) -> io::Result<SessionPreflight> {
     let path = fs::canonicalize(path.as_ref())?;
     let mut file = File::open(&path)?;
+    let stamp_before_read = FileStamp::of(&file).ok();
     let file_len = file.metadata()?.len();
     if file_len > MAX_DURABLE_SESSION_BYTES {
         return Ok(invalid_report(
@@ -212,6 +257,8 @@ pub fn preflight_session(path: impl AsRef<Path>) -> io::Result<SessionPreflight>
             needs_separator: false,
             summary: SessionSummary::default(),
             records: Vec::new(),
+            resident: None,
+            rebuilt: None,
         });
     }
     if schema_version != super::schema_v2::DURABLE_SCHEMA_VERSION {
@@ -265,7 +312,18 @@ pub fn preflight_session(path: impl AsRef<Path>) -> io::Result<SessionPreflight>
         })
         .unwrap_or(PreflightStatus::Healthy);
     let empty = parsed.records.is_empty();
+    // A healthy prefix read while the file did not change can be reopened for
+    // appending without parsing it again (see `ResidentSession`).
+    let resident = match (stamp_before_read, FileStamp::of(&file).ok()) {
+        (Some(before), Some(after))
+            if status == PreflightStatus::Healthy && !parsed.needs_separator =>
+        {
+            ResidentSession::observed(before, after, &header, &parsed.records)
+        }
+        _ => None,
+    };
     let mut report = v2_report(path, header, status, parsed);
+    report.resident = resident;
     if empty {
         report.next_seq = Some(0);
     }
@@ -293,6 +351,8 @@ fn v2_report(
         needs_separator: parsed.needs_separator,
         summary: summarize(&parsed.records),
         records: parsed.records,
+        resident: None,
+        rebuilt: None,
     }
 }
 
@@ -450,13 +510,8 @@ pub fn open_resume_v2(
     if preflight.sequence_overflow {
         return Err(ResumePlanError::SequenceOverflow);
     }
-    let header = preflight.header.as_ref().ok_or_else(|| {
-        ResumePlanError::Repository(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "missing durable session header",
-        ))
-    })?;
-    let repo = JsonlRepo::open_no_repair_expected(&preflight.path, header, &preflight.records)
+    let repo = preflight
+        .open_expected()
         .map_err(ResumePlanError::Repository)?;
     let plan = ResumePlan::from_records(repo.records())?;
     Ok((repo, plan))
@@ -534,5 +589,7 @@ fn invalid_report(path: PathBuf, status: PreflightStatus) -> SessionPreflight {
         needs_separator: false,
         summary: SessionSummary::default(),
         records: Vec::new(),
+        resident: None,
+        rebuilt: None,
     }
 }

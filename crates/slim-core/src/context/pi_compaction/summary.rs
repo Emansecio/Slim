@@ -362,8 +362,29 @@ const SUPERSEDED_POINTER_PREFIX: &str = "[superseded ";
 /// rewritten; the rewrite errs the other way only. The journal keeps the
 /// original text (`recorded_content`), so its fingerprint is unchanged.
 pub fn rewrite_stale_duplicate_pointers(kept: &mut [ProviderMessage]) {
+    rewrite_stale_duplicate_pointers_after(&[], kept);
+}
+
+/// [`rewrite_stale_duplicate_pointers`] for `tail` as if it followed `seen` in
+/// one slice. `seen` is not changed: only the tools whose full output it holds
+/// count, which the rewrite never alters (a rewritten pointer is still a
+/// pointer), so `seen` may be a slice this rewrite already processed.
+pub fn rewrite_stale_duplicate_pointers_after(
+    seen: &[ProviderMessage],
+    tail: &mut [ProviderMessage],
+) {
     let mut with_full_output = std::collections::HashSet::<String>::new();
-    for message in kept.iter_mut() {
+    for message in seen {
+        if message.role == "tool"
+            && !message.content.starts_with(DUPLICATE_POINTER_PREFIX)
+            && !message.content.starts_with(SUPERSEDED_POINTER_PREFIX)
+        {
+            if let Some(name) = &message.name {
+                with_full_output.insert(name.clone());
+            }
+        }
+    }
+    for message in tail.iter_mut() {
         if message.role != "tool" {
             continue;
         }

@@ -314,4 +314,12 @@ impl WireAdapter {
             Self::Responses(wire) => wire.parser.parse_event(value),
         }
     }
+
+    pub(super) fn parse_hot_event(&self, payload: &str) -> Option<Vec<ProviderEvent>> {
+        match self {
+            Self::Chat(adapter) => adapter.parse_hot_event(payload),
+            Self::Messages(adapter) => adapter.parse_hot_event(payload),
+            Self::Responses(wire) => wire.parser.parse_hot_event(payload),
+        }
+    }
 }

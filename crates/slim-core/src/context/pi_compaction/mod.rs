@@ -45,6 +45,7 @@ pub use summary::{
     apply_compaction, build_chunk_merge_summary_request, build_history_summary_request,
     build_turn_prefix_summary_request, compaction_summary_content, compaction_summary_message,
     compaction_summary_text, merge_split_turn_summary, rewrite_stale_duplicate_pointers,
+    rewrite_stale_duplicate_pointers_after,
     validate_and_repair_summary, SummaryRequest, SummaryRequests, DUPLICATE_POINTER_PREFIX,
     INITIAL_HISTORY_SUMMARY_MAX_TOKENS, INITIAL_IN_PLACE_SUMMARY_MAX_TOKENS,
     INITIAL_TURN_PREFIX_SUMMARY_MAX_TOKENS, NO_PRIOR_HISTORY,

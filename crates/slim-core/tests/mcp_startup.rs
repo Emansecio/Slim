@@ -433,3 +433,123 @@ fn a_cancelled_call_does_not_cancel_the_background_connect() {
         is_ready(&manager, "web")
     });
 }
+
+fn cached_manager(spec: &McpServerSpec, dir: &std::path::Path) -> Arc<McpManager> {
+    Arc::new(
+        McpManager::new(
+            BTreeMap::from([(spec.name.clone(), spec.clone())]),
+            PathBuf::from("."),
+            ExecutableResolver::default(),
+        )
+        .with_tools_cache_dir(dir.to_path_buf()),
+    )
+}
+
+fn direct_names(manager: &McpManager) -> Vec<String> {
+    manager
+        .direct_tools()
+        .iter()
+        .map(|tool| tool.tool.clone())
+        .collect()
+}
+
+fn cache_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_cached_catalog_is_declared_at_once_and_the_live_list_replaces_it() {
+    let mut script = Script::new();
+    // The second process meets a slow handshake and a changed catalog.
+    script.init = Box::new(|attempt, _, _| {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(1_200));
+        }
+        true
+    });
+    script.tools = Box::new(|index| {
+        if index == 0 {
+            vec!["alpha", "beta"]
+        } else {
+            vec!["alpha", "gamma"]
+        }
+    });
+    let mock = serve(script);
+    let mut spec = http_spec("direct", &mock);
+    spec.options.exposure = McpExposure::Direct;
+    if let McpTransport::Http { headers, .. } = &mut spec.transport {
+        headers.insert("Authorization".into(), "Bearer cache-test-secret".into());
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "slim-mcp-tools-cache-startup-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let rt = runtime();
+
+    // First process: nothing cached, so the wait covers the handshake and
+    // the live catalog is written without the configured secret.
+    let first = cached_manager(&spec, &dir);
+    assert!(direct_names(&first).is_empty());
+    rt.block_on(async { first.start_background_connect() });
+    let report = rt.block_on(first.wait_for_direct_servers(Duration::from_secs(5)));
+    assert!(report.still_connecting.is_empty(), "{report:?}");
+    assert_eq!(direct_names(&first), ["alpha", "beta"]);
+    wait_until("catalog file", || cache_files(&dir).len() == 1);
+    let written = std::fs::read_to_string(&cache_files(&dir)[0]).expect("catalog");
+    assert!(written.contains("beta"), "{written}");
+    assert!(!written.contains("cache-test-secret"), "{written}");
+    rt.block_on(first.disconnect_all());
+    drop(first);
+
+    // Second process: the cached catalog is declared and searchable before
+    // the handshake ends, and the first request does not wait for it.
+    let second = cached_manager(&spec, &dir);
+    assert_eq!(direct_names(&second), ["alpha", "beta"]);
+    rt.block_on(async { second.start_background_connect() });
+    let begun = Instant::now();
+    let report = rt.block_on(second.wait_for_direct_servers(Duration::from_secs(5)));
+    assert!(report.still_connecting.is_empty(), "{report:?}");
+    assert!(
+        begun.elapsed() < Duration::from_millis(500),
+        "a cached catalog is not waited for: {:?}",
+        begun.elapsed()
+    );
+    assert!(!is_ready(&second, "direct"));
+    let hits = rt
+        .block_on(second.search_tools_value(None, "beta", 8, McpCancellation::new()))
+        .into_result()
+        .expect("search");
+    assert!(
+        hits.as_array()
+            .is_some_and(|hits| hits.iter().any(|hit| hit["tool"] == "beta")),
+        "{hits}"
+    );
+
+    // The live list replaces the cached one, in memory and on disk.
+    let revision = second.revision();
+    wait_until("live catalog", || is_ready(&second, "direct"));
+    assert_ne!(second.revision(), revision);
+    assert_eq!(direct_names(&second), ["alpha", "gamma"]);
+    wait_until("rewritten catalog", || {
+        cache_files(&dir)
+            .first()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|text| text.contains("gamma") && !text.contains("beta"))
+    });
+    assert_eq!(cache_files(&dir).len(), 1);
+    rt.block_on(second.disconnect_all());
+    let _ = std::fs::remove_dir_all(&dir);
+}

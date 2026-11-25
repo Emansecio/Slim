@@ -224,13 +224,14 @@ impl SearchBatchPage {
         }
         // Slice snapshot records, not rendered lines: several pattern matches
         // can share one line, and each hit owns its surrounding context.
+        // Grouped files, shared context and the pattern legend keep the
+        // rendering from being a sum of per-hit sizes, so each probe renders;
+        // it borrows the hit prefix instead of cloning the whole page.
         let render = |count: usize| {
-            let mut page = self.clone();
-            page.hits.truncate(count);
             let next = self.first.saturating_add(count);
-            page.next_cursor =
+            let next_cursor =
                 (next <= self.total).then(|| format!("{}:{next:x}", self.snapshot_id));
-            format_search_batch_page(&page, display_root)
+            format_search_batch_hits(self, &self.hits[..count], next_cursor.as_deref(), display_root)
         };
         let low = super::execution::fit_count(self.hits.len(), |count| {
             render(count).len() <= max_bytes
@@ -681,6 +682,18 @@ pub fn format_search_page(page: &SearchPage, display_root: &Path) -> String {
 }
 
 pub(crate) fn format_search_batch_page(page: &SearchBatchPage, display_root: &Path) -> String {
+    format_search_batch_hits(page, &page.hits, page.next_cursor.as_deref(), display_root)
+}
+
+/// [`format_search_batch_page`] for `page` with `hits` and `next_cursor` in
+/// place of its own, so presentation probes render a prefix of the hits
+/// without cloning the page.
+fn format_search_batch_hits(
+    page: &SearchBatchPage,
+    hits: &[MatchedSearchHit],
+    next_cursor: Option<&str>,
+    display_root: &Path,
+) -> String {
     let multiple = page.patterns.len() > 1;
     // Hits arrive contiguous per file in scan order: emit each file run as one
     // merged, line-ordered block so the path and shared context lines appear
@@ -689,13 +702,13 @@ pub(crate) fn format_search_batch_page(page: &SearchBatchPage, display_root: &Pa
     let mut merged = Vec::<(usize, BTreeMap<usize, (&str, Vec<usize>)>)>::new();
     {
         let mut start = 0usize;
-        while start < page.hits.len() {
+        while start < hits.len() {
             let mut end = start + 1;
-            while end < page.hits.len() && page.hits[end].hit.path == page.hits[start].hit.path {
+            while end < hits.len() && hits[end].hit.path == hits[start].hit.path {
                 end += 1;
             }
             let mut lines = BTreeMap::new();
-            for matched in &page.hits[start..end] {
+            for matched in &hits[start..end] {
                 lines
                     .entry(matched.hit.line)
                     .and_modify(|entry: &mut (&str, Vec<usize>)| {
@@ -745,7 +758,7 @@ pub(crate) fn format_search_batch_page(page: &SearchBatchPage, display_root: &Pa
         }
         output.push_str(&format!(
             "[{}]\n",
-            display_path(display_root, &page.hits[*first].hit.path).display()
+            display_path(display_root, &hits[*first].hit.path).display()
         ));
         for (number, (text, patterns)) in lines {
             if patterns.is_empty() {
@@ -815,8 +828,8 @@ pub(crate) fn format_search_batch_page(page: &SearchBatchPage, display_root: &Pa
         output.push_str(regex_note(&page.patterns[0]));
         output.push_str(&case_variant_note(page.coverage.first(), display_root));
     }
-    if let Some(cursor) = &page.next_cursor {
-        let last = page.first.saturating_add(page.hits.len()).saturating_sub(1);
+    if let Some(cursor) = next_cursor {
+        let last = page.first.saturating_add(hits.len()).saturating_sub(1);
         if !output.is_empty() {
             output.push('\n');
         }
@@ -862,7 +875,7 @@ pub(crate) fn format_search_batch_page(page: &SearchBatchPage, display_root: &Pa
             "\n[context: up to {} lines each side; '-' marks context, ':' marks hits; context lines capped at {MAX_CONTEXT_TEXT_BYTES} bytes; file boundaries/unreadable data may shorten context.",
             page.context_lines
         );
-        if page.next_cursor.is_some() {
+        if next_cursor.is_some() {
             notice.push_str(
                 " Snapshot, not a current-file guarantee; keep context_lines with cursor.",
             );
@@ -1280,12 +1293,16 @@ fn search_with_index_or_walker(
     cancellation: Option<&CancellationToken>,
     glob: Option<&Override>,
 ) -> Result<SearchScan, ToolExecutionError> {
+    // The enclosing workspace daemon (or `root`'s own, when registered) indexes
+    // every file under `root`; the walk below keeps only `root`'s subtree. A
+    // search root never spawns a daemon: one per subdirectory would warm and
+    // watch the same files again, and local writes would update only the
+    // deepest daemon, leaving the workspace index stale.
     let daemon = if root.is_dir() && !patterns.is_empty() && patterns.iter().all(|p| p.len() >= 3)
     {
-        std::fs::canonicalize(root).ok().and_then(|canonical_root| {
-            crate::project_index::existing_for_workspace(&canonical_root)
-                .or_else(|| crate::project_index::for_workspace(&canonical_root).ok())
-        })
+        std::fs::canonicalize(root)
+            .ok()
+            .and_then(|canonical_root| crate::project_index::existing_for_path(&canonical_root))
     } else {
         None
     };

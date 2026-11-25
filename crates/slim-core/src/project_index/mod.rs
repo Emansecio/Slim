@@ -104,11 +104,52 @@ impl Drop for WakeHookGuard {
     }
 }
 
+const MAX_LOCAL_WRITE_LOG: usize = 4096;
+
+/// Bounded log of locally written paths, one generation per path.
+#[derive(Default)]
+struct LocalWriteLog {
+    next: u64,
+    /// Oldest generation still held; earlier ones were dropped.
+    floor: u64,
+    entries: std::collections::VecDeque<(u64, PathBuf)>,
+}
+
+impl LocalWriteLog {
+    fn record(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            self.entries.push_back((self.next, path.clone()));
+            self.next += 1;
+        }
+        while self.entries.len() > MAX_LOCAL_WRITE_LOG {
+            if let Some((generation, _)) = self.entries.pop_front() {
+                self.floor = generation + 1;
+            }
+        }
+    }
+
+    fn since(&self, generation: u64) -> Option<Vec<PathBuf>> {
+        if generation < self.floor || generation > self.next {
+            return None;
+        }
+        Some(
+            self.entries
+                .iter()
+                .filter(|(g, _)| *g >= generation)
+                .map(|(_, path)| path.clone())
+                .collect(),
+        )
+    }
+}
+
 /// Process-wide singleton index for a single canonical workspace root.
 pub struct ProjectIndexDaemon {
     canonical_root: PathBuf,
     fs_epoch: AtomicU64,
     external_fs_epoch: AtomicU64,
+    /// Paths written locally through the tool layer, so path-keyed caches
+    /// (Code Mode's session read cache) can drop just those entries.
+    local_writes: Mutex<LocalWriteLog>,
     git_dirty_epoch: AtomicU64,
     tree_dirty: AtomicBool,
     watcher_active: AtomicBool,
@@ -195,6 +236,16 @@ pub fn existing_for_workspace(canonical_root: &Path) -> Option<Arc<ProjectIndexD
     map.get(canonical_root).cloned()
 }
 
+/// Every already-registered daemon whose canonical root encloses `abs_path`
+/// (a workspace daemon and any nested ones), so local writes reach all of them.
+pub fn existing_all_for_path(abs_path: &Path) -> Vec<Arc<ProjectIndexDaemon>> {
+    let map = lock_or_recover(registry());
+    map.iter()
+        .filter(|(root, _)| abs_path.starts_with(root))
+        .map(|(_, daemon)| Arc::clone(daemon))
+        .collect()
+}
+
 /// Finds an already-registered daemon whose canonical root encloses `abs_path`.
 pub fn existing_for_path(abs_path: &Path) -> Option<Arc<ProjectIndexDaemon>> {
     let map = lock_or_recover(registry());
@@ -240,6 +291,7 @@ impl ProjectIndexDaemon {
             canonical_root: canonical_root.clone(),
             fs_epoch: AtomicU64::new(1),
             external_fs_epoch: AtomicU64::new(1),
+            local_writes: Mutex::new(LocalWriteLog::default()),
             git_dirty_epoch: AtomicU64::new(1),
             tree_dirty: AtomicBool::new(true),
             watcher_active: AtomicBool::new(false),
@@ -517,53 +569,61 @@ impl ProjectIndexDaemon {
 
     /// Synchronous invalidation/update invoked by `ToolRegistry` immediately
     /// after `write`, `patch`, or rollback — avoids any race with async FSEvents.
+    ///
+    /// `new_bytes`, when given, must be the exact bytes now on disk; a length
+    /// mismatch with the file's metadata falls back to reading the file. With
+    /// `None` the file is read once. Either way the slab keeps a warm entry
+    /// stamped with the post-write metadata, so the next read is served from
+    /// RAM and the watcher recognizes this write's FSEvents echo instead of
+    /// re-indexing the file as an external change.
     pub fn notify_local_write(&self, abs_path: &Path, new_bytes: Option<&[u8]>) {
-        let epoch = self.fs_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.fs_epoch.fetch_add(1, Ordering::AcqRel);
         self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
         self.tree_dirty.store(true, Ordering::Release);
         *lock_or_recover(&self.tree_digest_cache) = None;
 
-        // Update or evict slab entry immediately.
-        let mut updated_bytes: Option<(Vec<u8>, u64, u64, u32)> = None;
-        if let Some(bytes) = new_bytes {
-            if bytes.len() <= MAX_SLAB_FILE_BYTES && !bytes[..bytes.len().min(8192)].contains(&0) {
-                if let (Ok(meta), Ok(text)) = (fs::metadata(abs_path), std::str::from_utf8(bytes)) {
-                    let version = CachedFileVersion::from_metadata(&meta);
-                    let (mtime_secs, mtime_nanos) = trigram::extract_mtime_parts(&meta);
-                    let cached = Arc::new(CachedFile::from_utf8(
-                        abs_path.to_path_buf(),
-                        version,
-                        text.to_owned(),
-                    ));
-                    lock_or_recover(&self.slab).insert(cached);
-                    updated_bytes = Some((bytes.to_vec(), meta.len(), mtime_secs, mtime_nanos));
-                } else {
-                    lock_or_recover(&self.slab).remove(abs_path);
-                }
-            } else {
-                lock_or_recover(&self.slab).remove(abs_path);
+        let meta = fs::metadata(abs_path)
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() <= trigram::MAX_INDEXED_FILE_BYTES as u64);
+        let disk_bytes: Option<Vec<u8>>;
+        let bytes: Option<&[u8]> = match (&meta, new_bytes) {
+            (None, _) => None,
+            (Some(meta), Some(bytes)) if bytes.len() as u64 == meta.len() => Some(bytes),
+            (Some(_), _) => {
+                disk_bytes = fs::read(abs_path).ok();
+                disk_bytes.as_deref()
             }
-        } else {
-            lock_or_recover(&self.slab).remove(abs_path);
+        };
+
+        // Update or evict the slab entry immediately.
+        let slab_text = bytes
+            .filter(|bytes| {
+                bytes.len() <= MAX_SLAB_FILE_BYTES && !bytes[..bytes.len().min(8192)].contains(&0)
+            })
+            .and_then(|bytes| std::str::from_utf8(bytes).ok());
+        match (&meta, slab_text) {
+            (Some(meta), Some(text)) => {
+                let cached = Arc::new(CachedFile::from_utf8(
+                    abs_path.to_path_buf(),
+                    CachedFileVersion::from_metadata(meta),
+                    text.to_owned(),
+                ));
+                lock_or_recover(&self.slab).insert(cached);
+            }
+            _ => lock_or_recover(&self.slab).remove(abs_path),
         }
 
-        // Incrementally update trigram and graph indexes if ready (single disk read at most).
+        // Incrementally update trigram and graph indexes if ready.
         if let Ok(rel) = abs_path.strip_prefix(&self.canonical_root) {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if updated_bytes.is_none() {
-                if let Ok(meta) = fs::metadata(abs_path) {
-                    if meta.is_file() && meta.len() <= trigram::MAX_INDEXED_FILE_BYTES as u64 {
-                        if let Ok(bytes) = fs::read(abs_path) {
-                            let (secs, nanos) = trigram::extract_mtime_parts(&meta);
-                            updated_bytes = Some((bytes, meta.len(), secs, nanos));
-                        }
-                    }
-                }
-            }
+            let indexed = meta.as_ref().zip(bytes).map(|(meta, bytes)| {
+                let (secs, nanos) = trigram::extract_mtime_parts(meta);
+                (bytes, meta.len(), secs, nanos)
+            });
             {
                 let mut tri = write_or_recover(&self.trigrams);
                 if tri.is_ready() {
-                    if let Some((ref bytes, len, secs, nanos)) = updated_bytes {
+                    if let Some((bytes, len, secs, nanos)) = indexed {
                         tri.upsert_bytes(rel_str.clone(), abs_path.to_path_buf(), len, secs, nanos, bytes);
                     } else {
                         tri.remove_path(abs_path);
@@ -573,7 +633,7 @@ impl ProjectIndexDaemon {
             {
                 let mut g = write_or_recover(&self.graph);
                 if g.is_ready() {
-                    if let Some((ref bytes, len, secs, nanos)) = updated_bytes {
+                    if let Some((bytes, len, secs, nanos)) = indexed {
                         g.upsert_bytes(&rel_str, len, secs, nanos, bytes);
                     } else {
                         g.remove_rel(&rel_str);
@@ -582,7 +642,6 @@ impl ProjectIndexDaemon {
             }
         }
 
-        let _ = epoch;
         self.fire_wake_hooks();
     }
 
@@ -601,10 +660,42 @@ impl ProjectIndexDaemon {
         self.fire_wake_hooks();
     }
 
-    /// Epoch bumped only on external FSEvents, deletes, or opaque workspace
-    /// invalidations (not local path-tracked `notify_local_write` updates).
+    /// Epoch bumped on external FSEvents, deletes, opaque workspace
+    /// invalidations and [`Self::advance_external_epoch`], never by
+    /// `notify_local_write` itself.
     pub fn external_fs_epoch(&self) -> u64 {
         self.external_fs_epoch.load(Ordering::Acquire)
+    }
+
+    /// Advances only `external_fs_epoch`, keeping the slab, code-intel cache and
+    /// indexes: invalidates every consumer keyed on this epoch when the
+    /// written paths are not known.
+    pub fn advance_external_epoch(&self) {
+        self.external_fs_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Records paths written locally (tool `write`/`patch`, rollbacks), already
+    /// applied through [`Self::notify_local_write`]. Path-keyed consumers read
+    /// them with [`Self::local_writes_since`] instead of a whole-epoch bump.
+    pub fn record_local_writes(&self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        lock_or_recover(&self.local_writes).record(paths);
+    }
+
+    /// Cursor for [`Self::local_writes_since`]: the generation the next
+    /// recorded write will get.
+    pub fn local_write_generation(&self) -> u64 {
+        lock_or_recover(&self.local_writes).next
+    }
+
+    /// Paths recorded at or after `generation` (`None` when older entries were
+    /// dropped from the bounded log: the caller must then invalidate everything
+    /// it keyed on paths) and the new cursor, read under one lock.
+    pub fn local_writes_since(&self, generation: u64) -> (Option<Vec<PathBuf>>, u64) {
+        let log = lock_or_recover(&self.local_writes);
+        (log.since(generation), log.next)
     }
 
     /// Marks the whole workspace index dirty (e.g. after an opaque shell mutation).
@@ -1035,6 +1126,48 @@ mod tests {
         assert!(daemon.fs_epoch() > epoch_before);
         let third = daemon.read_file_cached(&canon_file).unwrap().expect("updated");
         assert_eq!(third.outline()[0].name, "beta");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_write_without_bytes_keeps_slab_warm_and_suppresses_its_echo() {
+        let dir = make_temp_dir("echo");
+        let file = dir.join("lib.rs");
+        fs::write(&file, "pub fn alpha() {}\n").unwrap();
+        let daemon = for_workspace(&dir).expect("daemon");
+        let canon_file = fs::canonicalize(&file).unwrap();
+        daemon.read_file_cached(&canon_file).unwrap().expect("cached");
+
+        fs::write(&canon_file, "pub fn gamma_echo() {}\n").unwrap();
+        let external_before = daemon.external_fs_epoch();
+        let fs_before = daemon.fs_epoch();
+        daemon.notify_local_write(&canon_file, None);
+        assert!(daemon.fs_epoch() > fs_before);
+        assert_eq!(daemon.external_fs_epoch(), external_before);
+        let misses_before = daemon.stats().slab_misses;
+        let meta = fs::metadata(&canon_file).unwrap();
+        let warm = daemon
+            .read_file_cached_with_meta(&canon_file, &meta)
+            .unwrap()
+            .expect("warm");
+        assert_eq!(&*warm.text, "pub fn gamma_echo() {}\n");
+        assert_eq!(daemon.stats().slab_misses, misses_before, "served from RAM");
+
+        // The watcher's echo of that write is recognized as local.
+        let fs_after_write = daemon.fs_epoch();
+        daemon.handle_fs_events(std::slice::from_ref(&canon_file));
+        assert_eq!(daemon.external_fs_epoch(), external_before);
+        assert_eq!(daemon.fs_epoch(), fs_after_write);
+
+        // Bytes that do not match the file on disk are not trusted.
+        daemon.notify_local_write(&canon_file, Some(b"short"));
+        let meta = fs::metadata(&canon_file).unwrap();
+        let reread = daemon
+            .read_file_cached_with_meta(&canon_file, &meta)
+            .unwrap()
+            .expect("reread");
+        assert_eq!(&*reread.text, "pub fn gamma_echo() {}\n");
 
         let _ = fs::remove_dir_all(&dir);
     }

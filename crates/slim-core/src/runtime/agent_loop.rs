@@ -3,6 +3,9 @@ use super::tool_batch::BatchRecord;
 use super::tool_schedule::ToolBudgetCut;
 use super::*;
 
+/// History payload from which a turn's request is prepared off the worker
+/// (~256 KiB of text: a few ms of encoding and accounting).
+const HEAVY_PREPARE_PAYLOAD_BYTES: usize = 256 * 1024;
 const TRUNCATION_RECOVERY_PROMPT: &str = "The previous response reached its output limit. Continue from the preserved progress with one small next step or a concise answer. Do not repeat completed actions. Tool calls from the truncated response were not executed; reissue any needed call with complete arguments.";
 
 /// Inputs of one agent-loop run that never change while it runs.
@@ -90,6 +93,8 @@ pub(super) struct LoopState<'m> {
     pub(super) last_prefix_diagnosis: String,
     /// Background mid-run speculative compaction spawned during long tool batches.
     mid_run_speculative: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
+    /// Tokens spent so far against `max_total_tokens`, folded incrementally.
+    budget_meter: super::usage::BudgetMeter,
 }
 
 impl<'m> LoopState<'m> {
@@ -127,6 +132,7 @@ impl<'m> LoopState<'m> {
             compacted_this_turn: false,
             last_prefix_diagnosis: String::new(),
             mid_run_speculative: None,
+            budget_meter: super::usage::BudgetMeter::default(),
         }
     }
 
@@ -963,12 +969,9 @@ impl Runtime {
                 break;
             }
             if let Some(token_limit) = st.config.max_total_tokens {
-                let spent = usage_since(&self.app, ctx.loop_event_start);
-                let total = spent
-                    .uncached_input_tokens
-                    .saturating_add(spent.cache_write_tokens)
-                    .saturating_add(spent.cache_read_tokens)
-                    .saturating_add(spent.output_tokens);
+                let total = st
+                    .budget_meter
+                    .spent(self.app.events(), ctx.loop_event_start);
                 if total >= token_limit {
                     st.stop = AgentLoopStop::TokenLimit;
                     break;
@@ -1918,9 +1921,13 @@ impl Runtime {
                 assistant_text.clone(),
                 calls.clone(),
             ));
-            lock_journal(journal)?
-                .begin_tools(&id, assistant, &calls)
-                .map_err(journal_error)?;
+            // The batch entry is synced (and may wait for the turn's
+            // checkpoint): hand this worker's tasks over meanwhile.
+            super::events::journal_io(|| {
+                lock_journal(journal)?
+                    .begin_tools(&id, assistant, &calls)
+                    .map_err(journal_error)
+            })?;
         }
         let (mut results, following_seq) = self
             .execute_provider_tool_batch(
@@ -2785,6 +2792,22 @@ impl Runtime {
     }
 
     fn prepare_overlay_request<A: ProviderAdapter>(
+        &self,
+        client: &HttpProviderClient<A>,
+        view: &[ProviderMessage],
+        tools: &[Value],
+    ) -> Result<PreparedProviderRequest, ProviderError> {
+        // Encoding and accounting a large history takes milliseconds of CPU on
+        // the worker that also drives the provider stream and MCP.
+        if message_payload_bytes(view) >= HEAVY_PREPARE_PAYLOAD_BYTES {
+            return super::events::cpu_bound(|| {
+                self.prepare_overlay_request_inline(client, view, tools)
+            });
+        }
+        self.prepare_overlay_request_inline(client, view, tools)
+    }
+
+    fn prepare_overlay_request_inline<A: ProviderAdapter>(
         &self,
         client: &HttpProviderClient<A>,
         view: &[ProviderMessage],

@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -532,7 +532,10 @@ struct PendingChatBody {
     /// Cascade thread id shared by AssignModel and GetChatMessage.
     cascade_id: String,
     /// Encoded once the chat uid is final: Gemini needs scalar schema types.
-    tools: Vec<Value>,
+    /// Shared with [`ToolsMemo`] while the tool list stays the same.
+    tools: Arc<[Value]>,
+    /// [`tools_fingerprint`] of `tools`, the key of the encoded-tools memo.
+    tools_fp: u64,
     /// Compactable history byte count captured when this request was prepared.
     history_bytes: usize,
 }
@@ -588,25 +591,108 @@ fn decode_base64url_segment(segment: &str) -> Option<Vec<u8>> {
 
 fn jwt_cache_ttl(jwt: &str) -> Duration {
     const DEFAULT_TTL: Duration = Duration::from_secs(300);
+    jwt_exp_cache_ttl(jwt).unwrap_or(DEFAULT_TTL)
+}
+
+/// Cache lifetime derived from the JWT's own `exp` (minus a safety margin,
+/// capped at 15 min); `None` when the token carries no readable `exp`.
+fn jwt_exp_cache_ttl(jwt: &str) -> Option<Duration> {
     const SAFETY_MARGIN_SECS: u64 = 60;
-    let Some(payload) = jwt.split('.').nth(1).and_then(decode_base64url_segment) else {
-        return DEFAULT_TTL;
-    };
-    let Ok(json) = serde_json::from_slice::<Value>(&payload) else {
-        return DEFAULT_TTL;
-    };
-    let Some(exp) = json.get("exp").and_then(Value::as_u64) else {
-        return DEFAULT_TTL;
-    };
+    let payload = jwt.split('.').nth(1).and_then(decode_base64url_segment)?;
+    let json = serde_json::from_slice::<Value>(&payload).ok()?;
+    let exp = json.get("exp").and_then(Value::as_u64)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let remaining = exp.saturating_sub(now);
     if remaining <= SAFETY_MARGIN_SECS {
-        return Duration::ZERO;
+        return Some(Duration::ZERO);
     }
-    Duration::from_secs((remaining - SAFETY_MARGIN_SECS).clamp(30, 900))
+    Some(Duration::from_secs(
+        (remaining - SAFETY_MARGIN_SECS).clamp(30, 900),
+    ))
+}
+
+/// AssignModel result reused while its assignment JWT is valid.
+#[derive(Clone)]
+struct CachedAssignment {
+    model_uid: String,
+    assignment_jwt: String,
+    expires_at: Instant,
+}
+
+/// Per-adapter memo of router assignments. The router scores only the current
+/// user turn, so tool-continuation turns of one run send the same
+/// `(cascade_id, router uid, router_prompt)` and get the same answer.
+#[derive(Default)]
+struct AssignmentMemo {
+    entries: Mutex<HashMap<[u8; 32], CachedAssignment>>,
+}
+
+const MAX_MEMOIZED_ASSIGNMENTS: usize = 16;
+
+impl AssignmentMemo {
+    /// Bound to the user JWT too: an assignment is never replayed under a
+    /// different (refreshed) user token.
+    fn key(user_jwt: &str, pending: &PendingChatBody) -> [u8; 32] {
+        let (cascade_id, router_uid, router_prompt) = (
+            pending.cascade_id.as_str(),
+            pending.chat_model_uid.as_str(),
+            pending.router_prompt.as_slice(),
+        );
+        let mut hasher = Sha256::new();
+        hasher.update(b"slim-devin-assign-v1\0");
+        hasher.update(user_jwt.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(cascade_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(router_uid.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(router_prompt);
+        hasher.finalize().into()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], CachedAssignment>> {
+        self.entries.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn get(&self, key: &[u8; 32]) -> Option<(String, String)> {
+        let mut guard = self.lock();
+        let entry = guard.get(key)?;
+        if Instant::now() < entry.expires_at {
+            return Some((entry.model_uid.clone(), entry.assignment_jwt.clone()));
+        }
+        guard.remove(key);
+        None
+    }
+
+    /// Stores an assignment only when its JWT declares a usable `exp`.
+    fn insert(&self, key: [u8; 32], model_uid: &str, assignment_jwt: &str) {
+        let Some(ttl) = jwt_exp_cache_ttl(assignment_jwt).filter(|ttl| !ttl.is_zero()) else {
+            return;
+        };
+        let now = Instant::now();
+        let mut guard = self.lock();
+        if guard.len() >= MAX_MEMOIZED_ASSIGNMENTS {
+            guard.retain(|_, entry| entry.expires_at > now);
+            if guard.len() >= MAX_MEMOIZED_ASSIGNMENTS {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            key,
+            CachedAssignment {
+                model_uid: model_uid.to_owned(),
+                assignment_jwt: assignment_jwt.to_owned(),
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    fn clear(&self) {
+        self.lock().clear();
+    }
 }
 
 fn invalidate_cached_jwt(endpoint: &str, api_key: &str) {
@@ -1597,6 +1683,70 @@ pub struct DevinAdapter {
     /// Per-stream `history_bytes` captured by `connect_preflight` for `new_connect_parser`.
     stream_history_bytes: Mutex<HashMap<u64, usize>>,
     stream: Mutex<DevinStreamState>,
+    /// Router assignments reused across the turns of a run; shared with the
+    /// stream parsers so a rejected stream drops them.
+    assignments: Arc<AssignmentMemo>,
+    /// The tool list and its encodings, reused while the tools stay the same.
+    tools_memo: Mutex<ToolsMemo>,
+}
+
+/// Most `(tools, chat_model_uid)` encodings kept; a router can alternate uids.
+const TOOLS_MEMO_ENCODINGS: usize = 8;
+
+/// The last tool list a request carried (shared, not cloned per turn) and the
+/// `ChatToolDefinition` bytes per `(tools fingerprint, chat_model_uid)`.
+#[derive(Default)]
+struct ToolsMemo {
+    tools: Option<(u64, Arc<[Value]>)>,
+    encoded: HashMap<(u64, String), Arc<Vec<u8>>>,
+}
+
+/// Hash of the tools' JSON, streamed into the hasher without a buffer.
+fn tools_fingerprint(tools: &[Value]) -> u64 {
+    use std::hash::Hasher;
+    struct HashWriter(std::collections::hash_map::DefaultHasher);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(std::collections::hash_map::DefaultHasher::new());
+    // Writing JSON into a hasher cannot fail.
+    let _ = serde_json::to_writer(&mut writer, tools);
+    writer.0.write_usize(tools.len());
+    writer.0.finish()
+}
+
+/// `GetChatMessageRequest` in its Connect envelope, written in one buffer: the
+/// 5 header bytes are reserved up front and the length filled in at the end.
+/// Auth fields come first (metadata 1, chat_model_uid 21, assignment jwt 26),
+/// then the pending body and the tool definitions.
+fn frame_chat_message(
+    metadata: &[u8],
+    chat_model_uid: &str,
+    assignment_jwt: &str,
+    pending_body: &[u8],
+    tools: &[u8],
+) -> Vec<u8> {
+    let mut framed =
+        Vec::with_capacity(5 + metadata.len() + pending_body.len() + tools.len() + 512);
+    // 1 flag byte (0x00 uncompressed) + u32be length, like the omp
+    // `frameConnectMessage` writer.
+    framed.extend_from_slice(&[0; 5]);
+    proto_len_field(&mut framed, 1, metadata);
+    proto_string_field(&mut framed, 21, chat_model_uid);
+    if !assignment_jwt.is_empty() {
+        proto_string_field(&mut framed, 26, assignment_jwt);
+    }
+    framed.extend_from_slice(pending_body);
+    framed.extend_from_slice(tools);
+    let len = (framed.len() - 5) as u32;
+    framed[1..5].copy_from_slice(&len.to_be_bytes());
+    framed
 }
 
 impl DevinAdapter {
@@ -1632,6 +1782,8 @@ impl DevinAdapter {
             pending: Mutex::new(HashMap::new()),
             stream_history_bytes: Mutex::new(HashMap::new()),
             stream: Mutex::new(DevinStreamState::default()),
+            assignments: Arc::new(AssignmentMemo::default()),
+            tools_memo: Mutex::new(ToolsMemo::default()),
         })
     }
 
@@ -1713,6 +1865,7 @@ impl DevinAdapter {
         proto_varint_field(&mut body, 20, PLANNER_MODE_DEFAULT);
         proto_string_field(&mut body, 22, &random_uuid());
 
+        let (shared_tools, tools_fp) = self.shared_tools(tools);
         let router_prompt = if self.model_router {
             // The router scores the current user turn on its own.
             messages
@@ -1744,9 +1897,52 @@ impl DevinAdapter {
             chat_model_uid: self.chat_model_uid.clone(),
             router_prompt,
             cascade_id: self.cascade_id.clone(),
-            tools: tools.to_vec(),
+            tools: shared_tools,
+            tools_fp,
             history_bytes,
         }
+    }
+
+    /// The request's tool list, shared with the previous request while the
+    /// tools are unchanged instead of cloned every turn.
+    fn shared_tools(&self, tools: &[Value]) -> (Arc<[Value]>, u64) {
+        let fp = tools_fingerprint(tools);
+        let mut memo = self
+            .tools_memo
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((cached_fp, cached)) = &memo.tools {
+            if *cached_fp == fp && cached.as_ref() == tools {
+                return (Arc::clone(cached), fp);
+            }
+        }
+        let shared: Arc<[Value]> = Arc::from(tools.to_vec());
+        memo.tools = Some((fp, Arc::clone(&shared)));
+        (shared, fp)
+    }
+
+    /// [`Self::encode_tools`] memoized by `(tools fingerprint, chat_model_uid)`.
+    fn encoded_tools(&self, tools: &[Value], tools_fp: u64, chat_model_uid: &str) -> Arc<Vec<u8>> {
+        let key = (tools_fp, chat_model_uid.to_owned());
+        if let Some(encoded) = self
+            .tools_memo
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .encoded
+            .get(&key)
+        {
+            return Arc::clone(encoded);
+        }
+        let encoded = Arc::new(self.encode_tools(tools, chat_model_uid));
+        let mut memo = self
+            .tools_memo
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if memo.encoded.len() >= TOOLS_MEMO_ENCODINGS {
+            memo.encoded.clear();
+        }
+        memo.encoded.insert(key, Arc::clone(&encoded));
+        encoded
     }
 
     /// `ChatToolDefinition`s for the final uid, as repeated field 10.
@@ -2063,21 +2259,37 @@ impl ProviderAdapter for DevinAdapter {
             let (mut user_jwt, mut base_url) = self.resolve_user_jwt(client, false).await?;
 
             // Router uids resolve through AssignModel on the same cascade id.
+            // Tool-continuation turns repeat the router input, so a still-valid
+            // assignment for it is reused instead of a serial round trip.
             let (chat_model_uid, assignment_jwt) = if self.model_router {
-                let assign_res = self
-                    .assign_model(client, &base_url, &user_jwt, &pending)
-                    .await;
-                match assign_res {
-                    Ok(assigned) => assigned,
-                    Err(ProviderError::Http {
-                        status: 401 | 403, ..
-                    }) => {
-                        invalidate_cached_jwt(&self.endpoint, &self.api_key);
-                        (user_jwt, base_url) = self.resolve_user_jwt(client, true).await?;
-                        self.assign_model(client, &base_url, &user_jwt, &pending)
-                            .await?
-                    }
-                    Err(err) => return Err(err),
+                if let Some(assigned) = self
+                    .assignments
+                    .get(&AssignmentMemo::key(&user_jwt, &pending))
+                {
+                    assigned
+                } else {
+                    let assign_res = self
+                        .assign_model(client, &base_url, &user_jwt, &pending)
+                        .await;
+                    let assigned = match assign_res {
+                        Ok(assigned) => assigned,
+                        Err(ProviderError::Http {
+                            status: 401 | 403, ..
+                        }) => {
+                            invalidate_cached_jwt(&self.endpoint, &self.api_key);
+                            self.assignments.clear();
+                            (user_jwt, base_url) = self.resolve_user_jwt(client, true).await?;
+                            self.assign_model(client, &base_url, &user_jwt, &pending)
+                                .await?
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    self.assignments.insert(
+                        AssignmentMemo::key(&user_jwt, &pending),
+                        &assigned.0,
+                        &assigned.1,
+                    );
+                    assigned
                 }
             } else {
                 (pending.chat_model_uid.clone(), String::new())
@@ -2086,26 +2298,16 @@ impl ProviderAdapter for DevinAdapter {
             // Splice auth + resolved model into the request: field 1 metadata
             // (with user_jwt), field 21 chat_model_uid, field 26 assignment jwt,
             // then the pending body — field order is immaterial to protobuf.
-            let mut body = Vec::with_capacity(pending.body.len() + 512);
-            proto_len_field(
-                &mut body,
-                1,
+            // Connect streaming wraps the protobuf message in its envelope,
+            // written in place (one copy of the pending body).
+            let tools = self.encoded_tools(&pending.tools, pending.tools_fp, &chat_model_uid);
+            let framed = frame_chat_message(
                 &encode_cli_metadata(&self.api_key, &user_jwt),
+                &chat_model_uid,
+                &assignment_jwt,
+                &pending.body,
+                &tools,
             );
-            proto_string_field(&mut body, 21, &chat_model_uid);
-            if !assignment_jwt.is_empty() {
-                proto_string_field(&mut body, 26, &assignment_jwt);
-            }
-            body.extend_from_slice(&pending.body);
-            body.extend_from_slice(&self.encode_tools(&pending.tools, &chat_model_uid));
-
-            // Connect streaming wraps the protobuf message in its envelope:
-            // 1 flag byte (0x00 uncompressed) + u32be length, like the omp
-            // `frameConnectMessage` writer.
-            let mut framed = Vec::with_capacity(body.len() + 5);
-            framed.push(0);
-            framed.extend_from_slice(&(body.len() as u32).to_be_bytes());
-            framed.extend_from_slice(&body);
 
             let mut request = request
                 .with_url_and_body(format!("{}{}", base_url, DEVIN_CHAT_MESSAGE_PATH), framed);
@@ -2137,10 +2339,19 @@ impl ProviderAdapter for DevinAdapter {
             sensitive_values: self.sensitive_values(),
             history_bytes,
             state: DevinStreamState::default(),
+            assignments: Arc::clone(&self.assignments),
+            compressed_url: request
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(super::CONNECT_CONTENT_ENCODING))
+                .then(|| request.url.clone()),
         }))
     }
 
     fn on_http_error(&self, status: u16) {
+        // A rejected chat request may stem from a stale assignment: the next
+        // attempt asks the router again.
+        self.assignments.clear();
         if matches!(status, 401 | 403) {
             invalidate_cached_jwt(&self.endpoint, &self.api_key);
         }
@@ -2159,7 +2370,11 @@ impl ProviderAdapter for DevinAdapter {
             history_bytes: self.history_bytes.load(Ordering::Relaxed),
         };
         let mut state = self.lock_stream();
-        parse_connect_frame_with_state(&ctx, &mut state, payload, trailer)
+        let parsed = parse_connect_frame_with_state(&ctx, &mut state, payload, trailer);
+        if trailer && parsed.is_err() {
+            self.assignments.clear();
+        }
+        parsed
     }
 
     fn parse_event(&self, _value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
@@ -2184,6 +2399,29 @@ struct DevinConnectParser {
     sensitive_values: Vec<String>,
     history_bytes: usize,
     state: DevinStreamState,
+    assignments: Arc<AssignmentMemo>,
+    /// URL of a request sent with an opt-in compressed envelope; a trailer
+    /// refusing the encoding marks its origin so the retry goes uncompressed.
+    compressed_url: Option<String>,
+}
+
+/// A Connect trailer refusing the request's compression (`unimplemented`,
+/// naming the encoding), as Connect servers answer an unknown codec.
+fn is_compression_refusal(payload: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(payload) else {
+        return false;
+    };
+    let Some(error) = value.get("error") else {
+        return false;
+    };
+    let code = error.get("code").and_then(Value::as_str).unwrap_or_default();
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    code.eq_ignore_ascii_case("unimplemented")
+        && (message.contains("compress") || message.contains("encoding"))
 }
 
 impl ConnectFrameParser for DevinConnectParser {
@@ -2199,7 +2437,23 @@ impl ConnectFrameParser for DevinConnectParser {
             sensitive_values: self.sensitive_values.clone(),
             history_bytes: self.history_bytes,
         };
-        parse_connect_frame_with_state(&ctx, &mut self.state, payload, trailer)
+        let parsed = parse_connect_frame_with_state(&ctx, &mut self.state, payload, trailer);
+        // A stream the server rejected (auth, stale or invalid assignment)
+        // must not keep feeding the memoized assignment to the next turn.
+        if trailer && parsed.is_err() {
+            self.assignments.clear();
+            if let Some(url) = &self.compressed_url {
+                if is_compression_refusal(payload) {
+                    super::note_request_compression_rejected(url);
+                    // Refused before any work: the retry goes uncompressed.
+                    return Err(ProviderError::TransientRemote {
+                        message: "devin refused the compressed request; retrying uncompressed"
+                            .into(),
+                    });
+                }
+            }
+        }
+        parsed
     }
 }
 
@@ -3083,5 +3337,221 @@ mod tests {
             format!("{header}.{out}.sig")
         };
         assert_eq!(jwt_cache_ttl(&near), Duration::ZERO);
+    }
+
+    fn test_jwt(claims: Value) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in claims.to_string().as_bytes().chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+            let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+            out.push(TABLE[(b0 >> 2) & 0x3f] as char);
+            out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[b2 & 0x3f] as char);
+            }
+        }
+        format!("eyJhbGciOiJub25lIn0.{out}.sig")
+    }
+
+    fn pending_for(cascade_id: &str, router_uid: &str, router_prompt: &[u8]) -> PendingChatBody {
+        PendingChatBody {
+            body: Vec::new(),
+            chat_model_uid: router_uid.to_owned(),
+            router_prompt: router_prompt.to_vec(),
+            cascade_id: cascade_id.to_owned(),
+            tools: Arc::from(Vec::new()),
+            tools_fp: 0,
+            history_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn assignment_memo_reuses_same_router_input_until_the_jwt_expires() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let memo = AssignmentMemo::default();
+        let pending = pending_for("cascade-1", "router-uid", b"prompt");
+        let key = AssignmentMemo::key("user-jwt", &pending);
+        let assignment = test_jwt(json!({ "exp": now + 600 }));
+        memo.insert(key, "claude-x", &assignment);
+        assert_eq!(
+            memo.get(&key),
+            Some(("claude-x".to_owned(), assignment.clone())),
+            "a continuation turn with the same router input reuses the assignment"
+        );
+
+        for other in [
+            AssignmentMemo::key("user-jwt", &pending_for("cascade-1", "router-uid", b"next prompt")),
+            AssignmentMemo::key("user-jwt", &pending_for("cascade-2", "router-uid", b"prompt")),
+            AssignmentMemo::key("user-jwt", &pending_for("cascade-1", "other-uid", b"prompt")),
+            AssignmentMemo::key("refreshed-jwt", &pending),
+        ] {
+            assert_ne!(other, key);
+            assert_eq!(memo.get(&other), None);
+        }
+
+        // Tokens without a readable or usable `exp` are never memoized.
+        let other = AssignmentMemo::key("user-jwt", &pending_for("c", "u", b"p"));
+        memo.insert(other, "m", "not-a-jwt");
+        memo.insert(other, "m", &test_jwt(json!({ "sub": "x" })));
+        memo.insert(other, "m", &test_jwt(json!({ "exp": now + 30 })));
+        assert_eq!(memo.get(&other), None);
+
+        // An entry whose deadline passed is dropped on lookup.
+        memo.lock().get_mut(&key).expect("entry").expires_at = Instant::now();
+        assert_eq!(memo.get(&key), None);
+        assert!(memo.lock().is_empty());
+    }
+
+    #[test]
+    fn rejected_requests_and_streams_drop_memoized_assignments() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let assignment = test_jwt(json!({ "exp": now + 600 }));
+        let key = AssignmentMemo::key("user-jwt", &pending_for("c", "u", b"p"));
+        let adapter = DevinAdapter::new(
+            "https://devin.example",
+            DEVIN_DEFAULT_MODEL,
+            "devin-test-key",
+            None,
+        )
+        .expect("adapter");
+        for status in [401, 403, 500] {
+            adapter.assignments.insert(key, "m", &assignment);
+            adapter.on_http_error(status);
+            assert_eq!(adapter.assignments.get(&key), None, "status {status}");
+        }
+
+        adapter.assignments.insert(key, "m", &assignment);
+        let mut parser = DevinConnectParser {
+            model_id: DEVIN_DEFAULT_MODEL.to_owned(),
+            response_cache_scope_id: None,
+            reasoning_scope_fingerprint: 0,
+            sensitive_values: Vec::new(),
+            history_bytes: 0,
+            state: DevinStreamState::default(),
+            assignments: Arc::clone(&adapter.assignments),
+            compressed_url: None,
+        };
+        let trailer = br#"{"error":{"code":"unauthenticated","message":"expired"}}"#;
+        assert!(parser.parse_frame(trailer, true).is_err());
+        assert_eq!(adapter.assignments.get(&key), None);
+
+        // A clean trailer keeps the assignment for the next turn.
+        adapter.assignments.insert(key, "m", &assignment);
+        let mut parser = DevinConnectParser {
+            model_id: DEVIN_DEFAULT_MODEL.to_owned(),
+            response_cache_scope_id: None,
+            reasoning_scope_fingerprint: 0,
+            sensitive_values: Vec::new(),
+            history_bytes: 0,
+            state: DevinStreamState::default(),
+            assignments: Arc::clone(&adapter.assignments),
+            compressed_url: None,
+        };
+        assert!(parser.parse_frame(b"{}", true).is_ok());
+        assert!(adapter.assignments.get(&key).is_some());
+    }
+
+    #[test]
+    fn chat_frame_matches_the_old_three_copy_framing() {
+        let metadata = encode_cli_metadata("key", "user.jwt");
+        let pending = b"\x0a\x03abc pending fields".to_vec();
+        let tools = b"\x52\x02tt".to_vec();
+        for assignment in ["", "assign.jwt"] {
+            // The pre-change construction: body, then a second buffer framing it.
+            let mut body = Vec::new();
+            proto_len_field(&mut body, 1, &metadata);
+            proto_string_field(&mut body, 21, "uid-1");
+            if !assignment.is_empty() {
+                proto_string_field(&mut body, 26, assignment);
+            }
+            body.extend_from_slice(&pending);
+            body.extend_from_slice(&tools);
+            let mut old = vec![0];
+            old.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            old.extend_from_slice(&body);
+            assert_eq!(frame_chat_message(&metadata, "uid-1", assignment, &pending, &tools), old);
+        }
+    }
+
+    #[test]
+    fn encoded_tools_are_memoized_per_tool_list_and_chat_uid() {
+        let adapter = adapter();
+        let tools = vec![json!({"name": "read", "description": "Read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}})];
+        let (shared, fp) = adapter.shared_tools(&tools);
+        let (again, again_fp) = adapter.shared_tools(&tools);
+        assert_eq!(fp, again_fp);
+        assert!(Arc::ptr_eq(&shared, &again), "unchanged tools are shared, not cloned");
+        let first = adapter.encoded_tools(&shared, fp, "uid-a");
+        assert_eq!(*first, adapter.encode_tools(&tools, "uid-a"));
+        assert!(Arc::ptr_eq(&first, &adapter.encoded_tools(&shared, fp, "uid-a")));
+        // Another chat uid (Gemini scalarizes schemas) is its own entry.
+        let gemini = adapter.encoded_tools(&shared, fp, "gemini-2.5-pro");
+        assert_eq!(*gemini, adapter.encode_tools(&tools, "gemini-2.5-pro"));
+        assert!(!Arc::ptr_eq(&first, &gemini));
+        // Changed tools get a new fingerprint and encoding.
+        let changed = vec![json!({"name": "write", "description": "Write", "input_schema": {"type": "object"}})];
+        let (changed_shared, changed_fp) = adapter.shared_tools(&changed);
+        assert_ne!(changed_fp, fp);
+        assert!(!Arc::ptr_eq(&changed_shared, &shared));
+        let encoded = adapter.encoded_tools(&changed_shared, changed_fp, "uid-a");
+        assert_eq!(*encoded, adapter.encode_tools(&changed, "uid-a"));
+        assert_ne!(encoded, first);
+        // The memo stays bounded.
+        for index in 0..(TOOLS_MEMO_ENCODINGS * 2) {
+            adapter.encoded_tools(&shared, fp, &format!("uid-{index}"));
+        }
+        assert!(adapter.tools_memo.lock().unwrap().encoded.len() <= TOOLS_MEMO_ENCODINGS);
+    }
+
+    #[test]
+    fn a_trailer_refusing_compression_marks_the_origin_and_is_retryable() {
+        let adapter = adapter();
+        let url = "https://devin-compression-refusal.test/exa.api_server_pb.ApiServerService/GetChatMessage";
+        let refusal = br#"{"error":{"code":"unimplemented","message":"unknown compression \"gzip\""}}"#;
+        let mut plain = DevinConnectParser {
+            model_id: adapter.model_id.clone(),
+            response_cache_scope_id: None,
+            reasoning_scope_fingerprint: 0,
+            sensitive_values: Vec::new(),
+            history_bytes: 0,
+            state: DevinStreamState::default(),
+            assignments: Arc::clone(&adapter.assignments),
+            compressed_url: None,
+        };
+        // Without a compressed request the trailer is an ordinary rejection.
+        assert!(!matches!(
+            plain.parse_frame(refusal, true),
+            Err(ProviderError::TransientRemote { .. })
+        ));
+        assert!(!super::super::request_compression_rejected(url));
+        let mut compressed = DevinConnectParser {
+            compressed_url: Some(url.to_owned()),
+            state: DevinStreamState::default(),
+            assignments: Arc::clone(&adapter.assignments),
+            sensitive_values: Vec::new(),
+            model_id: adapter.model_id.clone(),
+            response_cache_scope_id: None,
+            reasoning_scope_fingerprint: 0,
+            history_bytes: 0,
+        };
+        assert!(matches!(
+            compressed.parse_frame(refusal, true),
+            Err(ProviderError::TransientRemote { .. })
+        ));
+        assert!(super::super::request_compression_rejected(url));
+        assert!(is_compression_refusal(refusal));
+        assert!(!is_compression_refusal(br#"{"error":{"code":"unimplemented","message":"no such method"}}"#));
     }
 }

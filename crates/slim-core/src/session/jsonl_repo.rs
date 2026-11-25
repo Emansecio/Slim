@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
@@ -27,6 +28,12 @@ use super::schema_v2::{DurableRecord, DurableSessionHeader, MAX_DURABLE_SESSION_
 thread_local! {
     static APPEND_SYNC_CALLS: Cell<u64> = const { Cell::new(0) };
     static APPEND_FULL_SYNC_CALLS: Cell<u64> = const { Cell::new(0) };
+    static FULL_REOPEN_PARSES: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_full_reopen_parses() -> u64 {
+    FULL_REOPEN_PARSES.with(|count| count.replace(0))
 }
 
 /// How hard an append is pushed to storage. `Barrier` orders the write ahead
@@ -54,7 +61,150 @@ pub struct JsonlRepo {
     poisoned: bool,
 }
 
+/// What this process's repository handle had written when it was handed back
+/// as a preflight ([`JsonlRepo::resident`]). A later reopen of the session
+/// compares it with the pinned file and, when nothing else touched the file,
+/// reuses the known records and append validator instead of parsing and
+/// revalidating the whole journal. Any difference falls back to the full parse.
+#[derive(Clone)]
+pub struct ResidentSession {
+    stamp: FileStamp,
+    header: DurableSessionHeader,
+    record_count: usize,
+    last_record: Option<DurableRecord>,
+    /// Taken by the first reopen that matches; clones of the preflight share
+    /// it, and a reopen that finds it empty rebuilds the validator from the
+    /// already-known records (still without a parse).
+    validator: Arc<Mutex<Option<DurableAppendValidator>>>,
+}
+
+impl std::fmt::Debug for ResidentSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResidentSession")
+            .field("stamp", &self.stamp)
+            .field("record_count", &self.record_count)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Equality covers what identifies the written state; the cached validator is
+/// derived from it.
+impl PartialEq for ResidentSession {
+    fn eq(&self, other: &Self) -> bool {
+        self.stamp == other.stamp
+            && self.record_count == other.record_count
+            && self.header == other.header
+            && self.last_record == other.last_record
+    }
+}
+
+impl Eq for ResidentSession {}
+
+/// File identity plus size and timestamps. An append changes the size, an
+/// in-place rewrite changes the modification time and (on Unix) the status
+/// change time, which `utimes` cannot restore, and a replacement changes the
+/// identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FileStamp {
+    identity: FileIdentity,
+    len: u64,
+    modified: Option<SystemTime>,
+    changed: Option<(i64, i64)>,
+}
+
+impl FileStamp {
+    pub(crate) fn of(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        let changed = Some((metadata.ctime(), metadata.ctime_nsec()));
+        #[cfg(not(unix))]
+        let changed = None;
+        Ok(Self {
+            identity: file_identity(file)?,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            changed,
+        })
+    }
+}
+
+/// A prefix the caller already holds for the file being opened.
+struct KnownPrefix<'a> {
+    header: &'a DurableSessionHeader,
+    records: &'a [DurableRecord],
+    resident: Option<&'a ResidentSession>,
+    /// The file must still hold exactly this prefix; otherwise the prefix is
+    /// only a hint and any other healthy content is accepted.
+    required: bool,
+}
+
+impl ResidentSession {
+    /// Resident state for a prefix read without the session lock, when the
+    /// file stamp was the same before and after the read, so the read saw one
+    /// complete state. The validator is rebuilt from the records on reopen.
+    pub(crate) fn observed(
+        before: FileStamp,
+        after: FileStamp,
+        header: &DurableSessionHeader,
+        records: &[DurableRecord],
+    ) -> Option<Self> {
+        (before == after).then(|| Self {
+            stamp: after,
+            header: header.clone(),
+            record_count: records.len(),
+            last_record: records.last().cloned(),
+            validator: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// The validator for `known` when the pinned file is still exactly what
+    /// this resident state recorded, or `None` when it must be parsed.
+    fn reuse(
+        &self,
+        file: &File,
+        known: &KnownPrefix<'_>,
+    ) -> io::Result<Option<DurableAppendValidator>> {
+        let unchanged = FileStamp::of(file)? == self.stamp
+            && known.records.len() == self.record_count
+            && known.records.last() == self.last_record.as_ref()
+            && *known.header == self.header;
+        if !unchanged {
+            return Ok(None);
+        }
+        let taken = self
+            .validator
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match taken {
+            Some(validator) => Ok(Some(validator)),
+            None => DurableAppendValidator::from_records(known.records).map(Some),
+        }
+    }
+}
+
 impl JsonlRepo {
+    /// The state this handle wrote, for a later same-process reopen to skip the
+    /// full parse. `None` when the handle cannot vouch for the file: it is
+    /// poisoned by a failed write or the file size differs from what it wrote.
+    pub fn resident(&self) -> Option<ResidentSession> {
+        if self.poisoned {
+            return None;
+        }
+        let stamp = FileStamp::of(&self.file).ok()?;
+        if stamp.len != self.len {
+            return None;
+        }
+        Some(ResidentSession {
+            stamp,
+            header: self.header.clone(),
+            record_count: self.records.len(),
+            last_record: self.records.last().cloned(),
+            validator: Arc::new(Mutex::new(Some(self.validator.clone()))),
+        })
+    }
+
     pub fn create(path: impl AsRef<Path>, header: DurableSessionHeader) -> io::Result<Self> {
         Self::create_with_records(path, header, Vec::new())
     }
@@ -154,7 +304,57 @@ impl JsonlRepo {
             path,
             |_, _| Ok(()),
             false,
-            Some((expected_header, expected_records)),
+            Some(KnownPrefix {
+                header: expected_header,
+                records: expected_records,
+                resident: None,
+                required: true,
+            }),
+        )
+    }
+
+    /// [`Self::open_no_repair_expected`] for a prefix carried with the
+    /// resident state of the handle that wrote it: when the pinned file is
+    /// unchanged since then, the known records and validator are reused and the
+    /// journal is not parsed again. Any change takes the full expected check.
+    pub(crate) fn open_no_repair_expected_resident(
+        path: impl AsRef<Path>,
+        expected_header: &DurableSessionHeader,
+        expected_records: &[DurableRecord],
+        resident: Option<&ResidentSession>,
+    ) -> io::Result<Self> {
+        Self::open_impl_mode(
+            path,
+            |_, _| Ok(()),
+            false,
+            Some(KnownPrefix {
+                header: expected_header,
+                records: expected_records,
+                resident,
+                required: true,
+            }),
+        )
+    }
+
+    /// [`Self::open_no_repair`] that reuses a known prefix and its resident
+    /// state when the pinned file is unchanged since that state was taken. A
+    /// changed file is parsed and accepted exactly as `open_no_repair` would.
+    pub(crate) fn open_no_repair_hinted(
+        path: impl AsRef<Path>,
+        known_header: &DurableSessionHeader,
+        known_records: &[DurableRecord],
+        resident: Option<&ResidentSession>,
+    ) -> io::Result<Self> {
+        Self::open_impl_mode(
+            path,
+            |_, _| Ok(()),
+            false,
+            Some(KnownPrefix {
+                header: known_header,
+                records: known_records,
+                resident,
+                required: false,
+            }),
         )
     }
 
@@ -169,7 +369,7 @@ impl JsonlRepo {
         path: impl AsRef<Path>,
         before_path: F,
         repair: bool,
-        expected: Option<(&DurableSessionHeader, &[DurableRecord])>,
+        known: Option<KnownPrefix<'_>>,
     ) -> io::Result<Self>
     where
         F: FnOnce(&File, &Path) -> io::Result<()>,
@@ -182,13 +382,34 @@ impl JsonlRepo {
         before_path(&file, requested_path)?;
         let path = data_path_from_handle(&file, requested_path)?;
         let lock = acquire_lock(&path)?;
+        // The stamp is read under the session lock, so no cooperating writer
+        // can change the file between this check and the handoff.
+        if let Some(known) = known.as_ref() {
+            if let Some(resident) = known.resident {
+                if let Some(validator) = resident.reuse(&file, known)? {
+                    let len = file.seek(SeekFrom::End(0))?;
+                    return Ok(Self {
+                        path,
+                        file,
+                        len,
+                        _lock: lock,
+                        header: known.header.clone(),
+                        records: known.records.to_vec(),
+                        validator,
+                        poisoned: false,
+                    });
+                }
+            }
+        }
+        #[cfg(test)]
+        FULL_REOPEN_PARSES.with(|count| count.set(count.get() + 1));
         let parsed = parse(&mut file)?;
         let header = parsed
             .header
             .ok_or_else(|| invalid_data("missing session header"))?;
         let validator = DurableAppendValidator::from_records(&parsed.records)?;
-        if let Some((expected_header, expected_records)) = expected {
-            if &header != expected_header || parsed.records != expected_records {
+        if let Some(known) = known.as_ref().filter(|known| known.required) {
+            if &header != known.header || parsed.records != known.records {
                 return Err(invalid_data(
                     "durable session changed after read-only preflight",
                 ));
@@ -493,7 +714,7 @@ pub(crate) fn take_append_full_sync_calls() -> u64 {
 }
 
 #[cfg(test)]
-fn take_append_sync_calls() -> u64 {
+pub(crate) fn take_append_sync_calls() -> u64 {
     APPEND_SYNC_CALLS.with(|calls| {
         let value = calls.get();
         calls.set(0);
@@ -1108,5 +1329,161 @@ mod tests {
         );
         drop(pinned);
         fs::remove_dir_all(parent).expect("remove test directory");
+    }
+
+    fn resident_fact(seq: u64) -> DurableRecord {
+        DurableRecord::Fact {
+            seq,
+            fact: super::super::schema_v2::DurableFact {
+                namespace: "resident".into(),
+                key: format!("k-{seq}"),
+                value: Value::from(seq),
+            },
+        }
+    }
+
+    /// A session written by this process's handle and handed back as a
+    /// preflight, as the end of a durable run does.
+    fn resident_session() -> (PathBuf, super::super::resume::SessionPreflight) {
+        let path = test_path();
+        let mut repo = JsonlRepo::create(
+            &path,
+            DurableSessionHeader::new("resident", "now", "/tmp", None, None),
+        )
+        .expect("create session");
+        for seq in 0..4 {
+            repo.append(resident_fact(seq)).expect("append fact");
+        }
+        let preflight = super::super::resume::SessionPreflight::from_open_repo(&repo);
+        assert!(
+            preflight.resident.is_some(),
+            "a healthy handle vouches for its file"
+        );
+        drop(repo);
+        take_full_reopen_parses();
+        super::super::repository::take_full_prefix_validations();
+        (path, preflight)
+    }
+
+    #[test]
+    fn unchanged_resident_session_reopens_without_parsing() {
+        let (path, preflight) = resident_session();
+        let mut repo = preflight.open_expected().expect("reopen unchanged session");
+        assert_eq!(
+            take_full_reopen_parses(),
+            0,
+            "no reparse of an unchanged file"
+        );
+        assert_eq!(
+            super::super::repository::take_full_prefix_validations(),
+            0,
+            "the validator is reused, not rebuilt"
+        );
+        assert_eq!(repo.records(), preflight.records.as_slice());
+        assert_eq!(repo.header(), preflight.header.as_ref().unwrap());
+        // The reused validator is the one a full parse would rebuild.
+        assert_eq!(
+            repo.validator,
+            DurableAppendValidator::from_records(repo.records()).expect("rebuild")
+        );
+        assert!(
+            repo.append(resident_fact(3)).is_err(),
+            "repeated sequence rejected"
+        );
+        repo.append(resident_fact(4))
+            .expect("next sequence accepted");
+        drop(repo);
+        let reopened = JsonlRepo::open_no_repair(&path).expect("file stays healthy");
+        assert_eq!(reopened.records().len(), 5);
+        drop(reopened);
+        // A clone whose validator was already taken still skips the parse.
+        let second =
+            SessionPreflight::from_open_repo(&JsonlRepo::open_no_repair(&path).expect("open"));
+        let clone = second.clone();
+        drop(second.open_expected().expect("first reopen"));
+        take_full_reopen_parses();
+        drop(clone.open_expected().expect("clone reopen"));
+        assert_eq!(take_full_reopen_parses(), 0);
+        fs::remove_dir_all(path.parent().unwrap()).expect("cleanup");
+    }
+
+    use super::super::resume::SessionPreflight;
+
+    #[test]
+    fn external_append_after_resident_snapshot_takes_the_full_check() {
+        let (path, preflight) = resident_session();
+        {
+            let mut other = JsonlRepo::open_no_repair(&path).expect("another writer");
+            other.append(resident_fact(4)).expect("external append");
+        }
+        take_full_reopen_parses();
+        let error = preflight
+            .open_expected()
+            .err()
+            .expect("changed session is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("durable session changed after read-only preflight"),
+            "{error}"
+        );
+        assert_eq!(take_full_reopen_parses(), 1, "the change forced a parse");
+        // The lenient reopen accepts the new content after parsing it.
+        let repo = preflight.reopen_no_repair().expect("lenient reopen");
+        assert_eq!(repo.records().len(), 5);
+        assert_eq!(take_full_reopen_parses(), 1);
+        drop(repo);
+        fs::remove_dir_all(path.parent().unwrap()).expect("cleanup");
+    }
+
+    #[test]
+    fn rewritten_or_replaced_session_is_parsed_again() {
+        let (path, preflight) = resident_session();
+        let bytes = fs::read(&path).expect("read session");
+        // Same bytes rewritten in place: identity and size match, the times do not.
+        fs::write(&path, &bytes).expect("rewrite in place");
+        drop(preflight.open_expected().expect("same content is accepted"));
+        assert_eq!(take_full_reopen_parses(), 1, "rewrite detected");
+
+        fs::remove_dir_all(path.parent().unwrap()).expect("cleanup");
+
+        // Same bytes under a new file at the path: the identity differs.
+        let (path, preflight) = resident_session();
+        let staged = path.with_extension("staged");
+        fs::write(&staged, fs::read(&path).expect("read")).expect("stage copy");
+        fs::rename(&staged, &path).expect("replace session");
+        drop(preflight.open_expected().expect("same content is accepted"));
+        assert_eq!(take_full_reopen_parses(), 1, "replacement detected");
+
+        // A different header in the snapshot never takes the fast path.
+        let (path2, mut preflight) = resident_session();
+        preflight.header.as_mut().unwrap().id = "other".into();
+        assert!(preflight.open_expected().is_err());
+        assert_eq!(take_full_reopen_parses(), 1);
+        fs::remove_dir_all(path2.parent().unwrap()).expect("cleanup");
+        fs::remove_dir_all(path.parent().unwrap()).expect("cleanup");
+    }
+
+    #[test]
+    fn read_only_preflight_of_a_quiet_file_reopens_without_parsing() {
+        let (path, _) = resident_session();
+        let preflight = super::super::resume::preflight_session(&path).expect("preflight");
+        assert!(preflight.resident.is_some());
+        take_full_reopen_parses();
+        let repo = preflight.open_expected().expect("reopen");
+        assert_eq!(take_full_reopen_parses(), 0);
+        assert_eq!(repo.records(), preflight.records.as_slice());
+        drop(repo);
+        {
+            let mut other = JsonlRepo::open_no_repair(&path).expect("writer");
+            other.append(resident_fact(4)).expect("append");
+        }
+        take_full_reopen_parses();
+        assert!(
+            preflight.open_expected().is_err(),
+            "append after preflight refused"
+        );
+        assert_eq!(take_full_reopen_parses(), 1);
+        fs::remove_dir_all(path.parent().unwrap()).expect("cleanup");
     }
 }

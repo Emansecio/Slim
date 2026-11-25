@@ -385,6 +385,56 @@ fn heartbeat_deadline(after_content: bool) {
 }
 
 #[test]
+fn http1_stream_ended_by_its_final_event_keeps_the_connection_for_the_next_call() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        for index in 0..2 {
+            let request = read_http_request(&mut stream);
+            assert!(
+                !request.is_empty(),
+                "request {index} must reuse the first connection"
+            );
+            let body = success_sse(false, true);
+            let connection = if index == 0 { "keep-alive" } else { "close" };
+            // Chunked: `[DONE]` arrives in the first chunk and the body's end
+            // only later, so the client stops reading before the end.
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: {connection}\r\n\r\n{:x}\r\n{body}\r\n",
+                body.len()
+            )
+            .expect("response");
+            stream.flush().expect("flush");
+            thread::sleep(Duration::from_millis(15));
+            stream.write_all(b"0\r\n\r\n").expect("last chunk");
+            stream.flush().expect("flush");
+        }
+    });
+    let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
+        format!("http://{address}"),
+        "fixture-model",
+        "fixture-key",
+    ))
+    .expect("adapter");
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    runtime.block_on(async {
+        let client = HttpProviderClient::new(adapter, Duration::from_secs(2)).expect("client");
+        let first = client.send("one").await.expect("first response");
+        assert!(first.contains(&ProviderEvent::TextDelta("ok".to_owned())));
+        // The next call of a run follows tool execution; let the bounded
+        // background drain see the body's end.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        client.send("two").await.expect("second response");
+    });
+    server.join().expect("server");
+}
+
+#[test]
 fn shared_transport_reuses_one_keep_alive_connection_across_clients() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let address = listener.local_addr().expect("address");
@@ -1527,6 +1577,7 @@ fn provider_call_fact_records_per_request_usage_with_its_cache_split() {
     assert_eq!(call.value["output_tokens"], 40);
     assert_eq!(call.value["cache_read_tokens"], 1024);
     assert_eq!(call.value["cache_write_tokens"], 0);
+    assert_eq!(call.value["http_version"], "http/1.1");
     std::fs::remove_file(path).expect("cleanup");
 }
 
@@ -3363,4 +3414,168 @@ fn invalid_multimodal_input_is_rejected_before_tcp_send() {
     assert!(runtime.block_on(client.send_messages(&[message])).is_err());
     stop_tx.send(()).expect("stop server");
     assert!(!server.join().expect("server"));
+}
+
+/// One request as the server saw it: lowercased header block and raw body.
+type RawRequest = (String, Vec<u8>);
+
+fn read_raw_request(stream: &mut TcpStream) -> RawRequest {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 16 * 1024];
+    let header_end = loop {
+        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end + 4;
+        }
+        let read = stream.read(&mut chunk).expect("request");
+        assert!(read > 0, "request ended before its headers");
+        bytes.extend_from_slice(&chunk[..read]);
+    };
+    let headers = String::from_utf8_lossy(&bytes[..header_end]).to_ascii_lowercase();
+    let length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .map(|value| value.trim().parse::<usize>().expect("content-length"))
+        .expect("content-length header");
+    while bytes.len() < header_end + length {
+        let read = stream.read(&mut chunk).expect("body");
+        assert!(read > 0, "request ended before its body");
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    (headers, bytes[header_end..header_end + length].to_vec())
+}
+
+/// Answers one request per status (each on its own connection) and returns
+/// what it received.
+fn spawn_compression_server(statuses: Vec<u16>) -> (String, thread::JoinHandle<Vec<RawRequest>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for status in statuses {
+            let (mut stream, _) = listener.accept().expect("accept");
+            requests.push(read_raw_request(&mut stream));
+            let (reason, content_type, body) = if status == 200 {
+                ("OK", "text/event-stream", success_sse(false, true))
+            } else {
+                ("Refused", "text/plain", "unsupported content encoding".to_owned())
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("response");
+            stream.flush().expect("flush");
+        }
+        requests
+    });
+    (format!("http://{address}"), server)
+}
+
+fn compression_client(
+    endpoint: &str,
+    policy: slim_core::provider::RequestCompressionPolicy,
+) -> HttpProviderClient<OpenAiCompatibleAdapter> {
+    HttpProviderClient::new(
+        OpenAiCompatibleAdapter::new(ProviderConfig::openai(endpoint, "fixture-model", "fixture-key"))
+            .expect("adapter"),
+        Duration::from_secs(5),
+    )
+    .expect("client")
+    .with_request_compression(policy)
+}
+
+fn gunzip(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(bytes).read_to_end(&mut out).expect("gzip body");
+    out
+}
+
+/// A prompt large enough to cross the compression threshold.
+fn large_prompt() -> String {
+    "the same compressible history line, again and again. ".repeat(4 * 1024)
+}
+
+fn request_json(body: &[u8]) -> Value {
+    serde_json::from_slice(body).expect("json body")
+}
+
+#[test]
+fn request_compression_is_off_by_default_and_opt_in_bodies_decompress_to_the_identity_body() {
+    use slim_core::provider::{RequestCompression, RequestCompressionPolicy};
+    let prompt = large_prompt();
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+
+    // Default construction reads SLIM_REQUEST_COMPRESSION, unset for tests.
+    if std::env::var_os("SLIM_REQUEST_COMPRESSION").is_none() {
+        let (endpoint, server) = spawn_compression_server(vec![200]);
+        let client = HttpProviderClient::new(
+            OpenAiCompatibleAdapter::new(ProviderConfig::openai(
+                &endpoint,
+                "fixture-model",
+                "fixture-key",
+            ))
+            .expect("adapter"),
+            Duration::from_secs(5),
+        )
+        .expect("client");
+        runtime.block_on(client.send(&prompt)).expect("identity response");
+        let requests = server.join().expect("server");
+        assert!(!requests[0].0.contains("content-encoding"));
+        assert!(request_json(&requests[0].1).to_string().contains("compressible history"));
+    }
+
+    for codec in [RequestCompression::Gzip, RequestCompression::Zstd] {
+        let (endpoint, server) = spawn_compression_server(vec![200, 200]);
+        runtime
+            .block_on(compression_client(&endpoint, RequestCompressionPolicy::disabled()).send(&prompt))
+            .expect("identity response");
+        runtime
+            .block_on(compression_client(&endpoint, RequestCompressionPolicy::all(codec)).send(&prompt))
+            .expect("compressed response");
+        let requests = server.join().expect("server");
+        let (identity_headers, identity) = &requests[0];
+        let (headers, compressed) = &requests[1];
+        assert!(!identity_headers.contains("content-encoding"));
+        assert!(headers.contains(&format!("content-encoding: {}", codec.token())), "{headers}");
+        assert!(compressed.len() * 4 < identity.len(), "the upload shrinks");
+        let decoded = match codec {
+            RequestCompression::Gzip => gunzip(compressed),
+            RequestCompression::Zstd => {
+                zstd::bulk::decompress(compressed, identity.len() * 2).expect("zstd body")
+            }
+        };
+        assert_eq!(request_json(&decoded), request_json(identity));
+    }
+}
+
+#[test]
+fn a_refused_compressed_body_is_resent_identity_and_the_origin_remembered() {
+    use slim_core::provider::{RequestCompression, RequestCompressionPolicy};
+    let prompt = large_prompt();
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let (endpoint, server) = spawn_compression_server(vec![415, 200, 200]);
+    let client = compression_client(&endpoint, RequestCompressionPolicy::all(RequestCompression::Gzip));
+    runtime.block_on(client.send(&prompt)).expect("identity resend succeeds");
+    // The next request to the same origin skips compression altogether.
+    runtime.block_on(client.send(&prompt)).expect("second request");
+    let requests = server.join().expect("server");
+    assert!(requests[0].0.contains("content-encoding: gzip"));
+    assert!(!requests[1].0.contains("content-encoding"));
+    assert!(!requests[2].0.contains("content-encoding"));
+    // The resend carries the very identity body the compressed attempt held.
+    assert_eq!(request_json(&gunzip(&requests[0].1)), request_json(&requests[1].1));
+
+    // A 400 is only blamed on compression when the identity resend works;
+    // an origin that also refuses identity keeps compression on.
+    let (endpoint, server) = spawn_compression_server(vec![400, 400, 400, 400]);
+    let client = compression_client(&endpoint, RequestCompressionPolicy::all(RequestCompression::Gzip));
+    assert!(runtime.block_on(client.send(&prompt)).is_err());
+    assert!(runtime.block_on(client.send(&prompt)).is_err());
+    let requests = server.join().expect("server");
+    let encodings: Vec<bool> = requests
+        .iter()
+        .map(|(headers, _)| headers.contains("content-encoding: gzip"))
+        .collect();
+    assert_eq!(encodings, vec![true, false, true, false]);
 }

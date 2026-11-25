@@ -381,6 +381,10 @@ impl ProviderAdapter for OpenDesignAdapter {
     fn parse_event(&self, value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
         self.inner.parse_event(value)
     }
+
+    fn parse_hot_event(&self, payload: &str) -> Option<Vec<ProviderEvent>> {
+        self.inner.parse_hot_event(payload)
+    }
 }
 
 #[cfg(test)]

@@ -334,6 +334,9 @@ pub(crate) fn build_mcp_manager(load: &McpLoad, cwd: &Path) -> Option<Arc<McpMan
     if let Some(path) = mcp_log_path() {
         manager = manager.with_log_path(path);
     }
+    if let Some(dir) = mcp_tools_cache_dir() {
+        manager = manager.with_tools_cache_dir(dir);
+    }
     manager.set_startup_wait(load.startup_wait);
     Some(Arc::new(manager))
 }
@@ -346,6 +349,9 @@ pub(crate) fn build_empty_mcp_manager(cwd: &Path) -> Arc<McpManager> {
     );
     if let Some(path) = mcp_log_path() {
         manager = manager.with_log_path(path);
+    }
+    if let Some(dir) = mcp_tools_cache_dir() {
+        manager = manager.with_tools_cache_dir(dir);
     }
     Arc::new(manager)
 }
@@ -378,6 +384,16 @@ pub(crate) async fn await_direct_startup(
         wait.as_secs().max(1),
         report.still_connecting.join(", ")
     ))
+}
+
+/// Where each server's last `tools/list` is kept between processes
+/// (`~/.slim/cache/mcp`). Off in unit tests, which must not read or write
+/// the user's cache.
+fn mcp_tools_cache_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    slim_core::mcp::default_tools_cache_dir()
 }
 
 /// `<Slim config dir>/logs/mcp.log`: where servers' log notifications go.

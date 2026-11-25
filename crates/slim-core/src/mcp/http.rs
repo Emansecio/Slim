@@ -734,6 +734,26 @@ pub(crate) struct HttpConnection {
     runtime: Mutex<Option<tokio::runtime::Handle>>,
 }
 
+/// One client for every MCP HTTP connection, so reconnections and servers on
+/// the same host reuse pooled TCP/TLS (and HTTP/2) connections. Nothing about
+/// it is per server: headers, auth and session go on each request and every
+/// phase is bounded by its caller.
+fn shared_client() -> Result<reqwest::Client, McpError> {
+    static CLIENT: Mutex<Option<reqwest::Client>> = Mutex::new(None);
+    let mut slot = lock_mutex(&CLIENT);
+    if let Some(client) = slot.as_ref() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        // RPC endpoints never legitimately redirect; following one would
+        // replay configured secret headers to another host.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| McpError::Protocol(format!("http client: {error}")))?;
+    *slot = Some(client.clone());
+    Ok(client)
+}
+
 impl HttpConnection {
     pub(crate) fn new(
         url: String,
@@ -749,12 +769,7 @@ impl HttpConnection {
                 sanitized_url(&url)
             )));
         }
-        let client = reqwest::Client::builder()
-            // RPC endpoints never legitimately redirect; following one would
-            // replay configured secret headers to another host.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| McpError::Protocol(format!("http client: {error}")))?;
+        let client = shared_client()?;
         Ok(Self {
             shared: Arc::new(HttpShared {
                 client,
