@@ -125,6 +125,8 @@ pub struct CacheDb {
     provider_puts: AtomicU64,
     /// Payload bytes written since the last provider-table prune.
     provider_bytes_since_prune: AtomicU64,
+    /// Validation-receipt writes so far; pruning is amortized over them.
+    validation_puts: AtomicU64,
 }
 
 /// The provider table is pruned on the first write, then once every this many
@@ -220,6 +222,7 @@ impl CacheDb {
             conn: Mutex::new(conn),
             provider_puts: AtomicU64::new(0),
             provider_bytes_since_prune: AtomicU64::new(0),
+            validation_puts: AtomicU64::new(0),
         }
     }
 
@@ -248,16 +251,16 @@ impl CacheDb {
     pub fn get_provider_response(&self, cache_key: &str) -> Option<String> {
         let now = now_unix_secs() as i64;
         let conn = self.lock_conn();
-        let row: Option<(String, i64, i64)> = conn
+        let row: Option<(String, i64, i64, i64)> = conn
             .query_row(
-                "SELECT payload_json, created_at, ttl_secs FROM provider_responses WHERE cache_key = ?1",
+                "SELECT payload_json, created_at, ttl_secs, last_hit_at FROM provider_responses WHERE cache_key = ?1",
                 params![cache_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .ok()
             .flatten();
-        let Some((payload, created_at, ttl_secs)) = row else {
+        let Some((payload, created_at, ttl_secs, last_hit_at)) = row else {
             PROVIDER_L4_MISSES.fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -269,10 +272,12 @@ impl CacheDb {
             PROVIDER_L4_MISSES.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let _ = conn.execute(
-            "UPDATE provider_responses SET last_hit_at = ?1 WHERE cache_key = ?2",
-            params![now, cache_key],
-        );
+        if now.saturating_sub(last_hit_at) >= 60 {
+            let _ = conn.execute(
+                "UPDATE provider_responses SET last_hit_at = ?1 WHERE cache_key = ?2",
+                params![now, cache_key],
+            );
+        }
         PROVIDER_L4_HITS.fetch_add(1, Ordering::Relaxed);
         Some(payload)
     }
@@ -412,7 +417,9 @@ impl CacheDb {
                 ttl_secs as i64,
             ],
         );
-        prune_validation_table(&conn, now);
+        if self.validation_puts.fetch_add(1, Ordering::Relaxed) % 16 == 0 {
+            prune_validation_table(&conn, now);
+        }
     }
 
     // ---- 3. HTTP catalogs (ETag / If-None-Match) -------------------------

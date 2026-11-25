@@ -2029,6 +2029,7 @@ pub(super) struct SubagentInput {
 }
 
 impl SubagentInput {
+    #[allow(dead_code)]
     pub(super) fn into_spawn_request(
         self,
         active_fork: Option<&[ProviderMessage]>,

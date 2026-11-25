@@ -88,16 +88,6 @@ pub(crate) fn normalized_cacheable_validation(
     if tokens.is_empty() {
         return None;
     }
-    if tokens.iter().any(|tok| {
-        let unquoted = tok
-            .strip_prefix('\'')
-            .and_then(|t| t.strip_suffix('\''))
-            .or_else(|| tok.strip_prefix('"').and_then(|t| t.strip_suffix('"')))
-            .unwrap_or(tok);
-        DISALLOWED_FLAGS.contains(&unquoted) || unquoted.starts_with("--fix=")
-    }) {
-        return None;
-    }
 
     let mut idx = 0usize;
     if tokens.first() == Some(&"env") {
@@ -111,6 +101,18 @@ pub(crate) fn normalized_cacheable_validation(
                 break;
             }
         }
+    }
+
+    let cmd_tokens = tokens.get(idx..)?;
+    if cmd_tokens.iter().any(|tok| {
+        let unquoted = tok
+            .strip_prefix('\'')
+            .and_then(|t| t.strip_suffix('\''))
+            .or_else(|| tok.strip_prefix('"').and_then(|t| t.strip_suffix('"')))
+            .unwrap_or(tok);
+        DISALLOWED_FLAGS.contains(&unquoted) || unquoted.starts_with("--fix=")
+    }) {
+        return None;
     }
 
     let bin = *tokens.get(idx)?;
@@ -144,7 +146,36 @@ pub(crate) fn normalized_cacheable_validation(
     Some(tokens.join(" "))
 }
 
+fn parse_env_prefix<'a>(norm: &'a str, fallback_bin: &'a str) -> (&'a str, Vec<&'a str>) {
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    let mut idx = 0usize;
+    let mut unsets = Vec::new();
+    if tokens.first() == Some(&"env") {
+        idx = 1;
+        while idx < tokens.len() {
+            if tokens[idx] == "-u" {
+                if let Some(&var) = tokens.get(idx + 1) {
+                    unsets.push(var);
+                }
+                idx = idx.saturating_add(2);
+            } else if let Some(var) = tokens[idx].strip_prefix("--unset=") {
+                unsets.push(var);
+                idx = idx.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+    }
+    let bin = tokens.get(idx).copied().unwrap_or(fallback_bin);
+    (bin, unsets)
+}
+
+#[cfg(test)]
 pub(crate) fn compute_env_digest(bin: &str) -> [u8; 32] {
+    compute_env_digest_with_unsets(bin, &[])
+}
+
+fn compute_env_digest_with_unsets(bin: &str, unsets: &[&str]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"slim-validation-env-v1\n");
     hasher.update(std::env::consts::OS.as_bytes());
@@ -154,6 +185,9 @@ pub(crate) fn compute_env_digest(bin: &str) -> [u8; 32] {
     hasher.update(bin.as_bytes());
     hasher.update(b"\n");
     for &var in RELEVANT_ENV_VARS {
+        if unsets.contains(&var) {
+            continue;
+        }
         if let Ok(val) = std::env::var(var) {
             hasher.update(var.as_bytes());
             hasher.update(b"=");
@@ -198,8 +232,8 @@ pub(crate) fn try_lookup_in(
     let norm = normalized_cacheable_validation(command, args)?;
     let daemon = crate::project_index::for_workspace(canonical_cwd).ok()?;
     let tree_digest = daemon.workspace_tree_digest()?;
-    let bin = norm.split_whitespace().next().unwrap_or(command);
-    let env_digest = compute_env_digest(bin);
+    let (bin, unsets) = parse_env_prefix(&norm, command);
+    let env_digest = compute_env_digest_with_unsets(bin, &unsets);
     let key = make_receipt_key(canonical_cwd, &norm);
     match db.get_validation_receipt(&key, &tree_digest, &env_digest) {
         Some(receipt) if receipt.exit_code == 0 => {
@@ -243,8 +277,8 @@ pub(crate) fn record_success_in(
     let Some(tree_digest) = daemon.workspace_tree_digest() else {
         return;
     };
-    let bin = norm.split_whitespace().next().unwrap_or(command);
-    let env_digest = compute_env_digest(bin);
+    let (bin, unsets) = parse_env_prefix(&norm, command);
+    let env_digest = compute_env_digest_with_unsets(bin, &unsets);
     let key = make_receipt_key(canonical_cwd, &norm);
     db.put_validation_receipt(
         &key,

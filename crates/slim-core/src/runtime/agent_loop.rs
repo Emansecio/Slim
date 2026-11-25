@@ -2667,6 +2667,7 @@ impl Runtime {
     /// away would change the request from that message on, and the provider
     /// would write the whole previous run to its cache again instead of
     /// reading it.
+    #[allow(dead_code)]
     pub(super) fn channel_frame(
         &self,
         mode: crate::OperatingMode,

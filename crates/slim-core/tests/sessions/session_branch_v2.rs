@@ -223,7 +223,7 @@ fn branch_compaction_summarizes_the_latest_instruction_before_the_cut() {
             "latest instruction: preserve this exact constraint".to_owned(),
         ),
     ];
-    for seq in 3..=9 {
+    for seq in 3..=11 {
         entries.push((
             seq,
             DurableEntryRole::Assistant,
@@ -255,7 +255,7 @@ fn branch_compaction_summarizes_the_latest_instruction_before_the_cut() {
         .block_on(create_durable_branch_compacted(
             &path,
             "child-pinned",
-            9,
+            11,
             move |request| {
                 prompt_capture.lock().expect("capture").push(request.prompt);
                 async { Ok("## Goal\nContinue with the exact constraint".to_owned()) }
