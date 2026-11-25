@@ -35,9 +35,10 @@ pub struct AgyCredential {
 }
 
 /// Environment overrides forcing `agy` to use file-backed auth instead of OS keychain.
+/// `agy` checks `SSH_TTY` for any non-empty value to select file-only token storage.
 pub fn agy_credential_env() -> [(&'static str, &'static str); 2] {
     [
-        ("AGY_CLI_DISABLE_KEYRING", "1"),
+        ("SSH_TTY", "slim-agy-file-auth"),
         ("AGY_CLI_DISABLE_AUTO_UPDATE", "1"),
     ]
 }
@@ -218,6 +219,7 @@ pub fn stage_agy_credentials(cred: &AgyCredential, gemini_dir: &Path) -> Result<
     let payload = json!({
         "token": {
             "access_token": cred.access,
+            "token_type": "Bearer",
             "refresh_token": cred.refresh,
             "expiry": format_rfc3339_ms(cred.expires_ms),
         },
