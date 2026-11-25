@@ -3280,10 +3280,6 @@ fn todo_tool_reports_invalid_entries_and_publishes_partial_progress() {
             "entry 2",
         ),
         (json!({"id":99,"status":"completed"}), "todo 99"),
-        (
-            json!({"id":second,"status":"in_progress"}),
-            "only one todo may be in progress",
-        ),
     ];
     for (index, (args, expected)) in cases.into_iter().enumerate() {
         let (result, next) = call(&mut runtime, &format!("invalid-{index}"), args, seq);
@@ -3301,6 +3297,23 @@ fn todo_tool_reports_invalid_entries_and_publishes_partial_progress() {
             before
         );
     }
+    // Multiple concurrent todos in `in_progress` are allowed (e.g. parallel subagents).
+    let (parallel_ok, next) = call(
+        &mut runtime,
+        "parallel-in-progress",
+        json!({"id":second,"status":"in_progress"}),
+        seq,
+    );
+    seq = next;
+    assert!(parallel_ok.success, "{}", parallel_ok.output);
+    let (restore_pending, next) = call(
+        &mut runtime,
+        "restore-pending",
+        json!({"id":second,"status":"pending"}),
+        seq,
+    );
+    seq = next;
+    assert!(restore_pending.success, "{}", restore_pending.output);
     let (result, seq) = call(
         &mut runtime,
         "partial",

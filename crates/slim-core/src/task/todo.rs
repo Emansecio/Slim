@@ -42,14 +42,6 @@ impl TodoTracker {
     }
 
     pub fn set_status(&mut self, id: u64, status: TodoStatus) -> Result<(), &'static str> {
-        if status == TodoStatus::InProgress
-            && self
-                .items
-                .iter()
-                .any(|item| item.id != id && item.status == TodoStatus::InProgress)
-        {
-            return Err("only one todo may be in progress per agent");
-        }
         let item = self
             .items
             .iter_mut()

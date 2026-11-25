@@ -83,13 +83,16 @@ impl Runtime {
         if !(4..=max_bytes_cap).contains(&args.max_bytes) {
             return Err(format!("artifact_read max_bytes must be 4..={max_bytes_cap}"));
         }
-        if args.context_lines > 10 {
-            return Err("artifact_read context_lines must be 0..=10".into());
-        }
+        let context_lines = args.context_lines.min(10);
         if !(1..=200).contains(&args.max_matches) {
             return Err("artifact_read max_matches must be 1..=200".into());
         }
-        if !self.restored_artifact_ids.contains(&args.id)
+        let known_subagent_artifact = self
+            .subagents
+            .as_ref()
+            .is_some_and(|reg| reg.has_spilled_artifact(&args.id));
+        if !known_subagent_artifact
+            && !self.restored_artifact_ids.contains(&args.id)
             && !self.app.events().iter().any(|event| {
                 matches!(&event.kind, crate::EventKind::ArtifactStored { id, .. } if id == &args.id)
             })
@@ -112,7 +115,7 @@ impl Runtime {
                 content,
                 pattern,
                 args.case_insensitive,
-                args.context_lines,
+                context_lines,
                 args.max_matches,
                 args.max_bytes,
             );
@@ -146,22 +149,29 @@ impl Runtime {
         result: &ToolResult,
         next_seq: &mut u64,
     ) -> Result<(), ProviderError> {
-        let Some(handle) = result.artifact.as_ref() else {
-            return Ok(());
-        };
-        if self.app.events().iter().any(|event| {
-            matches!(&event.kind, crate::EventKind::ArtifactStored { id, .. } if id == &handle.id)
-        }) {
-            return Ok(());
+        let mut handles: Vec<crate::context::ArtifactHandle> = Vec::new();
+        if let Some(handle) = result.artifact.as_ref() {
+            handles.push(handle.clone());
         }
-        push_runtime_event(
-            &mut self.app,
-            next_seq,
-            crate::EventKind::ArtifactStored {
-                id: handle.id.clone(),
-                size: handle.size,
-            },
-        )
+        if let Some(reg) = self.subagents.as_ref() {
+            handles.extend(reg.spilled_artifacts());
+        }
+        for handle in handles {
+            if self.app.events().iter().any(|event| {
+                matches!(&event.kind, crate::EventKind::ArtifactStored { id, .. } if id == &handle.id)
+            }) {
+                continue;
+            }
+            push_runtime_event(
+                &mut self.app,
+                next_seq,
+                crate::EventKind::ArtifactStored {
+                    id: handle.id,
+                    size: handle.size,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn artifact_reference(result: &ToolResult, cwd: &Path) -> Option<String> {

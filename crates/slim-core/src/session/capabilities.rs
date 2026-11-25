@@ -1418,26 +1418,14 @@ impl<R> CapabilityService<R> {
                         "todo title too long",
                     ));
                 }
-                if *status == Some(TaskTodoStatus::InProgress)
-                    && self.other_todo_in_progress(&request.entity_id, None)
-                {
-                    return Err(CapabilityLedgerError::InvalidTaskTransition(
-                        "todo already in progress",
-                    ));
-                }
+                let _ = status;
                 Ok(())
             }
             TaskMutation::TodoSetStatus { id, status, .. } => {
-                let target = projection.todo_index(*id).ok_or(
+                let _target = projection.todo_index(*id).ok_or(
                     CapabilityLedgerError::InvalidTaskTransition("todo id not found"),
                 )?;
-                if *status == TaskTodoStatus::InProgress
-                    && self.other_todo_in_progress(&request.entity_id, Some(target))
-                {
-                    return Err(CapabilityLedgerError::InvalidTaskTransition(
-                        "only one todo may be in progress",
-                    ));
-                }
+                let _ = status;
                 Ok(())
             }
             TaskMutation::PlanAddNode {
@@ -1523,19 +1511,6 @@ impl<R> CapabilityService<R> {
             .get(entity_id)
             .map(|task| self.task_projection_from_mutations(&task.mutations))
             .unwrap_or_default()
-    }
-
-    fn other_todo_in_progress(&self, target_entity: &str, target: Option<usize>) -> bool {
-        self.tasks.iter().any(|(entity_id, task)| {
-            self.task_projection_from_mutations(&task.mutations)
-                .todo_statuses
-                .iter()
-                .enumerate()
-                .any(|(index, status)| {
-                    *status == TaskTodoStatus::InProgress
-                        && (entity_id != target_entity || Some(index) != target)
-                })
-        })
     }
 
     /// Rebuilds the typed task state (todos, plan, goal) from an entity's

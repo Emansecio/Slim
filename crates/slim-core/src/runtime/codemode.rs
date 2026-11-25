@@ -42,7 +42,7 @@ const UNSUPPORTED_SHELL_ARGUMENTS: [&str; 3] = ["background", "yield_ms", "stdin
 /// answer.
 const UNSUPPORTED_THEN_RUN_ARGUMENTS: [&str; 1] = ["final"];
 
-const AUTO_DESCRIPTION: &str = "Compose MCP calls in isolated JavaScript. Use await tools.call('mcp.server.tool', arguments): returns structuredContent when present, otherwise the MCP result envelope; isError throws. Discover names/schemas with mcp first, or in code with searchTools(query,{limit?,server?}) -> [{name,server,tool,description}] (BM25; without server searches ready catalogs only), describeTool(name) -> {inputSchema,...}|null and listServers() (synchronous; hidden tools never appear). Calls execute in order, one at a time (no parallel calls) and each consumes the current tool budget. return only the needed summary. store(key, JSON_value) / load(key) persist session values (512 KiB total); store(key,null) deletes. No filesystem, network, Node or imports. Cells have fresh globals, 32 MiB memory and 120s deadline; store writes and completed tool effects survive a later error. Never replay a failed cell blindly.";
+const AUTO_DESCRIPTION: &str = "Compose MCP calls in isolated JavaScript. Use await tools.call('mcp.server.tool', arguments): returns structuredContent when present, otherwise the MCP result envelope; isError throws. Discover names/schemas with mcp first, or in code with searchTools(query,{limit?,server?}) -> [{name,server,tool,description}] (BM25; without server searches ready catalogs only), describeTool(name) -> {inputSchema,...}|null and listServers() (synchronous; hidden tools never appear). Calls start in order; calls to tools the server marks read-only run in parallel (up to 4, e.g. Promise.all), every other call runs alone after earlier calls finish; each consumes the current tool budget. return only the needed summary. store(key, JSON_value) / load(key) persist session values (512 KiB total); store(key,null) deletes. No filesystem, network, Node or imports. Cells have fresh globals, 32 MiB memory and 120s deadline; store writes and completed tool effects survive a later error. Never replay a failed cell blindly.";
 
 const CODE_DESCRIPTION_BASE: &str = "Act by running a short async JavaScript program; this is your only workspace tool. Only the returned JSON value plus console output comes back, and only about 16 KiB of it inline (the rest, up to 1 MiB each, is stored as an artifact you must read back): filter intermediate data in code. `slim.*` rejects on error; `structured: true` returns the object form instead of text. `slim.atomic(fn)` rolls back its `write`/`patch` on throw. Cells have 32 MiB memory and 120s of JavaScript CPU.";
 
@@ -136,6 +136,8 @@ pub(super) fn batch_code_enabled() -> bool {
         .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
 }
 
+/// Read-only MCP calls in flight at once in Auto; other MCP calls run alone.
+const MCP_SERIAL_READ_PARALLEL: usize = 4;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CellProfile {
     McpSerial,
@@ -207,13 +209,74 @@ struct CachedSessionRead {
     finished: dispatch::Finished,
 }
 
+/// `(daemon identity, generation)` cursor into a daemon's local-write log.
+pub(super) type LocalWriteCursor = Option<(usize, u64)>;
+
 #[derive(Default)]
 struct SessionReadCache {
     entries: HashMap<String, CachedSessionRead>,
     clock: u64,
+    /// Daemon whose local-write log the path-scoped entries follow, and the
+    /// generation already applied.
+    local_writes: Option<(Arc<crate::project_index::ProjectIndexDaemon>, u64)>,
 }
 
 impl SessionReadCache {
+    /// Drops the entries whose dependencies were written through the tool
+    /// layer since the last sync (native tools outside the cell, rollbacks,
+    /// other runtimes sharing the daemon). Clears everything when the log can
+    /// no longer tell or the daemon changed. Returns the cursor reads started
+    /// now must be checked against before they are cached.
+    fn sync_local_writes(
+        &mut self,
+        daemon: Option<&Arc<crate::project_index::ProjectIndexDaemon>>,
+    ) -> LocalWriteCursor {
+        let Some(daemon) = daemon else {
+            if self.local_writes.take().is_some() {
+                self.entries.clear();
+            }
+            return None;
+        };
+        let known = self
+            .local_writes
+            .as_ref()
+            .filter(|(current, _)| Arc::ptr_eq(current, daemon))
+            .map(|(_, generation)| *generation);
+        let next = match known {
+            Some(generation) => {
+                let (paths, next) = daemon.local_writes_since(generation);
+                match paths {
+                    Some(paths) if paths.is_empty() => {}
+                    Some(paths) => self.invalidate_paths(&paths),
+                    None => self.entries.clear(),
+                }
+                next
+            }
+            None => {
+                self.entries.clear();
+                daemon.local_write_generation()
+            }
+        };
+        self.local_writes = Some((Arc::clone(daemon), next));
+        Some((Arc::as_ptr(daemon) as usize, next))
+    }
+
+    /// Whether a read started at `start` may enter the cache: no write logged
+    /// since then touched `deps` (and the log still covers that span).
+    fn unwritten_since(&self, start: LocalWriteCursor, deps: &[PathBuf]) -> bool {
+        match (start, &self.local_writes) {
+            (None, None) => true,
+            (Some((id, generation)), Some((daemon, _)))
+                if Arc::as_ptr(daemon) as usize == id =>
+            {
+                matches!(
+                    daemon.local_writes_since(generation).0,
+                    Some(paths) if !paths.iter().any(|p| deps.contains(p))
+                )
+            }
+            _ => false,
+        }
+    }
     fn get(
         &mut self,
         key: &str,
@@ -568,6 +631,8 @@ struct CellScope<'a> {
     workspace: Result<PathBuf, String>,
     /// Native definitions reachable as `slim.<name>`; empty outside Code / HybridBatch.
     natives: &'static [Value],
+    /// Auto (`McpSerial`): MCP calls not marked read-only run alone, in order.
+    exclusive_mcp_writes: bool,
     deadline: Instant,
 }
 
@@ -1008,6 +1073,14 @@ impl Runtime {
         if args.code.trim().is_empty() || args.code.len() > MAX_CODE_BYTES {
             return Ok(Err("code must contain 1-65536 bytes".into()));
         }
+        if crate::tools::skip_js_leading_comments(&args.code)
+            .trim()
+            .is_empty()
+        {
+            return Ok(Err(
+                "code contains only comments and no executable statements; provide valid JavaScript statements".into(),
+            ));
+        }
         self.restore_codemode()?;
         let mut fallback_governor;
         let governor = match governor {
@@ -1039,7 +1112,7 @@ impl Runtime {
                     };
                     (defs, allow_mutation, dispatch::MAX_PARALLEL_CALLS)
                 }
-                CellProfile::McpSerial => (&[], mode.allows_mutation(), 1),
+                CellProfile::McpSerial => (&[], mode.allows_mutation(), MCP_SERIAL_READ_PARALLEL),
             };
         let run = self.cancellation.clone().unwrap_or_default();
         let limits = engine::Limits {
@@ -1054,6 +1127,7 @@ impl Runtime {
             cwd,
             workspace: crate::tools::canonical_workspace(cwd),
             natives,
+            exclusive_mcp_writes: profile == CellProfile::McpSerial,
             deadline: cell.deadline,
         };
         let mut state = CellState {

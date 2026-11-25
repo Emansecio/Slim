@@ -328,14 +328,14 @@ fn apply_result_limit_and_spill(
     max_chars: usize,
     subagent_id: &str,
     store: Option<&ArtifactStore>,
-) -> String {
+) -> (String, Option<crate::context::ArtifactHandle>) {
     let limit = max_chars.clamp(MIN_SUBAGENT_RESULT_CHARS, MAX_SUBAGENT_RESULT_CHARS);
     let total_chars = text.chars().count();
     if total_chars <= limit {
-        return text.to_owned();
+        return (text.to_owned(), None);
     }
     let artifact = store.and_then(|s| s.put(&format!("subagent-{subagent_id}"), text.as_bytes()).ok());
-    let footer = match artifact {
+    let footer = match artifact.as_ref() {
         Some(handle) => format!(
             "\n\n[Saída completa salva no artefato {} ({total_chars} chars). Use artifact_read para inspecionar trechos específicos.]",
             handle.id
@@ -348,7 +348,7 @@ fn apply_result_limit_and_spill(
     let tail_len = body_budget.saturating_sub(head_len);
     let head: String = text.chars().take(head_len).collect();
     let tail = take_last_chars(text, tail_len);
-    format!("{head}{sep}{tail}{footer}")
+    (format!("{head}{sep}{tail}{footer}"), artifact)
 }
 
 async fn run_git_checked(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -773,12 +773,16 @@ impl<A: ProviderAdapter + Send + Sync + 'static> SubagentSpawner for ConcreteSub
             }
 
             if let Ok(ref mut text) = loop_outcome {
-                *text = apply_result_limit_and_spill(
+                let (limited, artifact) = apply_result_limit_and_spill(
                     text,
                     args.max_result_chars,
                     &args.id,
                     artifact_store.as_ref(),
                 );
+                *text = limited;
+                if let Some(handle) = artifact {
+                    args.registry.record_spilled_artifact(handle);
+                }
             }
 
             loop_outcome
@@ -842,6 +846,7 @@ struct RegistryInner {
     spawner: Option<Arc<dyn SubagentSpawner>>,
     on_change: Option<ChangeCallback>,
     default_mode: crate::OperatingMode,
+    spilled_artifacts: Vec<crate::context::ArtifactHandle>,
 }
 
 /// Session-scoped live registry of ad-hoc subagents (up to 6 concurrent).
@@ -924,6 +929,7 @@ impl SubagentRegistry {
                 spawner: None,
                 on_change: None,
                 default_mode: crate::OperatingMode::Auto,
+                spilled_artifacts: Vec::new(),
             })),
             next_id: Arc::new(AtomicU64::new(1)),
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SUBAGENTS)),
@@ -932,6 +938,24 @@ impl SubagentRegistry {
 
     pub fn set_on_change(&self, cb: ChangeCallback) {
         lock_mutex(&self.inner).on_change = Some(cb);
+    }
+
+    pub(crate) fn record_spilled_artifact(&self, handle: crate::context::ArtifactHandle) {
+        let mut guard = lock_mutex(&self.inner);
+        if !guard.spilled_artifacts.iter().any(|h| h.id == handle.id) {
+            guard.spilled_artifacts.push(handle);
+        }
+    }
+
+    pub(crate) fn has_spilled_artifact(&self, id: &str) -> bool {
+        lock_mutex(&self.inner)
+            .spilled_artifacts
+            .iter()
+            .any(|h| h.id == id)
+    }
+
+    pub(crate) fn spilled_artifacts(&self) -> Vec<crate::context::ArtifactHandle> {
+        lock_mutex(&self.inner).spilled_artifacts.clone()
     }
 
     pub(super) fn set_spawner(
@@ -3015,7 +3039,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = ArtifactStore::new(&dir).unwrap();
         let big = format!("HEAD-{}-TAIL", "x".repeat(2_000));
-        let limited = apply_result_limit_and_spill(&big, 600, "sub-9", Some(&store));
+        let (limited, handle) = apply_result_limit_and_spill(&big, 600, "sub-9", Some(&store));
+        let handle = handle.expect("artifact handle");
+        assert!(limited.contains(&handle.id));
+        let reg = SubagentRegistry::new();
+        reg.record_spilled_artifact(handle.clone());
+        assert!(reg.has_spilled_artifact(&handle.id));
+        assert_eq!(reg.spilled_artifacts().len(), 1);
         assert!(limited.chars().count() <= 600, "len={}", limited.chars().count());
         assert!(limited.contains("HEAD-"));
         assert!(limited.contains("-TAIL"));

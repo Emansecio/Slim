@@ -371,6 +371,10 @@ impl crate::mcp::McpConnection for Probe {
 }
 
 fn probe_runtime(marker: std::path::PathBuf) -> (Runtime, Arc<Probe>) {
+    probe_runtime_with(marker, false)
+}
+
+fn probe_runtime_with(marker: std::path::PathBuf, read_only_hint: bool) -> (Runtime, Arc<Probe>) {
     let probe = Arc::new(Probe {
         marker,
         in_flight: Default::default(),
@@ -396,7 +400,7 @@ fn probe_runtime(marker: std::path::PathBuf) -> (Runtime, Arc<Probe>) {
             description: Some("Wait, then answer".into()),
             schema: json!({"type": "object", "properties": {"id": {"type": "string"}, "delay_ms": {"type": "integer"}}}),
             output_schema: Some(json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]})),
-            read_only_hint: false,
+            read_only_hint,
             destructive_hint: false,
             idempotent_hint: false,
         }],
@@ -677,6 +681,25 @@ async fn auto_runs_calls_the_program_did_not_await() {
     // Auto keeps one call at a time: `two` started after `one` ended.
     assert_eq!(probe.entry("end", "one").0, 1);
     assert_eq!(probe.entry("start", "two").0, 1);
+    assert_eq!(runtime.codemode.used_calls, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_runs_read_only_mcp_calls_in_parallel() {
+    let workspace = Workspace::new("auto-read-parallel");
+    let (mut runtime, probe) = probe_runtime_with(workspace.0.join("unused"), true);
+    let output = eval(
+        &mut runtime,
+        "const r = await Promise.all([tools.call('mcp.probe.wait', {id: 'one', delay_ms: 200}), tools.call('mcp.probe.wait', {id: 'two', delay_ms: 200})]); return r.map(x => x.id);",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap(),
+        json!(["one", "two"])
+    );
+    // Read-only calls overlap: `two` started while `one` was still in flight.
+    assert_eq!(probe.entry("start", "two").0, 2);
     assert_eq!(runtime.codemode.used_calls, 2);
 }
 
@@ -1611,6 +1634,117 @@ async fn session_read_cache_persists_across_cells_and_invalidates_on_mutation() 
     .await
     .unwrap();
     assert_eq!(serde_json::from_str::<Value>(&third).unwrap(), json!("v2\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_write_outside_the_cell_invalidates_only_its_path_in_the_session_cache() {
+    let workspace = Workspace::new("session-cache-native-write");
+    std::fs::write(workspace.0.join("a.txt"), "a1\n").unwrap();
+    std::fs::write(workspace.0.join("b.txt"), "b1\n").unwrap();
+    let mut runtime = Runtime::new();
+    runtime.codemode.remaining_calls = 12;
+    let read_both = r#"
+        const [a, b] = await Promise.all([slim.read({ path: 'a.txt' }), slim.read({ path: 'b.txt' })]);
+        return { a, b };
+    "#;
+    let first = eval_in(&mut runtime, crate::OperatingMode::Code, &workspace.0, read_both)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&first).unwrap(), json!({"a": "a1\n", "b": "b1\n"}));
+    let cached_names = |runtime: &Runtime| {
+        let mut names: Vec<String> = runtime
+            .codemode
+            .session_read_cache
+            .entries
+            .values()
+            .flat_map(|entry| entry.deps.iter())
+            .filter_map(|dep| dep.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    assert_eq!(cached_names(&runtime), ["a.txt", "b.txt"]);
+
+    // A native write outside any cell: no whole-epoch bump, just its path.
+    let canonical = std::fs::canonicalize(&workspace.0).unwrap();
+    let daemon = crate::project_index::for_workspace(&canonical).unwrap();
+    // Let the watcher deliver the setup writes (real external changes) first.
+    let mut external_before = daemon.external_fs_epoch();
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let now = daemon.external_fs_epoch();
+        if now == external_before {
+            break;
+        }
+        external_before = now;
+    }
+    let written = runtime.tools.execute(
+        crate::OperatingMode::Auto,
+        &workspace.0,
+        "write",
+        &json!({"path": "a.txt", "content": "a2\n", "expected": "a1\n"}).to_string(),
+    );
+    assert!(written.success, "{}", written.output);
+    assert_eq!(daemon.external_fs_epoch(), external_before);
+    runtime.codemode.session_read_cache.sync_local_writes(Some(&daemon));
+    assert_eq!(cached_names(&runtime), ["b.txt"], "only the written path is dropped");
+
+    let second = eval_in(&mut runtime, crate::OperatingMode::Code, &workspace.0, read_both)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&second).unwrap(), json!({"a": "a2\n", "b": "b1\n"}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codemode_rejects_comment_only_cells_instead_of_returning_null() {
+    let workspace = Workspace::new("codemode-comment-only");
+    let mut runtime = Runtime::new();
+    for sample in [
+        "// just a comment",
+        "/* block comment */",
+        "  // line 1\n  /* line 2 */  ",
+    ] {
+        let err = eval_in(&mut runtime, crate::OperatingMode::Code, &workspace.0, sample)
+            .await
+            .expect_err("comment-only cell must fail explicitly");
+        assert!(
+            err.contains("only comments"),
+            "unexpected error for {sample:?}: {err}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_spilled_artifact_is_readable_via_artifact_read_and_clamps_context_lines() {
+    let workspace = Workspace::new("subagent-artifact-read");
+    let mut runtime = Runtime::new();
+    let store = crate::context::ArtifactStore::new(workspace.0.join(".slim/artifacts")).unwrap();
+    let big = "line1\nMATCH_TARGET_HERE\nline3\n".to_owned();
+    let handle = store.put("subagent-sub-9", big.as_bytes()).unwrap();
+    let reg = crate::runtime::SubagentRegistry::new();
+    reg.record_spilled_artifact(handle.clone());
+    runtime.artifact_store = Some(store);
+    runtime.subagents = Some(reg);
+
+    let (result, _) = runtime
+        .execute_artifact_read(
+            ToolInvocation {
+                batch_id: "b1",
+                call_id: "c1",
+                name: "artifact_read",
+                arguments: &json!({
+                    "id": handle.id,
+                    "pattern": "MATCH_TARGET_HERE",
+                    "context_lines": 25
+                })
+                .to_string(),
+            },
+            1,
+        )
+        .unwrap();
+    assert!(result.success, "expected artifact_read to succeed: {}", result.output);
+    assert!(result.output.contains("MATCH_TARGET_HERE"), "{}", result.output);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

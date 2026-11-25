@@ -236,7 +236,7 @@ pub fn edit_line_stats(name: &str, arguments: &str) -> Option<(usize, usize)> {
 
 /// Advances past leading whitespace, `//` line comments and `/* ... */` block
 /// comments so the row target names the first statement.
-fn skip_js_leading_comments(mut rest: &str) -> &str {
+pub(crate) fn skip_js_leading_comments(mut rest: &str) -> &str {
     loop {
         rest = rest.trim_start();
         if let Some(after) = rest.strip_prefix("//") {
@@ -1162,7 +1162,12 @@ impl ToolRegistry {
                 } else if !edited.rollback_snapshots.is_empty() {
                     match patch::restore_patched_files_atomic(&edited.rollback_snapshots) {
                         Ok(()) => {
-                            for (path, _) in &edited.rollback_snapshots {
+                            let restored: Vec<PathBuf> = edited
+                                .rollback_snapshots
+                                .iter()
+                                .map(|(path, _)| path.clone())
+                                .collect();
+                            for path in &restored {
                                 self.services.read.invalidate(path);
                             }
                             edited.synced_text = None;
@@ -1171,9 +1176,11 @@ impl ToolRegistry {
                             self.services
                                 .workspace_revision
                                 .fetch_add(1, Ordering::AcqRel);
-                            self.invalidate_observed_workspace_evidence(
+                            self.invalidate_observed_workspace_evidence_for_known_paths(
                                 &prepared.canonical_workspace,
+                                &restored,
                             );
+                            self.invalidate_cached_evidence_for_paths(&restored);
                             edited.output.push_str(
                                 "\nthen_run: failed\n[rollback] reverted patched file(s) after then_run failed\n",
                             );
@@ -1325,8 +1332,21 @@ impl ToolRegistry {
                 presentation,
             },
         };
-        if changed {
+        if effects_uncertain {
             self.invalidate_observed_workspace_evidence(&prepared.canonical_workspace);
+        } else if changed {
+            // Every changed path is in `modified_paths` and reaches the index
+            // daemon below; keep its slab, code-intel cache and indexes warm.
+            let mut written = outcome.receipt.modified_paths.clone();
+            for path in &prepared.target_paths {
+                if !written.contains(path) {
+                    written.push(path.clone());
+                }
+            }
+            self.invalidate_observed_workspace_evidence_for_known_paths(
+                &prepared.canonical_workspace,
+                &written,
+            );
         }
         if (outcome.result.success
             || effects_uncertain
@@ -1337,7 +1357,27 @@ impl ToolRegistry {
                 .any(MutationObservation::changed))
             && !outcome.receipt.modified_paths.is_empty()
         {
-            self.invalidate_cached_evidence_for_paths(&outcome.receipt.modified_paths);
+            // A single-file patch without `then_run` knows the exact bytes it
+            // published (`replace_observed_file` writes `text` verbatim), so the
+            // daemon skips re-reading them; `notify_local_write` still checks
+            // them against the file's size on disk.
+            let written = match (&outcome.receipt.synced_text, &outcome.receipt.fused_shell) {
+                (Some(update), None)
+                    if prepared.name == "patch"
+                        && outcome.receipt.mutations.len() == 1
+                        && !effects_uncertain =>
+                {
+                    Some((
+                        outcome.receipt.mutations[0].path.as_path(),
+                        update.text.as_bytes(),
+                    ))
+                }
+                _ => None,
+            };
+            self.invalidate_cached_evidence_for_paths_with(
+                &outcome.receipt.modified_paths,
+                written,
+            );
         }
         self.store_cached_evidence(prepared, &outcome);
         with_admission_feedback(outcome, &prepared.admission_notes)
@@ -1445,16 +1485,66 @@ impl ToolRegistry {
         cache.insert(entry);
     }
 
+    /// For opaque or uncertain effects: drops observed-workspace evidence and
+    /// marks the whole index daemon dirty (slab and code-intel cache cleared).
     fn invalidate_observed_workspace_evidence(&self, canonical_workspace: &Path) {
         crate::workspace_files::invalidate_workspace_index(canonical_workspace);
         let mut cache = lock_mutex(&self.services.evidence_cache);
         cache.invalidate_observed_workspace();
     }
 
-    fn invalidate_cached_evidence_for_paths(&self, paths: &[PathBuf]) {
+    /// For mutations whose every path is reported to the index daemon
+    /// (`write`, `patch`, rollbacks): drops observed-workspace evidence and the
+    /// workspace listing, but leaves the daemon's slab, code-intel cache and
+    /// indexes to the per-path `notify_local_write` / `notify_local_delete`.
+    /// The paths go to the daemons' local-write log, so Code Mode's path-keyed
+    /// session cache drops only their entries.
+    fn invalidate_observed_workspace_evidence_for_known_paths(
+        &self,
+        canonical_workspace: &Path,
+        paths: &[PathBuf],
+    ) {
+        crate::workspace_files::invalidate_workspace_listing(canonical_workspace);
+        let mut daemons: Vec<Arc<crate::project_index::ProjectIndexDaemon>> =
+            crate::project_index::existing_for_workspace(canonical_workspace)
+                .into_iter()
+                .collect();
         for path in paths {
-            if let Some(daemon) = crate::project_index::existing_for_path(path) {
-                daemon.notify_local_write(path, None);
+            for daemon in crate::project_index::existing_all_for_path(path) {
+                if !daemons.iter().any(|known| Arc::ptr_eq(known, &daemon)) {
+                    daemons.push(daemon);
+                }
+            }
+        }
+        for daemon in daemons {
+            if paths.is_empty() {
+                daemon.advance_external_epoch();
+            } else {
+                daemon.record_local_writes(paths);
+            }
+        }
+        let mut cache = lock_mutex(&self.services.evidence_cache);
+        cache.invalidate_observed_workspace();
+    }
+
+    fn invalidate_cached_evidence_for_paths(&self, paths: &[PathBuf]) {
+        self.invalidate_cached_evidence_for_paths_with(paths, None);
+    }
+
+    /// `written` carries the exact bytes just published for one of `paths`.
+    fn invalidate_cached_evidence_for_paths_with(
+        &self,
+        paths: &[PathBuf],
+        written: Option<(&Path, &[u8])>,
+    ) {
+        for path in paths {
+            let bytes = written
+                .filter(|(written_path, _)| *written_path == path.as_path())
+                .map(|(_, bytes)| bytes);
+            // Every enclosing daemon (workspace and nested roots) indexes the
+            // path; updating only the deepest one leaves the others stale.
+            for daemon in crate::project_index::existing_all_for_path(path) {
+                daemon.notify_local_write(path, bytes);
             }
         }
         let identities = paths
@@ -1481,6 +1571,7 @@ impl ToolRegistry {
         let daemon = crate::project_index::existing_for_workspace(&canonical_ws)
             .or_else(|| crate::project_index::for_workspace(&canonical_ws).ok());
         let mut identities = Vec::with_capacity(paths.len());
+        let mut written = Vec::with_capacity(paths.len() * 2);
         for (path, bytes) in paths {
             self.services.read.invalidate(path);
             let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| {
@@ -1501,11 +1592,15 @@ impl ToolRegistry {
                 }
             }
             identities.push(path_identity(&canonical_path));
+            written.push(path.clone());
+            if canonical_path != *path {
+                written.push(canonical_path);
+            }
         }
         self.services
             .workspace_revision
             .fetch_add(1, Ordering::AcqRel);
-        self.invalidate_observed_workspace_evidence(&canonical_ws);
+        self.invalidate_observed_workspace_evidence_for_known_paths(&canonical_ws, &written);
         let mut cache = lock_mutex(&self.services.evidence_cache);
         cache.invalidate_for_identities(&identities);
     }
@@ -1844,6 +1939,11 @@ impl ToolRegistry {
             return Err(mismatched_arguments("search"));
         };
         let path = prepared_path(prepared)?;
+        // The workspace daemon serves indexed search for `path` and any
+        // subdirectory of it; register it here, never one per search root.
+        if crate::project_index::existing_for_workspace(&prepared.canonical_workspace).is_none() {
+            let _ = crate::project_index::for_workspace(&prepared.canonical_workspace);
+        }
         let page = self.services.search.page_in(
             &path,
             patterns.clone(),
@@ -3671,6 +3771,53 @@ mod evidence_cache_tests {
         let s3 = registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
         assert!(s3.receipt.execution_us > 0);
         assert!(s3.result.output.contains("b.txt"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn patch_keeps_the_index_warm_and_subdirectory_search_sees_it_without_a_new_daemon() {
+        let root = std::env::temp_dir().join(format!(
+            "slim-subdir-search-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/a.rs"), "pub fn old_name_xyz() {}\n").unwrap();
+        fs::write(root.join("other.rs"), "pub fn untouched_abc() {}\n").unwrap();
+        let canonical = fs::canonicalize(&root).unwrap();
+        let daemon = crate::project_index::for_workspace(&canonical).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        while Instant::now() < deadline && !daemon.stats().trigram_ready {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let other = canonical.join("other.rs");
+        let warm = daemon.read_file_cached(&other).unwrap().expect("cached");
+
+        let registry = ToolRegistry::default();
+        let patched = registry.execute(
+            OperatingMode::Auto,
+            &root,
+            "patch",
+            r#"{"path":"sub/a.rs","edits":[{"expected":"old_name_xyz","replacement":"fresh_name_qrs"}]}"#,
+        );
+        assert!(patched.success, "{}", patched.output);
+        // The edit does not flush other files out of the shared slab.
+        let still_warm = daemon.read_file_cached(&other).unwrap().expect("still cached");
+        assert!(Arc::ptr_eq(&warm, &still_warm));
+
+        let found = registry.execute(
+            OperatingMode::Auto,
+            &root,
+            "search",
+            r#"{"path":"sub","query":"fresh_name_qrs"}"#,
+        );
+        assert!(found.success, "{}", found.output);
+        assert!(found.output.contains("a.rs"), "{}", found.output);
+        assert!(
+            crate::project_index::existing_for_workspace(&canonical.join("sub")).is_none(),
+            "a subdirectory search must not register its own index daemon"
+        );
 
         let _ = fs::remove_dir_all(root);
     }

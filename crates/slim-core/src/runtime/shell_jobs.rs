@@ -9,7 +9,7 @@ const MAX_RUNNING: usize = 4;
 const MAX_RETAINED: usize = 32;
 const JOB_PREFIX: &str = "shell-";
 /// Longest single `shell_job` wait; also the schema's `timeout_ms` maximum.
-const MAX_WAIT_MS: u64 = 10_000;
+const MAX_WAIT_MS: u64 = 60_000;
 /// How long a default-yield shell that ends its batch is awaited inline.
 const INLINE_WAIT_MS: u64 = 30_000;
 /// How long `shell_job input` waits for the job to take what was written.
@@ -1210,7 +1210,7 @@ impl ShellJobs {
 }
 pub(super) fn definition() -> Value {
     json!({"name":"shell_job", "description":"Control owned shell jobs: list, status, output by byte cursor or tail lines, bounded wait, interrupt (graceful then forced tree stop), cancel (tree stop), input writes text to a piped stdin (eof closes it). TUI IDs survive responses in the same session, not restart. Completion arrives automatically; do not poll.",
-        "input_schema":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"type":"string","enum":["status","cancel","interrupt","output","wait","list","input"]},"since":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"tail":{"type":"integer","minimum":1,"maximum":1000},"max_bytes":{"type":"integer","minimum":1,"maximum":65536},"timeout_ms":{"type":"integer","minimum":0,"maximum":10000},"text":{"type":"string"},"eof":{"type":"boolean","default":false}},"required":["action"],"additionalProperties":false}})
+        "input_schema":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"type":"string","enum":["status","cancel","interrupt","output","wait","list","input"]},"since":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"tail":{"type":"integer","minimum":1,"maximum":1000},"max_bytes":{"type":"integer","minimum":1,"maximum":65536},"timeout_ms":{"type":"integer","minimum":0,"maximum":60000},"text":{"type":"string"},"eof":{"type":"boolean","default":false}},"required":["action"],"additionalProperties":false}})
 }
 
 /// How a managed shell call ended up before its result is published.
@@ -2422,6 +2422,7 @@ mod tests {
     #[test]
     fn waits_longer_than_the_maximum_are_served_at_the_maximum() {
         assert_eq!(capped_wait_ms(0), 0);
+        assert_eq!(capped_wait_ms(30_000), 30_000);
         assert_eq!(capped_wait_ms(MAX_WAIT_MS), MAX_WAIT_MS);
         assert_eq!(capped_wait_ms(MAX_WAIT_MS + 1), MAX_WAIT_MS);
         assert_eq!(capped_wait_ms(u64::MAX), MAX_WAIT_MS);

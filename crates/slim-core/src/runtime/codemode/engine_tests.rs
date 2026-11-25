@@ -515,6 +515,38 @@ async fn prelude_bytecode_prewarm_and_json_value_isolation_work() {
     assert_eq!(clean, r#""undefined""#);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_string_raw_and_worker_recovery_after_stack_overflow() {
+    let body = "linha com acentos: ação, µs, ≥ 100%, 'aspas' e \\${nao_interpola}\n".repeat(400);
+    let code = format!("const big = String.raw`{body}`; return big.length;");
+    let len_out = serve(&code, &[], SECOND, CancellationToken::new(), |_, _, _, _| {})
+        .await
+        .expect("large String.raw should succeed without crashing worker");
+    let parsed: usize = len_out.parse().unwrap();
+    assert!(parsed > 16_000, "len={parsed}");
+
+    let overflow = serve(
+        "function f() { return f(); } return f();",
+        &[],
+        SECOND,
+        CancellationToken::new(),
+        |_, _, _, _| {},
+    )
+    .await;
+    assert!(overflow.is_err(), "infinite recursion must fail cleanly");
+
+    let recovered = serve(
+        "return 40 + 2;",
+        &[],
+        SECOND,
+        CancellationToken::new(),
+        |_, _, _, _| {},
+    )
+    .await
+    .expect("worker pool must remain healthy after stack error");
+    assert_eq!(recovered, "42");
+}
+
 #[test]
 fn readonly_program_classifier_is_fail_closed() {
     assert!(engine::is_strictly_readonly_program(

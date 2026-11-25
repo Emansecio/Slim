@@ -100,6 +100,7 @@ static WORKER_POOL: LazyLock<Arc<WorkerShared>> = LazyLock::new(|| {
         let pool = Arc::clone(&shared);
         let _ = thread::Builder::new()
             .name(format!("slim-codemode-js-{idx}"))
+            .stack_size(4 * 1024 * 1024)
             .spawn(move || js_worker_loop(pool));
     }
     shared
@@ -107,7 +108,7 @@ static WORKER_POOL: LazyLock<Arc<WorkerShared>> = LazyLock::new(|| {
 
 fn configure_runtime(runtime: &rquickjs::Runtime) {
     runtime.set_memory_limit(32 * 1024 * 1024);
-    runtime.set_max_stack_size(256 * 1024);
+    runtime.set_max_stack_size(512 * 1024);
 }
 
 fn js_worker_loop(shared: Arc<WorkerShared>) {
@@ -157,22 +158,52 @@ fn js_worker_loop(shared: Arc<WorkerShared>) {
                     }
                 }
                 let _release = SlotRelease(&shared.busy);
-                let _work = job.run.track_native_work();
+                let CellJob {
+                    code,
+                    run,
+                    stop,
+                    deadline,
+                    cpu,
+                    sender,
+                    natives,
+                    wake_rx,
+                    reply,
+                } = *job;
+                let _work = run.track_native_work();
                 let console = Rc::new(RefCell::new(Console::default()));
-                let _ = interpret_with_slot(
-                    &mut warm_runtime,
-                    &mut warm_context,
-                    &job.code,
-                    &job.run,
-                    &job.stop,
-                    job.deadline,
-                    job.cpu,
-                    job.sender,
-                    &job.natives,
-                    &console,
-                    job.wake_rx,
-                    Some(job.reply),
-                );
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    interpret_with_slot(
+                        &mut warm_runtime,
+                        &mut warm_context,
+                        &code,
+                        &run,
+                        &stop,
+                        deadline,
+                        cpu,
+                        sender,
+                        &natives,
+                        &console,
+                        wake_rx,
+                        None,
+                    )
+                }));
+                let output = match outcome {
+                    Ok(Some(out)) => out,
+                    Ok(None) => Output::failed("QuickJS worker returned no output".into()),
+                    Err(payload) => {
+                        warm_context = None;
+                        warm_runtime = None;
+                        let detail = if let Some(s) = payload.downcast_ref::<&str>() {
+                            (*s).to_owned()
+                        } else if let Some(s) = payload.downcast_ref::<String>() {
+                            s.clone()
+                        } else {
+                            "unknown panic".to_owned()
+                        };
+                        Output::failed(format!("QuickJS worker panicked: {detail}"))
+                    }
+                };
+                let _ = reply.send(output);
                 // Pre-create next clean Context off the critical path while waiting for next cell.
                 if warm_context.is_none() {
                     if let Some(rt) = warm_runtime.as_ref() {
