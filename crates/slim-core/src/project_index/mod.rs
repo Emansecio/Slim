@@ -307,9 +307,9 @@ impl ProjectIndexDaemon {
         });
 
         let weak_for_fs = Arc::downgrade(&daemon);
-        let cb: fsevents::FsChangeCallback = Arc::new(move |paths: &[PathBuf]| {
+        let cb: fsevents::FsChangeCallback = Arc::new(move |paths: &[PathBuf], rescan_needed: bool| {
             if let Some(d) = weak_for_fs.upgrade() {
-                d.handle_fs_events(paths);
+                d.handle_fs_events(paths, rescan_needed);
             }
         });
         if let Some(guard) = fsevents::start_watcher(&canonical_root, cb) {
@@ -793,7 +793,18 @@ impl ProjectIndexDaemon {
         rebuilt
     }
 
-    fn handle_fs_events(&self, paths: &[PathBuf]) {
+    fn handle_fs_events(&self, paths: &[PathBuf], rescan_needed: bool) {
+        if rescan_needed {
+            // Kernel/user event drop or root change: drop all cached file bytes
+            // so we never serve stale RAM content, and mark tree/digests dirty.
+            lock_or_recover(&self.slab).clear();
+            self.fs_epoch.fetch_add(1, Ordering::AcqRel);
+            self.external_fs_epoch.fetch_add(1, Ordering::AcqRel);
+            self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
+            self.tree_dirty.store(true, Ordering::Release);
+            *lock_or_recover(&self.tree_digest_cache) = None;
+            self.fire_wake_hooks();
+        }
         let mut relevant_paths = Vec::new();
         let mut git_touched = false;
         for raw in paths {
@@ -1156,7 +1167,7 @@ mod tests {
 
         // The watcher's echo of that write is recognized as local.
         let fs_after_write = daemon.fs_epoch();
-        daemon.handle_fs_events(std::slice::from_ref(&canon_file));
+        daemon.handle_fs_events(std::slice::from_ref(&canon_file), false);
         assert_eq!(daemon.external_fs_epoch(), external_before);
         assert_eq!(daemon.fs_epoch(), fs_after_write);
 

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Callback invoked whenever one or more paths under the watched root change.
-pub(crate) type FsChangeCallback = Arc<dyn Fn(&[PathBuf]) + Send + Sync>;
+pub(crate) type FsChangeCallback = Arc<dyn Fn(&[PathBuf], bool) + Send + Sync>;
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -112,9 +112,13 @@ mod macos {
         client_info: *mut c_void,
         num_events: usize,
         event_paths: *mut c_void,
-        _event_flags: *const FSEventStreamEventFlags,
+        event_flags: *const FSEventStreamEventFlags,
         _event_ids: *const FSEventStreamEventId,
     ) {
+        // CoreServices FSEventStreamEventFlags requiring cache invalidation / rescan:
+        // MustScanSubDirs (0x1), UserDropped (0x2), KernelDropped (0x4), RootChanged (0x20).
+        const RESCAN_FLAGS: FSEventStreamEventFlags = 0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0020;
+
         if client_info.is_null() || event_paths.is_null() || num_events == 0 {
             return;
         }
@@ -126,7 +130,15 @@ mod macos {
         }
         let paths_ptr = event_paths as *const *const c_char;
         let mut changed = Vec::with_capacity(num_events.min(512));
+        let mut rescan_needed = false;
         for i in 0..num_events {
+            if !event_flags.is_null() {
+                // SAFETY: CoreServices guarantees `event_flags` holds `num_events` entries.
+                let flags = unsafe { *event_flags.add(i) };
+                if (flags & RESCAN_FLAGS) != 0 {
+                    rescan_needed = true;
+                }
+            }
             // SAFETY: CoreServices guarantees `event_paths` holds `num_events`
             // NUL-terminated UTF-8 C strings when `UseCFTypes` is not set.
             let cstr_ptr = unsafe { *paths_ptr.add(i) };
@@ -138,8 +150,8 @@ mod macos {
                 changed.push(PathBuf::from(path_str));
             }
         }
-        if !changed.is_empty() {
-            (state.callback)(&changed);
+        if !changed.is_empty() || rescan_needed {
+            (state.callback)(&changed, rescan_needed);
         }
     }
 

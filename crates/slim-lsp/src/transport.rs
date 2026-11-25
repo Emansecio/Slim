@@ -481,26 +481,31 @@ impl Drop for PendingRequestGuard<'_> {
         let notifications = self.transport.notifications.clone();
         let reader = self.transport.read_task.abort_handle();
         let id = self.id.clone();
-        tokio::spawn(async move {
-            let removed = inner.pending.lock().await.remove(&id).is_some();
-            if removed && !closed.load(Ordering::Acquire) {
-                let _ = write_bounded(
-                    &writer,
-                    &closed,
-                    inner.options.max_message_bytes,
-                    tokio::time::Instant::now() + Duration::from_millis(100),
-                    "$/cancelRequest",
-                    &json!({"jsonrpc":"2.0", "method":"$/cancelRequest", "params":{"id":id}}),
-                    None,
-                )
-                .await;
-            }
-            if closed.load(Ordering::Acquire) {
-                reader.abort();
-                notifications.close();
-                LspTransport::fail_all_pending(&inner, TransportError::ServerClosed).await;
-            }
-        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let removed = inner.pending.lock().await.remove(&id).is_some();
+                if removed && !closed.load(Ordering::Acquire) {
+                    let _ = write_bounded(
+                        &writer,
+                        &closed,
+                        inner.options.max_message_bytes,
+                        tokio::time::Instant::now() + Duration::from_millis(100),
+                        "$/cancelRequest",
+                        &json!({"jsonrpc":"2.0", "method":"$/cancelRequest", "params":{"id":id}}),
+                        None,
+                    )
+                    .await;
+                }
+                if closed.load(Ordering::Acquire) {
+                    reader.abort();
+                    notifications.close();
+                    LspTransport::fail_all_pending(&inner, TransportError::ServerClosed).await;
+                }
+            });
+        } else {
+            reader.abort();
+            notifications.close();
+        }
     }
 }
 
@@ -535,9 +540,11 @@ impl Drop for ReadLoopExit {
         self.closed.store(true, Ordering::Release);
         self.notifications.close();
         let inner = self.inner.clone();
-        tokio::spawn(async move {
-            LspTransport::fail_all_pending(&inner, TransportError::ServerClosed).await;
-        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                LspTransport::fail_all_pending(&inner, TransportError::ServerClosed).await;
+            });
+        }
     }
 }
 
@@ -958,9 +965,11 @@ impl LspTransport {
         self.read_task.abort();
         self.notifications.close();
         let inner = Arc::clone(&self.inner);
-        tokio::spawn(async move {
-            Self::fail_all_pending(&inner, TransportError::ServerClosed).await;
-        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                Self::fail_all_pending(&inner, TransportError::ServerClosed).await;
+            });
+        }
     }
 
     /// Number of notifications coalesced, evicted or dropped because the

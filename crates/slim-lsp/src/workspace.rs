@@ -82,8 +82,21 @@ fn snapshot_bounded(
             let path = entry.path();
             if kind.is_dir() {
                 let name = entry.file_name();
-                let ignored = matches!(name.to_str(), Some(".git" | ".slim" | "node_modules"))
-                    || (name == "target"
+                let ignored = matches!(
+                    name.to_str(),
+                    Some(
+                        ".git"
+                            | ".slim"
+                            | "node_modules"
+                            | ".next"
+                            | ".nuxt"
+                            | ".venv"
+                            | "__pycache__"
+                            | ".cache"
+                            | "coverage"
+                            | "vendor"
+                    )
+                ) || (name == "target"
                         && (!typescript(server_id)
                             || path
                                 .parent()
