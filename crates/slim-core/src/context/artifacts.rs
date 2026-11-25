@@ -52,17 +52,24 @@ impl ArtifactStore {
 
     pub(crate) fn stage(&self, label: &str, content: &[u8]) -> io::Result<StagedArtifact> {
         let handle = self.preview(label, content);
-        match self.read(&handle) {
-            Ok(existing) if existing == content => {
-                return Ok(StagedArtifact {
-                    handle,
-                    temp_path: None,
-                });
+        match fs::symlink_metadata(&handle.path) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "artifact destination is not a regular file",
+                ));
             }
             Ok(_) => {
+                let existing = fs::read(&handle.path)?;
+                if existing == content {
+                    return Ok(StagedArtifact {
+                        handle,
+                        temp_path: None,
+                    });
+                }
                 return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "artifact id already contains different content",
+                    io::ErrorKind::InvalidData,
+                    "artifact content does not match id",
                 ));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -100,7 +107,6 @@ impl ArtifactStore {
 
     pub(crate) fn commit_staged(&self, staged: StagedArtifact) -> io::Result<ArtifactHandle> {
         let Some(temp_path) = staged.temp_path else {
-            self.read(&staged.handle)?;
             return Ok(staged.handle);
         };
         match self.read(&staged.handle) {

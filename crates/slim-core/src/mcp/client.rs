@@ -265,13 +265,19 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
 /// configured secrets, capped, stripped of control characters, and the file
 /// rotates to `<name>.1` once it passes 5 MB. Write failures are ignored:
 /// logging must never break tool calls.
+#[derive(Default)]
+struct McpLogState {
+    size: Option<u64>,
+    file: Option<std::fs::File>,
+}
+
 pub struct McpLog {
     path: PathBuf,
     secrets: RwLock<Vec<String>>,
     /// Secrets that change while the process runs (OAuth tokens), asked for
     /// on every write.
     secret_source: RwLock<Option<SecretSource>>,
-    size: Mutex<Option<u64>>,
+    state: Mutex<McpLogState>,
 }
 
 type SecretSource = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
@@ -282,7 +288,7 @@ impl McpLog {
             path,
             secrets: RwLock::new(Vec::new()),
             secret_source: RwLock::new(None),
-            size: Mutex::new(None),
+            state: Mutex::new(McpLogState::default()),
         }
     }
 
@@ -305,38 +311,48 @@ impl McpLog {
 
     pub(crate) fn write(&self, server: &str, params: &Value) {
         let source = read_lock(&self.secret_source).clone();
-        let mut secrets = read_lock(&self.secrets).clone();
-        if let Some(source) = source {
+        let line = if let Some(source) = source {
+            let mut secrets = read_lock(&self.secrets).clone();
             secrets.extend(source().into_iter().filter(|secret| !secret.is_empty()));
             secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-        }
-        let line = format_log_line(SystemTime::now(), server, params, &secrets);
+            format_log_line(SystemTime::now(), server, params, &secrets)
+        } else {
+            let secrets = read_lock(&self.secrets);
+            format_log_line(SystemTime::now(), server, params, &secrets)
+        };
         let _ = self.append(&line);
     }
 
     fn append(&self, line: &str) -> std::io::Result<()> {
-        let mut size = lock_mutex(&self.size);
-        if size.is_none() {
+        let mut state = lock_mutex(&self.state);
+        if state.size.is_none() {
             if let Some(parent) = self.path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            *size = Some(self.current_size());
+            state.size = Some(self.current_size());
         }
-        if size.unwrap_or(0) > MAX_LOG_BYTES {
+        if state.size.unwrap_or(0) > MAX_LOG_BYTES {
             // Another process may have rotated it already: check the file.
+            state.file = None;
             if self.current_size() > MAX_LOG_BYTES {
                 let mut rotated = self.path.clone().into_os_string();
                 rotated.push(".1");
                 std::fs::rename(&self.path, PathBuf::from(rotated))?;
             }
-            *size = Some(self.current_size());
+            state.size = Some(self.current_size());
         }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        file.write_all(line.as_bytes())?;
-        *size = Some(size.unwrap_or(0) + line.len() as u64);
+        if state.file.is_none() {
+            state.file = Some(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?,
+            );
+        }
+        if let Some(file) = state.file.as_mut() {
+            file.write_all(line.as_bytes())?;
+        }
+        state.size = Some(state.size.unwrap_or(0) + line.len() as u64);
         Ok(())
     }
 

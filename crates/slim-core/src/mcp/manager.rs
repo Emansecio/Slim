@@ -108,6 +108,28 @@ struct CachedMcpCall {
     last_used: u64,
 }
 
+fn estimate_json_value_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len() + 2,
+        Value::Array(items) => {
+            2 + items
+                .iter()
+                .map(|v| estimate_json_value_bytes(v) + 1)
+                .sum::<usize>()
+        }
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, v)| k.len() + 4 + estimate_json_value_bytes(v))
+                .sum::<usize>()
+        }
+    }
+}
+
 #[derive(Default)]
 struct McpToolCallCache {
     entries: std::collections::HashMap<McpCallCacheKey, CachedMcpCall>,
@@ -138,7 +160,7 @@ impl McpToolCallCache {
     }
 
     fn insert(&mut self, key: McpCallCacheKey, value: Value) {
-        let bytes = value.to_string().len();
+        let bytes = estimate_json_value_bytes(&value);
         if bytes > MCP_READONLY_CACHE_MAX_BYTES / 4 {
             return;
         }

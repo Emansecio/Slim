@@ -1580,19 +1580,41 @@ fn redact_value(value: &mut Value, secrets: &[String]) {
     if !secrets.iter().any(|secret| !secret.is_empty()) {
         return;
     }
+    redact_value_nonempty(value, secrets);
+}
+
+fn contains_any_secret(secrets: &[String], text: &str) -> bool {
+    secrets
+        .iter()
+        .any(|s| !s.is_empty() && text.contains(s.as_str()))
+}
+
+fn redact_value_nonempty(value: &mut Value, secrets: &[String]) {
     match value {
-        Value::String(text) => *text = redact_values(secrets, text),
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(|item| redact_value(item, secrets)),
+        Value::String(text) => {
+            if contains_any_secret(secrets, text) {
+                *text = redact_values(secrets, text);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_value_nonempty(item, secrets);
+            }
+        }
         Value::Object(items) => {
-            *items = std::mem::take(items)
-                .into_iter()
-                .map(|(key, mut value)| {
-                    redact_value(&mut value, secrets);
-                    (redact_values(secrets, &key), value)
-                })
-                .collect();
+            let mut key_needs_redaction = false;
+            for (k, v) in items.iter_mut() {
+                redact_value_nonempty(v, secrets);
+                if !key_needs_redaction && contains_any_secret(secrets, k) {
+                    key_needs_redaction = true;
+                }
+            }
+            if key_needs_redaction {
+                *items = std::mem::take(items)
+                    .into_iter()
+                    .map(|(key, value)| (redact_values(secrets, &key), value))
+                    .collect();
+            }
         }
         _ => {}
     }

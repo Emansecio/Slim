@@ -137,11 +137,23 @@ impl SessionEventSender {
                 }
             }
             let wait_started = Instant::now();
-            let (mut next, _) = self
-                .queue
-                .not_full
-                .wait_timeout(state, Duration::from_millis(1))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let in_mt_tokio = tokio::runtime::Handle::try_current()
+                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+            let mut next = if in_mt_tokio {
+                tokio::task::block_in_place(|| {
+                    self.queue
+                        .not_full
+                        .wait_timeout(state, Duration::from_millis(1))
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0
+                })
+            } else {
+                self.queue
+                    .not_full
+                    .wait_timeout(state, Duration::from_millis(1))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0
+            };
             next.send_wait_count = next.send_wait_count.saturating_add(1);
             next.send_wait_duration = next
                 .send_wait_duration
