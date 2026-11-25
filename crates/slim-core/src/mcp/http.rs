@@ -366,16 +366,26 @@ impl HttpShared {
     /// Answers a server-to-client request received on an SSE stream with a
     /// fresh POST (`ping` and `roots/list` are served, everything else is
     /// MethodNotFound) so the remote side never waits on us.
-    async fn answer_server_request(&self, id: Value, method: &str) {
+    async fn answer_server_request(&self, id: Value, method: &str, deadline: Option<Instant>) {
         let response = self.context.answer_request(&id, method);
-        let _ = tokio::time::timeout(self.timeout, self.post(&response).send()).await;
+        let budget = deadline
+            .map(|d| d.saturating_duration_since(Instant::now()).min(self.timeout))
+            .unwrap_or(self.timeout);
+        if budget.is_zero() {
+            return;
+        }
+        let _ = tokio::time::timeout(
+            budget,
+            self.send_authed(|| self.post(&response), "server request response"),
+        )
+        .await;
     }
 
     /// Routes one message that is not the awaited response.
-    async fn dispatch_inbound(&self, inbound: Inbound) {
+    async fn dispatch_inbound(&self, inbound: Inbound, deadline: Option<Instant>) {
         match inbound {
             Inbound::ServerRequest { id, method } => {
-                self.answer_server_request(id, &method).await;
+                self.answer_server_request(id, &method, deadline).await;
             }
             Inbound::Progress { token, update } => self.deliver_progress(token, update),
             Inbound::Notification { method, params } => {
@@ -551,7 +561,7 @@ impl HttpShared {
                 };
                 match classify_inbound(message, Some(expected_id)) {
                     Inbound::Response(result) => return Ok(StreamEnd::Response(result)),
-                    other => self.dispatch_inbound(other).await,
+                    other => self.dispatch_inbound(other, Some(*deadline)).await,
                 }
             }
         }
@@ -617,7 +627,7 @@ impl HttpShared {
                     continue;
                 };
                 let inbound = classify_inbound(message, None);
-                self.dispatch_inbound(inbound).await;
+                self.dispatch_inbound(inbound, None).await;
             }
         }
         Ok(())

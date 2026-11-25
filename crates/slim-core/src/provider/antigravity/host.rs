@@ -176,34 +176,42 @@ fn pool() -> &'static Mutex<HashMap<String, Arc<Mutex<Option<AgyProcess>>>>> {
 }
 
 async fn host_slot(key: &str) -> Arc<Mutex<Option<AgyProcess>>> {
-    let mut map = pool().lock().await;
-    // Best-effort cleanup of idle slots when the pool grows.
-    if map.len() > 16 {
-        let mut stale = Vec::new();
-        for (k, slot) in map.iter() {
-            if k == key {
-                continue;
-            }
-            if let Ok(mut guard) = slot.try_lock() {
-                if guard
-                    .as_ref()
-                    .is_some_and(|p| p.last_used.elapsed() > IDLE_RETIRE)
-                {
-                    if let Some(mut proc) = guard.take() {
-                        proc.kill().await;
+    let mut to_kill: Vec<AgyProcess> = Vec::new();
+    let slot = {
+        let mut map = pool().lock().await;
+        // Best-effort cleanup of idle slots when the pool grows; kill processes
+        // after dropping the global pool lock so concurrent turns never block.
+        if map.len() > 16 {
+            let mut stale = Vec::new();
+            for (k, slot) in map.iter() {
+                if k == key {
+                    continue;
+                }
+                if let Ok(mut guard) = slot.try_lock() {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|p| p.last_used.elapsed() > IDLE_RETIRE)
+                    {
+                        if let Some(proc) = guard.take() {
+                            to_kill.push(proc);
+                        }
+                        stale.push(k.clone());
                     }
-                    stale.push(k.clone());
                 }
             }
+            for k in stale {
+                map.remove(&k);
+            }
         }
-        for k in stale {
-            map.remove(&k);
-        }
+        Arc::clone(
+            map.entry(key.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(None))),
+        )
+    };
+    for mut proc in to_kill {
+        proc.kill().await;
     }
-    Arc::clone(
-        map.entry(key.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(None))),
-    )
+    slot
 }
 
 /// Runs one Slim runtime turn over `agy acp`, streaming `ProviderEvent`s into `events_tx`.
@@ -332,6 +340,8 @@ async fn drive_turn(
     let mut text_tail = String::new();
     let mut saw_tool_call = false;
 
+    const ACP_EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
     loop {
         let next_event = if saw_tool_call {
             tokio::select! {
@@ -340,6 +350,7 @@ async fn drive_turn(
                     Some(c) => TurnEvent::ToolCall(c),
                     None => TurnEvent::DebounceDone,
                 },
+                msg = proc.rx.recv() => TurnEvent::Acp(msg.unwrap_or(AcpMessage::Eof)),
                 _ = tokio::time::sleep(PARALLEL_TOOL_DEBOUNCE) => TurnEvent::DebounceDone,
             }
         } else {
@@ -349,6 +360,15 @@ async fn drive_turn(
                     None => TurnEvent::Acp(AcpMessage::Eof),
                 },
                 msg = proc.rx.recv() => TurnEvent::Acp(msg.unwrap_or(AcpMessage::Eof)),
+                _ = tokio::time::sleep(ACP_EVENT_IDLE_TIMEOUT) => {
+                    return Err(ProviderError::Transport {
+                        safe_to_retry: !emitted_any,
+                        message: format!(
+                            "Antigravity CLI timed out waiting for ACP event after {}s",
+                            ACP_EVENT_IDLE_TIMEOUT.as_secs()
+                        ),
+                    });
+                }
             }
         };
 
@@ -534,13 +554,25 @@ async fn spawn_agy_process(
     .current_dir(cwd)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
     for (k, v) in agy_credential_env() {
         cmd.env(k, v);
     }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn agy acp ({}): {e}", binary.display()))?;
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut reader = tokio::io::BufReader::new(stderr);
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+    }
     let stdin = child
         .stdin
         .take()

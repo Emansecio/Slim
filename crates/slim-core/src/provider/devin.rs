@@ -2519,14 +2519,22 @@ fn parse_connect_frame_with_state(
             state.tool_names.insert(call_id.clone(), name);
         }
         // arguments_json may arrive cumulative (replace) or chunked (append).
-        let previous = state.tool_args.get(&call_id).cloned().unwrap_or_default();
-        let accumulated = if args.starts_with(&previous) {
-            args
+        // Mutate the accumulated buffer in-place to avoid O(N^2) cloning/formatting,
+        // and only treat a frame as cumulative when it strictly extends a non-trivial
+        // prefix (prevents 1-byte repeated chunks like "{" + "{" from corrupting JSON).
+        let entry = state.tool_args.entry(call_id.clone()).or_default();
+        let prev_len = entry.len();
+        let delta_args = if prev_len >= 2 && args.len() > prev_len && args.starts_with(entry.as_str())
+        {
+            let delta = args[prev_len..].to_owned();
+            *entry = args;
+            delta
+        } else if prev_len >= 2 && args == entry.as_str() {
+            String::new()
         } else {
-            format!("{previous}{args}")
+            entry.push_str(&args);
+            args
         };
-        let delta_args = accumulated[previous.len()..].to_owned();
-        state.tool_args.insert(call_id.clone(), accumulated);
         if first_fragment || !delta_args.is_empty() {
             events.push(ProviderEvent::ToolCallDelta {
                 index: None,

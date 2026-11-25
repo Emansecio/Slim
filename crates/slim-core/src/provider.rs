@@ -5773,10 +5773,11 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         let mut received_bytes = 0_usize;
         let mut saw_first_byte = false;
         let mut saw_first_semantic = false;
-        let mut semantic_idle_deadline = started;
-        let first_semantic_deadline = started
+        let stream_started = Instant::now();
+        let mut semantic_idle_deadline = stream_started;
+        let first_semantic_deadline = stream_started
             .checked_add(self.timeouts.first_semantic)
-            .unwrap_or(started);
+            .unwrap_or(stream_started);
         let (saw_done, reached_end) = loop {
             let wait = if saw_first_semantic {
                 semantic_idle_deadline.saturating_duration_since(Instant::now())
