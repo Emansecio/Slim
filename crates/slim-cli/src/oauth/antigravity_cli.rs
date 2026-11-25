@@ -61,7 +61,6 @@ async fn run_agy_login(
     cancel: &mut watch::Receiver<bool>,
     manual_code_rx: oneshot::Receiver<String>,
 ) -> Result<OAuthCredential, OAuthError> {
-    let app_data_dir = temp_dir.join("antigravity-cli");
     let mut cmd = Command::new(binary);
     cmd.args([
         "acp",
@@ -69,7 +68,7 @@ async fn run_agy_login(
         "--gemini-dir",
         &temp_dir.display().to_string(),
         "--app-data-dir",
-        &app_data_dir.display().to_string(),
+        "antigravity-cli",
     ])
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())

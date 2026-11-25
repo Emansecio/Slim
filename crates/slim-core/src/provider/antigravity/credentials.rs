@@ -195,12 +195,38 @@ pub fn parse_agy_stored_credentials(value: &Value) -> Result<AgyCredential, Stri
 }
 
 pub fn export_agy_credentials(gemini_dir: &Path) -> Result<AgyCredential, String> {
-    let path = gemini_dir.join(TOKEN_REL_PATH);
+    let direct = gemini_dir.join(TOKEN_REL_PATH);
+    let path = if direct.is_file() {
+        direct
+    } else {
+        find_oauth_token_file(gemini_dir).ok_or_else(|| {
+            "Antigravity CLI did not write a token file during sign-in".to_owned()
+        })?
+    };
     let raw = std::fs::read_to_string(&path)
         .map_err(|_| "Antigravity CLI did not write a token file during sign-in".to_owned())?;
     let val: Value = serde_json::from_str(&raw)
         .map_err(|_| "Antigravity CLI token file is not valid JSON".to_owned())?;
     parse_agy_stored_credentials(&val)
+}
+
+fn find_oauth_token_file(dir: &Path) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("-oauth-token"))
+            {
+                return Some(p);
+            }
+        } else if p.is_dir() {
+            if let Some(found) = find_oauth_token_file(&p) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 /// Writes an isolated `agy` consumer token file with `0o600` permissions.
