@@ -1310,6 +1310,7 @@ fn prepare_tui_in_with(
         .codex_fast
         .or(layered_config.codex_fast)
         .unwrap_or(false);
+    options.anthropic_fast = parsed.anthropic_fast;
     if configured_effort.is_some() {
         options = options.with_reasoning_effort(effort.id());
     }
@@ -5196,6 +5197,9 @@ fn run_worker(
                         slim_core::provider::ThinkingDisplay::Omitted
                     });
                 }
+                UiCommand::SetAnthropicFast { fast } => {
+                    startup.options.anthropic_fast = fast;
+                }
                 UiCommand::PersistJobs => {
                     if let Err(message) = persist_job_metadata(&mut startup).await {
                         sink.send(UiEvent::Notification { message });
@@ -7508,6 +7512,7 @@ fn cancels_speculative_job(command: &UiCommand) -> bool {
             | UiCommand::SetAntigravityModel { .. }
             | UiCommand::SetXaiModel { .. }
             | UiCommand::SetThinkingDisplay { .. }
+            | UiCommand::SetAnthropicFast { .. }
             | UiCommand::ResumePrevious
             | UiCommand::ResumeSession { .. }
             | UiCommand::NewSession

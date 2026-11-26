@@ -110,6 +110,7 @@ struct StreamingCallBuffer {
     id: String,
     name: String,
     args: String,
+    initial_args: Option<String>,
     scanned_offset: usize,
     in_codemode_list: bool,
     wants_index: bool,
@@ -123,6 +124,7 @@ impl StreamingCallBuffer {
             id,
             name,
             args: String::new(),
+            initial_args: None,
             scanned_offset: 0,
             in_codemode_list: false,
             wants_index: false,
@@ -228,7 +230,15 @@ pub(crate) struct StreamSpeculator {
     prewarmed_codemode: bool,
     prewarmed_index: bool,
     anthropic_blocks: HashMap<u32, StreamingCallBuffer>,
+    /// Tracks the just-opened Anthropic `tool_use` block so its paired
+    /// `ProviderEvent::ToolCall` from `content_block_start` does not trip the
+    /// legacy `force_barrier()`.
+    last_anthropic_start: Option<(u32, String)>,
     chat_slots: HashMap<u32, StreamingCallBuffer>,
+    /// Maps tool-call ids to distinct synthetic slots when a Chat/Connect wire
+    /// omits `index` (`index: None`), preventing parallel calls from colliding.
+    chat_id_to_slot: HashMap<String, u32>,
+    next_synthetic_chat_slot: u32,
     active_chat_index: Option<u32>,
     hazards: SpeculativeHazardTracker,
     dispatched: Vec<(String, SpeculativeReadEntry)>,
@@ -245,7 +255,10 @@ impl StreamSpeculator {
             prewarmed_codemode: false,
             prewarmed_index: false,
             anthropic_blocks: HashMap::new(),
+            last_anthropic_start: None,
             chat_slots: HashMap::new(),
+            chat_id_to_slot: HashMap::new(),
+            next_synthetic_chat_slot: 10_000,
             active_chat_index: None,
             hazards: SpeculativeHazardTracker::default(),
             dispatched: Vec::new(),
@@ -278,8 +291,10 @@ impl StreamSpeculator {
                     *index,
                     StreamingCallBuffer::new(id.clone(), name.clone()),
                 );
+                self.last_anthropic_start = Some((*index, name.clone()));
             }
             ProviderEvent::ToolCallInputDelta { index, partial_json } => {
+                self.last_anthropic_start = None;
                 let Some(buf) = self.anthropic_blocks.get_mut(index) else {
                     return;
                 };
@@ -287,13 +302,22 @@ impl StreamSpeculator {
                 self.scan_buffer_for_prewarm_anthropic(*index);
             }
             ProviderEvent::ContentBlockStop { index } => {
+                if self
+                    .last_anthropic_start
+                    .as_ref()
+                    .is_some_and(|(start_idx, _)| start_idx == index)
+                {
+                    self.last_anthropic_start = None;
+                }
                 if let Some(mut buf) = self.anthropic_blocks.remove(index) {
                     if !buf.dispatched && !buf.id.is_empty() && !buf.name.is_empty() {
                         buf.dispatched = true;
-                        let args = if buf.args.trim().is_empty() {
-                            "{}"
-                        } else {
+                        let args = if !buf.args.trim().is_empty() {
                             buf.args.as_str()
+                        } else if let Some(initial) = buf.initial_args.as_deref() {
+                            initial
+                        } else {
+                            "{}"
                         };
                         self.hazards.open_non_readonly.remove(&format!("a:{index}"));
                         self.dispatch_complete_call(&buf.id, &buf.name, args);
@@ -307,7 +331,25 @@ impl StreamSpeculator {
                 name,
                 arguments,
             } => {
-                let effective_index = index.unwrap_or_else(|| self.active_chat_index.unwrap_or(0));
+                self.last_anthropic_start = None;
+                let effective_index = match index {
+                    Some(idx) => *idx,
+                    None => {
+                        if let Some(id_val) = id.as_deref().filter(|s| !s.is_empty()) {
+                            if let Some(&mapped) = self.chat_id_to_slot.get(id_val) {
+                                mapped
+                            } else {
+                                let slot = self.next_synthetic_chat_slot;
+                                self.next_synthetic_chat_slot =
+                                    self.next_synthetic_chat_slot.saturating_add(1);
+                                self.chat_id_to_slot.insert(id_val.to_owned(), slot);
+                                slot
+                            }
+                        } else {
+                            self.active_chat_index.unwrap_or(0)
+                        }
+                    }
+                };
                 if self
                     .active_chat_index
                     .is_some_and(|prev| prev != effective_index)
@@ -360,6 +402,17 @@ impl StreamSpeculator {
                 {
                     self.aborted_by_secret = true;
                     self.cfg.spec_cancel.cancel();
+                } else if let Some((start_idx, start_name)) = self.last_anthropic_start.take() {
+                    if start_name == *name {
+                        if let Some(buf) = self.anthropic_blocks.get_mut(&start_idx) {
+                            let trimmed = arguments.trim();
+                            if !trimmed.is_empty() && trimmed != "{}" {
+                                buf.initial_args = Some(arguments.clone());
+                            }
+                            return;
+                        }
+                    }
+                    self.hazards.force_barrier();
                 } else {
                     self.hazards.force_barrier();
                 }
@@ -1202,5 +1255,106 @@ mod tests {
                 "missing `{expected}` in {paths:?}"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn anthropic_real_adapter_events_dispatch_speculative_reads() {
+        use crate::provider::{AnthropicAdapter, ProviderAdapter, ProviderConfig};
+
+        let root = TempRoot::new("spec-v2-anthropic-real");
+        std::fs::write(root.join("alpha.txt"), "ALPHA\n").unwrap();
+        std::fs::write(root.join("beta.txt"), "BETA\n").unwrap();
+
+        let adapter = AnthropicAdapter::new(ProviderConfig::anthropic(
+            "https://api.anthropic.com/v1/messages",
+            "claude-sonnet-4-6",
+            "sk-ant-test",
+        ))
+        .unwrap();
+        let mut spec = StreamSpeculator::new(make_cfg(&root, crate::OperatingMode::Auto));
+
+        // Feed real parsed SSE events from AnthropicAdapter::parse_event — including
+        // the paired ToolCallStart + ToolCall emitted on content_block_start.
+        let sse_frames = [
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "tool_use", "id": "toolu_1", "name": "read", "input": {} }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "input_json_delta", "partial_json": r#"{"path":"alpha.txt"}"# }
+            }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": { "type": "tool_use", "id": "toolu_2", "name": "read", "input": {} }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": { "type": "input_json_delta", "partial_json": r#"{"path":"beta.txt"}"# }
+            }),
+            json!({ "type": "content_block_stop", "index": 1 }),
+        ];
+        for frame in &sse_frames {
+            for event in adapter.parse_event(frame).unwrap() {
+                spec.on_event(&event);
+            }
+        }
+
+        let (entries, _) = spec.finish(true);
+        assert_eq!(
+            entries.len(),
+            2,
+            "both Anthropic read tool calls must dispatch speculatively during streaming"
+        );
+        let mut outputs = Vec::new();
+        for (id, entry) in entries {
+            let outcome = entry.handle.await.unwrap().expect("speculative read");
+            match outcome {
+                SpeculativeOutcome::Native { outcome, .. } => {
+                    outputs.push((id, outcome.result.output));
+                }
+                _ => panic!("expected Native outcome"),
+            }
+        }
+        assert_eq!(outputs[0], ("toolu_1".into(), "ALPHA\n".into()));
+        assert_eq!(outputs[1], ("toolu_2".into(), "BETA\n".into()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn devin_parallel_tool_calls_without_index_dispatch_all_speculatively() {
+        let root = TempRoot::new("spec-v2-devin-parallel");
+        std::fs::write(root.join("one.txt"), "ONE\n").unwrap();
+        std::fs::write(root.join("two.txt"), "TWO\n").unwrap();
+
+        let mut spec = StreamSpeculator::new(make_cfg(&root, crate::OperatingMode::Auto));
+
+        // Even when a Chat/Connect provider omits `index`, distinct `id`s must map to
+        // distinct slots and all dispatch speculatively.
+        spec.on_event(&ProviderEvent::ToolCallDelta {
+            index: None,
+            id: Some("call_1".into()),
+            name: Some("read".into()),
+            arguments: r#"{"path":"one.txt"}"#.into(),
+        });
+        spec.on_event(&ProviderEvent::ToolCallDelta {
+            index: None,
+            id: Some("call_2".into()),
+            name: Some("read".into()),
+            arguments: r#"{"path":"two.txt"}"#.into(),
+        });
+
+        let (entries, _) = spec.finish(true);
+        assert_eq!(
+            entries.len(),
+            2,
+            "parallel tool calls with index: None must both dispatch speculatively"
+        );
+        assert_eq!(entries[0].0, "call_1");
+        assert_eq!(entries[1].0, "call_2");
     }
 }

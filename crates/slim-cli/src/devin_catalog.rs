@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use slim_core::provider::{
@@ -65,6 +67,15 @@ fn failure(message: &str) -> slim_core::ProviderError {
         message: format!("Devin catalog {message}"),
     }
 }
+
+struct CachedDevinCatalogDisk {
+    modified: Option<SystemTime>,
+    len: u64,
+    snapshot: DevinCatalogSnapshot,
+}
+
+static DEVIN_CATALOG_MEMORY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedDevinCatalogDisk>>> =
+    OnceLock::new();
 
 impl DevinCatalog {
     pub fn production() -> Result<Self, slim_core::ProviderError> {
@@ -166,13 +177,25 @@ impl DevinCatalog {
         {
             return Err(failure("cache path is unsafe"));
         }
+        let modified = metadata.modified().ok();
+        let len = metadata.len();
+        if let Some(cached) = DEVIN_CATALOG_MEMORY_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.cache_path)
+            .filter(|entry| entry.modified == modified && entry.len == len)
+            .map(|entry| entry.snapshot.clone())
+        {
+            return Ok(cached);
+        }
         let bytes = fs::read(&self.cache_path).map_err(|_| failure("cache I/O failed"))?;
         let document: CacheDocument =
             serde_json::from_slice(&bytes).map_err(|_| failure("schema is invalid"))?;
         if document.version != 1 || document.models.is_empty() {
             return Err(failure("schema is invalid"));
         }
-        Ok(DevinCatalogSnapshot {
+        let snapshot = DevinCatalogSnapshot {
             models: document
                 .models
                 .into_iter()
@@ -191,7 +214,23 @@ impl DevinCatalog {
                 })
                 .collect(),
             source: CatalogSource::Cache,
-        })
+        };
+        let mut cache = DEVIN_CATALOG_MEMORY_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 8 {
+            cache.clear();
+        }
+        cache.insert(
+            self.cache_path.clone(),
+            CachedDevinCatalogDisk {
+                modified,
+                len,
+                snapshot: snapshot.clone(),
+            },
+        );
+        Ok(snapshot)
     }
 
     fn write_cache(&self, models: &[DevinCatalogEntry]) -> Result<(), slim_core::ProviderError> {

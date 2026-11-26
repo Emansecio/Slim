@@ -1697,6 +1697,11 @@ pub enum UiCommand {
     SetThinkingDisplay {
         show: bool,
     },
+    /// Updates opt-in Anthropic Fast Mode (`"speed": "fast"`) on the live
+    /// worker without restarting MCP/LSP or losing warm prefix caches.
+    SetAnthropicFast {
+        fast: bool,
+    },
     CancelRun,
     Shutdown,
     /// Reload layered config into the MCP manager and push a fresh snapshot.

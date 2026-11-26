@@ -84,6 +84,7 @@ pub(crate) struct ParsedArgs {
     pub thinking_display: Option<ThinkingDisplay>,
     pub adaptive_reasoning: Option<bool>,
     pub codex_fast: Option<bool>,
+    pub anthropic_fast: bool,
     pub endpoint: Option<String>,
     pub session_path: Option<String>,
     pub resume_path: Option<String>,
@@ -113,6 +114,7 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, CliOutput> {
         thinking_display: None,
         adaptive_reasoning: None,
         codex_fast: None,
+        anthropic_fast: false,
         endpoint: None,
         session_path: None,
         resume_path: None,
@@ -144,6 +146,7 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, CliOutput> {
             "--abandon-pending" => parsed.abandon_pending = true,
             "--fast" => parsed.codex_fast = Some(true),
             "--normal" => parsed.codex_fast = Some(false),
+            "--anthropic-fast" => parsed.anthropic_fast = true,
             "--adaptive-reasoning" => parsed.adaptive_reasoning = Some(true),
             "--verbose" => parsed.verbose = true,
             "--trust-project" => parsed.trust_project = true,
@@ -255,6 +258,7 @@ where
         thinking_display,
         adaptive_reasoning,
         codex_fast,
+        anthropic_fast,
         endpoint,
         session_path,
         resume_path,
@@ -502,6 +506,7 @@ where
             options = options.with_adaptive_reasoning(adaptive);
         }
         options.codex_fast = codex_fast;
+        options.anthropic_fast = anthropic_fast;
         options.trust_project = trust_project;
         options.host_mcp_config = mcp_config.map(std::path::PathBuf::from);
         let provider_result = match resume_preflight {

@@ -177,6 +177,15 @@ fn claude_thinking_on_by_default(model: &str) -> bool {
     )
 }
 
+/// Whether the Anthropic Messages API supports `"speed": "fast"` (Fast Mode)
+/// for this Claude model (Opus 4.6+ / 5.x on the official endpoint).
+pub fn claude_supports_fast_mode(model: &str) -> bool {
+    matches!(
+        claude_generation(model),
+        Some(("opus", major, minor)) if major >= 5 || (major == 4 && minor >= 6)
+    )
+}
+
 /// Documented effort controls for catalog gateways without capability metadata.
 /// Empty means no confirmed effort knob, not that the model cannot reason.
 /// Sources: DeepSeek thinking_mode; Claude effort; xAI text/reasoning.
@@ -2187,6 +2196,68 @@ impl PreparedProviderRequest {
     /// Builds a request whose wire body is already-encoded bytes (Devin's
     /// Connect/protobuf frame) while avoiding a redundant `Value -> String -> Value`
     /// round-trip for identity/accounting.
+    /// Builds a request whose wire body is already-encoded bytes (Devin's
+    /// Connect/protobuf frame) directly from precomputed accounting and prefix
+    /// fingerprints without allocating a redundant JSON `Value` of the history.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts_precomputed<A: ProviderAdapter + ?Sized>(
+        url: String,
+        headers: Vec<(String, String)>,
+        wire_body: Vec<u8>,
+        components: ProviderRequestComponents,
+        stable_prefixes: ProviderRequestFingerprints,
+        input_item_hashes: Vec<u64>,
+        serialized_chars: u64,
+        output_token_limit: Option<u64>,
+        requests_reasoning: bool,
+        scope_credential: Option<String>,
+        adapter: &A,
+    ) -> Self {
+        let mut scope_headers = headers.clone();
+        if let Some(credential) = scope_credential {
+            scope_headers.push(("authorization".to_owned(), format!("Bearer {credential}")));
+        }
+        let mut sensitive_values = adapter.sensitive_values();
+        collect_request_sensitive_values(&url, &scope_headers, &mut sensitive_values);
+        normalize_sensitive_values(&mut sensitive_values);
+        let response_cache_scope_id = adapter.response_cache_scope_id().map_or_else(
+            || credential_scope_identity_for_parts(&url, &scope_headers),
+            u128::from,
+        );
+        let prompt_cache_routing_key = prompt_cache_routing_key(
+            adapter.kind(),
+            adapter.wire_kind(),
+            adapter.model(),
+            &url,
+            &scope_headers,
+            response_cache_scope_id,
+            stable_prefixes,
+        );
+        Self {
+            url,
+            headers,
+            body: wire_body,
+            components,
+            serialized_chars,
+            estimated_tokens: 0,
+            stable_prefixes,
+            prompt_cache_routing_key,
+            output_token_limit,
+            response_cache_scope_id,
+            sensitive_values,
+            response_cache_key: None,
+            input_item_hashes,
+            turn_routing: None,
+            thinking_binding: None,
+            requests_reasoning,
+            connect_request_id: None,
+            layout: None,
+            input_delta_items: None,
+            accounting_anthropic: adapter.wire_kind() == ProviderKind::Anthropic,
+        }
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn from_parts_with_value<A: ProviderAdapter + ?Sized>(
         url: String,
         headers: Vec<(String, String)>,
@@ -8700,13 +8771,19 @@ impl ProviderCache {
 /// or `allOf` at the top level ("input_schema does not support oneOf, allOf,
 /// or anyOf at the top level"). Native admission still enforces those rules
 /// when the call arrives, so only the wire copy drops them.
-fn anthropic_tool_definitions(tools: &[Value]) -> Vec<Value> {
+fn anthropic_tool_definitions(tools: &[Value], eager_streaming: bool) -> Vec<Value> {
     tools
         .iter()
         .map(|tool| {
             let mut tool = tool.clone();
             if let Some(schema) = tool.get_mut("input_schema") {
                 strip_top_level_combinators(schema);
+            }
+            if eager_streaming {
+                if let Some(obj) = tool.as_object_mut() {
+                    obj.entry("eager_input_streaming")
+                        .or_insert(Value::Bool(true));
+                }
             }
             tool
         })
@@ -9450,8 +9527,114 @@ fn malformed_openai_tool_delta() -> ProviderEvent {
 /// serves a subscription (OAuth) token only to requests that carry it.
 const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 
+enum CachedAnthropicEntry {
+    ToolResult {
+        block: Value,
+    },
+    User {
+        content_values: Vec<Value>,
+        wire_msg: Value,
+    },
+    Other {
+        wire_msg: Value,
+        binding: Option<u64>,
+    },
+}
+
+struct CachedAnthropicInput {
+    fp: u64,
+    entry: CachedAnthropicEntry,
+}
+
+fn anthropic_tools_fingerprint(tools: &[Value], eager_streaming: bool) -> u64 {
+    let mut hash = Fnv1a64::new();
+    hash.write(&[u8::from(eager_streaming)]);
+    hash.write(&(tools.len() as u64).to_le_bytes());
+    for tool in tools {
+        canonical_json_hash(tool, &mut hash);
+        hash.write(b"\0");
+    }
+    hash.finish()
+}
+
+fn anthropic_input_fingerprint(adapter: &AnthropicAdapter, message: &ProviderMessage) -> u64 {
+    let mut h = Fnv1a64::new();
+    h.write(message.role.as_bytes());
+    h.write(b"\0");
+    h.write(message.content.as_bytes());
+    h.write(b"\0");
+    if let Some(id) = message.tool_call_id.as_deref() {
+        h.write(&[1]);
+        h.write(id.as_bytes());
+    } else {
+        h.write(&[0]);
+    }
+    h.write(&(message.content_blocks.len() as u64).to_le_bytes());
+    for block in &message.content_blocks {
+        match block {
+            ProviderContentBlock::Text(t) => {
+                h.write(&[1]);
+                h.write(&(t.len() as u64).to_le_bytes());
+                h.write(t.as_bytes());
+            }
+            ProviderContentBlock::Image { media_type, data } => {
+                h.write(&[2]);
+                h.write(media_type.as_bytes());
+                h.write(b"\0");
+                h.write(&(data.len() as u64).to_le_bytes());
+                h.write(data.as_bytes());
+            }
+            ProviderContentBlock::Audio { media_type, data } => {
+                h.write(&[3]);
+                h.write(media_type.as_bytes());
+                h.write(b"\0");
+                h.write(&(data.len() as u64).to_le_bytes());
+                h.write(data.as_bytes());
+            }
+            ProviderContentBlock::File { media_type, data } => {
+                h.write(&[4]);
+                h.write(media_type.as_bytes());
+                h.write(b"\0");
+                h.write(&(data.len() as u64).to_le_bytes());
+                h.write(data.as_bytes());
+            }
+            ProviderContentBlock::Unsupported { kind } => {
+                h.write(&[5]);
+                h.write(kind.as_bytes());
+            }
+        }
+    }
+    h.write(&(message.tool_calls.len() as u64).to_le_bytes());
+    for call in &message.tool_calls {
+        h.write(call.id.as_bytes());
+        h.write(b"\0");
+        h.write(call.name.as_bytes());
+        h.write(b"\0");
+        h.write(call.arguments.as_bytes());
+        h.write(b"\0");
+    }
+    if message.role == "assistant" {
+        let mut count = 0u64;
+        for state in message
+            .responses_reasoning
+            .iter()
+            .filter(|state| state.is_anthropic_thinking() && state.belongs_to(adapter))
+        {
+            count += 1;
+            h.write(&state.binding.unwrap_or(0).to_le_bytes());
+            canonical_json_hash(&state.item, &mut h);
+            h.write(b"\0");
+        }
+        h.write(&count.to_le_bytes());
+    }
+    h.finish()
+}
+
 pub struct AnthropicAdapter {
     config: ProviderConfig,
+    fast_mode: bool,
+    tools_cache: Mutex<Option<(u64, Vec<Value>)>>,
+    wire_prefix_cache: Mutex<Vec<CachedAnthropicInput>>,
 }
 
 impl AnthropicAdapter {
@@ -9469,7 +9652,19 @@ impl AnthropicAdapter {
                 message: "unsupported Anthropic reasoning effort".into(),
             });
         }
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            fast_mode: false,
+            tools_cache: Mutex::new(None),
+            wire_prefix_cache: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Opt-in Anthropic Fast Mode (`"speed": "fast"`, up to 2.5x output speed at 2x cost).
+    /// Applies only on the official Anthropic endpoint for supported Claude models.
+    pub fn with_fast_mode(mut self, enabled: bool) -> Self {
+        self.fast_mode = enabled;
+        self
     }
 
     pub(crate) fn set_system_prompt(&mut self, prompt: impl Into<String>) {
@@ -9483,6 +9678,10 @@ impl AnthropicAdapter {
 
     pub fn set_response_cache_scope_id(&mut self, id: u64) {
         self.config.response_cache_scope_id = id;
+        self.wire_prefix_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     fn cache_control() -> Value {
@@ -9491,6 +9690,89 @@ impl AnthropicAdapter {
 
     fn requires_claude_code_identity(&self) -> bool {
         self.config.auth.is_oauth() && is_official_anthropic_endpoint(&self.config.endpoint)
+    }
+
+    fn cached_tool_definitions(&self, tools: &[Value]) -> Vec<Value> {
+        let eager = is_official_anthropic_endpoint(&self.config.endpoint);
+        let fp = anthropic_tools_fingerprint(tools, eager);
+        {
+            let guard = self.tools_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_fp, cached_defs)) = guard.as_ref() {
+                if *cached_fp == fp && cached_defs.len() == tools.len() {
+                    return cached_defs.clone();
+                }
+            }
+        }
+        let defs = anthropic_tool_definitions(tools, eager);
+        *self.tools_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((fp, defs.clone()));
+        defs
+    }
+
+    fn build_cached_input(&self, message: &ProviderMessage, fp: u64) -> CachedAnthropicInput {
+        let entry = if message.role == "tool" {
+            CachedAnthropicEntry::ToolResult {
+                block: json!({
+                    "type": "tool_result",
+                    "tool_use_id": message.tool_call_id.as_deref().map(anthropic_tool_use_id),
+                    "content": anthropic_message_content(message)
+                }),
+            }
+        } else if message.role == "user" {
+            let content_values = anthropic_content_values(message);
+            let wire_msg = json!({
+                "role": message.role,
+                "content": anthropic_message_content(message)
+            });
+            CachedAnthropicEntry::User {
+                content_values,
+                wire_msg,
+            }
+        } else {
+            let (thinking, binding) = self.own_thinking(message);
+            let wire_msg = if message.role == "assistant" && !message.tool_calls.is_empty() {
+                let mut content = thinking;
+                content.extend(anthropic_content_values(message));
+                for call in &message.tool_calls {
+                    let input = serde_json::from_str::<Value>(&call.arguments)
+                        .unwrap_or_else(|_| Value::String(call.arguments.clone()));
+                    content.push(json!({
+                        "type": "tool_use",
+                        "id": anthropic_tool_use_id(&call.id),
+                        "name": call.name,
+                        "input": input
+                    }));
+                }
+                json!({"role": "assistant", "content": content})
+            } else {
+                // Thinking needs an answer after it in the same message.
+                match (!thinking.is_empty())
+                    .then(|| anthropic_content_values(message))
+                    .filter(|values| !values.is_empty())
+                {
+                    Some(values) => {
+                        let mut content = thinking;
+                        content.extend(values);
+                        json!({"role": "assistant", "content": content})
+                    }
+                    None => {
+                        let content = if message.role == "assistant"
+                            && message.content.is_empty()
+                            && message.content_blocks.is_empty()
+                        {
+                            Value::String("[no text output]".into())
+                        } else {
+                            anthropic_message_content(message)
+                        };
+                        json!({
+                            "role": message.role,
+                            "content": content
+                        })
+                    }
+                }
+            };
+            CachedAnthropicEntry::Other { wire_msg, binding }
+        };
+        CachedAnthropicInput { fp, entry }
     }
 
     /// Prepends the Claude Code identity block that Anthropic requires before
@@ -9521,86 +9803,71 @@ impl AnthropicAdapter {
     /// with; `bindings` holds, per wire message, what they are bound to.
     fn wire_messages(&self, messages: &[ProviderMessage]) -> (Vec<Value>, Vec<Option<u64>>) {
         let coalesce = is_official_anthropic_endpoint(&self.config.endpoint);
-        let mut wire: Vec<Value> = Vec::with_capacity(messages.len());
-        let mut bindings: Vec<Option<u64>> = Vec::with_capacity(messages.len());
+        let mut cache = self
+            .wire_prefix_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut common = 0usize;
+        for (index, message) in messages.iter().enumerate() {
+            if index >= cache.len() {
+                break;
+            }
+            let fp = anthropic_input_fingerprint(self, message);
+            if cache[index].fp == fp {
+                common += 1;
+            } else {
+                break;
+            }
+        }
+        cache.truncate(common);
+        for message in messages.iter().skip(common) {
+            let fp = anthropic_input_fingerprint(self, message);
+            cache.push(self.build_cached_input(message, fp));
+        }
+
+        let mut wire: Vec<Value> = Vec::with_capacity(cache.len());
+        let mut bindings: Vec<Option<u64>> = Vec::with_capacity(cache.len());
         // The last wire message is a user message of tool results.
         let mut results_open = false;
-        for message in messages {
-            if message.role == "tool" {
-                let block = json!({
-                    "type": "tool_result",
-                    "tool_use_id": message.tool_call_id.as_deref().map(anthropic_tool_use_id),
-                    "content": anthropic_message_content(message)
-                });
-                match wire
-                    .last_mut()
-                    .and_then(|last| last["content"].as_array_mut())
-                {
-                    Some(content) if coalesce && results_open => content.push(block),
-                    _ => {
-                        wire.push(json!({"role": "user", "content": [block]}));
-                        bindings.push(None);
-                    }
-                }
-                results_open = true;
-                continue;
-            }
-            if coalesce && results_open && message.role == "user" {
-                results_open = false;
-                if let Some(content) = wire
-                    .last_mut()
-                    .and_then(|last| last["content"].as_array_mut())
-                {
-                    content.extend(anthropic_content_values(message));
-                    continue;
-                }
-            }
-            results_open = false;
-            let (thinking, binding) = self.own_thinking(message);
-            bindings.push(binding);
-            wire.push(
-                if message.role == "assistant" && !message.tool_calls.is_empty() {
-                    let mut content = thinking;
-                    content.extend(anthropic_content_values(message));
-                    for call in &message.tool_calls {
-                        let input = serde_json::from_str::<Value>(&call.arguments)
-                            .unwrap_or_else(|_| Value::String(call.arguments.clone()));
-                        content.push(json!({
-                            "type": "tool_use",
-                            "id": anthropic_tool_use_id(&call.id),
-                            "name": call.name,
-                            "input": input
-                        }));
-                    }
-                    json!({"role": "assistant", "content": content})
-                } else {
-                    // Thinking needs an answer after it in the same message.
-                    match (!thinking.is_empty())
-                        .then(|| anthropic_content_values(message))
-                        .filter(|values| !values.is_empty())
+        for item in cache.iter() {
+            match &item.entry {
+                CachedAnthropicEntry::ToolResult { block } => {
+                    match wire
+                        .last_mut()
+                        .and_then(|last| last["content"].as_array_mut())
                     {
-                        Some(values) => {
-                            let mut content = thinking;
-                            content.extend(values);
-                            json!({"role": "assistant", "content": content})
-                        }
-                        None => {
-                            let content = if message.role == "assistant"
-                                && message.content.is_empty()
-                                && message.content_blocks.is_empty()
-                            {
-                                Value::String("[no text output]".into())
-                            } else {
-                                anthropic_message_content(message)
-                            };
-                            json!({
-                                "role": message.role,
-                                "content": content
-                            })
+                        Some(content) if coalesce && results_open => content.push(block.clone()),
+                        _ => {
+                            wire.push(json!({"role": "user", "content": [block.clone()]}));
+                            bindings.push(None);
                         }
                     }
-                },
-            );
+                    results_open = true;
+                }
+                CachedAnthropicEntry::User {
+                    content_values,
+                    wire_msg,
+                } => {
+                    if coalesce && results_open {
+                        results_open = false;
+                        if let Some(content) = wire
+                            .last_mut()
+                            .and_then(|last| last["content"].as_array_mut())
+                        {
+                            content.extend(content_values.iter().cloned());
+                            continue;
+                        }
+                    }
+                    results_open = false;
+                    bindings.push(None);
+                    wire.push(wire_msg.clone());
+                }
+                CachedAnthropicEntry::Other { wire_msg, binding } => {
+                    results_open = false;
+                    bindings.push(*binding);
+                    wire.push(wire_msg.clone());
+                }
+            }
         }
         (wire, bindings)
     }
@@ -9653,8 +9920,14 @@ impl AnthropicAdapter {
                 body["thinking"] = json!({"type": "adaptive", "display": display.as_str()});
             }
         }
+        if self.fast_mode
+            && is_official_anthropic_endpoint(&self.config.endpoint)
+            && claude_supports_fast_mode(&self.config.model)
+        {
+            body["speed"] = Value::String("fast".into());
+        }
         if !tools.is_empty() {
-            body["tools"] = Value::Array(anthropic_tool_definitions(tools));
+            body["tools"] = Value::Array(self.cached_tool_definitions(tools));
         }
         // The binding covers the final wire prefix, identity block included;
         // settling before it would drop every block on the OAuth route.
@@ -10610,6 +10883,89 @@ mod finalization_tests {
         assert_eq!(body["tools"][1]["input_schema"], json!({"type": "object"}));
         assert!(body["tools"][2].get("input_schema").is_none());
         assert_eq!(body["tools"].as_array().map(Vec::len), Some(3));
+    }
+
+    #[test]
+    fn anthropic_official_enables_eager_input_streaming_and_fast_mode_opt_in() {
+        let tools = [json!({"name": "read", "description": "Read.", "input_schema": {"type": "object"}})];
+        let official = AnthropicAdapter::new(ProviderConfig::anthropic(
+            "https://api.anthropic.com/v1/messages",
+            "claude-opus-5-5",
+            "sk-ant-test",
+        ))
+        .unwrap();
+        let body: Value = serde_json::from_str(
+            &official
+                .build_messages_request_with_tools(&[ProviderMessage::user("hi")], &tools)
+                .body,
+        )
+        .unwrap();
+        assert_eq!(body["tools"][0]["eager_input_streaming"], json!(true));
+        assert!(body.get("speed").is_none(), "fast mode must be off by default");
+
+        let official_fast = AnthropicAdapter::new(ProviderConfig::anthropic(
+            "https://api.anthropic.com/v1/messages",
+            "claude-opus-5-5",
+            "sk-ant-test",
+        ))
+        .unwrap()
+        .with_fast_mode(true);
+        let body_fast: Value = serde_json::from_str(
+            &official_fast
+                .build_messages_request_with_tools(&[ProviderMessage::user("hi")], &tools)
+                .body,
+        )
+        .unwrap();
+        assert_eq!(body_fast["speed"], json!("fast"));
+
+        let proxy = AnthropicAdapter::new(ProviderConfig::anthropic(
+            "https://proxy.example/v1/messages",
+            "claude-opus-5-5",
+            "sk-ant-test",
+        ))
+        .unwrap()
+        .with_fast_mode(true);
+        let body_proxy: Value = serde_json::from_str(
+            &proxy
+                .build_messages_request_with_tools(&[ProviderMessage::user("hi")], &tools)
+                .body,
+        )
+        .unwrap();
+        assert!(body_proxy["tools"][0].get("eager_input_streaming").is_none());
+        assert!(body_proxy.get("speed").is_none());
+    }
+
+    #[test]
+    fn anthropic_wire_prefix_cache_is_byte_identical_to_cold_adapter() {
+        let tools = [json!({"name": "read", "description": "Read.", "input_schema": {"type": "object"}})];
+        let warm = AnthropicAdapter::new(ProviderConfig::anthropic(
+            "https://api.anthropic.com/v1/messages",
+            "claude-sonnet-4-6",
+            "sk-ant-test",
+        ))
+        .unwrap();
+        let m1 = ProviderMessage::user("inspect files");
+        let m2 = ProviderMessage::assistant(
+            "checking",
+            vec![ProviderToolCall {
+                id: "toolu_1".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"a.rs"}"#.into(),
+            }],
+        );
+        let m3 = ProviderMessage::tool("toolu_1", "read", "contents of a");
+        let m4 = ProviderMessage::user("next step");
+        let _ = warm.build_messages_request_with_tools(&[m1.clone(), m2.clone()], &tools);
+        let warm_req =
+            warm.build_messages_request_with_tools(&[m1.clone(), m2.clone(), m3.clone(), m4.clone()], &tools);
+        let cold = AnthropicAdapter::new(ProviderConfig::anthropic(
+            "https://api.anthropic.com/v1/messages",
+            "claude-sonnet-4-6",
+            "sk-ant-test",
+        ))
+        .unwrap();
+        let cold_req = cold.build_messages_request_with_tools(&[m1, m2, m3, m4], &tools);
+        assert_eq!(warm_req.body, cold_req.body);
     }
 
     #[test]

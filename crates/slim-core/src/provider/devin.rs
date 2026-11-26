@@ -538,6 +538,12 @@ struct PendingChatBody {
     tools_fp: u64,
     /// Compactable history byte count captured when this request was prepared.
     history_bytes: usize,
+    /// Precomputed component byte accounting (avoids building a full JSON summary).
+    components: super::ProviderRequestComponents,
+    /// Precomputed system + tools prefix fingerprints.
+    stable_prefixes: super::ProviderRequestFingerprints,
+    /// Per-message fingerprints captured from the incremental prefix cache.
+    input_item_hashes: Vec<u64>,
 }
 
 #[derive(Clone)]
@@ -1731,6 +1737,10 @@ struct DevinStreamState {
     /// chunked argument streams both finish with the full payload.
     tool_args: BTreeMap<String, String>,
     tool_names: BTreeMap<String, String>,
+    /// Stable 0-based slot index per tool-call id so parallel tool calls emit
+    /// distinct `ToolCallDelta { index: Some(slot), .. }` indices for streaming
+    /// speculation and normalization.
+    tool_indices: HashMap<String, u32>,
     last_tool_id: Option<String>,
     stop_reason: u64,
     saw_trailer: bool,
@@ -1784,6 +1794,8 @@ struct CachedEncodedMessage {
     encoded_field: Vec<u8>,
     /// Inner `ChatMessagePrompt` payload length (matches `compactable_history_bytes`).
     raw_len: usize,
+    /// Component accounting bucket: 0 = system/developer, 1 = tool, 2 = history.
+    bucket: u8,
     /// Whether this message emitted a prompt entry (used for `active_tail` accounting).
     emitted: bool,
 }
@@ -1981,6 +1993,11 @@ fn encode_single_message_for_cache(
         }
         _ => None,
     };
+    let bucket = match message.role.as_str() {
+        "system" | "developer" => 0,
+        "tool" => 1,
+        _ => 2,
+    };
     match parts {
         Some(parts) => {
             let payload = encode_chat_message_prompt(&parts);
@@ -1991,6 +2008,7 @@ fn encode_single_message_for_cache(
                 msg_fp,
                 encoded_field,
                 raw_len,
+                bucket,
                 emitted: true,
             }
         }
@@ -1998,6 +2016,7 @@ fn encode_single_message_for_cache(
             msg_fp,
             encoded_field: Vec::new(),
             raw_len: 0,
+            bucket,
             emitted: false,
         },
     }
@@ -2010,7 +2029,7 @@ const TOOLS_MEMO_ENCODINGS: usize = 8;
 /// `ChatToolDefinition` bytes per `(tools fingerprint, chat_model_uid)`.
 #[derive(Default)]
 struct ToolsMemo {
-    tools: Option<(u64, Arc<[Value]>)>,
+    tools: Option<(u64, Arc<[Value]>, u64)>,
     encoded: HashMap<(u64, String), Arc<Vec<u8>>>,
 }
 
@@ -2151,7 +2170,7 @@ impl DevinAdapter {
             _ => 0,
         };
 
-        let (mut body, history_bytes) = {
+        let (mut body, history_bytes, mut components, input_item_hashes) = {
             let mut cache = self
                 .prompt_prefix_cache
                 .lock()
@@ -2187,7 +2206,24 @@ impl DevinAdapter {
             proto_string_field(&mut body, 2, system_prompt);
             let mut history_bytes = 0usize;
             let mut seen_emitted = 0usize;
+            let mut components = super::ProviderRequestComponents {
+                system_bytes: system_prompt.len() as u64,
+                tool_schema_bytes: 0,
+                history_bytes: 0,
+                tool_result_bytes: 0,
+            };
+            let mut input_item_hashes = Vec::with_capacity(cache.entries.len());
             for entry in &cache.entries {
+                input_item_hashes.push(entry.msg_fp);
+                let accounted = entry.raw_len as u64;
+                match entry.bucket {
+                    0 => components.system_bytes = components.system_bytes.saturating_add(accounted),
+                    1 => {
+                        components.tool_result_bytes =
+                            components.tool_result_bytes.saturating_add(accounted);
+                    }
+                    _ => components.history_bytes = components.history_bytes.saturating_add(accounted),
+                }
                 if entry.emitted {
                     body.extend_from_slice(&entry.encoded_field);
                     if seen_emitted < compactable_emitted {
@@ -2196,7 +2232,7 @@ impl DevinAdapter {
                     seen_emitted += 1;
                 }
             }
-            (body, history_bytes)
+            (body, history_bytes, components, input_item_hashes)
         };
         self.history_bytes.store(history_bytes, Ordering::Relaxed);
         proto_varint_field(&mut body, 7, REQUEST_TYPE_CASCADE);
@@ -2210,7 +2246,12 @@ impl DevinAdapter {
         proto_varint_field(&mut body, 20, PLANNER_MODE_DEFAULT);
         proto_string_field(&mut body, 22, &random_uuid());
 
-        let (shared_tools, tools_fp) = self.shared_tools(tools);
+        let (shared_tools, tools_fp, tool_schema_bytes) = self.shared_tools(tools);
+        components.tool_schema_bytes = tool_schema_bytes;
+        let stable_prefixes = super::ProviderRequestFingerprints {
+            system: super::fnv1a64(system_prompt.as_bytes()),
+            tools: tools_fp,
+        };
         let router_prompt = if self.model_router {
             // The router scores the current user turn on its own.
             messages
@@ -2245,25 +2286,32 @@ impl DevinAdapter {
             tools: shared_tools,
             tools_fp,
             history_bytes,
+            components,
+            stable_prefixes,
+            input_item_hashes,
         }
     }
 
     /// The request's tool list, shared with the previous request while the
     /// tools are unchanged instead of cloned every turn.
-    fn shared_tools(&self, tools: &[Value]) -> (Arc<[Value]>, u64) {
+    fn shared_tools(&self, tools: &[Value]) -> (Arc<[Value]>, u64, u64) {
         let fp = tools_fingerprint(tools);
         let mut memo = self
             .tools_memo
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some((cached_fp, cached)) = &memo.tools {
+        if let Some((cached_fp, cached, schema_bytes)) = &memo.tools {
             if *cached_fp == fp && cached.as_ref() == tools {
-                return (Arc::clone(cached), fp);
+                return (Arc::clone(cached), fp, *schema_bytes);
             }
         }
+        let schema_bytes = tools
+            .iter()
+            .map(super::provider_serialized_value_bytes)
+            .fold(0u64, u64::saturating_add);
         let shared: Arc<[Value]> = Arc::from(tools.to_vec());
-        memo.tools = Some((fp, Arc::clone(&shared)));
-        (shared, fp)
+        memo.tools = Some((fp, Arc::clone(&shared), schema_bytes));
+        (shared, fp, schema_bytes)
     }
 
     /// [`Self::encode_tools`] memoized by `(tools fingerprint, chat_model_uid)`.
@@ -2336,26 +2384,12 @@ impl DevinAdapter {
         system_prompt_override: Option<&str>,
         include_prompt_cache: bool,
     ) -> PreparedProviderRequest {
-        let pending = self.build_pending(messages, tools, system_prompt_override, include_prompt_cache);
-        let system = system_prompt_override
-            .or(self.system_prompt.as_deref())
-            .unwrap_or_default();
-        // The routed identity is opaque JSON: provider, model, endpoint and the
-        // per-item digests — the same inputs a JSON request would fingerprint.
-        let summary = json!({
-            "provider": "devin",
-            "model": self.model_id,
-            "system": system,
-            "tools": tools.iter().map(|tool| tool.get("name").cloned().unwrap_or_default()).collect::<Vec<_>>(),
-            "messages": messages.iter().map(|message| json!({
-                "role": message.role,
-                "content": message.content,
-                "tool_calls": message.tool_calls.iter().map(|call| json!({"id": call.id, "name": call.name, "arguments": call.arguments})).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>(),
-        });
+        let mut pending =
+            self.build_pending(messages, tools, system_prompt_override, include_prompt_cache);
         // The credential travels inside the protobuf `Metadata.api_key`, never
-        // in a header; `from_parts` carries it as the scope credential so
-        // credential identity + redaction still see it without a wire header.
+        // in a header; `from_parts_precomputed` carries it as the scope
+        // credential so credential identity + redaction still see it without
+        // allocating a redundant JSON copy of the whole conversation.
         let headers = vec![
             ("content-type".to_owned(), "application/connect+proto".to_owned()),
             ("connect-protocol-version".to_owned(), "1".to_owned()),
@@ -2368,12 +2402,23 @@ impl DevinAdapter {
         // envelope, so we avoid cloning the full protobuf payload here while
         // keeping `body()` non-empty and `serialized_chars` accurate.
         let serialized_chars = pending.body.len() as u64;
-        let request = PreparedProviderRequest::from_parts_with_value(
+        let components = pending.components;
+        let stable_prefixes = pending.stable_prefixes;
+        let input_item_hashes = std::mem::take(&mut pending.input_item_hashes);
+        let requests_reasoning = self
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(|effort| !matches!(effort, "off" | "none"));
+        let request = PreparedProviderRequest::from_parts_precomputed(
             url,
             headers,
             b"devin-pending".to_vec(),
-            &summary,
+            components,
+            stable_prefixes,
+            input_item_hashes,
             serialized_chars,
+            Some(u64::from(self.max_output_tokens)),
+            requests_reasoning,
             Some(self.api_key.clone()),
             self,
         )
@@ -2887,8 +2932,13 @@ fn parse_connect_frame_with_state(
             args
         };
         if first_fragment || !delta_args.is_empty() {
+            let next_slot = state.tool_indices.len() as u32;
+            let slot_index = *state
+                .tool_indices
+                .entry(call_id.clone())
+                .or_insert(next_slot);
             events.push(ProviderEvent::ToolCallDelta {
-                index: None,
+                index: Some(slot_index),
                 id: Some(call_id.clone()),
                 name: state.tool_names.get(&call_id).cloned(),
                 arguments: delta_args,
@@ -3012,8 +3062,9 @@ fn parse_trailer_with_state(
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
     for id in empty_calls {
+        let slot_index = state.tool_indices.get(&id).copied();
         events.push(ProviderEvent::ToolCallDelta {
-            index: None,
+            index: slot_index,
             id: Some(id),
             name: None,
             arguments: "{}".to_owned(),
@@ -3759,6 +3810,9 @@ mod tests {
             tools: Arc::from(Vec::new()),
             tools_fp: 0,
             history_bytes: 0,
+            components: super::super::ProviderRequestComponents::default(),
+            stable_prefixes: super::super::ProviderRequestFingerprints::default(),
+            input_item_hashes: Vec::new(),
         }
     }
 
@@ -3880,8 +3934,8 @@ mod tests {
     fn encoded_tools_are_memoized_per_tool_list_and_chat_uid() {
         let adapter = adapter();
         let tools = vec![json!({"name": "read", "description": "Read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}})];
-        let (shared, fp) = adapter.shared_tools(&tools);
-        let (again, again_fp) = adapter.shared_tools(&tools);
+        let (shared, fp, _) = adapter.shared_tools(&tools);
+        let (again, again_fp, _) = adapter.shared_tools(&tools);
         assert_eq!(fp, again_fp);
         assert!(Arc::ptr_eq(&shared, &again), "unchanged tools are shared, not cloned");
         let first = adapter.encoded_tools(&shared, fp, "uid-a");
@@ -3893,7 +3947,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &gemini));
         // Changed tools get a new fingerprint and encoding.
         let changed = vec![json!({"name": "write", "description": "Write", "input_schema": {"type": "object"}})];
-        let (changed_shared, changed_fp) = adapter.shared_tools(&changed);
+        let (changed_shared, changed_fp, _) = adapter.shared_tools(&changed);
         assert_ne!(changed_fp, fp);
         assert!(!Arc::ptr_eq(&changed_shared, &shared));
         let encoded = adapter.encoded_tools(&changed_shared, changed_fp, "uid-a");
@@ -4018,9 +4072,32 @@ mod tests {
         // Only assert default when the test environment does not override SLIM_REQUEST_COMPRESSION.
         if std::env::var_os("SLIM_REQUEST_COMPRESSION").is_none() {
             assert_eq!(
-                devin_policy,
-                super::super::RequestCompressionPolicy::parse("gzip:devin")
+                devin_policy.codec_for("devin", DEVIN_DEFAULT_BASE_URL),
+                Some(super::super::RequestCompression::Gzip)
             );
         }
+    }
+
+    #[test]
+    fn parallel_tool_calls_assign_distinct_indices() {
+        let adapter = adapter();
+        let mut frame = Vec::new();
+        proto_message_field(&mut frame, 6, encode_tool_call("call_a", "read", r#"{"path":"a.rs"}"#));
+        proto_message_field(&mut frame, 6, encode_tool_call("call_b", "read", r#"{"path":"b.rs"}"#));
+        let events = adapter.parse_connect_frame(&frame, false).unwrap();
+        let indices: Vec<(Option<u32>, Option<String>)> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                ProviderEvent::ToolCallDelta { index, id, .. } => Some((index, id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            indices,
+            vec![
+                (Some(0), Some("call_a".into())),
+                (Some(1), Some("call_b".into())),
+            ]
+        );
     }
 }

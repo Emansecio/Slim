@@ -465,6 +465,9 @@ pub struct ProviderRunOptions {
     /// without mutating prompt-cached prefix (`None` checks `SLIM_ADAPTIVE_REASONING`).
     pub adaptive_reasoning: Option<bool>,
     pub codex_fast: bool,
+    /// Opt-in Anthropic Fast Mode (`"speed": "fast"`, 2x token cost). Never
+    /// inherited from `codex_fast` in `slim.toml`.
+    pub anthropic_fast: bool,
     pub max_turns: Option<usize>,
     /// Wall-clock budget of one run, in seconds.
     pub time_budget_secs: Option<u64>,
@@ -2811,6 +2814,7 @@ pub(crate) async fn execute_provider_turn_async(
         api_key.clone(),
         request.account_id,
         options.codex_fast,
+        options.anthropic_fast,
         reasoning_effort.as_deref(),
         options.thinking_display,
         options.provider_session_id.as_deref(),
@@ -2968,6 +2972,7 @@ async fn dispatch_bound_adapter(
     api_key: String,
     account_id: Option<String>,
     codex_fast: bool,
+    anthropic_fast: bool,
     reasoning_effort: Option<&str>,
     thinking_display: Option<slim_core::provider::ThinkingDisplay>,
     provider_session_id: Option<&str>,
@@ -3050,7 +3055,8 @@ async fn dispatch_bound_adapter(
             if let Some(display) = thinking_display {
                 config = config.with_thinking_display(display);
             }
-            let adapter = AnthropicAdapter::new(config.with_max_output_tokens(max_output_tokens))?;
+            let adapter = AnthropicAdapter::new(config.with_max_output_tokens(max_output_tokens))?
+                .with_fast_mode(anthropic_fast);
             run_loop!(adapter, AnthropicAdapter)
         }
         ProviderKind::OpenCodeGo => {
@@ -3240,6 +3246,7 @@ pub(crate) async fn execute_speculative_compaction(
         request.api_key,
         request.account_id,
         options.codex_fast,
+        options.anthropic_fast,
         options.reasoning_effort.as_deref(),
         options.thinking_display,
         options.provider_session_id.as_deref(),
@@ -3340,6 +3347,7 @@ pub(crate) async fn run_keep_alive_ping_with_options(
         request.api_key,
         request.account_id,
         options.codex_fast,
+        options.anthropic_fast,
         options.reasoning_effort.as_deref(),
         options.thinking_display,
         options.provider_session_id.as_deref(),
