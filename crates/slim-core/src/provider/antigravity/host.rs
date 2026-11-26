@@ -887,11 +887,48 @@ fn extract_update_text(update: &Value) -> Option<String> {
     update.get("text").and_then(Value::as_str).map(str::to_owned)
 }
 
+/// Safe byte ceiling for a reconstructed transcript sent in a single `session/prompt`.
+/// `agy acp` truncates `USER_INPUT` around ~191 KiB (tail-dropped!), so keeping
+/// the transcript under 100 KiB leaves generous headroom for `<system-reminder>`
+/// and guarantees the latest assistant reply and user request are never cut off.
+const MAX_TRANSCRIPT_BYTES: usize = 100 * 1024;
+/// Cap for historical `[tool ...]` outputs when rebuilding a transcript after a
+/// process restart or session resume.
+const MAX_OLD_TOOL_OUTPUT_BYTES: usize = 1_500;
+
+fn trailing_tool_messages(messages: &[Value]) -> impl Iterator<Item = &Value> {
+    messages
+        .iter()
+        .rev()
+        .take_while(|m| {
+            matches!(
+                m.get("role").and_then(Value::as_str),
+                Some("tool" | "developer")
+            )
+        })
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+}
+
+#[cfg(test)]
+pub(crate) fn has_matching_parked_results_in(
+    parked_ids: &HashSet<String>,
+    messages: &[Value],
+) -> bool {
+    if parked_ids.is_empty() {
+        return false;
+    }
+    trailing_tool_messages(messages).any(|m| {
+        m.get("tool_call_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| parked_ids.contains(id))
+    })
+}
+
 fn has_matching_parked_results(proc: &AgyProcess, messages: &[Value]) -> bool {
     if proc.parked.is_empty() {
         return false;
     }
-    messages.iter().rev().take_while(|m| m.get("role").and_then(Value::as_str) == Some("tool")).any(|m| {
+    trailing_tool_messages(messages).any(|m| {
         m.get("tool_call_id")
             .and_then(Value::as_str)
             .is_some_and(|id| proc.parked.contains_key(id))
@@ -899,11 +936,7 @@ fn has_matching_parked_results(proc: &AgyProcess, messages: &[Value]) -> bool {
 }
 
 fn deliver_parked_tool_results(proc: &mut AgyProcess, messages: &[Value]) {
-    for msg in messages
-        .iter()
-        .rev()
-        .take_while(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
-    {
+    for msg in trailing_tool_messages(messages) {
         let Some(id) = msg.get("tool_call_id").and_then(Value::as_str) else {
             continue;
         };
@@ -922,9 +955,30 @@ fn deliver_parked_tool_results(proc: &mut AgyProcess, messages: &[Value]) {
     }
 }
 
-fn format_transcript(messages: &[Value]) -> String {
-    let mut out = String::new();
-    for msg in messages {
+fn truncate_utf8_middle(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let head_budget = (max_bytes * 2) / 3;
+    let tail_budget = max_bytes.saturating_sub(head_budget);
+    let head_end = text.floor_char_boundary(head_budget.min(text.len()));
+    let tail_start = text.ceil_char_boundary(text.len().saturating_sub(tail_budget));
+    let omitted = tail_start.saturating_sub(head_end);
+    format!(
+        "{}\n[... {omitted} bytes omitted ...]\n{}",
+        &text[..head_end],
+        &text[tail_start..]
+    )
+}
+
+pub(crate) fn format_transcript(messages: &[Value]) -> String {
+    let last_user_idx = messages
+        .iter()
+        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"));
+    let mut entries: Vec<String> = Vec::new();
+    let mut saw_non_user_before = false;
+
+    for (idx, msg) in messages.iter().enumerate() {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
         if role == "system" {
             continue;
@@ -933,22 +987,73 @@ fn format_transcript(messages: &[Value]) -> String {
         if content.trim().is_empty() {
             continue;
         }
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        match role {
-            "user" => out.push_str(content),
+        let formatted = match role {
+            "user" => {
+                if saw_non_user_before {
+                    format!("[user]\n{content}")
+                } else {
+                    content.to_owned()
+                }
+            }
             "assistant" => {
-                out.push_str("[previous assistant]\n");
-                out.push_str(content);
+                saw_non_user_before = true;
+                format!("[previous assistant]\n{content}")
             }
             "tool" => {
+                saw_non_user_before = true;
                 let name = msg.get("name").and_then(Value::as_str).unwrap_or("tool");
-                out.push_str(&format!("[tool {name}]\n{content}"));
+                let is_old_tool = last_user_idx.is_some_and(|u| idx < u);
+                let body = if is_old_tool && content.len() > MAX_OLD_TOOL_OUTPUT_BYTES {
+                    truncate_utf8_middle(content, MAX_OLD_TOOL_OUTPUT_BYTES)
+                } else {
+                    content.to_owned()
+                };
+                format!("[tool {name}]\n{body}")
             }
-            _ => out.push_str(content),
+            _ => {
+                saw_non_user_before = true;
+                content.to_owned()
+            }
+        };
+        entries.push(formatted);
+    }
+
+    if entries.is_empty() {
+        return String::new();
+    }
+
+    let total_bytes: usize = entries.iter().map(String::len).sum::<usize>()
+        + entries.len().saturating_sub(1) * 2;
+    if total_bytes <= MAX_TRANSCRIPT_BYTES {
+        return entries.join("\n\n");
+    }
+
+    // Tail-first selection: always preserve the newest user prompt and as many
+    // recent turns (`[previous assistant]`, recent tool outputs) as fit safely
+    // below `agy acp`'s ~191 KiB USER_INPUT truncation ceiling.
+    const OMITTED_NOTICE: &str = "[earlier conversation omitted to fit context limit]\n\n";
+    let budget = MAX_TRANSCRIPT_BYTES.saturating_sub(OMITTED_NOTICE.len());
+    let mut kept_rev: Vec<String> = Vec::new();
+    let mut used = 0usize;
+
+    for (rev_i, entry) in entries.into_iter().rev().enumerate() {
+        let sep = if kept_rev.is_empty() { 0 } else { 2 };
+        if used + sep + entry.len() <= budget {
+            used += sep + entry.len();
+            kept_rev.push(entry);
+        } else if rev_i == 0 {
+            // Always keep the newest message (even if individually huge).
+            let clipped = truncate_utf8_middle(&entry, budget);
+            used += clipped.len();
+            kept_rev.push(clipped);
+        } else {
+            break;
         }
     }
+    kept_rev.reverse();
+    let mut out = String::with_capacity(OMITTED_NOTICE.len() + used);
+    out.push_str(OMITTED_NOTICE);
+    out.push_str(&kept_rev.join("\n\n"));
     out
 }
 

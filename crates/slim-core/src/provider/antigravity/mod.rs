@@ -663,4 +663,53 @@ mod tests {
         );
         assert_eq!(host::extract_config_current_value(&payload, "missing"), None);
     }
+
+    #[test]
+    fn format_transcript_preserves_latest_user_prompt_and_assistant_reply_under_cap() {
+        let huge_tool_output = "x".repeat(40_000);
+        let mut messages = vec![json!({ "role": "user", "content": "Analyze Teams architecture" })];
+        for i in 0..10 {
+            messages.push(json!({
+                "role": "tool",
+                "name": format!("read_{i}"),
+                "content": huge_tool_output,
+            }));
+        }
+        messages.push(json!({
+            "role": "assistant",
+            "content": "Here are the 5 bugs I found in Teams."
+        }));
+        messages.push(json!({
+            "role": "user",
+            "content": "Corrija todos os erros detectados por favor."
+        }));
+
+        let transcript = host::format_transcript(&messages);
+        assert!(
+            transcript.len() <= 105 * 1024,
+            "transcript ({} bytes) must stay well below agy acp's 191 KiB USER_INPUT cutoff",
+            transcript.len()
+        );
+        assert!(
+            transcript.contains("Here are the 5 bugs I found in Teams."),
+            "must preserve the previous assistant reply"
+        );
+        assert!(
+            transcript.ends_with("Corrija todos os erros detectados por favor."),
+            "must preserve the latest user prompt at the very end"
+        );
+    }
+
+    #[test]
+    fn parked_results_match_even_when_developer_message_trails_tool_results() {
+        let mut parked = std::collections::HashSet::new();
+        parked.insert("agy_call_1_4".to_owned());
+        let messages = vec![
+            json!({ "role": "user", "content": "check code" }),
+            json!({ "role": "assistant", "content": "" }),
+            json!({ "role": "tool", "tool_call_id": "agy_call_1_4", "content": "file body" }),
+            json!({ "role": "developer", "content": "Runtime budget reminder" }),
+        ];
+        assert!(host::has_matching_parked_results_in(&parked, &messages));
+    }
 }
