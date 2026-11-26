@@ -33,10 +33,11 @@ pub use antigravity::{
     agy_authorization_code, agy_credential_env, agy_credential_key, agy_credential_version,
     agy_gemini_dir, agy_model_value, agy_platform_key, agy_root_dir, antigravity_model,
     antigravity_models, export_agy_credentials, is_antigravity_model_id,
-    parse_agy_stored_credentials, probe_antigravity_models, quota_notice_error,
-    refresh_agy_credentials, resolve_agy_binary, stage_agy_credentials, AgyAuthUrlParser,
-    AgyCredential, AntigravityCatalogEntry, AntigravityCliAdapter, AntigravityModel,
-    AGY_OAUTH_CLIENT_ID, ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL,
+    parse_agy_stored_credentials, prewarm_antigravity_host, probe_antigravity_models,
+    quota_notice_error, refresh_agy_credentials, resolve_agy_binary, stage_agy_credentials,
+    AgyAuthUrlParser, AgyCredential, AntigravityCatalogEntry, AntigravityCliAdapter,
+    AntigravityModel, AGY_OAUTH_CLIENT_ID, ANTIGRAVITY_DEFAULT_BASE_URL,
+    ANTIGRAVITY_DEFAULT_MODEL,
 };
 pub use clinepass::{
     clinepass_model, clinepass_models, fetch_clinepass_catalog, is_clinepass_model_id,
@@ -2090,6 +2091,37 @@ impl PreparedProviderRequest {
     /// (Devin's `Metadata.api_key`): it feeds credential-scope identity and
     /// redaction like a sensitive header, but is stripped from the stored
     /// headers so it never reaches the wire.
+    /// Builds a request whose wire body is already-encoded bytes (Devin's
+    /// Connect/protobuf frame) while avoiding a redundant `Value -> String -> Value`
+    /// round-trip for identity/accounting.
+    pub(crate) fn from_parts_with_value<A: ProviderAdapter + ?Sized>(
+        url: String,
+        headers: Vec<(String, String)>,
+        wire_body: Vec<u8>,
+        identity_value: &Value,
+        serialized_chars: u64,
+        scope_credential: Option<String>,
+        adapter: &A,
+    ) -> Self {
+        let mut scope_headers = headers.clone();
+        if let Some(credential) = scope_credential {
+            scope_headers.push(("authorization".to_owned(), format!("Bearer {credential}")));
+        }
+        let mut request = Self::assemble(
+            url,
+            scope_headers,
+            wire_body,
+            Some(identity_value),
+            None,
+            adapter,
+            None,
+        );
+        request.headers = headers;
+        request.serialized_chars = serialized_chars;
+        request
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn from_parts<A: ProviderAdapter + ?Sized>(
         url: String,
         headers: Vec<(String, String)>,
@@ -4270,6 +4302,20 @@ impl RequestCompressionPolicy {
             .unwrap_or_default()
     }
 
+    /// Reads `SLIM_REQUEST_COMPRESSION` when set; otherwise enables auto-negotiated
+    /// gzip for Devin Connect payloads (protected by automatic uncompressed fallback
+    /// if an edge refuses compression).
+    pub fn from_env_for(kind: ProviderKind) -> Self {
+        match std::env::var("SLIM_REQUEST_COMPRESSION") {
+            Ok(value) => Self::parse(&value),
+            Err(_) if kind == ProviderKind::Devin => Self {
+                codec: Some(RequestCompression::Gzip),
+                providers: vec!["devin".to_owned()],
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
     /// Parses `codec[:provider,provider...]`; anything unrecognized disables.
     pub fn parse(value: &str) -> Self {
         let (codec, providers) = match value.trim().split_once(':') {
@@ -4536,12 +4582,13 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             .map_err(|error| ProviderError::InvalidResponse {
                 message: format!("http client: {error}"),
             })?;
+        let request_compression = RequestCompressionPolicy::from_env_for(adapter.kind());
         Ok(Self {
             client,
             adapter: Arc::new(adapter),
             timeouts,
             cache,
-            request_compression: RequestCompressionPolicy::from_env(),
+            request_compression,
         })
     }
 
@@ -4551,12 +4598,13 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         cache: Option<Arc<ProviderCache>>,
         client: Client,
     ) -> Self {
+        let request_compression = RequestCompressionPolicy::from_env_for(adapter.kind());
         Self {
             client,
             adapter: Arc::new(adapter),
             timeouts,
             cache,
-            request_compression: RequestCompressionPolicy::from_env(),
+            request_compression,
         }
     }
 

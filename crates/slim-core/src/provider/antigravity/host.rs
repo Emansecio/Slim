@@ -1,7 +1,7 @@
 //! Stateful `agy acp` subprocess host: one ACP conversation spans multiple Slim
 //! runtime steps while `McpBridge` parks tool calls at each tool boundary.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
@@ -36,8 +36,9 @@ excludeDefaultComponents: true
 ";
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
-const PARALLEL_TOOL_DEBOUNCE: Duration = Duration::from_millis(25);
+const PARALLEL_TOOL_DEBOUNCE: Duration = Duration::from_millis(8);
 const IDLE_RETIRE: Duration = Duration::from_secs(5 * 60);
+const PREWARM_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 enum AcpMessage {
@@ -62,7 +63,7 @@ struct AgyProcess {
     stdin: ChildStdin,
     rx: mpsc::UnboundedReceiver<AcpMessage>,
     call_rx: mpsc::UnboundedReceiver<ParkedToolCall>,
-    _bridge: McpBridge,
+    bridge: McpBridge,
     next_id: u64,
     tools_key: String,
     system_hash: u64,
@@ -71,6 +72,10 @@ struct AgyProcess {
     advertised_models: Option<Vec<String>>,
     configured_model: Option<String>,
     configured_effort: Option<String>,
+    /// System prompt to inject once as the first `<system-reminder>` item of
+    /// the session's opening `session/prompt` (sending it via `session/new`
+    /// `_meta.antigravity.systemPrompt.append` triggers HTTP 429 on `agy` 1.5.17).
+    pending_system: Option<String>,
     /// Active `session/prompt` JSON-RPC request ID when a turn is in flight.
     active_prompt_id: Option<u64>,
     /// Parked MCP tool calls waiting for Slim's next turn to deliver results.
@@ -224,13 +229,13 @@ pub async fn run_acp_step(
     let account_key = agy_credential_key(&input.credential);
     let cred_version = agy_credential_version(&input.credential);
     let gemini_dir = agy_gemini_dir().join(&account_key);
-    stage_agy_credentials(&input.credential, &gemini_dir).map_err(|message| {
+    ensure_staged_credentials(&input.credential, &gemini_dir, &cred_version).map_err(|message| {
         ProviderError::Transport {
             safe_to_retry: false,
             message,
         }
     })?;
-    write_bridge_agent(&gemini_dir).map_err(|message| ProviderError::Transport {
+    ensure_bridge_agent(&gemini_dir).map_err(|message| ProviderError::Transport {
         safe_to_retry: false,
         message,
     })?;
@@ -241,6 +246,27 @@ pub async fn run_acp_step(
     let slot = host_slot(&slot_key).await;
     let mut guard = slot.lock().await;
 
+    // A prewarmed (or unused) process with `delivered_messages == 0` can adopt
+    // the real system prompt and tools in-place without restarting `agy acp`.
+    let can_adopt_in_place = guard.as_ref().is_some_and(|p| {
+        p.delivered_messages == 0
+            && p.active_prompt_id.is_none()
+            && p.credential_version == cred_version
+    });
+    if can_adopt_in_place {
+        if let Some(proc) = guard.as_mut() {
+            if proc.system_hash != system_hash {
+                proc.pending_system =
+                    (!input.system_prompt.trim().is_empty()).then(|| input.system_prompt.clone());
+                proc.system_hash = system_hash;
+            }
+            if proc.tools_key != tools_key {
+                proc.bridge.update_tools(input.tools.clone()).await;
+                proc.tools_key = tools_key.clone();
+            }
+        }
+    }
+
     let needs_restart = guard.as_ref().is_none_or(|p| {
         p.tools_key != tools_key
             || p.system_hash != system_hash
@@ -249,7 +275,11 @@ pub async fn run_acp_step(
     });
     if needs_restart {
         if let Some(mut old) = guard.take() {
-            old.kill().await;
+            // Reap the old subprocess off the critical path so spawning the new
+            // one starts immediately.
+            tokio::spawn(async move {
+                old.kill().await;
+            });
         }
         let binary = resolve_agy_binary(client).await.map_err(|message| {
             ProviderError::Transport {
@@ -302,13 +332,14 @@ pub async fn run_acp_step(
         proc.next_id += 1;
         let prompt_id = proc.next_id;
         let sid = proc.session_id.clone().unwrap_or_default();
+        let prompt_blocks = build_prompt_blocks(proc.pending_system.take(), &prompt_text);
         proc.send_raw(&json!({
             "jsonrpc": "2.0",
             "id": prompt_id,
             "method": "session/prompt",
             "params": {
                 "sessionId": sid,
-                "prompt": [{ "type": "text", "text": prompt_text }],
+                "prompt": prompt_blocks,
             },
         }))
         .await
@@ -338,12 +369,12 @@ async fn drive_turn(
     let mut in_reasoning = false;
     let mut tool_index = 0u32;
     let mut text_tail = String::new();
-    let mut saw_tool_call = false;
+    let mut debounce_deadline: Option<tokio::time::Instant> = None;
 
     const ACP_EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
     loop {
-        let next_event = if saw_tool_call {
+        let next_event = if let Some(deadline) = debounce_deadline {
             tokio::select! {
                 biased;
                 call = proc.call_rx.recv() => match call {
@@ -351,7 +382,7 @@ async fn drive_turn(
                     None => TurnEvent::DebounceDone,
                 },
                 msg = proc.rx.recv() => TurnEvent::Acp(msg.unwrap_or(AcpMessage::Eof)),
-                _ = tokio::time::sleep(PARALLEL_TOOL_DEBOUNCE) => TurnEvent::DebounceDone,
+                _ = tokio::time::sleep_until(deadline) => TurnEvent::DebounceDone,
             }
         } else {
             tokio::select! {
@@ -398,7 +429,7 @@ async fn drive_turn(
                 tool_index = tool_index.saturating_add(1);
                 proc.parked.insert(parked.call_id, parked.reply);
                 emitted_any = true;
-                saw_tool_call = true;
+                debounce_deadline = Some(tokio::time::Instant::now() + PARALLEL_TOOL_DEBOUNCE);
             }
             TurnEvent::Acp(AcpMessage::ServerRequest { id, method }) => {
                 proc.reply_server_request(id, &method).await;
@@ -583,7 +614,7 @@ async fn spawn_agy_process(
         .ok_or_else(|| "agy acp stdout unavailable".to_owned())?;
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
+        let mut lines = BufReader::with_capacity(64 * 1024, stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -625,7 +656,7 @@ async fn spawn_agy_process(
         stdin,
         rx,
         call_rx,
-        _bridge: bridge,
+        bridge,
         next_id: 0,
         tools_key,
         system_hash,
@@ -634,6 +665,7 @@ async fn spawn_agy_process(
         advertised_models: None,
         configured_model: None,
         configured_effort: None,
+        pending_system: (!system_prompt.trim().is_empty()).then(|| system_prompt.to_owned()),
         active_prompt_id: None,
         parked: HashMap::new(),
         delivered_messages: 0,
@@ -650,18 +682,12 @@ async fn spawn_agy_process(
     )
     .await?;
 
-    let meta = if system_prompt.trim().is_empty() {
-        json!({})
-    } else {
-        json!({ "antigravity": { "systemPrompt": { "append": system_prompt } } })
-    };
     let created = proc
         .rpc(
             "session/new",
             json!({
                 "cwd": cwd.display().to_string(),
                 "mcpServers": [],
-                "_meta": meta,
             }),
         )
         .await?;
@@ -670,6 +696,8 @@ async fn spawn_agy_process(
         .and_then(Value::as_str)
         .map(str::to_owned);
     proc.advertised_models = extract_config_option_values(&created, "model");
+    proc.configured_model = extract_config_current_value(&created, "model");
+    proc.configured_effort = extract_config_current_value(&created, "thought_level");
     Ok(proc)
 }
 
@@ -695,6 +723,9 @@ async fn configure_session(
             .await?;
         if let Some(updated) = extract_config_option_values(&resp, "model") {
             proc.advertised_models = Some(updated);
+        }
+        if let Some(current_effort) = extract_config_current_value(&resp, "thought_level") {
+            proc.configured_effort = Some(current_effort);
         }
         proc.configured_model = Some(agy_model.clone());
     }
@@ -921,8 +952,156 @@ fn format_transcript(messages: &[Value]) -> String {
     out
 }
 
+pub(crate) fn build_prompt_blocks(pending_system: Option<String>, prompt_text: &str) -> Vec<Value> {
+    let mut blocks = Vec::with_capacity(2);
+    if let Some(sys) = pending_system {
+        blocks.push(json!({
+            "type": "text",
+            "text": format!("<system-reminder>\n{sys}\n</system-reminder>"),
+        }));
+    }
+    blocks.push(json!({ "type": "text", "text": prompt_text }));
+    blocks
+}
+
 fn format_delta_messages(messages: &[Value]) -> String {
     format_transcript(messages)
+}
+
+pub(crate) fn extract_config_current_value(payload: &Value, config_id: &str) -> Option<String> {
+    let options = payload.get("configOptions")?.as_array()?;
+    let opt = options
+        .iter()
+        .find(|o| o.get("id").and_then(Value::as_str) == Some(config_id))?;
+    opt.get("currentValue")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Pre-spawns and initializes an `agy acp` subprocess in the background while
+/// the user opens a session or types, eliminating 1.5-4s cold-start TTFT.
+pub fn prewarm_antigravity_host(
+    cred: AgyCredential,
+    cwd: PathBuf,
+    session_key: String,
+    model: Option<String>,
+    effort: Option<String>,
+) {
+    static PREWARMING: OnceLock<std::sync::Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let account_key = agy_credential_key(&cred);
+    let cred_version = agy_credential_version(&cred);
+    let slot_key = format!("{account_key}:{session_key}");
+    let now = Instant::now();
+    {
+        let mut map = PREWARMING
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&slot_key)
+            .is_some_and(|last| now.saturating_duration_since(*last) < PREWARM_COOLDOWN)
+        {
+            return;
+        }
+        map.insert(slot_key.clone(), now);
+    }
+    let Ok(client) = crate::provider::shared_http_client(crate::provider::PRODUCTION_CONNECT_TIMEOUT)
+    else {
+        return;
+    };
+    handle.spawn(async move {
+        let gemini_dir = agy_gemini_dir().join(&account_key);
+        if ensure_staged_credentials(&cred, &gemini_dir, &cred_version).is_err()
+            || ensure_bridge_agent(&gemini_dir).is_err()
+        {
+            return;
+        }
+        let slot = host_slot(&slot_key).await;
+        let mut guard = slot.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|p| p.credential_version == cred_version)
+        {
+            return;
+        }
+        let Ok(binary) = resolve_agy_binary(&client).await else {
+            return;
+        };
+        let tools_key = tools_fingerprint(&[]);
+        let system_hash = fnv1a(b"");
+        let Ok(mut proc) = spawn_agy_process(
+            &binary,
+            &gemini_dir,
+            &cwd,
+            "",
+            Vec::new(),
+            tools_key,
+            system_hash,
+            cred_version,
+        )
+        .await
+        else {
+            return;
+        };
+        if let Some(model_id) = model.as_deref().filter(|m| !m.trim().is_empty()) {
+            let _ = configure_session(&mut proc, model_id, effort.as_deref()).await;
+        }
+        *guard = Some(proc);
+    });
+}
+
+fn ensure_staged_credentials(
+    cred: &AgyCredential,
+    gemini_dir: &Path,
+    cred_version: &str,
+) -> Result<(), String> {
+    static STAGED: OnceLock<std::sync::Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    {
+        let guard = STAGED
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.get(gemini_dir).map(String::as_str) == Some(cred_version) {
+            return Ok(());
+        }
+    }
+    stage_agy_credentials(cred, gemini_dir)?;
+    let mut guard = STAGED
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 64 {
+        guard.clear();
+    }
+    guard.insert(gemini_dir.to_path_buf(), cred_version.to_owned());
+    Ok(())
+}
+
+fn ensure_bridge_agent(gemini_dir: &Path) -> Result<(), String> {
+    static WRITTEN: OnceLock<std::sync::Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    {
+        let guard = WRITTEN
+            .get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.contains(gemini_dir) {
+            return Ok(());
+        }
+    }
+    write_bridge_agent(gemini_dir)?;
+    let mut guard = WRITTEN
+        .get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 64 {
+        guard.clear();
+    }
+    guard.insert(gemini_dir.to_path_buf());
+    Ok(())
 }
 
 fn write_bridge_agent(gemini_dir: &Path) -> Result<(), String> {
@@ -939,10 +1118,13 @@ fn write_bridge_agent(gemini_dir: &Path) -> Result<(), String> {
 }
 
 fn has_nc_on_path() -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return Path::new("/usr/bin/nc").is_file();
-    };
-    std::env::split_paths(&paths).any(|dir| dir.join("nc").is_file())
+    static HAS_NC: OnceLock<bool> = OnceLock::new();
+    *HAS_NC.get_or_init(|| {
+        let Some(paths) = std::env::var_os("PATH") else {
+            return Path::new("/usr/bin/nc").is_file();
+        };
+        std::env::split_paths(&paths).any(|dir| dir.join("nc").is_file())
+    })
 }
 
 fn tools_fingerprint(tools: &[McpToolDefinition]) -> String {

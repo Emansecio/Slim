@@ -10,6 +10,8 @@ pub mod mcp_bridge;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,9 @@ pub use credentials::{
     export_agy_credentials, parse_agy_stored_credentials, refresh_agy_credentials,
     stage_agy_credentials, AgyAuthUrlParser, AgyCredential, AGY_OAUTH_CLIENT_ID,
 };
-pub use host::{agy_model_value, probe_antigravity_models, quota_notice_error};
+pub use host::{
+    agy_model_value, prewarm_antigravity_host, probe_antigravity_models, quota_notice_error,
+};
 pub use mcp_bridge::McpToolDefinition;
 
 use super::{
@@ -100,22 +104,50 @@ pub fn is_antigravity_model_id(id: &str) -> bool {
     !id.trim().is_empty() && !id.contains(char::is_whitespace)
 }
 
+static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct PendingAcpPayload {
+    body_hash: u64,
+    model: String,
+    effort: Option<String>,
+    system_prompt: String,
+    messages: Vec<Value>,
+    tools: Vec<McpToolDefinition>,
+}
+
 pub struct AntigravityCliAdapter {
     config: ProviderConfig,
     credential: AgyCredential,
     cwd: PathBuf,
     session_key: String,
+    pending: Mutex<Option<PendingAcpPayload>>,
 }
 
 impl AntigravityCliAdapter {
     pub fn new(config: ProviderConfig, credential: AgyCredential, cwd: PathBuf) -> Self {
-        let session_key = format!("slim-{}", std::process::id());
+        let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let session_key = format!("slim-{}-{seq}", std::process::id());
         Self {
             config,
             credential,
             cwd,
             session_key,
+            pending: Mutex::new(None),
         }
+    }
+
+    /// Binds this adapter to a persistent Slim session ID so concurrent tabs
+    /// and subagents never collide on the same `agy acp` slot.
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        let id = session_id.into();
+        if !id.trim().is_empty() {
+            self.session_key = id;
+        }
+        self
+    }
+
+    pub fn session_key(&self) -> &str {
+        &self.session_key
     }
 
     pub fn with_response_cache_scope_id(mut self, scope_id: u64) -> Self {
@@ -194,25 +226,78 @@ impl ProviderAdapter for AntigravityCliAdapter {
         let serialized_messages: Vec<Value> = messages
             .iter()
             .map(|m| {
+                let text = if m.content_blocks.is_empty() {
+                    m.content.clone()
+                } else {
+                    let mut buf = String::new();
+                    for block in &m.content_blocks {
+                        if let super::ProviderContentBlock::Text(t) = block {
+                            buf.push_str(t);
+                        }
+                    }
+                    if buf.is_empty() {
+                        m.content.clone()
+                    } else {
+                        buf
+                    }
+                };
                 json!({
                     "role": m.role,
-                    "content": m.content,
+                    "content": text,
                     "name": m.name,
                     "tool_call_id": m.tool_call_id,
                 })
             })
             .collect();
+        let system_prompt = self
+            .config
+            .system_prompt_override
+            .as_deref()
+            .unwrap_or(super::NATIVE_SYSTEM_PROMPT);
         let body = json!({
             "model": self.config.model,
             "reasoning_effort": self.config.reasoning_effort,
-            "system": self.config.system_prompt_override.as_deref().unwrap_or(super::NATIVE_SYSTEM_PROMPT),
+            "system": system_prompt,
             "messages": serialized_messages,
             "tools": tools,
         });
+        let body_str = body.to_string();
+        let parsed_tools: Vec<McpToolDefinition> = tools
+            .iter()
+            .filter_map(|t| {
+                let name = t.get("name").and_then(Value::as_str)?.to_owned();
+                let description = t
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let input_schema = t
+                    .get("input_schema")
+                    .or_else(|| t.get("parameters"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                Some(McpToolDefinition {
+                    name,
+                    description,
+                    input_schema,
+                })
+            })
+            .collect();
+        let body_hash = fnv1a_bytes(body_str.as_bytes());
+        if let Ok(mut slot) = self.pending.lock() {
+            *slot = Some(PendingAcpPayload {
+                body_hash,
+                model: self.config.model.clone(),
+                effort: self.config.reasoning_effort.clone(),
+                system_prompt: system_prompt.to_owned(),
+                messages: serialized_messages,
+                tools: parsed_tools,
+            });
+        }
         HttpRequest {
             url: ANTIGRAVITY_DEFAULT_BASE_URL.into(),
             headers: Vec::new(),
-            body: body.to_string(),
+            body: body_str,
         }
     }
 
@@ -223,55 +308,75 @@ impl ProviderAdapter for AntigravityCliAdapter {
         events_tx: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
     ) -> Pin<Box<dyn Future<Output = Result<bool, ProviderError>> + Send + 'a>> {
         Box::pin(async move {
-            let body: Value =
-                serde_json::from_slice(&request.body).map_err(|_| ProviderError::InvalidResponse {
-                    message: "Antigravity ACP request body is invalid JSON".into(),
-                })?;
-            let model = body
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or(&self.config.model)
-                .to_owned();
-            let effort = body
-                .get("reasoning_effort")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let system_prompt = body
-                .get("system")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let messages = body
-                .get("messages")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let tools = body
-                .get("tools")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|t| {
-                            let name = t.get("name").and_then(Value::as_str)?.to_owned();
-                            let description = t
-                                .get("description")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            let input_schema = t
-                                .get("input_schema")
-                                .or_else(|| t.get("parameters"))
-                                .cloned()
-                                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-                            Some(McpToolDefinition {
-                                name,
-                                description,
-                                input_schema,
+            let body_hash = fnv1a_bytes(&request.body);
+            let pending = self
+                .pending
+                .lock()
+                .ok()
+                .and_then(|mut slot| {
+                    slot.as_ref()
+                        .is_some_and(|p| p.body_hash == body_hash)
+                        .then(|| slot.take())
+                        .flatten()
+                });
+            let (model, effort, system_prompt, messages, tools) = if let Some(p) = pending {
+                (p.model, p.effort, p.system_prompt, p.messages, p.tools)
+            } else {
+                let body: Value =
+                    serde_json::from_slice(&request.body).map_err(|_| {
+                        ProviderError::InvalidResponse {
+                            message: "Antigravity ACP request body is invalid JSON".into(),
+                        }
+                    })?;
+                let model = body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&self.config.model)
+                    .to_owned();
+                let effort = body
+                    .get("reasoning_effort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let system_prompt = body
+                    .get("system")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let messages = body
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let tools = body
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|t| {
+                                let name = t.get("name").and_then(Value::as_str)?.to_owned();
+                                let description = t
+                                    .get("description")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let input_schema = t
+                                    .get("input_schema")
+                                    .or_else(|| t.get("parameters"))
+                                    .cloned()
+                                    .unwrap_or_else(
+                                        || json!({ "type": "object", "properties": {} }),
+                                    );
+                                Some(McpToolDefinition {
+                                    name,
+                                    description,
+                                    input_schema,
+                                })
                             })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (model, effort, system_prompt, messages, tools)
+            };
 
             let step = host::AcpStepInput {
                 model,
@@ -286,6 +391,15 @@ impl ProviderAdapter for AntigravityCliAdapter {
             host::run_acp_step(client, step, events_tx).await
         })
     }
+}
+
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 #[cfg(test)]
@@ -348,6 +462,80 @@ mod tests {
     }
 
     #[test]
+    fn keychain_credentials_decode_go_keyring_and_tz_offset_expiry() {
+        let raw = json!({
+            "auth_method": "consumer",
+            "id_token_email": "dev@example.com",
+            "token": {
+                "access_token": "ya29.access",
+                "refresh_token": "1//refresh",
+                "expiry": "2030-01-02T00:04:05.500-03:00"
+            }
+        });
+        let raw_bytes = serde_json::to_vec(&raw).unwrap();
+        let b64 = encode_b64_std(&raw_bytes);
+        let prefixed =
+            credentials::parse_agy_keychain_credentials(&format!("go-keyring-base64:{b64}\n"))
+                .unwrap();
+        let unprefixed = credentials::parse_agy_keychain_credentials(&b64).unwrap();
+        assert_eq!(prefixed, unprefixed);
+        assert_eq!(prefixed.access, "ya29.access");
+        assert_eq!(prefixed.refresh, "1//refresh");
+        assert_eq!(prefixed.email.as_deref(), Some("dev@example.com"));
+        // 00:04:05.500-03:00 == 03:04:05.500Z
+        assert_eq!(
+            prefixed.expires_ms,
+            credentials::parse_rfc3339_ms("2030-01-02T03:04:05.500Z").unwrap()
+        );
+        assert_eq!(
+            credentials::parse_rfc3339_ms("2030-01-02T05:04:05+02:00").unwrap(),
+            credentials::parse_rfc3339_ms("2030-01-02T03:04:05Z").unwrap()
+        );
+        assert!(credentials::parse_agy_keychain_credentials("not a keyring payload").is_err());
+        assert!(credentials::parse_agy_keychain_credentials("   ").is_err());
+    }
+
+    #[test]
+    fn prompt_blocks_inject_system_reminder_once() {
+        let mut pending = Some("You are Slim.".to_owned());
+        let first = host::build_prompt_blocks(pending.take(), "hello");
+        assert_eq!(
+            first,
+            vec![
+                json!({ "type": "text", "text": "<system-reminder>\nYou are Slim.\n</system-reminder>" }),
+                json!({ "type": "text", "text": "hello" }),
+            ]
+        );
+        let second = host::build_prompt_blocks(pending.take(), "again");
+        assert_eq!(second, vec![json!({ "type": "text", "text": "again" })]);
+    }
+
+    fn encode_b64_std(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+            let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[test]
     fn model_value_and_quota_notice_work() {
         let advertised = vec![
             "gemini-4-carbon".to_owned(),
@@ -403,5 +591,76 @@ mod tests {
         let resp: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(resp["id"], 2);
         assert_eq!(resp["result"]["content"][0]["text"], "ok-content");
+
+        // Dynamic tool update notifies connected clients and updates tools/list.
+        bridge
+            .update_tools(vec![
+                McpToolDefinition {
+                    name: "read".into(),
+                    description: "Read a file".into(),
+                    input_schema: json!({ "type": "object" }),
+                },
+                McpToolDefinition {
+                    name: "write".into(),
+                    description: "Write a file".into(),
+                    input_schema: json!({ "type": "object" }),
+                },
+            ])
+            .await;
+        let notice: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(notice["method"], "notifications/tools/list_changed");
+
+        w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let listed2: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(listed2["result"]["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(listed2["result"]["tools"][1]["name"], "write");
+    }
+
+    #[test]
+    fn adapter_session_keys_are_unique_and_respect_explicit_session_id() {
+        let cred = AgyCredential {
+            access: "ya29.test".into(),
+            refresh: "1//ref".into(),
+            expires_ms: u64::MAX / 2,
+            email: None,
+            account_id: None,
+        };
+        let mk_cfg = || {
+            ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "")
+        };
+        let a = AntigravityCliAdapter::new(mk_cfg(), cred.clone(), PathBuf::from("."));
+        let b = AntigravityCliAdapter::new(mk_cfg(), cred.clone(), PathBuf::from("."));
+        assert_ne!(
+            a.session_key(),
+            b.session_key(),
+            "two adapters in the same process must not collide on HOST_POOL"
+        );
+        let c = AntigravityCliAdapter::new(mk_cfg(), cred, PathBuf::from("."))
+            .with_session_id("sess-42");
+        assert_eq!(c.session_key(), "sess-42");
+    }
+
+    #[test]
+    fn extract_config_current_value_reads_session_defaults() {
+        let payload = json!({
+            "sessionId": "s1",
+            "configOptions": [
+                { "id": "model", "currentValue": "gemini-4-carbon", "options": [] },
+                { "id": "thought_level", "currentValue": "high", "options": [] }
+            ]
+        });
+        assert_eq!(
+            host::extract_config_current_value(&payload, "model").as_deref(),
+            Some("gemini-4-carbon")
+        );
+        assert_eq!(
+            host::extract_config_current_value(&payload, "thought_level").as_deref(),
+            Some("high")
+        );
+        assert_eq!(host::extract_config_current_value(&payload, "missing"), None);
     }
 }

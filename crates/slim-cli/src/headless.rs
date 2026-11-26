@@ -2511,6 +2511,27 @@ pub(crate) async fn execute_provider_turn_async(
     slim_core::provider::prewarm_connection(&request.endpoint, connect_timeout);
     if request.kind == ProviderKind::Devin {
         slim_core::provider::prewarm_devin_auth(&request.endpoint, &request.api_key, connect_timeout);
+    } else if request.kind == ProviderKind::AntigravityCli {
+        if let Ok(cred) =
+            slim_core::provider::AntigravityCliAdapter::credential_from_api_key(&request.api_key)
+        {
+            let session_key = options
+                .provider_session_id
+                .clone()
+                .unwrap_or_else(|| format!("headless-{}", std::process::id()));
+            let prewarm_cwd = options
+                .workspace_root
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(std::env::temp_dir);
+            slim_core::provider::prewarm_antigravity_host(
+                cred,
+                prewarm_cwd,
+                session_key,
+                Some(request.model.clone()),
+                options.reasoning_effort.clone(),
+            );
+        }
     }
     let open_code_spec = match request.kind {
         ProviderKind::OpenCodeGo => Some(
@@ -3092,6 +3113,10 @@ async fn dispatch_bound_adapter(
                 config = config.with_reasoning_effort(effort);
             }
             let adapter = AntigravityCliAdapter::new(config, cred, cwd.to_path_buf());
+            let adapter = match provider_session_id {
+                Some(id) => adapter.with_session_id(id),
+                None => adapter,
+            };
             run_loop!(adapter, AntigravityCliAdapter)
         }
     }

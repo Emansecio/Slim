@@ -3,13 +3,13 @@
 //! `tools/call` on a `oneshot` until the host supplies the tool result on the
 //! next runtime turn.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Weak};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -49,9 +49,37 @@ pub struct ParkedToolCall {
     pub reply: oneshot::Sender<McpToolOutput>,
 }
 
+type SharedWriter = Arc<Mutex<tokio::net::tcp::OwnedWriteHalf>>;
+
+struct BridgeToolsState {
+    known: HashSet<String>,
+    listed: Arc<Vec<Value>>,
+}
+
+impl BridgeToolsState {
+    fn from_definitions(tools: Vec<McpToolDefinition>) -> Self {
+        let mut known = HashSet::with_capacity(tools.len());
+        let mut listed = Vec::with_capacity(tools.len());
+        for t in tools {
+            known.insert(t.name.clone());
+            listed.push(json!({
+                "name": t.name,
+                "description": t.description,
+                "inputSchema": t.input_schema,
+            }));
+        }
+        Self {
+            known,
+            listed: Arc::new(listed),
+        }
+    }
+}
+
 pub struct McpBridge {
     port: u16,
     shutdown: Option<oneshot::Sender<()>>,
+    tools_state: Arc<RwLock<BridgeToolsState>>,
+    writers: Arc<Mutex<Vec<Weak<Mutex<tokio::net::tcp::OwnedWriteHalf>>>>>,
 }
 
 impl McpBridge {
@@ -67,13 +95,11 @@ impl McpBridge {
             .map_err(|e| format!("Failed to read MCP bridge port: {e}"))?
             .port();
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-        let tools = Arc::new(tools);
-        let known: Arc<HashMap<String, ()>> = Arc::new(
-            tools
-                .iter()
-                .map(|t| (t.name.clone(), ()))
-                .collect(),
-        );
+        let tools_state = Arc::new(RwLock::new(BridgeToolsState::from_definitions(tools)));
+        let writers: Arc<Mutex<Vec<Weak<Mutex<tokio::net::tcp::OwnedWriteHalf>>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let accept_tools = Arc::clone(&tools_state);
+        let accept_writers = Arc::clone(&writers);
         tokio::spawn(async move {
             loop {
                 let accept = tokio::select! {
@@ -81,22 +107,48 @@ impl McpBridge {
                     res = listener.accept() => res,
                 };
                 let Ok((stream, _)) = accept else { break };
-                let tools = Arc::clone(&tools);
-                let known = Arc::clone(&known);
+                let tools_state = Arc::clone(&accept_tools);
+                let writers = Arc::clone(&accept_writers);
                 let call_tx = call_tx.clone();
                 tokio::spawn(async move {
-                    handle_connection(stream, tools, known, call_tx).await;
+                    handle_connection(stream, tools_state, writers, call_tx).await;
                 });
             }
         });
         Ok(Self {
             port,
             shutdown: Some(shutdown_tx),
+            tools_state,
+            writers,
         })
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Updates advertised tools in-place and notifies connected MCP clients so a
+    /// prewarmed `agy acp` process can adopt the real tool set without restart.
+    pub async fn update_tools(&self, tools: Vec<McpToolDefinition>) {
+        {
+            let mut state = self.tools_state.write().await;
+            *state = BridgeToolsState::from_definitions(tools);
+        }
+        let active: Vec<SharedWriter> = {
+            let mut guard = self.writers.lock().await;
+            guard.retain(|w| w.strong_count() > 0);
+            guard.iter().filter_map(Weak::upgrade).collect()
+        };
+        if active.is_empty() {
+            return;
+        }
+        let notice = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/tools/list_changed",
+        });
+        for writer in active {
+            send_json(&writer, &notice).await;
+        }
     }
 
     pub fn close(&mut self) {
@@ -114,13 +166,19 @@ impl Drop for McpBridge {
 
 async fn handle_connection(
     stream: tokio::net::TcpStream,
-    tools: Arc<Vec<McpToolDefinition>>,
-    known: Arc<HashMap<String, ()>>,
+    tools_state: Arc<RwLock<BridgeToolsState>>,
+    writers: Arc<Mutex<Vec<Weak<Mutex<tokio::net::tcp::OwnedWriteHalf>>>>>,
     call_tx: mpsc::UnboundedSender<ParkedToolCall>,
 ) {
+    let _ = stream.set_nodelay(true);
     let (reader, writer) = stream.into_split();
-    let writer = Arc::new(tokio::sync::Mutex::new(writer));
-    let mut lines = BufReader::new(reader).lines();
+    let writer: SharedWriter = Arc::new(Mutex::new(writer));
+    {
+        let mut guard = writers.lock().await;
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(Arc::downgrade(&writer));
+    }
+    let mut lines = BufReader::with_capacity(64 * 1024, reader).lines();
     let mut seq = 0u64;
 
     while let Ok(Some(line)) = lines.next_line().await {
@@ -143,7 +201,7 @@ async fn handle_connection(
                         "id": id,
                         "result": {
                             "protocolVersion": PROTOCOL_VERSION,
-                            "capabilities": { "tools": {} },
+                            "capabilities": { "tools": { "listChanged": true } },
                             "serverInfo": { "name": "slim-ide-tools", "version": "0.1.0" },
                         }
                     });
@@ -158,19 +216,10 @@ async fn handle_connection(
             }
             "tools/list" => {
                 if let Some(id) = id {
-                    let listed: Vec<Value> = tools
-                        .iter()
-                        .map(|t| {
-                            json!({
-                                "name": t.name,
-                                "description": t.description,
-                                "inputSchema": t.input_schema,
-                            })
-                        })
-                        .collect();
+                    let listed = Arc::clone(&tools_state.read().await.listed);
                     send_json(
                         &writer,
-                        &json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": listed } }),
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": *listed } }),
                     )
                     .await;
                 }
@@ -187,7 +236,8 @@ async fn handle_connection(
                     .and_then(|p| p.get("arguments"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                if !known.contains_key(&name) {
+                let is_known = tools_state.read().await.known.contains(&name);
+                if !is_known {
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": id,

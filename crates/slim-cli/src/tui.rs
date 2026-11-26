@@ -3327,6 +3327,59 @@ pub fn prewarm_provider_endpoint(endpoint: &str) {
     }
 }
 
+/// Prewarms transport, auth JWTs, or stateful subprocesses for `provider` off
+/// the UI thread while the user opens a session or composes a prompt.
+pub fn prewarm_provider(
+    provider: &str,
+    endpoint: Option<&str>,
+    cwd: Option<&std::path::Path>,
+    session_id: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+) {
+    let Ok(rt) = shared_tui_runtime() else {
+        return;
+    };
+    let provider = provider.trim().to_ascii_lowercase();
+    let endpoint = endpoint.map(str::to_owned);
+    let cwd = cwd.map(std::path::Path::to_path_buf);
+    let session_id = session_id.map(str::to_owned);
+    let model = model.map(str::to_owned);
+    let effort = effort.map(str::to_owned);
+    rt.spawn(async move {
+        let connect = slim_core::provider::PRODUCTION_CONNECT_TIMEOUT;
+        if let Some(ep) = endpoint.as_deref() {
+            slim_core::provider::prewarm_connection(ep, connect);
+        }
+        match provider.as_str() {
+            "devin" => {
+                let ep = endpoint
+                    .as_deref()
+                    .unwrap_or(slim_core::provider::DEVIN_DEFAULT_BASE_URL);
+                if let Ok(Some(api_key)) = crate::auth::resolve_api_key(ProviderKind::Devin) {
+                    slim_core::provider::prewarm_devin_auth(ep, &api_key, connect);
+                }
+            }
+            "antigravity-cli" | "antigravity" | "agy" => {
+                if let Ok(Some(raw)) = crate::auth::resolve_api_key(ProviderKind::AntigravityCli) {
+                    if let Ok(cred) =
+                        slim_core::provider::AntigravityCliAdapter::credential_from_api_key(&raw)
+                    {
+                        let cwd = cwd.unwrap_or_else(|| {
+                            std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
+                        });
+                        let key = session_id
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("desktop-prewarm-{}", std::process::id()));
+                        slim_core::provider::prewarm_antigravity_host(cred, cwd, key, model, effort);
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
 fn run_worker(
     mut startup: TuiStartup,
     oauth: OAuthService,
@@ -3364,6 +3417,29 @@ fn run_worker(
             slim_core::provider::prewarm_connection(&request.endpoint, connect);
             if request.kind == ProviderKind::Devin {
                 slim_core::provider::prewarm_devin_auth(&request.endpoint, &request.api_key, connect);
+            } else if request.kind == ProviderKind::AntigravityCli {
+                if let Ok(cred) =
+                    slim_core::provider::AntigravityCliAdapter::credential_from_api_key(&request.api_key)
+                {
+                    let session_key = startup
+                        .options
+                        .provider_session_id
+                        .clone()
+                        .unwrap_or_else(|| format!("tui-{}", std::process::id()));
+                    let prewarm_cwd = startup
+                        .options
+                        .workspace_root
+                        .clone()
+                        .or_else(|| std::env::current_dir().ok())
+                        .unwrap_or_else(std::env::temp_dir);
+                    slim_core::provider::prewarm_antigravity_host(
+                        cred,
+                        prewarm_cwd,
+                        session_key,
+                        Some(request.model.clone()),
+                        Some(startup.effort.id().to_owned()),
+                    );
+                }
             }
         }
         let jobs = match slim_core::runtime::ShellJobs::new(startup.options.shell_job_limits.clone()) {

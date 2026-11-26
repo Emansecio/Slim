@@ -545,9 +545,44 @@ struct CachedDevinJwt {
     user_jwt: String,
     base_url: String,
     expires_at: Instant,
+    /// Soft refresh threshold (stale-while-revalidate): returning the still-valid
+    /// token immediately while refreshing asynchronously in the background.
+    refresh_after: Instant,
 }
 
 static JWT_CACHE: OnceLock<Mutex<HashMap<[u8; 32], CachedDevinJwt>>> = OnceLock::new();
+static JWT_INFLIGHT: OnceLock<Mutex<HashMap<[u8; 32], Arc<tokio::sync::Notify>>>> = OnceLock::new();
+
+struct JwtInflightGuard {
+    key: [u8; 32],
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for JwtInflightGuard {
+    fn drop(&mut self) {
+        if let Some(map) = JWT_INFLIGHT.get() {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.notify))
+            {
+                guard.remove(&self.key);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+fn jwt_refresh_after(now: Instant, ttl: Duration) -> Instant {
+    let margin = Duration::from_secs(90);
+    let three_quarters = ttl.mul_f64(0.75);
+    let soft = ttl.saturating_sub(margin).min(three_quarters);
+    if soft.is_zero() {
+        now + ttl
+    } else {
+        now + soft
+    }
+}
 
 fn jwt_cache_key(endpoint: &str, api_key: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -704,12 +739,55 @@ fn invalidate_cached_jwt(endpoint: &str, api_key: &str) {
     }
 }
 
-fn valid_cached_jwt(endpoint: &str, api_key: &str) -> Option<(String, String)> {
+fn lookup_cached_jwt(endpoint: &str, api_key: &str) -> Option<(String, String, bool)> {
     let cache = JWT_CACHE.get()?;
     let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
     let entry = guard.get(&jwt_cache_key(endpoint, api_key))?;
-    (Instant::now() < entry.expires_at)
-        .then(|| (entry.user_jwt.clone(), entry.base_url.clone()))
+    let now = Instant::now();
+    (now < entry.expires_at).then(|| {
+        (
+            entry.user_jwt.clone(),
+            entry.base_url.clone(),
+            now >= entry.refresh_after,
+        )
+    })
+}
+
+fn valid_cached_jwt(endpoint: &str, api_key: &str) -> Option<(String, String)> {
+    lookup_cached_jwt(endpoint, api_key).map(|(jwt, base_url, _)| (jwt, base_url))
+}
+
+fn trigger_background_jwt_refresh(endpoint: &str, api_key: &str) {
+    const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+    static REFRESHING: OnceLock<Mutex<HashMap<[u8; 32], Instant>>> = OnceLock::new();
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let key = jwt_cache_key(endpoint, api_key);
+    let now = Instant::now();
+    {
+        let mut guard = REFRESHING
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&key)
+            .is_some_and(|last| now.saturating_duration_since(*last) < REFRESH_COOLDOWN)
+        {
+            return;
+        }
+        guard.insert(key, now);
+    }
+    let Ok(client) = super::shared_http_client(super::PRODUCTION_CONNECT_TIMEOUT) else {
+        return;
+    };
+    let endpoint = endpoint.trim_end_matches('/').to_owned();
+    let api_key = api_key.to_owned();
+    handle.spawn(async move {
+        if let Ok(adapter) = DevinAdapter::new(&endpoint, DEVIN_DEFAULT_MODEL, &api_key, None) {
+            let _ = adapter.resolve_user_jwt(&client, true).await;
+        }
+    });
 }
 
 /// Warms Devin's short-lived user JWT while the user types or while catalog,
@@ -778,6 +856,7 @@ fn message_text_and_images(message: &ProviderMessage) -> (String, Vec<Vec<u8>>) 
     (prompt, images)
 }
 
+#[cfg(test)]
 fn build_chat_prompts(adapter: &DevinAdapter, messages: &[ProviderMessage]) -> Vec<ChatPromptParts> {
     let cascade_id = adapter.cascade_id.as_str();
     let mut prompts = Vec::new();
@@ -869,6 +948,7 @@ fn build_chat_prompts(adapter: &DevinAdapter, messages: &[ProviderMessage]) -> V
 
 /// Encoded size of the history compaction can shrink: everything before the
 /// active user turn, because the system prompt and tools never get smaller.
+#[cfg(test)]
 fn compactable_history_bytes(messages: &[ProviderMessage], prompts: &[ChatPromptParts]) -> usize {
     let active_tail = match messages.last().map(|message| message.role.as_str()) {
         Some("user") => 1,
@@ -1532,7 +1612,8 @@ struct ChatDelta {
 
 fn decode_chat_delta(bytes: &[u8]) -> ChatDelta {
     let mut delta = ChatDelta::default();
-    for field in ProtoCursor::new(bytes).fields() {
+    let mut cursor = ProtoCursor::new(bytes);
+    while let Some(Some(field)) = cursor.next() {
         match field.number {
             3 => field.string().clone_into(&mut delta.delta_text),
             5 => delta.stop_reason = field.varint,
@@ -1541,7 +1622,8 @@ fn decode_chat_delta(bytes: &[u8]) -> ChatDelta {
                 let mut id = String::new();
                 let mut name = String::new();
                 let mut args = String::new();
-                for call in ProtoCursor::new(field.bytes).fields() {
+                let mut call_cursor = ProtoCursor::new(field.bytes);
+                while let Some(Some(call)) = call_cursor.next() {
                     match call.number {
                         1 => call.string().clone_into(&mut id),
                         2 => call.string().clone_into(&mut name),
@@ -1553,7 +1635,8 @@ fn decode_chat_delta(bytes: &[u8]) -> ChatDelta {
             }
             7 => {
                 // ModelUsageStats { input=2, output=3, cache_write=4, cache_read=5 }
-                for usage in ProtoCursor::new(field.bytes).fields() {
+                let mut usage_cursor = ProtoCursor::new(field.bytes);
+                while let Some(Some(usage)) = usage_cursor.next() {
                     match usage.number {
                         2 => delta.input_tokens = usage.varint,
                         3 => delta.output_tokens = usage.varint,
@@ -1580,7 +1663,8 @@ struct UserJwt {
 
 fn decode_get_user_jwt(bytes: &[u8]) -> Option<UserJwt> {
     let mut response = UserJwt::default();
-    for field in ProtoCursor::new(bytes).fields() {
+    let mut cursor = ProtoCursor::new(bytes);
+    while let Some(Some(field)) = cursor.next() {
         match field.number {
             1 => field.string().clone_into(&mut response.user_jwt),
             2 => field.string().clone_into(&mut response.custom_api_server_url),
@@ -1597,12 +1681,14 @@ struct ModelAssignment {
 }
 
 fn decode_assign_model(bytes: &[u8]) -> Option<ModelAssignment> {
-    for field in ProtoCursor::new(bytes).fields() {
+    let mut cursor = ProtoCursor::new(bytes);
+    while let Some(Some(field)) = cursor.next() {
         if field.number != 1 {
             continue;
         }
         let mut assignment = ModelAssignment::default();
-        for nested in ProtoCursor::new(field.bytes).fields() {
+        let mut nested_cursor = ProtoCursor::new(field.bytes);
+        while let Some(Some(nested)) = nested_cursor.next() {
             match nested.number {
                 1 => nested.string().clone_into(&mut assignment.assignment_jwt),
                 2 => nested.string().clone_into(&mut assignment.model_uid),
@@ -1688,6 +1774,233 @@ pub struct DevinAdapter {
     assignments: Arc<AssignmentMemo>,
     /// The tool list and its encodings, reused while the tools stay the same.
     tools_memo: Mutex<ToolsMemo>,
+    /// Incremental protobuf cache for the append-only message prefix.
+    prompt_prefix_cache: Mutex<PromptPrefixCache>,
+}
+
+struct CachedEncodedMessage {
+    msg_fp: u64,
+    /// Full encoded field 3 (`key + len + payload`) or empty when skipped.
+    encoded_field: Vec<u8>,
+    /// Inner `ChatMessagePrompt` payload length (matches `compactable_history_bytes`).
+    raw_len: usize,
+    /// Whether this message emitted a prompt entry (used for `active_tail` accounting).
+    emitted: bool,
+}
+
+#[derive(Default)]
+struct PromptPrefixCache {
+    cascade_id: String,
+    entries: Vec<CachedEncodedMessage>,
+}
+
+fn hash_json_value(hasher: &mut impl std::hash::Hasher, value: &Value) {
+    use std::hash::Hash;
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(b) => {
+            1u8.hash(hasher);
+            b.hash(hasher);
+        }
+        Value::Number(n) => {
+            2u8.hash(hasher);
+            if let Some(u) = n.as_u64() {
+                0u8.hash(hasher);
+                u.hash(hasher);
+            } else if let Some(i) = n.as_i64() {
+                1u8.hash(hasher);
+                i.hash(hasher);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(hasher);
+                f.to_bits().hash(hasher);
+            }
+        }
+        Value::String(s) => {
+            3u8.hash(hasher);
+            s.len().hash(hasher);
+            hasher.write(s.as_bytes());
+        }
+        Value::Array(items) => {
+            4u8.hash(hasher);
+            items.len().hash(hasher);
+            for item in items {
+                hash_json_value(hasher, item);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(hasher);
+            map.len().hash(hasher);
+            for (k, v) in map {
+                k.len().hash(hasher);
+                hasher.write(k.as_bytes());
+                hash_json_value(hasher, v);
+            }
+        }
+    }
+}
+
+/// Fast direct structural hash of the tools' JSON without string serialization.
+fn tools_fingerprint(tools: &[Value]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write_usize(tools.len());
+    for tool in tools {
+        hash_json_value(&mut hasher, tool);
+    }
+    hasher.finish()
+}
+
+fn message_prefix_fingerprint(adapter: &DevinAdapter, index: usize, message: &ProviderMessage) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    index.hash(&mut h);
+    message.role.hash(&mut h);
+    message.content.hash(&mut h);
+    message.tool_call_id.hash(&mut h);
+    message.content_blocks.len().hash(&mut h);
+    for block in &message.content_blocks {
+        match block {
+            super::ProviderContentBlock::Text(t) => {
+                1u8.hash(&mut h);
+                t.hash(&mut h);
+            }
+            super::ProviderContentBlock::Image { media_type, data } => {
+                2u8.hash(&mut h);
+                media_type.hash(&mut h);
+                data.len().hash(&mut h);
+                h.write(data.as_bytes());
+            }
+            _ => 3u8.hash(&mut h),
+        }
+    }
+    message.tool_calls.len().hash(&mut h);
+    for call in &message.tool_calls {
+        call.id.hash(&mut h);
+        call.name.hash(&mut h);
+        call.arguments.hash(&mut h);
+    }
+    if let Some(reasoning) = message
+        .chat_reasoning
+        .as_ref()
+        .filter(|state| state.belongs_to(adapter))
+    {
+        1u8.hash(&mut h);
+        reasoning.content.hash(&mut h);
+        if let Some(sig) = reasoning
+            .details
+            .first()
+            .and_then(|d| d.get("signature"))
+            .and_then(Value::as_str)
+        {
+            sig.hash(&mut h);
+        }
+    } else {
+        0u8.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn encode_single_message_for_cache(
+    adapter: &DevinAdapter,
+    index: usize,
+    message: &ProviderMessage,
+    msg_fp: u64,
+) -> CachedEncodedMessage {
+    let cascade_id = adapter.cascade_id.as_str();
+    let parts = match message.role.as_str() {
+        "user" | "system" | "developer" => {
+            let (prompt, images) = message_text_and_images(message);
+            Some(ChatPromptParts {
+                message_id: deterministic_uuid(&format!("{cascade_id}\0{index}\0{}", message.role)),
+                source: CHAT_SOURCE_USER,
+                prompt,
+                thinking: String::new(),
+                signature: String::new(),
+                signature_type: String::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: String::new(),
+                tool_result_is_error: false,
+                images,
+            })
+        }
+        "assistant" => {
+            let tool_calls = message
+                .tool_calls
+                .iter()
+                .map(|call| encode_tool_call(&wire_tool_call_id(&call.id), &call.name, &call.arguments))
+                .collect::<Vec<_>>();
+            let reasoning = message
+                .chat_reasoning
+                .as_ref()
+                .filter(|state| state.belongs_to(adapter));
+            let thinking = reasoning.map(|state| state.content.clone()).unwrap_or_default();
+            let signature = reasoning
+                .and_then(|state| state.details.first())
+                .and_then(|detail| detail.get("signature"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if message.content.is_empty()
+                && thinking.is_empty()
+                && signature.is_empty()
+                && tool_calls.is_empty()
+            {
+                None
+            } else {
+                Some(ChatPromptParts {
+                    message_id: deterministic_uuid(&format!("{cascade_id}\0{index}\0assistant")),
+                    source: CHAT_SOURCE_SYSTEM,
+                    prompt: message.content.clone(),
+                    thinking,
+                    signature,
+                    signature_type: String::new(),
+                    tool_calls,
+                    tool_call_id: String::new(),
+                    tool_result_is_error: false,
+                    images: Vec::new(),
+                })
+            }
+        }
+        "tool" => {
+            let tool_call_id = wire_tool_call_id(message.tool_call_id.as_deref().unwrap_or_default());
+            let (prompt, images) = message_text_and_images(message);
+            Some(ChatPromptParts {
+                message_id: deterministic_uuid(&format!(
+                    "{cascade_id}\0{index}\0tool\0{tool_call_id}"
+                )),
+                source: CHAT_SOURCE_TOOL,
+                prompt,
+                thinking: String::new(),
+                signature: String::new(),
+                signature_type: String::new(),
+                tool_calls: Vec::new(),
+                tool_call_id,
+                tool_result_is_error: false,
+                images,
+            })
+        }
+        _ => None,
+    };
+    match parts {
+        Some(parts) => {
+            let payload = encode_chat_message_prompt(&parts);
+            let raw_len = payload.len();
+            let mut encoded_field = Vec::with_capacity(raw_len + 8);
+            proto_len_field(&mut encoded_field, 3, &payload);
+            CachedEncodedMessage {
+                msg_fp,
+                encoded_field,
+                raw_len,
+                emitted: true,
+            }
+        }
+        None => CachedEncodedMessage {
+            msg_fp,
+            encoded_field: Vec::new(),
+            raw_len: 0,
+            emitted: false,
+        },
+    }
 }
 
 /// Most `(tools, chat_model_uid)` encodings kept; a router can alternate uids.
@@ -1699,26 +2012,6 @@ const TOOLS_MEMO_ENCODINGS: usize = 8;
 struct ToolsMemo {
     tools: Option<(u64, Arc<[Value]>)>,
     encoded: HashMap<(u64, String), Arc<Vec<u8>>>,
-}
-
-/// Hash of the tools' JSON, streamed into the hasher without a buffer.
-fn tools_fingerprint(tools: &[Value]) -> u64 {
-    use std::hash::Hasher;
-    struct HashWriter(std::collections::hash_map::DefaultHasher);
-    impl std::io::Write for HashWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.write(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = HashWriter(std::collections::hash_map::DefaultHasher::new());
-    // Writing JSON into a hasher cannot fail.
-    let _ = serde_json::to_writer(&mut writer, tools);
-    writer.0.write_usize(tools.len());
-    writer.0.finish()
 }
 
 /// `GetChatMessageRequest` in its Connect envelope, written in one buffer: the
@@ -1784,6 +2077,7 @@ impl DevinAdapter {
             stream: Mutex::new(DevinStreamState::default()),
             assignments: Arc::new(AssignmentMemo::default()),
             tools_memo: Mutex::new(ToolsMemo::default()),
+            prompt_prefix_cache: Mutex::new(PromptPrefixCache::default()),
         })
     }
 
@@ -1835,7 +2129,8 @@ impl DevinAdapter {
         self.stream.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    /// Build the pending chat body for `messages` + `tools`.
+    /// Build the pending chat body for `messages` + `tools` using the
+    /// incremental protobuf prefix cache (single pass for bytes + history_bytes).
     fn build_pending(
         &self,
         messages: &[ProviderMessage],
@@ -1843,17 +2138,67 @@ impl DevinAdapter {
         system_prompt_override: Option<&str>,
         include_prompt_cache: bool,
     ) -> PendingChatBody {
-        let prompts = build_chat_prompts(self, messages);
-        let history_bytes = compactable_history_bytes(messages, &prompts);
-        self.history_bytes.store(history_bytes, Ordering::Relaxed);
-        let mut body = Vec::with_capacity(4096);
         let system_prompt = system_prompt_override
             .or(self.system_prompt.as_deref())
             .unwrap_or_default();
-        proto_string_field(&mut body, 2, system_prompt);
-        for parts in &prompts {
-            proto_message_field(&mut body, 3, encode_chat_message_prompt(parts));
-        }
+        let active_tail = match messages.last().map(|message| message.role.as_str()) {
+            Some("user") => 1,
+            Some("developer") => messages
+                .iter()
+                .rev()
+                .take_while(|message| matches!(message.role.as_str(), "user" | "developer"))
+                .count(),
+            _ => 0,
+        };
+
+        let (mut body, history_bytes) = {
+            let mut cache = self
+                .prompt_prefix_cache
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if cache.cascade_id != self.cascade_id {
+                cache.cascade_id.clone_from(&self.cascade_id);
+                cache.entries.clear();
+            }
+            let mut common = 0usize;
+            for (index, message) in messages.iter().enumerate() {
+                if index >= cache.entries.len() {
+                    break;
+                }
+                let fp = message_prefix_fingerprint(self, index, message);
+                if cache.entries[index].msg_fp == fp {
+                    common += 1;
+                } else {
+                    break;
+                }
+            }
+            cache.entries.truncate(common);
+            for (index, message) in messages.iter().enumerate().skip(common) {
+                let fp = message_prefix_fingerprint(self, index, message);
+                cache
+                    .entries
+                    .push(encode_single_message_for_cache(self, index, message, fp));
+            }
+            let total_emitted = cache.entries.iter().filter(|e| e.emitted).count();
+            let compactable_emitted = total_emitted.saturating_sub(active_tail);
+            let total_encoded_bytes: usize =
+                cache.entries.iter().map(|e| e.encoded_field.len()).sum();
+            let mut body = Vec::with_capacity(system_prompt.len() + total_encoded_bytes + 512);
+            proto_string_field(&mut body, 2, system_prompt);
+            let mut history_bytes = 0usize;
+            let mut seen_emitted = 0usize;
+            for entry in &cache.entries {
+                if entry.emitted {
+                    body.extend_from_slice(&entry.encoded_field);
+                    if seen_emitted < compactable_emitted {
+                        history_bytes = history_bytes.saturating_add(entry.raw_len);
+                    }
+                    seen_emitted += 1;
+                }
+            }
+            (body, history_bytes)
+        };
+        self.history_bytes.store(history_bytes, Ordering::Relaxed);
         proto_varint_field(&mut body, 7, REQUEST_TYPE_CASCADE);
         proto_message_field(&mut body, 8, encode_completion_configuration(self.max_output_tokens.into()));
         proto_bool_field(&mut body, 11, !self.parallel_tool_calls);
@@ -2019,11 +2364,16 @@ impl DevinAdapter {
         ];
         let url = format!("{}{}", self.endpoint, DEVIN_CHAT_MESSAGE_PATH);
         let req_id = self.next_pending_id.fetch_add(1, Ordering::Relaxed);
-        let request = PreparedProviderRequest::from_parts(
+        // `connect_preflight` replaces `request.body` with the framed Connect
+        // envelope, so we avoid cloning the full protobuf payload here while
+        // keeping `body()` non-empty and `serialized_chars` accurate.
+        let serialized_chars = pending.body.len() as u64;
+        let request = PreparedProviderRequest::from_parts_with_value(
             url,
             headers,
-            pending.body.clone(),
-            serde_json::to_string(&summary).unwrap_or_default(),
+            b"devin-pending".to_vec(),
+            &summary,
+            serialized_chars,
             Some(self.api_key.clone()),
             self,
         )
@@ -2362,11 +2712,12 @@ impl ProviderAdapter for DevinAdapter {
         payload: &[u8],
         trailer: bool,
     ) -> Result<Vec<ProviderEvent>, ProviderError> {
+        let sensitive_values = self.sensitive_values();
         let ctx = FrameParseCtx {
             model_id: &self.model_id,
             response_cache_scope_id: self.response_cache_scope_id,
             reasoning_scope_fingerprint: self.reasoning_scope_fingerprint(),
-            sensitive_values: self.sensitive_values(),
+            sensitive_values: &sensitive_values,
             history_bytes: self.history_bytes.load(Ordering::Relaxed),
         };
         let mut state = self.lock_stream();
@@ -2388,7 +2739,7 @@ struct FrameParseCtx<'a> {
     model_id: &'a str,
     response_cache_scope_id: Option<u64>,
     reasoning_scope_fingerprint: u64,
-    sensitive_values: Vec<String>,
+    sensitive_values: &'a [String],
     history_bytes: usize,
 }
 
@@ -2434,7 +2785,7 @@ impl ConnectFrameParser for DevinConnectParser {
             model_id: &self.model_id,
             response_cache_scope_id: self.response_cache_scope_id,
             reasoning_scope_fingerprint: self.reasoning_scope_fingerprint,
-            sensitive_values: self.sensitive_values.clone(),
+            sensitive_values: &self.sensitive_values,
             history_bytes: self.history_bytes,
         };
         let parsed = parse_connect_frame_with_state(&ctx, &mut self.state, payload, trailer);
@@ -2592,7 +2943,7 @@ fn parse_trailer_with_state(
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("provider rejected the stream");
-                let message = redact_values(message, &ctx.sensitive_values);
+                let message = redact_values(message, ctx.sensitive_values);
                 let is_large_history = code.eq_ignore_ascii_case("invalid_argument")
                     && message.to_ascii_lowercase().contains("internal error")
                     && !state.saw_output
@@ -2709,10 +3060,41 @@ impl DevinAdapter {
     ) -> Result<(String, String), ProviderError> {
         let key = jwt_cache_key(&self.endpoint, &self.api_key);
         if !force_refresh {
-            if let Some(cached) = valid_cached_jwt(&self.endpoint, &self.api_key) {
-                return Ok(cached);
+            if let Some((user_jwt, base_url, needs_refresh)) =
+                lookup_cached_jwt(&self.endpoint, &self.api_key)
+            {
+                if needs_refresh {
+                    trigger_background_jwt_refresh(&self.endpoint, &self.api_key);
+                }
+                return Ok((user_jwt, base_url));
             }
         }
+        // Singleflight: coalesce concurrent cold-cache GetUserJwt calls (e.g.
+        // parallel subagents) into a single network round-trip.
+        let leader_guard = loop {
+            let waiter = {
+                let mut map = JWT_INFLIGHT
+                    .get_or_init(|| Mutex::new(HashMap::new()))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = map.get(&key) {
+                    Some(Arc::clone(existing))
+                } else {
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    map.insert(key, Arc::clone(&notify));
+                    break JwtInflightGuard { key, notify };
+                }
+            };
+            if let Some(notify) = waiter {
+                let _ = tokio::time::timeout(Duration::from_secs(12), notify.notified()).await;
+                if !force_refresh {
+                    if let Some(cached) = valid_cached_jwt(&self.endpoint, &self.api_key) {
+                        return Ok(cached);
+                    }
+                }
+            }
+        };
+        let _guard = leader_guard;
         let jwt_payload = Self::unary_rpc(
             client,
             &self.endpoint,
@@ -2740,10 +3122,10 @@ impl DevinAdapter {
         }
         let ttl = jwt_cache_ttl(&jwt.user_jwt);
         if ttl > Duration::ZERO {
+            let now = Instant::now();
             let cache = JWT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
             let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
             if guard.len() >= 32 {
-                let now = Instant::now();
                 guard.retain(|_, entry| entry.expires_at > now);
                 if guard.len() >= 32 {
                     if let Some(evict) = guard.keys().next().copied() {
@@ -2756,7 +3138,8 @@ impl DevinAdapter {
                 CachedDevinJwt {
                     user_jwt: jwt.user_jwt.clone(),
                     base_url: base_url.clone(),
-                    expires_at: Instant::now() + ttl,
+                    expires_at: now + ttl,
+                    refresh_after: jwt_refresh_after(now, ttl),
                 },
             );
         }
@@ -3561,5 +3944,83 @@ mod tests {
         assert!(super::super::request_compression_rejected(url));
         assert!(is_compression_refusal(refusal));
         assert!(!is_compression_refusal(br#"{"error":{"code":"unimplemented","message":"no such method"}}"#));
+    }
+
+    #[test]
+    fn incremental_prompt_prefix_cache_matches_full_encoding_and_history_bytes() {
+        let adapter = adapter().with_session_id("sess-prefix-test");
+        let m1 = ProviderMessage::user("hello");
+        let m2 = ProviderMessage::assistant("hi there", Vec::new());
+        let m3 = ProviderMessage::user("second question");
+        let m4 = ProviderMessage::assistant("answer 2", Vec::new());
+        let m5 = ProviderMessage::user("third question");
+
+        let slice1 = [m1.clone(), m2.clone(), m3.clone()];
+        let p1 = adapter.build_pending(&slice1, &[], None, true);
+        let expected_prompts1 = build_chat_prompts(&adapter, &slice1);
+        assert_eq!(p1.history_bytes, compactable_history_bytes(&slice1, &expected_prompts1));
+
+        // Append two new messages: prefix of 3 must be reused verbatim.
+        let slice2 = [m1.clone(), m2.clone(), m3.clone(), m4.clone(), m5.clone()];
+        let p2 = adapter.build_pending(&slice2, &[], None, true);
+        let expected_prompts2 = build_chat_prompts(&adapter, &slice2);
+        assert_eq!(p2.history_bytes, compactable_history_bytes(&slice2, &expected_prompts2));
+        // Fresh adapter with cold cache must encode identical field-3 messages.
+        let cold = DevinAdapter::new(DEVIN_DEFAULT_BASE_URL, "swe-1-6", "key", None)
+            .unwrap()
+            .with_session_id("sess-prefix-test");
+        let p2_cold = cold.build_pending(&slice2, &[], None, true);
+        let fields_cached: Vec<_> = ProtoCursor::new(&p2.body)
+            .fields()
+            .into_iter()
+            .filter(|f| f.number == 3)
+            .map(|f| f.bytes.to_vec())
+            .collect();
+        let fields_cold: Vec<_> = ProtoCursor::new(&p2_cold.body)
+            .fields()
+            .into_iter()
+            .filter(|f| f.number == 3)
+            .map(|f| f.bytes.to_vec())
+            .collect();
+        assert_eq!(fields_cached, fields_cold);
+
+        // Mutating an earlier message invalidates from that index onward.
+        let slice3 = [m1, ProviderMessage::assistant("edited", Vec::new()), m3];
+        let p3 = adapter.build_pending(&slice3, &[], None, true);
+        let p3_cold = cold.build_pending(&slice3, &[], None, true);
+        let fields3_cached: Vec<_> = ProtoCursor::new(&p3.body)
+            .fields()
+            .into_iter()
+            .filter(|f| f.number == 3)
+            .map(|f| f.bytes.to_vec())
+            .collect();
+        let fields3_cold: Vec<_> = ProtoCursor::new(&p3_cold.body)
+            .fields()
+            .into_iter()
+            .filter(|f| f.number == 3)
+            .map(|f| f.bytes.to_vec())
+            .collect();
+        assert_eq!(fields3_cached, fields3_cold);
+    }
+
+    #[test]
+    fn jwt_refresh_after_triggers_soft_refresh_before_expiry() {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(600);
+        let refresh_at = jwt_refresh_after(now, ttl);
+        assert!(refresh_at < now + ttl);
+        assert!(refresh_at >= now + Duration::from_secs(400));
+    }
+
+    #[test]
+    fn compression_policy_enables_gzip_for_devin_by_default() {
+        let devin_policy = super::super::RequestCompressionPolicy::from_env_for(ProviderKind::Devin);
+        // Only assert default when the test environment does not override SLIM_REQUEST_COMPRESSION.
+        if std::env::var_os("SLIM_REQUEST_COMPRESSION").is_none() {
+            assert_eq!(
+                devin_policy,
+                super::super::RequestCompressionPolicy::parse("gzip:devin")
+            );
+        }
     }
 }

@@ -44,9 +44,9 @@ pub use headless::{
 };
 pub use mcp_cli::run_mcp_cli;
 pub use tui::{
-    build_project_code_intelligence, build_project_mcp_handle, prewarm_provider_endpoint,
-    reconcile_project_mcp_handle, run_provider_tui_turn, run_tui, shared_runtime,
-    spawn_embedded_runtime, spawn_embedded_runtime_deferred,
+    build_project_code_intelligence, build_project_mcp_handle, prewarm_provider,
+    prewarm_provider_endpoint, reconcile_project_mcp_handle, run_provider_tui_turn, run_tui,
+    shared_runtime, spawn_embedded_runtime, spawn_embedded_runtime_deferred,
     spawn_embedded_runtime_deferred_with_extras, spawn_tui_runtime, spawn_tui_runtime_with_resume,
     EmbeddedRuntimeExtras, TuiError, TuiRuntimeHandle,
 };
