@@ -37,6 +37,11 @@ excludeDefaultComponents: true
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const PARALLEL_TOOL_DEBOUNCE: Duration = Duration::from_millis(8);
+/// Wait window when ACP `session/update` (`tool_call`) already announced more
+/// parallel tool calls than have arrived on `McpBridge` so far.
+const ANNOUNCED_TOOL_BATCH_WAIT: Duration = Duration::from_millis(450);
+/// Hard cap for coalescing one parallel tool batch from the first arrived call.
+const MAX_TOOL_COALESCE_WAIT: Duration = Duration::from_millis(1500);
 const IDLE_RETIRE: Duration = Duration::from_secs(5 * 60);
 const PREWARM_COOLDOWN: Duration = Duration::from_secs(30);
 
@@ -168,7 +173,7 @@ pub struct AcpStepInput {
     pub effort: Option<String>,
     pub system_prompt: String,
     pub messages: Vec<Value>,
-    pub tools: Vec<McpToolDefinition>,
+    pub tools: Arc<Vec<McpToolDefinition>>,
     pub credential: AgyCredential,
     pub cwd: PathBuf,
     pub session_key: String,
@@ -178,6 +183,28 @@ static HOST_POOL: OnceLock<Mutex<HashMap<String, Arc<Mutex<Option<AgyProcess>>>>
 
 fn pool() -> &'static Mutex<HashMap<String, Arc<Mutex<Option<AgyProcess>>>>> {
     HOST_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Non-blocking check whether `(account_key, session_key)` currently has a live
+/// `agy acp` turn parked on MCP tool results, allowing the adapter to take its
+/// lightweight tool-continuation prepare path.
+pub(crate) fn has_active_parked_prompt(account_key: &str, session_key: &str) -> bool {
+    let Some(map_lock) = HOST_POOL.get() else {
+        return false;
+    };
+    let Ok(map) = map_lock.try_lock() else {
+        return false;
+    };
+    let slot_key = format!("{account_key}:{session_key}");
+    let Some(slot) = map.get(&slot_key) else {
+        return false;
+    };
+    let Ok(guard) = slot.try_lock() else {
+        return false;
+    };
+    guard
+        .as_ref()
+        .is_some_and(|p| p.active_prompt_id.is_some() && !p.parked.is_empty())
 }
 
 async fn host_slot(key: &str) -> Arc<Mutex<Option<AgyProcess>>> {
@@ -261,7 +288,7 @@ pub async fn run_acp_step(
                 proc.system_hash = system_hash;
             }
             if proc.tools_key != tools_key {
-                proc.bridge.update_tools(input.tools.clone()).await;
+                proc.bridge.update_tools((*input.tools).clone()).await;
                 proc.tools_key = tools_key.clone();
             }
         }
@@ -292,7 +319,7 @@ pub async fn run_acp_step(
             &gemini_dir,
             &input.cwd,
             &input.system_prompt,
-            input.tools,
+            (*input.tools).clone(),
             tools_key,
             system_hash,
             cred_version,
@@ -360,6 +387,31 @@ pub async fn run_acp_step(
     result
 }
 
+pub(crate) fn extract_announced_tool_call_id(update: &Value) -> Option<String> {
+    update
+        .get("toolCallId")
+        .or_else(|| update.get("tool_call_id"))
+        .or_else(|| update.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn next_tool_debounce_deadline(
+    now: tokio::time::Instant,
+    first_tool_at: tokio::time::Instant,
+    received_calls: usize,
+    announced_calls: usize,
+) -> tokio::time::Instant {
+    let hard_cap = first_tool_at + MAX_TOOL_COALESCE_WAIT;
+    let wait = if announced_calls > received_calls {
+        ANNOUNCED_TOOL_BATCH_WAIT
+    } else {
+        PARALLEL_TOOL_DEBOUNCE
+    };
+    (now + wait).min(hard_cap)
+}
+
 async fn drive_turn(
     proc: &mut AgyProcess,
     events_tx: &tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
@@ -370,6 +422,10 @@ async fn drive_turn(
     let mut tool_index = 0u32;
     let mut text_tail = String::new();
     let mut debounce_deadline: Option<tokio::time::Instant> = None;
+    let mut first_tool_at: Option<tokio::time::Instant> = None;
+    let mut received_mcp_calls = 0usize;
+    let mut announced_tool_ids: HashSet<String> = HashSet::new();
+    let mut announced_anon_seq = 0usize;
 
     const ACP_EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -429,7 +485,15 @@ async fn drive_turn(
                 tool_index = tool_index.saturating_add(1);
                 proc.parked.insert(parked.call_id, parked.reply);
                 emitted_any = true;
-                debounce_deadline = Some(tokio::time::Instant::now() + PARALLEL_TOOL_DEBOUNCE);
+                received_mcp_calls = received_mcp_calls.saturating_add(1);
+                let now = tokio::time::Instant::now();
+                let first = *first_tool_at.get_or_insert(now);
+                debounce_deadline = Some(next_tool_debounce_deadline(
+                    now,
+                    first,
+                    received_mcp_calls,
+                    announced_tool_ids.len(),
+                ));
             }
             TurnEvent::Acp(AcpMessage::ServerRequest { id, method }) => {
                 proc.reply_server_request(id, &method).await;
@@ -446,6 +510,23 @@ async fn drive_turn(
                     .unwrap_or("");
                 let chunk_text = extract_update_text(update);
                 match kind {
+                    "tool_call" => {
+                        let id = extract_announced_tool_call_id(update).unwrap_or_else(|| {
+                            announced_anon_seq += 1;
+                            format!("anon-{announced_anon_seq}")
+                        });
+                        announced_tool_ids.insert(id);
+                        if let Some(first) = first_tool_at {
+                            if announced_tool_ids.len() > received_mcp_calls {
+                                debounce_deadline = Some(next_tool_debounce_deadline(
+                                    tokio::time::Instant::now(),
+                                    first,
+                                    received_mcp_calls,
+                                    announced_tool_ids.len(),
+                                ));
+                            }
+                        }
+                    }
                     "agent_thought_chunk" => {
                         if let Some(text) = chunk_text {
                             if !text.is_empty() {
@@ -581,6 +662,8 @@ async fn spawn_agy_process(
         "--ide-mcp-port",
         &bridge.port().to_string(),
         "--dangerously-skip-permissions",
+        "--disable-telemetry",
+        "--include-default-customizations=false",
     ])
     .current_dir(cwd)
     .stdin(Stdio::piped())

@@ -11,7 +11,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -112,28 +112,73 @@ struct PendingAcpPayload {
     effort: Option<String>,
     system_prompt: String,
     messages: Vec<Value>,
-    tools: Vec<McpToolDefinition>,
+    tools: Arc<Vec<McpToolDefinition>>,
 }
 
 pub struct AntigravityCliAdapter {
     config: ProviderConfig,
     credential: AgyCredential,
+    account_key: String,
     cwd: PathBuf,
     session_key: String,
     pending: Mutex<Option<PendingAcpPayload>>,
+    tools_cache: Mutex<Option<(u64, Arc<Vec<McpToolDefinition>>)>>,
 }
 
 impl AntigravityCliAdapter {
     pub fn new(config: ProviderConfig, credential: AgyCredential, cwd: PathBuf) -> Self {
         let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
         let session_key = format!("slim-{}-{seq}", std::process::id());
+        let account_key = agy_credential_key(&credential);
         Self {
             config,
             credential,
+            account_key,
             cwd,
             session_key,
             pending: Mutex::new(None),
+            tools_cache: Mutex::new(None),
         }
+    }
+
+    /// Memoizes parsed `McpToolDefinition`s by a fast structural hash so warm
+    /// turns reuse the same `Arc` without cloning every tool's JSON schema.
+    fn cached_tools(&self, tools: &[Value]) -> Arc<Vec<McpToolDefinition>> {
+        let fp = tools_value_fingerprint(tools);
+        if let Ok(guard) = self.tools_cache.lock() {
+            if let Some((cached_fp, cached)) = guard.as_ref() {
+                if *cached_fp == fp && cached.len() == tools.len() {
+                    return Arc::clone(cached);
+                }
+            }
+        }
+        let parsed: Arc<Vec<McpToolDefinition>> = Arc::new(
+            tools
+                .iter()
+                .filter_map(|t| {
+                    let name = t.get("name").and_then(Value::as_str)?.to_owned();
+                    let description = t
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let input_schema = t
+                        .get("input_schema")
+                        .or_else(|| t.get("parameters"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                    Some(McpToolDefinition {
+                        name,
+                        description,
+                        input_schema,
+                    })
+                })
+                .collect(),
+        );
+        if let Ok(mut guard) = self.tools_cache.lock() {
+            *guard = Some((fp, Arc::clone(&parsed)));
+        }
+        parsed
     }
 
     /// Binds this adapter to a persistent Slim session ID so concurrent tabs
@@ -218,37 +263,89 @@ impl ProviderAdapter for AntigravityCliAdapter {
         self.build_messages_request_with_tools(messages, &[])
     }
 
+    fn prepare_messages_request_with_tools_checked(
+        &self,
+        messages: &[ProviderMessage],
+        tools: &[Value],
+    ) -> Result<PreparedProviderRequest, ProviderError> {
+        super::normalize_messages(messages)?;
+        let serialized_messages = serialize_acp_messages(messages);
+        let system_prompt = self
+            .config
+            .system_prompt_override
+            .as_deref()
+            .unwrap_or(super::NATIVE_SYSTEM_PROMPT);
+        let parsed_tools = self.cached_tools(tools);
+        let is_tool_continuation = is_trailing_tool_turn(messages)
+            && host::has_active_parked_prompt(&self.account_key, &self.session_key);
+        let (identity_value, wire_marker) = if is_tool_continuation {
+            // Fast-path: `agy acp` already holds the live prompt and only needs
+            // the trailing tool results delivered into `proc.parked`.
+            let trailing: Vec<Value> = serialized_messages
+                .iter()
+                .rev()
+                .take_while(|m| {
+                    matches!(
+                        m.get("role").and_then(Value::as_str),
+                        Some("tool" | "developer")
+                    )
+                })
+                .cloned()
+                .collect();
+            let marker = format!("agy-cont-{}", messages.len());
+            (
+                json!({
+                    "model": self.config.model,
+                    "continuation_len": messages.len(),
+                    "trailing": trailing,
+                }),
+                marker.into_bytes(),
+            )
+        } else {
+            let marker = format!("agy-turn-{}", messages.len());
+            (
+                json!({
+                    "model": self.config.model,
+                    "reasoning_effort": self.config.reasoning_effort,
+                    "system": system_prompt,
+                    "messages": serialized_messages,
+                }),
+                marker.into_bytes(),
+            )
+        };
+        let serialized_chars: u64 = messages
+            .iter()
+            .map(|m| m.content.len() as u64)
+            .sum::<u64>()
+            .saturating_add(system_prompt.len() as u64);
+        let body_hash = fnv1a_bytes(&wire_marker);
+        if let Ok(mut slot) = self.pending.lock() {
+            *slot = Some(PendingAcpPayload {
+                body_hash,
+                model: self.config.model.clone(),
+                effort: self.config.reasoning_effort.clone(),
+                system_prompt: system_prompt.to_owned(),
+                messages: serialized_messages,
+                tools: parsed_tools,
+            });
+        }
+        Ok(PreparedProviderRequest::from_parts_with_value(
+            ANTIGRAVITY_DEFAULT_BASE_URL.into(),
+            Vec::new(),
+            wire_marker,
+            &identity_value,
+            serialized_chars,
+            None,
+            self,
+        ))
+    }
+
     fn build_messages_request_with_tools(
         &self,
         messages: &[ProviderMessage],
         tools: &[Value],
     ) -> HttpRequest {
-        let serialized_messages: Vec<Value> = messages
-            .iter()
-            .map(|m| {
-                let text = if m.content_blocks.is_empty() {
-                    m.content.clone()
-                } else {
-                    let mut buf = String::new();
-                    for block in &m.content_blocks {
-                        if let super::ProviderContentBlock::Text(t) = block {
-                            buf.push_str(t);
-                        }
-                    }
-                    if buf.is_empty() {
-                        m.content.clone()
-                    } else {
-                        buf
-                    }
-                };
-                json!({
-                    "role": m.role,
-                    "content": text,
-                    "name": m.name,
-                    "tool_call_id": m.tool_call_id,
-                })
-            })
-            .collect();
+        let serialized_messages = serialize_acp_messages(messages);
         let system_prompt = self
             .config
             .system_prompt_override
@@ -262,27 +359,7 @@ impl ProviderAdapter for AntigravityCliAdapter {
             "tools": tools,
         });
         let body_str = body.to_string();
-        let parsed_tools: Vec<McpToolDefinition> = tools
-            .iter()
-            .filter_map(|t| {
-                let name = t.get("name").and_then(Value::as_str)?.to_owned();
-                let description = t
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let input_schema = t
-                    .get("input_schema")
-                    .or_else(|| t.get("parameters"))
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-                Some(McpToolDefinition {
-                    name,
-                    description,
-                    input_schema,
-                })
-            })
-            .collect();
+        let parsed_tools = self.cached_tools(tools);
         let body_hash = fnv1a_bytes(body_str.as_bytes());
         if let Ok(mut slot) = self.pending.lock() {
             *slot = Some(PendingAcpPayload {
@@ -347,34 +424,35 @@ impl ProviderAdapter for AntigravityCliAdapter {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                let tools = body
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|t| {
-                                let name = t.get("name").and_then(Value::as_str)?.to_owned();
-                                let description = t
-                                    .get("description")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned();
-                                let input_schema = t
-                                    .get("input_schema")
-                                    .or_else(|| t.get("parameters"))
-                                    .cloned()
-                                    .unwrap_or_else(
-                                        || json!({ "type": "object", "properties": {} }),
-                                    );
-                                Some(McpToolDefinition {
-                                    name,
-                                    description,
-                                    input_schema,
+                let tools = Arc::new(
+                    body.get("tools")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|t| {
+                                    let name = t.get("name").and_then(Value::as_str)?.to_owned();
+                                    let description = t
+                                        .get("description")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    let input_schema = t
+                                        .get("input_schema")
+                                        .or_else(|| t.get("parameters"))
+                                        .cloned()
+                                        .unwrap_or_else(
+                                            || json!({ "type": "object", "properties": {} }),
+                                        );
+                                    Some(McpToolDefinition {
+                                        name,
+                                        description,
+                                        input_schema,
+                                    })
                                 })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                );
                 (model, effort, system_prompt, messages, tools)
             };
 
@@ -391,6 +469,98 @@ impl ProviderAdapter for AntigravityCliAdapter {
             host::run_acp_step(client, step, events_tx).await
         })
     }
+}
+
+fn serialize_acp_messages(messages: &[ProviderMessage]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let text = if m.content_blocks.is_empty() {
+                m.content.clone()
+            } else {
+                let mut buf = String::new();
+                for block in &m.content_blocks {
+                    if let super::ProviderContentBlock::Text(t) = block {
+                        buf.push_str(t);
+                    }
+                }
+                if buf.is_empty() {
+                    m.content.clone()
+                } else {
+                    buf
+                }
+            };
+            json!({
+                "role": m.role,
+                "content": text,
+                "name": m.name,
+                "tool_call_id": m.tool_call_id,
+            })
+        })
+        .collect()
+}
+
+fn is_trailing_tool_turn(messages: &[ProviderMessage]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .take_while(|m| matches!(m.role.as_str(), "tool" | "developer"))
+        .any(|m| m.role == "tool")
+}
+
+fn hash_json_value(hasher: &mut impl std::hash::Hasher, value: &Value) {
+    use std::hash::Hash;
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(b) => {
+            1u8.hash(hasher);
+            b.hash(hasher);
+        }
+        Value::Number(n) => {
+            2u8.hash(hasher);
+            if let Some(u) = n.as_u64() {
+                0u8.hash(hasher);
+                u.hash(hasher);
+            } else if let Some(i) = n.as_i64() {
+                1u8.hash(hasher);
+                i.hash(hasher);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(hasher);
+                f.to_bits().hash(hasher);
+            }
+        }
+        Value::String(s) => {
+            3u8.hash(hasher);
+            s.len().hash(hasher);
+            hasher.write(s.as_bytes());
+        }
+        Value::Array(items) => {
+            4u8.hash(hasher);
+            items.len().hash(hasher);
+            for item in items {
+                hash_json_value(hasher, item);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(hasher);
+            map.len().hash(hasher);
+            for (k, v) in map {
+                k.len().hash(hasher);
+                hasher.write(k.as_bytes());
+                hash_json_value(hasher, v);
+            }
+        }
+    }
+}
+
+fn tools_value_fingerprint(tools: &[Value]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write_usize(tools.len());
+    for tool in tools {
+        hash_json_value(&mut hasher, tool);
+    }
+    hasher.finish()
 }
 
 fn fnv1a_bytes(bytes: &[u8]) -> u64 {
@@ -711,5 +881,75 @@ mod tests {
             json!({ "role": "developer", "content": "Runtime budget reminder" }),
         ];
         assert!(host::has_matching_parked_results_in(&parked, &messages));
+    }
+
+    #[test]
+    fn tool_coalesce_deadline_waits_for_announced_batch_and_snaps_when_complete() {
+        let t0 = tokio::time::Instant::now();
+        // Single announced & received call snaps quickly (~8ms).
+        let d_single = host::next_tool_debounce_deadline(t0, t0, 1, 1);
+        assert_eq!(d_single.saturating_duration_since(t0), std::time::Duration::from_millis(8));
+
+        // 6 announced calls, only 1 arrived so far -> extends window (~450ms).
+        let d_pending = host::next_tool_debounce_deadline(t0, t0, 1, 6);
+        assert_eq!(
+            d_pending.saturating_duration_since(t0),
+            std::time::Duration::from_millis(450)
+        );
+
+        // Once all 6 arrive, snaps immediately back to 8ms.
+        let t1 = t0 + std::time::Duration::from_millis(300);
+        let d_done = host::next_tool_debounce_deadline(t1, t0, 6, 6);
+        assert_eq!(d_done.saturating_duration_since(t1), std::time::Duration::from_millis(8));
+
+        // Hard cap (1500ms) is never exceeded even if some announced calls never arrive.
+        let t_late = t0 + std::time::Duration::from_millis(1400);
+        let d_cap = host::next_tool_debounce_deadline(t_late, t0, 2, 6);
+        assert_eq!(d_cap.saturating_duration_since(t0), std::time::Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn extract_announced_tool_call_id_parses_acp_tool_call_updates() {
+        assert_eq!(
+            host::extract_announced_tool_call_id(&json!({ "toolCallId": "tc-1" })).as_deref(),
+            Some("tc-1")
+        );
+        assert_eq!(
+            host::extract_announced_tool_call_id(&json!({ "id": "tc-2" })).as_deref(),
+            Some("tc-2")
+        );
+        assert_eq!(host::extract_announced_tool_call_id(&json!({})), None);
+    }
+
+    #[test]
+    fn prepare_messages_request_reuses_memoized_tools_without_recloning() {
+        let cred = AgyCredential {
+            access: "ya29.test".into(),
+            refresh: "1//ref".into(),
+            expires_ms: u64::MAX / 2,
+            email: None,
+            account_id: None,
+        };
+        let cfg = ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "");
+        let adapter = AntigravityCliAdapter::new(cfg, cred, PathBuf::from("."));
+        let tools = vec![json!({
+            "name": "read",
+            "description": "Read a file",
+            "input_schema": { "type": "object", "properties": { "path": { "type": "string" } } }
+        })];
+        let first = adapter.cached_tools(&tools);
+        let second = adapter.cached_tools(&tools);
+        assert!(Arc::ptr_eq(&first, &second), "unchanged tools must share Arc");
+        let changed = vec![json!({
+            "name": "write",
+            "description": "Write a file",
+            "input_schema": { "type": "object" }
+        })];
+        let third = adapter.cached_tools(&changed);
+        assert!(!Arc::ptr_eq(&first, &third));
+        let req = adapter
+            .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &tools)
+            .unwrap();
+        assert!(!req.body().is_empty());
     }
 }
