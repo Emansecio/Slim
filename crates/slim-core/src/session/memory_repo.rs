@@ -29,9 +29,9 @@ impl DurableRepo for MemoryRepo {
     }
 
     fn append(&mut self, record: DurableRecord) -> io::Result<()> {
-        let prepared = self.validator.prepare(&self.records, &record)?;
+        self.validator
+            .apply_batch_in_place(&self.records, std::slice::from_ref(&record))?;
         self.records.push(record);
-        self.validator.commit(prepared);
         Ok(())
     }
 
@@ -39,9 +39,9 @@ impl DurableRepo for MemoryRepo {
         if records.is_empty() {
             return Ok(());
         }
-        let prepared = self.validator.prepare_batch(&self.records, &records)?;
+        self.validator
+            .apply_batch_in_place(&self.records, &records)?;
         self.records.extend(records);
-        self.validator.commit(prepared);
         Ok(())
     }
 }

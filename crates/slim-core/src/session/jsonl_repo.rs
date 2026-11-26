@@ -513,8 +513,9 @@ impl JsonlRepo {
         if records.is_empty() {
             return Ok(());
         }
-        let prepared = self.validator.prepare_batch(&self.records, &records)?;
         // One buffer for the whole batch: a single write instead of one per record.
+        // Serialize and check line limits before mutating the validator so size
+        // overflow errors never touch validator state.
         let mut buffer = Vec::new();
         let mut line_lens = Vec::with_capacity(records.len());
         for record in &records {
@@ -539,6 +540,8 @@ impl JsonlRepo {
                     )
                 })?;
         }
+        self.validator
+            .apply_batch_in_place(&self.records, &records)?;
         let write_result = self.file.write_all(&buffer).and_then(|_| match sync {
             AppendSync::None => Ok(()),
             mode => sync_append_data(&self.file, mode),
@@ -548,7 +551,6 @@ impl JsonlRepo {
             return Err(error);
         }
         self.len = final_len;
-        self.validator.commit(prepared);
         self.records.extend(records);
         Ok(())
     }

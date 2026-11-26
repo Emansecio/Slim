@@ -1811,8 +1811,8 @@ impl TurnRouting {
         if request_is_zero_data_retention(request) {
             return None;
         }
-        // Only the chain's routing facts are read under the lock; parsing and
-        // re-encoding the body, O(request), run after it is released.
+        // Only the chain's routing facts are read under the lock; assembling
+        // the delta body runs after it is released.
         let (response_id, prev_len, expected_call_ids) = {
             let state = self.lock();
             if state.delta_disabled_for_run {
@@ -1837,6 +1837,95 @@ impl TurnRouting {
                 chain.expected_call_ids.clone(),
             )
         };
+        // Fast path: splice raw JSON slices from the recorded layout without
+        // parsing or re-encoding the full conversation body.
+        if let (Some(fields), Some(input_items)) = (
+            request.layout.as_deref(),
+            request.input_delta_items.as_deref(),
+        ) {
+            if input_items.len() != request.input_item_hashes.len() {
+                return None;
+            }
+            if fields
+                .iter()
+                .find(|field| field.key == "store")
+                .is_some_and(|field| request.body.get(field.start..field.end) == Some(b"false"))
+            {
+                return None;
+            }
+            let input_field = fields.iter().find(|field| field.key == "input")?;
+            let input_bytes = request.body.get(input_field.start..input_field.end)?;
+            let mut delta_start_index = prev_len;
+            while delta_start_index < input_items.len() && input_items[delta_start_index].is_server_echo {
+                delta_start_index += 1;
+            }
+            if delta_start_index == 0 || delta_start_index >= input_items.len() {
+                return None;
+            }
+            let delta_meta = &input_items[delta_start_index..];
+            for expected_id in &expected_call_ids {
+                let norm = openai_responses_tool_call_id(expected_id);
+                let covered = delta_meta
+                    .iter()
+                    .any(|item| item.function_call_output_id.as_deref() == Some(norm.as_ref()));
+                if !covered {
+                    return None;
+                }
+            }
+            let delta_slice_start = delta_meta.first()?.rel_start;
+            let delta_slice_end = delta_meta.last()?.rel_end;
+            let delta_raw = input_bytes.get(delta_slice_start..delta_slice_end)?;
+            let mut out = Vec::with_capacity(
+                request.body.len().saturating_sub(delta_slice_start).saturating_add(96),
+            );
+            out.push(b'{');
+            let mut wrote_any = false;
+            let mut wrote_prev_id = false;
+            let mut wrote_store = false;
+            let write_comma = |out: &mut Vec<u8>, wrote_any: &mut bool| {
+                if *wrote_any {
+                    out.push(b',');
+                }
+                *wrote_any = true;
+            };
+            for field in fields {
+                if !wrote_prev_id && field.key.as_str() >= "previous_response_id" {
+                    write_comma(&mut out, &mut wrote_any);
+                    out.extend_from_slice(b"\"previous_response_id\":");
+                    serde_json::to_writer(&mut out, &response_id).ok()?;
+                    wrote_prev_id = true;
+                }
+                if !wrote_store && field.key.as_str() >= "store" {
+                    write_comma(&mut out, &mut wrote_any);
+                    out.extend_from_slice(b"\"store\":true");
+                    wrote_store = true;
+                }
+                if field.key == "previous_response_id" || field.key == "store" {
+                    continue;
+                }
+                write_comma(&mut out, &mut wrote_any);
+                serde_json::to_writer(&mut out, &field.key).ok()?;
+                out.push(b':');
+                if field.key == "input" {
+                    out.push(b'[');
+                    out.extend_from_slice(delta_raw);
+                    out.push(b']');
+                } else {
+                    out.extend_from_slice(request.body.get(field.start..field.end)?);
+                }
+            }
+            if !wrote_prev_id {
+                write_comma(&mut out, &mut wrote_any);
+                out.extend_from_slice(b"\"previous_response_id\":");
+                serde_json::to_writer(&mut out, &response_id).ok()?;
+            }
+            if !wrote_store {
+                write_comma(&mut out, &mut wrote_any);
+                out.extend_from_slice(b"\"store\":true");
+            }
+            out.push(b'}');
+            return Some(out);
+        }
         let mut body: Value = serde_json::from_slice(&request.body).ok()?;
         if body.get("store").and_then(Value::as_bool) == Some(false) {
             return None;
@@ -1919,6 +2008,9 @@ pub struct PreparedProviderRequest {
     /// top-level edit splice the body instead of parsing and re-encoding the
     /// conversation; see [`Self::edited_body`].
     layout: Option<Vec<BodyField>>,
+    /// Per-item byte spans (relative to the `input` field start) and delta
+    /// metadata so `prepare_delta_request` can slice raw JSON bytes directly.
+    input_delta_items: Option<Vec<InputDeltaItem>>,
     /// Whether the item hashes and thinking binding were computed for the
     /// Anthropic wire (they differ by wire family).
     accounting_anthropic: bool,
@@ -2078,7 +2170,8 @@ impl PreparedProviderRequest {
             thinking_binding,
             requests_reasoning,
             connect_request_id: None,
-            layout: layout.map(|layout| layout.fields),
+            layout: layout.as_ref().map(|layout| layout.fields.clone()),
+            input_delta_items: layout.and_then(|layout| layout.input_delta_items),
             accounting_anthropic: anthropic_wire,
         }
     }
@@ -3239,6 +3332,14 @@ struct BodyField {
     chars: u64,
 }
 
+#[derive(Clone, Debug)]
+struct InputDeltaItem {
+    rel_start: usize,
+    rel_end: usize,
+    is_server_echo: bool,
+    function_call_output_id: Option<String>,
+}
+
 /// Where [`encode_request_body`] put each top-level field and conversation
 /// item, so the accounting reads sizes instead of serializing them again.
 struct EncodedLayout {
@@ -3248,6 +3349,8 @@ struct EncodedLayout {
     /// Encoded bytes of each `messages` / `input` item, when that field is an array.
     messages_item_bytes: Option<Vec<u64>>,
     input_item_bytes: Option<Vec<u64>>,
+    /// Per-item byte spans (relative to the `input` field start) for delta slicing.
+    input_delta_items: Option<Vec<InputDeltaItem>>,
 }
 
 impl EncodedLayout {
@@ -3321,6 +3424,7 @@ fn encode_request_body(body: &Value) -> Result<EncodedBody, serde_json::Error> {
     let mut chars = 0_u64;
     let mut messages_item_bytes = None;
     let mut input_item_bytes = None;
+    let mut input_delta_items = None;
     out.push(b'{');
     for (index, (key, value)) in object.iter().enumerate() {
         let glue = out.len();
@@ -3336,7 +3440,9 @@ fn encode_request_body(body: &Value) -> Result<EncodedBody, serde_json::Error> {
             .filter(|_| key == "messages" || key == "input")
         {
             Some(items) => {
+                let is_input = key == "input";
                 let mut sizes = Vec::with_capacity(items.len());
+                let mut delta_items = is_input.then(|| Vec::with_capacity(items.len()));
                 out.push(b'[');
                 for (position, item) in items.iter().enumerate() {
                     if position > 0 {
@@ -3344,13 +3450,34 @@ fn encode_request_body(body: &Value) -> Result<EncodedBody, serde_json::Error> {
                     }
                     let item_start = out.len();
                     serde_json::to_writer(&mut out, item)?;
-                    sizes.push((out.len() - item_start) as u64);
+                    let item_end = out.len();
+                    sizes.push((item_end - item_start) as u64);
+                    if let Some(meta) = delta_items.as_mut() {
+                        let item_type = item.get("type").and_then(Value::as_str);
+                        let is_server_echo = item.get("role").and_then(Value::as_str)
+                            == Some("assistant")
+                            || matches!(item_type, Some("reasoning" | "function_call"));
+                        let function_call_output_id = (item_type == Some("function_call_output"))
+                            .then(|| {
+                                item.get("call_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .flatten();
+                        meta.push(InputDeltaItem {
+                            rel_start: item_start - start,
+                            rel_end: item_end - start,
+                            is_server_echo,
+                            function_call_output_id,
+                        });
+                    }
                 }
                 out.push(b']');
-                if key == "messages" {
-                    messages_item_bytes = Some(sizes);
-                } else {
+                if is_input {
                     input_item_bytes = Some(sizes);
+                    input_delta_items = delta_items;
+                } else {
+                    messages_item_bytes = Some(sizes);
                 }
             }
             None => serde_json::to_writer(&mut out, value)?,
@@ -3373,6 +3500,7 @@ fn encode_request_body(body: &Value) -> Result<EncodedBody, serde_json::Error> {
             chars,
             messages_item_bytes,
             input_item_bytes,
+            input_delta_items,
         }),
     })
 }
@@ -3535,6 +3663,7 @@ impl PreparedProviderRequest {
             requests_reasoning: body_requests_reasoning(light),
             connect_request_id: None,
             layout: Some(new_fields),
+            input_delta_items: self.input_delta_items.clone(),
             accounting_anthropic: self.accounting_anthropic,
         })
     }
@@ -4267,21 +4396,24 @@ impl RequestCompression {
 }
 
 /// Bodies below this size go out uncompressed: the saving would not pay for
-/// the CPU, and small requests are not upload-bound.
-pub const REQUEST_COMPRESSION_MIN_BYTES: usize = 64 * 1024;
+/// the CPU, and tiny requests are not upload-bound.
+pub const REQUEST_COMPRESSION_MIN_BYTES: usize = 8 * 1024;
 
-/// Which providers may receive a compressed request body. Off unless the user
-/// opts in, because no provider is known to accept one:
-/// `SLIM_REQUEST_COMPRESSION=gzip|zstd` enables it for every HTTP provider and
-/// `SLIM_REQUEST_COMPRESSION=gzip:anthropic,devin` only for the listed ones
-/// (provider names as in `--provider`). An origin that rejects a compressed
-/// body (HTTP 400/415, or Connect `unimplemented`) is remembered for the
-/// process and gets identity bodies from then on.
+/// Which providers may receive a compressed request body.
+/// `SLIM_REQUEST_COMPRESSION=gzip|zstd` enables it for every HTTP provider,
+/// `SLIM_REQUEST_COMPRESSION=gzip:anthropic,devin` only for the listed ones,
+/// and `SLIM_REQUEST_COMPRESSION=off` disables it. When unset, auto-negotiated
+/// gzip is enabled for remote (non-loopback) HTTP providers, protected by
+/// automatic uncompressed fallback on HTTP 400/415 (or Connect `unimplemented`)
+/// with per-origin negative caching.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RequestCompressionPolicy {
     codec: Option<RequestCompression>,
     /// Provider names allowed; empty means every provider.
     providers: Vec<String>,
+    /// When true (the auto-negotiated default), skip loopback URLs so local
+    /// servers and mocks never pay compression overhead.
+    skip_loopback: bool,
 }
 
 impl RequestCompressionPolicy {
@@ -4293,6 +4425,7 @@ impl RequestCompressionPolicy {
         Self {
             codec: Some(codec),
             providers: Vec::new(),
+            skip_loopback: false,
         }
     }
 
@@ -4303,16 +4436,17 @@ impl RequestCompressionPolicy {
     }
 
     /// Reads `SLIM_REQUEST_COMPRESSION` when set; otherwise enables auto-negotiated
-    /// gzip for Devin Connect payloads (protected by automatic uncompressed fallback
-    /// if an edge refuses compression).
+    /// gzip for all remote HTTP providers (skipping local loopback and
+    /// `AntigravityCli`), protected by automatic uncompressed fallback on 400/415.
     pub fn from_env_for(kind: ProviderKind) -> Self {
         match std::env::var("SLIM_REQUEST_COMPRESSION") {
             Ok(value) => Self::parse(&value),
-            Err(_) if kind == ProviderKind::Devin => Self {
+            Err(_) if kind == ProviderKind::AntigravityCli => Self::default(),
+            Err(_) => Self {
                 codec: Some(RequestCompression::Gzip),
-                providers: vec!["devin".to_owned()],
+                providers: Vec::new(),
+                skip_loopback: true,
             },
-            Err(_) => Self::default(),
         }
     }
 
@@ -4338,11 +4472,15 @@ impl RequestCompressionPolicy {
         Self {
             codec: Some(codec),
             providers,
+            skip_loopback: false,
         }
     }
 
     fn codec_for(&self, provider: &str, url: &str) -> Option<RequestCompression> {
         let codec = self.codec?;
+        if self.skip_loopback && is_loopback_url(url) {
+            return None;
+        }
         if !self.providers.is_empty()
             && !self.providers.iter().any(|name| name.eq_ignore_ascii_case(provider))
         {
@@ -4350,6 +4488,22 @@ impl RequestCompressionPolicy {
         }
         (!request_compression_rejected(url)).then_some(codec)
     }
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+        return true;
+    }
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 static REQUEST_COMPRESSION_REJECTED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
@@ -13996,6 +14150,7 @@ fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
             requests_reasoning: request.requests_reasoning,
             connect_request_id: request.connect_request_id,
             layout: request.layout.clone(),
+            input_delta_items: request.input_delta_items.clone(),
             accounting_anthropic: request.accounting_anthropic,
         }
     }

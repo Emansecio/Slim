@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS provider_responses (
     ttl_secs INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_provider_responses_hit ON provider_responses(last_hit_at);
+CREATE INDEX IF NOT EXISTS idx_provider_responses_created ON provider_responses(created_at);
 
 CREATE TABLE IF NOT EXISTS validation_receipts (
     receipt_key TEXT PRIMARY KEY,
@@ -493,7 +494,9 @@ fn configure_connection(conn: &Connection) -> Result<(), String> {
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA busy_timeout = 5000;
-         PRAGMA temp_store = MEMORY;",
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 67108864;
+         PRAGMA cache_size = -16000;",
     )
     .map_err(|e| format!("configure cache pragmas: {e}"))?;
     conn.execute_batch(SCHEMA_SQL)

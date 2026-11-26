@@ -700,7 +700,7 @@ impl LspTransport {
         };
         // Buffered once for the connection lifetime: chunked header reads
         // must not consume body bytes past the blank line.
-        let mut reader = tokio::io::BufReader::with_capacity(1024, reader);
+        let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, reader);
         loop {
             let frame = match read_frame(
                 &mut reader,

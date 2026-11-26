@@ -109,6 +109,7 @@ pub(crate) struct DurableAppendValidator {
     saw_tools: bool,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct PreparedDurableAppend {
     validator: DurableAppendValidator,
@@ -128,7 +129,8 @@ impl DurableAppendValidator {
     }
 
     pub(crate) fn from_records(records: &[DurableRecord]) -> io::Result<Self> {
-        validate_durable_records(records)?;
+        note_full_prefix_validation();
+        let lifecycle = operation_lifecycle_from_records(records, io::ErrorKind::InvalidData)?;
         let mut attempts = AttemptLedger::default();
         for record in records {
             attempts
@@ -149,9 +151,10 @@ impl DurableAppendValidator {
         } else {
             ToolPhaseLedger::default()
         };
+        let reducer = entry_index_from_records(records)?;
         Ok(Self {
-            reducer: entry_index_from_records(records)?,
-            lifecycle: operation_lifecycle_from_records(records, io::ErrorKind::InvalidData)?,
+            reducer,
+            lifecycle,
             attempts,
             queue,
             saw_queue,
@@ -160,6 +163,7 @@ impl DurableAppendValidator {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare(
         &self,
         prefix: &[DurableRecord],
@@ -168,6 +172,7 @@ impl DurableAppendValidator {
         self.prepare_batch(prefix, std::slice::from_ref(record))
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_batch(
         &self,
         prefix: &[DurableRecord],
@@ -190,6 +195,39 @@ impl DurableAppendValidator {
         Ok(PreparedDurableAppend { validator: next })
     }
 
+    /// Validates and applies `records` in-place without cloning the entire
+    /// validator state (O(batch_len) instead of O(session_len)). If validation
+    /// fails partway through the batch, rebuilds `self` cleanly from `prefix`
+    /// so no partial state leaks.
+    pub(crate) fn apply_batch_in_place(
+        &mut self,
+        prefix: &[DurableRecord],
+        records: &[DurableRecord],
+    ) -> io::Result<()> {
+        for (index, record) in records.iter().enumerate() {
+            let seq_check = if index == 0 {
+                validate_next(prefix, record.seq())
+            } else {
+                validate_next(&records[..index], record.seq())
+            };
+            if let Err(err) = seq_check.and_then(|()| {
+                self.apply_one(
+                    prefix,
+                    &records[..index],
+                    record,
+                    io::ErrorKind::InvalidInput,
+                )
+            }) {
+                if let Ok(restored) = Self::from_records(prefix) {
+                    *self = restored;
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn commit(&mut self, prepared: PreparedDurableAppend) {
         *self = prepared.validator;
     }

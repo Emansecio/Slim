@@ -9,7 +9,7 @@ use crate::mcp::exposure::{
     first_line, one_line, render_awareness_for, truncate_chars, AwarenessServer, McpDirectTool,
     MAX_DIRECT_TOOLS,
 };
-use crate::mcp::search::{tool_search_document, Bm25Ranker, SearchServer};
+use crate::mcp::search::{tool_search_document, Bm25Index, SearchServer};
 use crate::sync::{lock_mutex, read_lock, write_lock};
 
 /// Text of `{list:true}`, in bytes.
@@ -507,9 +507,46 @@ impl McpManager {
     }
 
     /// Hits of `query` across `sources`, best first, as (source, tool) indexes.
+    /// Caches the pre-tokenized BM25 inverted index keyed by catalog snapshot
+    /// identity so repeated searches skip tokenizing hundreds of KB of schemas.
     fn rank_sources(sources: &[SearchSource], query: &str, limit: usize) -> Vec<(usize, usize)> {
+        use std::hash::{Hash, Hasher};
+        use std::sync::{Mutex, OnceLock};
+
+        struct CachedBm25 {
+            fingerprint: u64,
+            index_map: Vec<(usize, usize)>,
+            bm25: Bm25Index,
+        }
+        static BM25_CACHE: OnceLock<Mutex<Option<CachedBm25>>> = OnceLock::new();
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        sources.len().hash(&mut hasher);
+        for source in sources {
+            source.server.hash(&mut hasher);
+            source.description.hash(&mut hasher);
+            source.instructions.hash(&mut hasher);
+            Arc::as_ptr(&source.tools).hash(&mut hasher);
+            source.tools.len().hash(&mut hasher);
+            source.visible.hash(&mut hasher);
+        }
+        let fingerprint = hasher.finish();
+
+        let cache = BM25_CACHE.get_or_init(|| Mutex::new(None));
+        {
+            let guard = lock_mutex(cache);
+            if let Some(cached) = guard.as_ref().filter(|c| c.fingerprint == fingerprint) {
+                return cached
+                    .bm25
+                    .rank(query, limit)
+                    .into_iter()
+                    .map(|hit| cached.index_map[hit.index])
+                    .collect();
+            }
+        }
+
         let mut documents = Vec::new();
-        let mut index = Vec::new();
+        let mut index_map = Vec::new();
         for (source_index, source) in sources.iter().enumerate() {
             let server = SearchServer {
                 name: &source.server,
@@ -518,14 +555,21 @@ impl McpManager {
             };
             for &tool_index in &source.visible {
                 documents.push(tool_search_document(server, &source.tools[tool_index]));
-                index.push((source_index, tool_index));
+                index_map.push((source_index, tool_index));
             }
         }
-        Bm25Ranker::default()
-            .rank(query, &documents, limit)
+        let bm25 = Bm25Index::build(&documents);
+        let hits = bm25
+            .rank(query, limit)
             .into_iter()
-            .map(|hit| index[hit.index])
-            .collect()
+            .map(|hit| index_map[hit.index])
+            .collect();
+        *lock_mutex(cache) = Some(CachedBm25 {
+            fingerprint,
+            index_map,
+            bm25,
+        });
+        hits
     }
 
     /// `{query}` result of the `mcp` gateway: one page of BM25 hits.

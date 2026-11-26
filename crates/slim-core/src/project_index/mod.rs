@@ -20,7 +20,7 @@ pub mod graph;
 pub mod slab;
 mod trigram;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -57,6 +57,8 @@ pub struct DirChild {
 pub struct IndexedFileTree {
     /// Workspace-relative forward-slash paths sorted shallower-first then lexicographic.
     pub files: Vec<String>,
+    /// O(1) membership lookup so in-place edits of existing files skip full tree walks.
+    file_set: HashSet<String>,
     /// True if the initial scan hit `TREE_WALK_MAX_FILES`.
     pub truncated: bool,
     /// Immediate children per canonical directory (populated lazily or on scan).
@@ -579,12 +581,26 @@ impl ProjectIndexDaemon {
     pub fn notify_local_write(&self, abs_path: &Path, new_bytes: Option<&[u8]>) {
         self.fs_epoch.fetch_add(1, Ordering::AcqRel);
         self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
-        self.tree_dirty.store(true, Ordering::Release);
         *lock_or_recover(&self.tree_digest_cache) = None;
 
         let meta = fs::metadata(abs_path)
             .ok()
             .filter(|meta| meta.is_file() && meta.len() <= trigram::MAX_INDEXED_FILE_BYTES as u64);
+        let rel_str_opt = abs_path
+            .strip_prefix(&self.canonical_root)
+            .ok()
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"));
+        // Only mark the directory tree dirty when a file is created or deleted;
+        // in-place edits of an already-indexed regular file keep the tree valid
+        // and avoid an O(workspace) WalkBuilder rescan on every patch.
+        let existing_in_tree = meta.is_some()
+            && rel_str_opt.as_deref().is_some_and(|rel| {
+                let tree = read_or_recover(&self.tree);
+                tree.built_at.is_some() && tree.file_set.contains(rel)
+            });
+        if !existing_in_tree {
+            self.tree_dirty.store(true, Ordering::Release);
+        }
         let disk_bytes: Option<Vec<u8>>;
         let bytes: Option<&[u8]> = match (&meta, new_bytes) {
             (None, _) => None,
@@ -848,24 +864,36 @@ impl ProjectIndexDaemon {
             self.fs_epoch.fetch_add(1, Ordering::AcqRel);
             self.external_fs_epoch.fetch_add(1, Ordering::AcqRel);
             self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
-            self.tree_dirty.store(true, Ordering::Release);
             *lock_or_recover(&self.tree_digest_cache) = None;
+            let mut tree_membership_changed = false;
             let mut fs_payloads: Vec<(String, PathBuf, Option<(Vec<u8>, u64, u64, u32)>)> =
                 Vec::with_capacity(relevant_paths.len());
-            for path in &relevant_paths {
-                let Ok(rel) = path.strip_prefix(&self.canonical_root) else {
-                    continue;
-                };
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                let payload = fs::metadata(path).ok().and_then(|meta| {
-                    if !meta.is_file() || meta.len() > trigram::MAX_INDEXED_FILE_BYTES as u64 {
-                        return None;
+            {
+                let tree = read_or_recover(&self.tree);
+                let tree_ready = tree.built_at.is_some();
+                for path in &relevant_paths {
+                    let Ok(rel) = path.strip_prefix(&self.canonical_root) else {
+                        continue;
+                    };
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    let meta = fs::metadata(path).ok();
+                    let is_live_file = meta.as_ref().is_some_and(|m| m.is_file());
+                    if !tree_ready || !is_live_file || !tree.file_set.contains(&rel_str) {
+                        tree_membership_changed = true;
                     }
-                    let bytes = fs::read(path).ok()?;
-                    let (secs, nanos) = trigram::extract_mtime_parts(&meta);
-                    Some((bytes, meta.len(), secs, nanos))
-                });
-                fs_payloads.push((rel_str, path.clone(), payload));
+                    let payload = meta.and_then(|meta| {
+                        if !meta.is_file() || meta.len() > trigram::MAX_INDEXED_FILE_BYTES as u64 {
+                            return None;
+                        }
+                        let bytes = fs::read(path).ok()?;
+                        let (secs, nanos) = trigram::extract_mtime_parts(&meta);
+                        Some((bytes, meta.len(), secs, nanos))
+                    });
+                    fs_payloads.push((rel_str, path.clone(), payload));
+                }
+            }
+            if tree_membership_changed {
+                self.tree_dirty.store(true, Ordering::Release);
             }
             {
                 let mut tri = write_or_recover(&self.trigrams);
@@ -1056,7 +1084,8 @@ fn build_indexed_tree(canonical_root: &Path) -> IndexedFileTree {
     }
 
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let files = ranked.into_iter().map(|(_, p)| p).collect();
+    let files: Vec<String> = ranked.into_iter().map(|(_, p)| p).collect();
+    let file_set: HashSet<String> = files.iter().cloned().collect();
     let dirs = dirs_map
         .into_iter()
         .map(|(dir, entries)| {
@@ -1068,6 +1097,7 @@ fn build_indexed_tree(canonical_root: &Path) -> IndexedFileTree {
 
     IndexedFileTree {
         files,
+        file_set,
         truncated,
         dirs,
         built_at: Some(Instant::now()),

@@ -386,8 +386,12 @@ impl LspCodeIntelligence {
             .cloned();
         if let Some(cached) = cached {
             let root_exists = cached.root.as_ref().is_some_and(|root| {
-                crate::discovery::find_root_marker(workspace, &["Cargo.toml"]).as_ref()
-                    == Some(root)
+                if server == crate::discovery::RUST_ANALYZER {
+                    crate::discovery::find_root_marker(workspace, &["Cargo.toml"]).as_ref()
+                        == Some(root)
+                } else {
+                    root == &key.workspace && root.is_dir()
+                }
             });
             let binary_exists = cached
                 .spec

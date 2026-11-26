@@ -29,7 +29,7 @@ pub use oauth::{
     LoginSummary, McpAuth, McpAuthHandle, McpOAuthError, McpOAuthState, McpOAuthStore,
     MemoryOAuthStore, OAuthClient, OAuthTokens, PendingAuthorization, ProtectedResourceMetadata,
 };
-pub use search::{tokenize, tool_search_document, Bm25Match, Bm25Ranker, SearchServer};
+pub use search::{tokenize, tool_search_document, Bm25Index, Bm25Match, Bm25Ranker, SearchServer};
 
 pub(crate) use manager::clean_text;
 pub use manager::{

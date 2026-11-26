@@ -154,6 +154,101 @@ pub struct Bm25Match {
     pub score: f64,
 }
 
+/// Pre-tokenized inverted index for Okapi BM25 so repeated queries against the
+/// same MCP tool catalog do not re-tokenize hundreds of KB of schemas.
+#[derive(Clone, Debug)]
+pub struct Bm25Index {
+    k1: f64,
+    b: f64,
+    doc_count: usize,
+    avg_doc_len: f64,
+    doc_lens: Vec<f64>,
+    /// Maps each normalized term to `(doc_index, term_frequency)` pairs.
+    postings: HashMap<String, Vec<(usize, u32)>>,
+}
+
+impl Bm25Index {
+    pub fn build<S: AsRef<str>>(documents: &[S]) -> Self {
+        Self::build_with_params(documents, K1, B)
+    }
+
+    pub fn build_with_params<S: AsRef<str>>(documents: &[S], k1: f64, b: f64) -> Self {
+        let doc_count = documents.len();
+        let mut doc_lens = Vec::with_capacity(doc_count);
+        let mut postings: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
+        let mut total_len = 0.0_f64;
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        for (doc_idx, document) in documents.iter().enumerate() {
+            counts.clear();
+            let mut len = 0u32;
+            for term in tokenize(document.as_ref()) {
+                *counts.entry(term).or_insert(0) += 1;
+                len = len.saturating_add(1);
+            }
+            let len_f = len as f64;
+            doc_lens.push(len_f);
+            total_len += len_f;
+            for (term, tf) in counts.drain() {
+                postings.entry(term).or_default().push((doc_idx, tf));
+            }
+        }
+        let avg_doc_len = if doc_count > 0 && total_len > 0.0 {
+            total_len / doc_count as f64
+        } else {
+            1.0
+        };
+        Self {
+            k1,
+            b,
+            doc_count,
+            avg_doc_len,
+            doc_lens,
+            postings,
+        }
+    }
+
+    pub fn rank(&self, query: &str, limit: usize) -> Vec<Bm25Match> {
+        if self.doc_count == 0 || limit == 0 {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        let query_terms: Vec<String> = tokenize(query)
+            .into_iter()
+            .filter(|term| seen.insert(term.clone()))
+            .collect();
+        if query_terms.is_empty() {
+            return Vec::new();
+        }
+        let total = self.doc_count as f64;
+        let mut scores: HashMap<usize, f64> = HashMap::new();
+        for term in &query_terms {
+            let Some(entries) = self.postings.get(term) else {
+                continue;
+            };
+            let df = entries.len() as f64;
+            let idf = (1.0 + (total - df + 0.5) / (df + 0.5)).ln();
+            for &(doc_idx, tf) in entries {
+                let count = tf as f64;
+                let norm = self.k1 * (1.0 - self.b + self.b * self.doc_lens[doc_idx] / self.avg_doc_len);
+                let delta = idf * (count * (self.k1 + 1.0)) / (count + norm);
+                *scores.entry(doc_idx).or_insert(0.0) += delta;
+            }
+        }
+        let mut matches: Vec<Bm25Match> = scores
+            .into_iter()
+            .filter_map(|(index, score)| (score > 0.0).then_some(Bm25Match { index, score }))
+            .collect();
+        matches.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.index.cmp(&b.index))
+        });
+        matches.truncate(limit);
+        matches
+    }
+}
+
 /// Okapi BM25 with the usual parameters. Ties keep document order.
 #[derive(Clone, Copy, Debug)]
 pub struct Bm25Ranker {
@@ -177,67 +272,7 @@ impl Bm25Ranker {
         documents: &[S],
         limit: usize,
     ) -> Vec<Bm25Match> {
-        let mut seen = HashSet::new();
-        let query_terms: Vec<String> = tokenize(query)
-            .into_iter()
-            .filter(|term| seen.insert(term.clone()))
-            .collect();
-        if query_terms.is_empty() || documents.is_empty() || limit == 0 {
-            return Vec::new();
-        }
-        let counts: Vec<HashMap<String, usize>> = documents
-            .iter()
-            .map(|document| {
-                let mut counts = HashMap::new();
-                for term in tokenize(document.as_ref()) {
-                    *counts.entry(term).or_insert(0) += 1;
-                }
-                counts
-            })
-            .collect();
-        let lengths: Vec<f64> = counts
-            .iter()
-            .map(|counts| counts.values().sum::<usize>() as f64)
-            .collect();
-        let total = documents.len() as f64;
-        let average = {
-            let average = lengths.iter().sum::<f64>() / total;
-            if average > 0.0 {
-                average
-            } else {
-                1.0
-            }
-        };
-        let idf: Vec<f64> = query_terms
-            .iter()
-            .map(|term| {
-                let frequency = counts.iter().filter(|c| c.contains_key(term)).count() as f64;
-                (1.0 + (total - frequency + 0.5) / (frequency + 0.5)).ln()
-            })
-            .collect();
-        let mut matches = Vec::new();
-        for (index, document_counts) in counts.iter().enumerate() {
-            let mut score = 0.0;
-            for (term, idf) in query_terms.iter().zip(&idf) {
-                let Some(&count) = document_counts.get(term) else {
-                    continue;
-                };
-                let count = count as f64;
-                let norm = self.k1 * (1.0 - self.b + self.b * lengths[index] / average);
-                score += idf * (count * (self.k1 + 1.0)) / (count + norm);
-            }
-            if score > 0.0 {
-                matches.push(Bm25Match { index, score });
-            }
-        }
-        matches.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.index.cmp(&b.index))
-        });
-        matches.truncate(limit);
-        matches
+        Bm25Index::build_with_params(documents, self.k1, self.b).rank(query, limit)
     }
 }
 
