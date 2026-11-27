@@ -40,18 +40,21 @@ pub(crate) fn project_trust_with_cached(
     session_trust: bool,
     cached_decision: &mut Option<Result<Option<TrustDecision>, String>>,
 ) -> LspProjectTrust {
+    if session_trust {
+        return LspProjectTrust {
+            trusted: true,
+            notice: None,
+        };
+    }
     let overridden = config
         .servers
         .iter()
         .filter(|(_, server)| server.has_project_overrides())
         .map(|(id, _)| id.as_str())
         .collect::<Vec<_>>();
-    if overridden.is_empty() || session_trust {
-        return LspProjectTrust {
-            trusted: true,
-            notice: None,
-        };
-    }
+    // Always consult TrustStore even when `slim.toml` has no `[lsp]` overrides:
+    // `project_trusted` also gates executing repository-local binaries/JS such
+    // as `workspace/node_modules/typescript-language-server`.
     let decision = cached_decision
         .get_or_insert_with(|| TrustStore::default_store().and_then(|store| store.decision(workspace)));
     let reason = match decision.as_ref() {
@@ -67,10 +70,12 @@ pub(crate) fn project_trust_with_cached(
     };
     LspProjectTrust {
         trusted: false,
-        notice: Some(format!(
-            "project LSP overrides ignored ({reason}): {}",
-            overridden.join(", ")
-        )),
+        notice: (!overridden.is_empty()).then(|| {
+            format!(
+                "project LSP overrides ignored ({reason}): {}",
+                overridden.join(", ")
+            )
+        }),
     }
 }
 
@@ -80,18 +85,21 @@ fn project_trust_with(
     session_trust: bool,
     store: impl FnOnce() -> Result<TrustStore, String>,
 ) -> LspProjectTrust {
+    if session_trust {
+        return LspProjectTrust {
+            trusted: true,
+            notice: None,
+        };
+    }
     let overridden = config
         .servers
         .iter()
         .filter(|(_, server)| server.has_project_overrides())
         .map(|(id, _)| id.as_str())
         .collect::<Vec<_>>();
-    if overridden.is_empty() || session_trust {
-        return LspProjectTrust {
-            trusted: true,
-            notice: None,
-        };
-    }
+    // Always consult TrustStore even when `slim.toml` has no `[lsp]` overrides:
+    // `project_trusted` also gates executing repository-local binaries/JS such
+    // as `workspace/node_modules/typescript-language-server`.
     let reason = match store().and_then(|store| store.decision(workspace)) {
         Ok(Some(TrustDecision::Trusted)) => {
             return LspProjectTrust {
@@ -105,10 +113,12 @@ fn project_trust_with(
     };
     LspProjectTrust {
         trusted: false,
-        notice: Some(format!(
-            "project LSP overrides ignored ({reason}): {}",
-            overridden.join(", ")
-        )),
+        notice: (!overridden.is_empty()).then(|| {
+            format!(
+                "project LSP overrides ignored ({reason}): {}",
+                overridden.join(", ")
+            )
+        }),
     }
 }
 
@@ -119,6 +129,23 @@ pub fn build_code_intelligence(
     config: &LspConfig,
     project_trusted: bool,
 ) -> Option<Arc<LspCodeIntelligence>> {
+    let manager_config = build_manager_config(config, project_trusted)?;
+    Some(LspCodeIntelligence::from_config(manager_config))
+}
+
+/// Creates a lightweight workspace-scoped manager backed by a caller-owned
+/// shared [`slim_lsp::LspProcessPool`], keeping per-workspace configuration and
+/// trust isolated while sharing one global server-process budget.
+pub fn build_code_intelligence_with_pool(
+    config: &LspConfig,
+    project_trusted: bool,
+    pool: Arc<slim_lsp::LspProcessPool>,
+) -> Option<Arc<LspCodeIntelligence>> {
+    let manager_config = build_manager_config(config, project_trusted)?;
+    Some(LspCodeIntelligence::new(pool, manager_config))
+}
+
+fn build_manager_config(config: &LspConfig, project_trusted: bool) -> Option<LspManagerConfig> {
     if !config.enabled {
         return None;
     }
@@ -145,16 +172,16 @@ pub fn build_code_intelligence(
     {
         return None;
     }
-    let manager_config = LspManagerConfig {
+    Some(LspManagerConfig {
         idle_shutdown: Some(Duration::from_secs(
             config.idle_shutdown_minutes.saturating_mul(60),
         )),
         max_servers: config.max_servers.max(1),
         request_timeout: Duration::from_millis(config.request_timeout_ms.max(1_000)),
+        project_trusted,
         servers,
         max_open_documents: config.max_open_documents.max(1),
-    };
-    Some(LspCodeIntelligence::from_config(manager_config))
+    })
 }
 
 /// Compatibility helper for callers that already own a Runtime. Prefer
@@ -215,8 +242,13 @@ mod tests {
         let store_path = workspace.join("trust.json");
         let store = || Ok(TrustStore::at(&store_path));
         let mut config = LspConfig::default();
+        // Without explicit trust, even a repo with no `[lsp]` overrides in
+        // `slim.toml` must stay untrusted (blocking local `node_modules` RCE),
+        // without emitting a spurious override notice.
         let clean = project_trust_with(&config, &workspace, false, store);
-        assert!(clean.trusted && clean.notice.is_none());
+        assert!(!clean.trusted && clean.notice.is_none());
+        let clean_session = project_trust_with(&config, &workspace, true, store);
+        assert!(clean_session.trusted && clean_session.notice.is_none());
 
         config.servers.insert(
             TYPESCRIPT_LANGUAGE_SERVER.into(),
@@ -313,5 +345,60 @@ mod tests {
         assert_eq!(rust["binary"], path);
         assert_eq!(manager.pool().running_servers().await, 0);
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shared_pool_managers_isolate_config_and_trust_per_workspace() {
+        let pool = slim_lsp::LspProcessPool::new(slim_lsp::PoolConfig::default());
+        let mut trusted_cfg = LspConfig::default();
+        trusted_cfg.servers.insert(
+            RUST_ANALYZER.into(),
+            LspServerConfig {
+                project: LspProjectOverrides {
+                    path: Some("custom-ra".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let untrusted_cfg = trusted_cfg.clone();
+        let trusted_mgr =
+            build_code_intelligence_with_pool(&trusted_cfg, true, pool.clone()).unwrap();
+        let untrusted_mgr =
+            build_code_intelligence_with_pool(&untrusted_cfg, false, pool.clone()).unwrap();
+        assert!(Arc::ptr_eq(trusted_mgr.pool(), untrusted_mgr.pool()));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let trusted_status = trusted_mgr.status(dir).await;
+        let untrusted_status = untrusted_mgr.status(dir).await;
+        let trusted_rust = trusted_status.payload["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["server"] == RUST_ANALYZER)
+            .unwrap();
+        let untrusted_rust = untrusted_status.payload["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["server"] == RUST_ANALYZER)
+            .unwrap();
+        assert!(trusted_rust["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("configured")));
+        assert!(!untrusted_rust["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("configured")));
+        pool.close_all().await;
+    }
+
+    #[tokio::test]
+    async fn lsp_pool_handle_shutdown_blocking_is_safe_inside_tokio_runtime() {
+        let pool = crate::tui::build_shared_lsp_pool(4);
+        pool.shutdown_blocking();
+        crate::headless::shutdown_handles_blocking(
+            Vec::new(),
+            Some(crate::headless::LspPoolHandle::new(2, 5)),
+            std::time::Duration::from_secs(2),
+        );
     }
 }

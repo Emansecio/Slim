@@ -95,6 +95,7 @@ fn manager_with_factory(
             .into_iter()
             .collect(),
             max_open_documents: 8,
+            project_trusted: false,
         },
     );
     assert!(root.join("Cargo.toml").is_file());
@@ -242,22 +243,19 @@ mod semantic_utility {
             spec: &slim_lsp::discovery::ServerSpec,
             root: &Path,
         ) -> Result<SpawnedServer, String> {
-            let SpawnedServer {
-                io,
-                stderr_tail,
-                process,
-                stderr_capture,
-            } = StdioProcessFactory.spawn(spec, root)?;
-            Ok(SpawnedServer {
-                io: Box::new(TracedIo {
+            let (io, stderr_tail, process, stderr_capture) =
+                StdioProcessFactory.spawn(spec, root)?.into_combined_parts();
+            let mut spawned = SpawnedServer::new(
+                Box::new(TracedIo {
                     inner: io,
                     sent: self.sent.clone(),
                     received: self.received.clone(),
                 }),
                 stderr_tail,
                 process,
-                stderr_capture,
-            })
+            );
+            spawned.stderr_capture = stderr_capture;
+            Ok(spawned)
         }
     }
     impl AsyncRead for TracedIo {

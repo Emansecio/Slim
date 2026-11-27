@@ -295,6 +295,7 @@ impl ProviderStreamNormalizer {
                 ProviderEvent::Usage { .. }
                     | ProviderEvent::UsagePartial { .. }
                     | ProviderEvent::UsageBreakdown { .. }
+                    | ProviderEvent::CacheWriteTtl { .. }
             )
         {
             return;
@@ -436,6 +437,7 @@ impl ProviderStreamNormalizer {
                 ProviderEvent::Usage { .. }
                     | ProviderEvent::UsagePartial { .. }
                     | ProviderEvent::UsageBreakdown { .. }
+                    | ProviderEvent::CacheWriteTtl { .. }
                     | ProviderEvent::Stopped { .. }
             )
         {
@@ -490,6 +492,7 @@ impl ProviderStreamNormalizer {
                 &mut self.next_seq,
                 crate::EventKind::UsageBreakdown { usage },
             ),
+            ProviderEvent::CacheWriteTtl { .. } => Ok(()),
             ProviderEvent::ResponseCacheHit => {
                 push_runtime_event(app, &mut self.next_seq, crate::EventKind::ResponseCacheHit)
             }

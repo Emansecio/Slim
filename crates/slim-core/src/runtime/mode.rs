@@ -360,13 +360,13 @@ fn project_call(
             let tool_label = call.name.as_str();
             let note = if summary.is_empty() {
                 format!(
-                    "/* completed {tool_label} program elided; bytes={}; sha256={} */",
+                    "[completed {tool_label} program elided; bytes={}; sha256={}; not executable — write new JS code on the next call, never resend this marker]",
                     code.len(),
                     &hash[..12]
                 )
             } else {
                 format!(
-                    "/* completed {tool_label} program elided; bytes={}; sha256={}; first={summary} */",
+                    "[completed {tool_label} program elided; bytes={}; sha256={}; first={summary}; not executable — write new JS code on the next call, never resend this marker]",
                     code.len(),
                     &hash[..12]
                 )
@@ -1018,6 +1018,8 @@ mod tests {
         let ok_args = &view[1].tool_calls[0].arguments;
         assert!(ok_args.contains("completed codemode program elided"));
         assert!(ok_args.contains("first=const ok = true;"));
+        assert!(!ok_args.contains("/*"));
+        assert!(ok_args.contains("never resend this marker"));
         assert!(view[3].tool_calls[0].arguments.contains("const fail = true;"));
         let mid_args = &view[5].tool_calls[0].arguments;
         assert!(

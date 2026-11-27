@@ -5,8 +5,9 @@ use crate::provider::{validate_tool_call_arguments, ProviderMessage};
 use super::{DurableEntry, DurableEntryRole, DurableRecord};
 
 impl DurableEntry {
-    /// Persist visible conversation data only. Opaque provider continuation state
-    /// is scoped to its issuing adapter and is never portable across processes.
+    /// Persist visible conversation data on the entry itself. Signed Anthropic
+    /// thinking blocks are stored separately in `thinking.blocks.v1` facts so
+    /// older journal readers keep the exact entry wire format.
     pub fn from_provider_message(
         entry_id: String,
         parent_entry_id: Option<String>,
@@ -54,10 +55,28 @@ pub fn provider_messages_from_records<'a>(
 ) -> Result<Vec<ProviderMessage>, &'static str> {
     let records = records.into_iter().collect::<Vec<_>>();
     let mut projections = BTreeMap::new();
+    let mut thinking_by_entry: BTreeMap<String, Vec<crate::provider::ResponsesReasoning>> =
+        BTreeMap::new();
     for record in &records {
         let DurableRecord::Fact { fact, .. } = record else {
             continue;
         };
+        if fact.namespace == "thinking.blocks.v1" {
+            if !fact.key.trim().is_empty() {
+                if let Ok(blocks) = serde_json::from_value::<Vec<crate::provider::ResponsesReasoning>>(
+                    fact.value.clone(),
+                ) {
+                    let valid: Vec<_> = blocks
+                        .into_iter()
+                        .filter(crate::provider::ResponsesReasoning::is_durable_anthropic_thinking)
+                        .collect();
+                    if !valid.is_empty() {
+                        thinking_by_entry.insert(fact.key.clone(), valid);
+                    }
+                }
+            }
+            continue;
+        }
         if fact.namespace != "tool.presentation.v1" {
             continue;
         }
@@ -115,8 +134,13 @@ pub fn provider_messages_from_records<'a>(
         return Err("durable tool presentation fact has no matching entry");
     }
 
-    let messages = provider_messages_from_entries(&entries)?;
-    for (entry, message) in entries.iter().zip(messages.iter()) {
+    let mut messages = provider_messages_from_entries(&entries)?;
+    for (entry, message) in entries.iter().zip(messages.iter_mut()) {
+        if matches!(entry.role, DurableEntryRole::Assistant) {
+            if let Some(blocks) = thinking_by_entry.remove(&entry.entry_id) {
+                message.responses_reasoning = blocks;
+            }
+        }
         let Some(projection) = projections.get(&entry.entry_id) else {
             continue;
         };

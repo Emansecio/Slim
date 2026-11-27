@@ -67,6 +67,7 @@ fn manager(_root: &Path, mock: Value) -> (Arc<LspProcessPool>, Arc<LspCodeIntell
             idle_shutdown: None,
             max_servers: 2,
             request_timeout: Duration::from_secs(3),
+            project_trusted: false,
             servers: [(
                 RUST_ANALYZER.into(),
                 ServerOptions {
@@ -409,7 +410,7 @@ async fn a_silent_server_is_unverified_never_clean() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn versionless_publications_return_unverified_without_spending_the_deadline() {
+async fn versionless_publications_certify_fresh_post_edit_errors_after_settle() {
     let dir = TestDir::new("versionless");
     let source = dir.write("src/first.rs", "fn first() {}\n");
     let (pool, manager) = manager(
@@ -438,15 +439,83 @@ async fn versionless_publications_return_unverified_without_spending_the_deadlin
         .expect("warm server answers");
 
     let file = only_file(&report);
-    // A versionless publication cannot certify the edited version, so it
-    // neither claims errors nor waits for a certification that cannot come.
-    assert_eq!(file.verification, EditVerification::Unverified);
-    assert!(file.errors.is_empty(), "{report:?}");
+    assert_eq!(file.verification, EditVerification::Verified);
+    assert_eq!(file.errors.len(), 1, "{report:?}");
+    assert!(file.errors[0].message.contains("BROKEN"), "{report:?}");
     assert!(
         started.elapsed() < Duration::from_millis(1_500),
         "versionless check spent {:?}",
         started.elapsed()
     );
+    pool.close_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_diagnostics_certifies_unchanged_clean_edits_without_waiting_for_deadline() {
+    let dir = TestDir::new("pull-diagnostics");
+    let source = dir.write("src/first.rs", "fn first() {}\n");
+    let (pool, manager) = manager(
+        dir.path(),
+        json!({
+            "errorsFromDocument": true,
+            "skipUnchanged": true,
+            "pullDiagnostics": true
+        }),
+    );
+    warm(&manager, dir.path(), &source).await;
+
+    // Clean edit where push-only rust-analyzer would stay silent; pull
+    // diagnostics must certify immediately via `textDocument/diagnostic`
+    // (`unchanged`) instead of burning the 2s deadline.
+    std::fs::write(&source, "fn first() {}\n// still clean\n").unwrap();
+    manager
+        .notify_file_changed(
+            dir.path(),
+            &source,
+            Some("fn first() {}\n// still clean\n".into()),
+        )
+        .await;
+    let started = Instant::now();
+    let report = manager
+        .diagnostics_after_edits(
+            dir.path(),
+            std::slice::from_ref(&source),
+            Duration::from_secs(2),
+            None,
+        )
+        .await
+        .expect("warm server answers");
+    let file = only_file(&report);
+    assert_eq!(file.verification, EditVerification::Verified, "{report:?}");
+    assert!(file.errors.is_empty(), "{report:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(600),
+        "pull diagnostics should not burn deadline; spent {:?}",
+        started.elapsed()
+    );
+
+    // Introducing an error must be reported immediately via pull `full`.
+    std::fs::write(&source, "fn first() {}\nlet BROKEN = 1;\n").unwrap();
+    manager
+        .notify_file_changed(
+            dir.path(),
+            &source,
+            Some("fn first() {}\nlet BROKEN = 1;\n".into()),
+        )
+        .await;
+    let report = manager
+        .diagnostics_after_edits(
+            dir.path(),
+            std::slice::from_ref(&source),
+            Duration::from_secs(2),
+            None,
+        )
+        .await
+        .expect("warm server answers");
+    let file = only_file(&report);
+    assert_eq!(file.verification, EditVerification::Verified, "{report:?}");
+    assert_eq!(file.errors.len(), 1, "{report:?}");
+    assert!(file.errors[0].message.contains("BROKEN"));
     pool.close_all().await;
 }
 

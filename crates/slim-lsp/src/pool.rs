@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 
 use crate::discovery::{config_hash, ServerSpec};
 use crate::instance::{LspServerInstance, ServerInstanceConfig};
-use crate::transport::{IoBox, TransportError};
+use crate::transport::{IoBox, ReadBox, TransportError, WriteBox};
 
 const PROCESS_EXIT_GRACE: Duration = Duration::from_secs(2);
 
@@ -43,26 +43,38 @@ impl ServerProcess {
     }
 
     async fn wait_or_force_kill(mut self, grace: Duration) {
-        let Some(mut child) = self.child.take() else {
+        if self.child.is_none() {
             return;
-        };
-        match tokio::time::timeout(grace, child.wait()).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(_)) | Err(_) => {
-                terminate_process_tree(self.pid).await;
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
         }
+        // Keep `self.child` populated while awaiting exit so if this future is
+        // cancelled mid-wait (e.g. shutdown timeout), `Drop` still kills the
+        // detached process group instead of only the direct child PID.
+        let exited = {
+            let child = self.child.as_mut().expect("checked is_some");
+            matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_)))
+        };
+        if exited {
+            self.child = None;
+            return;
+        }
+        terminate_process_tree(self.pid).await;
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        self.child = None;
     }
 
     async fn force_kill_and_wait(mut self) {
-        let Some(mut child) = self.child.take() else {
+        if self.child.is_none() {
             return;
-        };
+        }
         terminate_process_tree(self.pid).await;
-        let _ = child.start_kill();
-        let _ = child.wait().await;
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        self.child = None;
     }
 }
 
@@ -96,15 +108,29 @@ async fn terminate_process_tree(pid: Option<u32>) {
     let _ = tokio::task::spawn_blocking(move || crate::process::kill_process_tree(pid)).await;
 }
 
+pub(crate) enum SpawnedIo {
+    Combined(IoBox),
+    Split(ReadBox, WriteBox),
+}
+
 /// Result of a process spawn: the io pair, a shared bounded stderr tail and
 /// the direct child handle used for graceful shutdown and final reaping.
 pub struct SpawnedServer {
-    pub io: IoBox,
+    pub(crate) io: SpawnedIo,
     pub stderr_tail: Arc<Mutex<String>>,
     pub process: Option<tokio::process::Child>,
     /// Stdio reader retained so failed startup can drain stderr after reaping.
     pub stderr_capture: Option<JoinHandle<()>>,
 }
+
+/// Combined transport parts returned by [`SpawnedServer::into_combined_parts`]
+/// for test-only byte-level wire wrappers.
+pub type SpawnedTransportParts = (
+    IoBox,
+    Arc<Mutex<String>>,
+    Option<tokio::process::Child>,
+    Option<JoinHandle<()>>,
+);
 
 impl SpawnedServer {
     pub fn new(
@@ -113,11 +139,71 @@ impl SpawnedServer {
         process: Option<tokio::process::Child>,
     ) -> Self {
         Self {
-            io,
+            io: SpawnedIo::Combined(io),
             stderr_tail,
             process,
             stderr_capture: None,
         }
+    }
+
+    /// Constructs a spawned server from independent reader/writer halves so
+    /// production stdio pipes avoid `tokio::io::split` BiLock overhead.
+    pub fn from_split(
+        reader: ReadBox,
+        writer: WriteBox,
+        stderr_tail: Arc<Mutex<String>>,
+        process: Option<tokio::process::Child>,
+    ) -> Self {
+        Self {
+            io: SpawnedIo::Split(reader, writer),
+            stderr_tail,
+            process,
+            stderr_capture: None,
+        }
+    }
+
+    /// Combines the underlying transport into a single [`IoBox`] for test-only
+    /// wire wrappers (such as byte-level tracing factories).
+    pub fn into_combined_parts(self) -> SpawnedTransportParts {
+        struct SplitBoxPair {
+            reader: ReadBox,
+            writer: WriteBox,
+        }
+        impl tokio::io::AsyncRead for SplitBoxPair {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.reader).poll_read(cx, buf)
+            }
+        }
+        impl tokio::io::AsyncWrite for SplitBoxPair {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::pin::Pin::new(&mut self.writer).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.writer).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.writer).poll_shutdown(cx)
+            }
+        }
+        let io: IoBox = match self.io {
+            SpawnedIo::Combined(io) => io,
+            SpawnedIo::Split(reader, writer) => Box::new(SplitBoxPair { reader, writer }),
+        };
+        (io, self.stderr_tail, self.process, self.stderr_capture)
     }
 }
 
@@ -182,8 +268,8 @@ impl ProcessFactory for StdioProcessFactory {
         let stderr_capture = tokio::spawn(async move {
             crate::process::capture_stderr_tail(stderr, tail).await;
         });
-        let io: IoBox = Box::new(crate::process::StdioPair { stdin, stdout });
-        let mut spawned = SpawnedServer::new(io, stderr_tail, Some(child));
+        let mut spawned =
+            SpawnedServer::from_split(Box::new(stdout), Box::new(stdin), stderr_tail, Some(child));
         spawned.stderr_capture = Some(stderr_capture);
         Ok(spawned)
     }
@@ -376,6 +462,7 @@ pub struct LspProcessPool {
     failures: Mutex<HashMap<PoolKey, FailureRecord>>,
     orphaned_releases: std::sync::Mutex<Vec<OrphanedRelease>>,
     leases_total: AtomicUsize,
+    generation: Arc<AtomicU64>,
     lifecycle: Notify,
     config: PoolConfig,
 }
@@ -387,9 +474,18 @@ impl LspProcessPool {
             failures: Mutex::new(HashMap::new()),
             orphaned_releases: std::sync::Mutex::new(Vec::new()),
             leases_total: AtomicUsize::new(0),
+            generation: Arc::new(AtomicU64::new(1)),
             lifecycle: Notify::new(),
             config,
         })
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_generation(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn active_leases(&self) -> usize {
@@ -450,6 +546,7 @@ impl LspProcessPool {
                     let mut dead = state.entries.remove(&key).expect("entry checked above");
                     drop(dead.idle_task.take());
                     state.shutdowns_in_flight = state.shutdowns_in_flight.saturating_add(1);
+                    self.bump_generation();
                     drop(state);
                     let this = self.clone();
                     tokio::spawn(async move { this.finish_shutdown(dead).await });
@@ -495,6 +592,7 @@ impl LspProcessPool {
                             task.abort();
                         }
                         state.shutdowns_in_flight = state.shutdowns_in_flight.saturating_add(1);
+                        self.bump_generation();
                         drop(state);
                         let this = self.clone();
                         tokio::spawn(async move { this.finish_shutdown(idle).await });
@@ -576,6 +674,7 @@ impl LspProcessPool {
                             },
                         );
                         this.leases_total.fetch_add(1, Ordering::AcqRel);
+                        this.bump_generation();
                         drop(state);
                         signal.notify_waiters();
                         Ok(Lease {
@@ -638,8 +737,20 @@ impl LspProcessPool {
             settings: settings.clone(),
             max_open_documents,
         };
-        match LspServerInstance::open(io, stderr_tail.clone(), instance_config).await {
-            Ok(instance) => Ok((Arc::new(instance), process)),
+        let open_result = match io {
+            SpawnedIo::Combined(io) => {
+                LspServerInstance::open(io, stderr_tail.clone(), instance_config).await
+            }
+            SpawnedIo::Split(reader, writer) => {
+                LspServerInstance::open_split(reader, writer, stderr_tail.clone(), instance_config)
+                    .await
+            }
+        };
+        match open_result {
+            Ok(mut instance) => {
+                instance.attach_pool_generation(Arc::clone(&self.generation));
+                Ok((Arc::new(instance), process))
+            }
             Err(error) => {
                 if let Some(process) = process.take() {
                     process.force_kill_and_wait().await;
@@ -716,6 +827,7 @@ impl LspProcessPool {
             let mut dead = state.entries.remove(&key).expect("entry checked above");
             drop(dead.idle_task.take());
             state.shutdowns_in_flight = state.shutdowns_in_flight.saturating_add(1);
+            self.bump_generation();
             drop(state);
             let this = self.clone();
             tokio::spawn(async move { this.finish_shutdown(dead).await });
@@ -792,6 +904,7 @@ impl LspProcessPool {
         };
         drop(entry.idle_task.take());
         state.shutdowns_in_flight = state.shutdowns_in_flight.saturating_add(1);
+        self.bump_generation();
         drop(state);
         self.finish_shutdown(entry).await;
     }
@@ -817,6 +930,7 @@ impl LspProcessPool {
             let mut state = self.state.lock().await;
             state.closed = true;
             let entries: Vec<PoolEntry> = state.entries.drain().map(|(_, entry)| entry).collect();
+            self.bump_generation();
             entries
         };
         let released_leases = entries
@@ -825,16 +939,31 @@ impl LspProcessPool {
             .sum();
         decrement_atomic(&self.leases_total, released_leases);
         self.failures.lock().await.clear();
-        let mut join_set = tokio::task::JoinSet::new();
-        for mut entry in entries {
-            join_set.spawn(async move {
-                if let Some(task) = entry.idle_task.take() {
-                    task.abort();
-                }
-                stop_server(&entry.instance, entry.process.take()).await;
-            });
-        }
-        while join_set.join_next().await.is_some() {}
+        // Poll all `stop_server` futures concurrently inline (rather than in an
+        // unawaited inner `JoinSet`) so cancelling `close_all` synchronously
+        // drops every `ServerProcess` and runs `kill_process_tree` before the
+        // caller's shutdown timeout returns.
+        let mut stops: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> =
+            entries
+                .into_iter()
+                .map(|mut entry| {
+                    Box::pin(async move {
+                        if let Some(task) = entry.idle_task.take() {
+                            task.abort();
+                        }
+                        stop_server(&entry.instance, entry.process.take()).await;
+                    }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                })
+                .collect();
+        std::future::poll_fn(|cx| {
+            stops.retain_mut(|fut| fut.as_mut().poll(cx).is_pending());
+            if stops.is_empty() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
         loop {
             let mut lifecycle = Box::pin(self.lifecycle.notified());
             lifecycle.as_mut().enable();

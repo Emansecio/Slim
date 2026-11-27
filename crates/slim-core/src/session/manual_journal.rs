@@ -457,10 +457,15 @@ impl ManualRunJournal {
                     "delta_transport": telemetry.delta_transport,
                     "http_version": telemetry.http_version,
                     "cache_write_tokens": usage.and_then(|usage| usage.cache_write_tokens),
+                    "cache_write_5m_tokens": usage.and_then(|usage| usage.cache_write_5m_tokens),
+                    "cache_write_1h_tokens": usage.and_then(|usage| usage.cache_write_1h_tokens),
                     "input_items": telemetry.input_items,
                     "reused_input_items": telemetry.reused_input_items,
                     "turn_state": telemetry.turn_state,
                     "request_encoding": telemetry.request_encoding,
+                    "effort": &telemetry.effort,
+                    "system_fingerprint": &telemetry.system_fingerprint,
+                    "tools_fingerprint": &telemetry.tools_fingerprint,
                 }),
             },
         });
@@ -750,6 +755,17 @@ impl ManualRunJournal {
 
     fn append_entry_with(&mut self, message: ProviderMessage, sync: EntrySync) -> io::Result<String> {
         self.check()?;
+        let thinking_blocks: Vec<crate::provider::ResponsesReasoning> =
+            if message.role == "assistant" {
+                message
+                    .responses_reasoning
+                    .iter()
+                    .filter(|block| block.is_durable_anthropic_thinking())
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let seq = self.repo.next_seq()?;
         let entry_id = format!("{}-message-{seq}", self.spec.operation_id);
         let entry = DurableEntry::from_provider_message(
@@ -766,6 +782,23 @@ impl ManualRunJournal {
             EntrySync::None => self.repo.append_unsynced(record),
         };
         self.remember_failure(result)?;
+        if !thinking_blocks.is_empty() {
+            let value = serde_json::to_value(&thinking_blocks).map_err(io::Error::other)?;
+            let fact_seq = self.repo.next_seq()?;
+            let fact_record = DurableRecord::Fact {
+                seq: fact_seq,
+                fact: DurableFact {
+                    namespace: "thinking.blocks.v1".into(),
+                    key: entry_id.clone(),
+                    value,
+                },
+            };
+            let fact_result = match sync {
+                EntrySync::None => self.repo.append_unsynced(fact_record),
+                EntrySync::Barrier | EntrySync::Full => self.repo.append(fact_record),
+            };
+            self.remember_failure(fact_result)?;
+        }
         self.parent = entry_id;
         self.entries_written += 1;
         Ok(self.parent.clone())
@@ -977,6 +1010,9 @@ mod tests {
                 delta_transport: None,
                 http_version: None,
                 request_encoding: None,
+                effort: None,
+                system_fingerprint: None,
+                tools_fingerprint: None,
             })
             .unwrap();
         journal
@@ -994,7 +1030,9 @@ mod tests {
                     input_tokens: 1_200,
                     output_tokens: 40,
                     cache_read_tokens: Some(1_024),
-                    cache_write_tokens: Some(0),
+                    cache_write_tokens: Some(120),
+                    cache_write_5m_tokens: Some(20),
+                    cache_write_1h_tokens: Some(100),
                 }),
                 input_items: 5,
                 reused_input_items: Some(3),
@@ -1002,6 +1040,9 @@ mod tests {
                 delta_transport: None,
                 http_version: None,
                 request_encoding: None,
+                effort: Some("high".into()),
+                system_fingerprint: Some("0123456789abcdef".into()),
+                tools_fingerprint: Some("fedcba9876543210".into()),
             })
             .unwrap();
         drop(journal);
@@ -1037,7 +1078,14 @@ mod tests {
         assert_eq!(facts[1].value["input_tokens"], 1_200);
         assert_eq!(facts[1].value["output_tokens"], 40);
         assert_eq!(facts[1].value["cache_read_tokens"], 1_024);
-        assert_eq!(facts[1].value["cache_write_tokens"], 0);
+        assert_eq!(facts[1].value["cache_write_tokens"], 120);
+        assert_eq!(facts[1].value["cache_write_5m_tokens"], 20);
+        assert_eq!(facts[1].value["cache_write_1h_tokens"], 100);
+        assert_eq!(facts[1].value["effort"], "high");
+        assert_eq!(facts[1].value["system_fingerprint"], "0123456789abcdef");
+        assert_eq!(facts[1].value["tools_fingerprint"], "fedcba9876543210");
+        assert!(facts[0].value["cache_write_1h_tokens"].is_null());
+        assert!(facts[0].value["effort"].is_null());
         // Cache diagnosis: the run's prefix reuse and its routing token use,
         // never the token itself.
         assert_eq!(facts[0].value["input_items"], 3);
@@ -1081,6 +1129,40 @@ mod tests {
     }
 
     #[test]
+    fn signed_anthropic_thinking_blocks_survive_journal_round_trip() {
+        let (root, mut journal) = fixture();
+        let mut assistant = ProviderMessage::assistant("answer", Vec::new());
+        let signed = crate::provider::ResponsesReasoning::anthropic_thinking(
+            9,
+            "claude-opus-4-6".into(),
+            serde_json::json!({
+                "type": "thinking",
+                "thinking": "step by step",
+                "signature": "sig-abc"
+            }),
+            1234,
+        )
+        .with_provenance(777);
+        let unsigned = crate::provider::ResponsesReasoning::responses_item(
+            9,
+            "gpt-5".into(),
+            serde_json::json!({"type": "reasoning"}),
+        );
+        assistant.responses_reasoning = vec![signed.clone(), unsigned];
+        journal.record_message(assistant).unwrap();
+        drop(journal);
+
+        let report = preflight_session(root.join("session.jsonl")).unwrap();
+        let restored = provider_messages_from_records(report.records.iter()).unwrap();
+        let restored_assistant = restored
+            .iter()
+            .find(|message| message.role == "assistant")
+            .expect("assistant message");
+        assert_eq!(restored_assistant.responses_reasoning, vec![signed]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn provider_validation_keeps_the_exact_call_id_after_another_call_finishes() {
         let (root, mut journal) = fixture();
         let telemetry = ProviderCallTelemetry {
@@ -1100,6 +1182,9 @@ mod tests {
             delta_transport: None,
             http_version: None,
             request_encoding: None,
+            effort: None,
+            system_fingerprint: None,
+            tools_fingerprint: None,
         };
         let first = journal.record_provider_call(&telemetry).unwrap();
         let later = journal.record_provider_call(&telemetry).unwrap();

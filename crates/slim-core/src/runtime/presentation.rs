@@ -115,7 +115,7 @@ impl Runtime {
             self.read_presentation_bytes,
             base_messages,
         );
-        let effective_outputs: Vec<Option<String>> = calls
+        let effective_outputs: Vec<Option<(String, bool)>> = calls
             .iter()
             .zip(results)
             .map(|(call, result)| {
@@ -123,9 +123,15 @@ impl Runtime {
                     let cmd = serde_json::from_str::<Value>(&call.arguments)
                         .ok()
                         .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_owned));
-                    cmd.as_deref().and_then(|command| {
-                        super::shell_fold::fold_shell_output(command, &result.output, result.success)
-                    })
+                    cmd.as_deref()
+                        .and_then(|command| {
+                            super::shell_fold::fold_shell_output(
+                                command,
+                                &result.output,
+                                result.success,
+                            )
+                        })
+                        .map(|folded| (folded, true))
                 } else if matches!(result.name.as_str(), "codemode" | "batch_code")
                     && result.success
                 {
@@ -138,12 +144,13 @@ impl Runtime {
                         console_tail.and_then(super::distill::distill_generic_log);
                     if body_distilled.is_some() || console_distilled.is_some() {
                         let out_body = body_distilled.as_ref().map_or(body, |d| d.text.as_str());
-                        match (console_distilled.as_deref(), console_tail) {
+                        let text = match (console_distilled.as_deref(), console_tail) {
                             (Some(tail), _) | (None, Some(tail)) => {
-                                Some(format!("{out_body}\nconsole:\n{tail}"))
+                                format!("{out_body}\nconsole:\n{tail}")
                             }
-                            (None, None) => Some(out_body.to_owned()),
-                        }
+                            (None, None) => out_body.to_owned(),
+                        };
+                        Some((text, true))
                     } else {
                         None
                     }
@@ -153,6 +160,7 @@ impl Runtime {
                     && result.output.len() >= 1024
                 {
                     differential_read_output(base_messages, call, &result.output)
+                        .map(|diff| (diff, false))
                 } else {
                     None
                 }
@@ -168,7 +176,7 @@ impl Runtime {
                 } else {
                     result_cap
                 };
-                if let Some(effective) = effective {
+                if let Some((effective, _)) = effective {
                     return effective.len().min(cap);
                 }
                 // `result.output` is post-redaction while the presentation
@@ -287,7 +295,8 @@ impl Runtime {
             .div_ceil(1000)
             .min(plan.batch_limits[index]);
         let body_budget = allowance.saturating_sub(suffix.map_or(0, String::len));
-        let mut presentation = if let Some(effective) = plan.effective_outputs[index].as_deref() {
+        let mut presentation = if let Some((effective, lossy)) = plan.effective_outputs[index].as_ref()
+        {
             let mut p = present_unstructured(
                 &result.name,
                 effective,
@@ -296,7 +305,13 @@ impl Runtime {
                 },
             );
             if !p.complete && p.text.len() >= effective.len() {
-                p = ToolPresentation::complete(effective.to_owned());
+                p = ToolPresentation::complete(effective.clone());
+            }
+            if *lossy {
+                // Lossy folding/distillation drops raw content; mark incomplete
+                // so the caller stores the raw output as an artifact even below
+                // the raw-size threshold.
+                p.complete = false;
             }
             p
         } else {
@@ -428,7 +443,7 @@ pub(super) struct PresentationPlan<'a> {
     targets: Vec<usize>,
     suffixes: Vec<Option<String>>,
     sources: Vec<Option<&'a ToolPresentationSource>>,
-    effective_outputs: Vec<Option<String>>,
+    effective_outputs: Vec<Option<(String, bool)>>,
 }
 
 /// Scales `(read_cap, result_cap, batch_cap)` proportionally to context window
@@ -865,6 +880,10 @@ mod tests {
         let presented = runtime.present_batch(&plan, 1000);
         assert!(presented[0].text.starts_with("exit_code=0\n[cargo summary:"));
         assert!(presented[0].text.len() < raw.len() / 2);
+        assert!(
+            !presented[0].complete,
+            "lossy shell folding must mark presentation incomplete so raw output is saved as artifact"
+        );
     }
 
     #[test]

@@ -75,7 +75,9 @@ impl CompactionSummary {
                 self.usage.absorb(usage);
                 self.breakdown_events.push(usage);
             }
-            ProviderEvent::ResponseCacheHit | ProviderEvent::ResponseId(_) => {}
+            ProviderEvent::CacheWriteTtl { .. }
+            | ProviderEvent::ResponseCacheHit
+            | ProviderEvent::ResponseId(_) => {}
             ProviderEvent::Phase {
                 phase: ProviderPhase::FirstByte,
                 elapsed_ms,

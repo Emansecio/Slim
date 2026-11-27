@@ -81,9 +81,181 @@ pub fn find_root_marker(start: &Path, markers: &[&str]) -> Option<PathBuf> {
     None
 }
 
+/// Walks up from `start` without ever ascending above `ceiling`, returning the
+/// innermost directory holding any marker file.
+pub fn find_root_marker_within(start: &Path, ceiling: &Path, markers: &[&str]) -> Option<PathBuf> {
+    let mut dir = start.to_path_buf();
+    loop {
+        if !dir.starts_with(ceiling) {
+            break;
+        }
+        if markers.iter().any(|marker| dir.join(marker).is_file()) {
+            return Some(dir);
+        }
+        if dir == ceiling || !dir.pop() {
+            break;
+        }
+    }
+    None
+}
+
+/// Walks up from `start` to `ceiling` and returns the **outermost** directory
+/// containing any marker file along that ancestor chain. For Cargo workspaces
+/// nested inside a monorepo (e.g. `monorepo/backend/Cargo.toml` +
+/// `monorepo/backend/crates/api/Cargo.toml`), this selects the enclosing Cargo
+/// workspace root instead of splitting into one `rust-analyzer` per member.
+pub fn find_outermost_root_marker_within(
+    start: &Path,
+    ceiling: &Path,
+    markers: &[&str],
+) -> Option<PathBuf> {
+    let mut dir = start.to_path_buf();
+    let mut outermost = None;
+    loop {
+        if !dir.starts_with(ceiling) {
+            break;
+        }
+        if markers.iter().any(|marker| dir.join(marker).is_file()) {
+            outermost = Some(dir.clone());
+        }
+        if dir == ceiling || !dir.pop() {
+            break;
+        }
+    }
+    outermost
+}
+
+/// Resolves the Cargo project root for `workspace` (with an optional file/dir
+/// `path_hint`):
+/// 1. If `workspace/Cargo.toml` exists, always use `workspace` so multi-crate
+///    Cargo workspaces share one `rust-analyzer` instance instead of spawning
+///    separate instances per member crate.
+/// 2. If `path_hint` is given, select the outermost `Cargo.toml` between
+///    `path_hint` and `workspace`, falling back directly to walking upward
+///    above `workspace` (never jumping into an unrelated sibling nested crate).
+/// 3. When no `path_hint` is given, look 1-2 subdirectories deep under
+///    `workspace` (e.g. `app/`) before walking upward above `workspace`.
+pub fn resolve_rust_root(workspace: &Path, path_hint: Option<&Path>) -> Option<PathBuf> {
+    let markers = ["Cargo.toml"];
+    let canonical_ws = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    if canonical_ws.join("Cargo.toml").is_file() {
+        return Some(canonical_ws);
+    }
+    if let Some(hint) = path_hint {
+        let start = if hint.is_dir() {
+            hint
+        } else {
+            hint.parent().unwrap_or(&canonical_ws)
+        };
+        let canonical_start = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+        return find_outermost_root_marker_within(&canonical_start, &canonical_ws, &markers)
+            .or_else(|| find_root_marker(&canonical_ws, &markers));
+    }
+    find_nested_root_marker(&canonical_ws, &markers, 2)
+        .or_else(|| find_root_marker(&canonical_ws, &markers))
+}
+
+const MAX_NESTED_ROOT_SCAN_ENTRIES: usize = 4_096;
+
+/// Searches shallow subdirectories (up to `max_depth`, shallowest first) for a
+/// project marker so monorepo layouts like `app/Cargo.toml` are discovered
+/// automatically when no marker exists at the workspace root. Bounded by
+/// `MAX_NESTED_ROOT_SCAN_ENTRIES` so large non-Rust repositories stay O(1).
+pub fn find_nested_root_marker(
+    workspace: &Path,
+    markers: &[&str],
+    max_depth: usize,
+) -> Option<PathBuf> {
+    let mut current_level = vec![workspace.to_path_buf()];
+    let mut visited = 0usize;
+    for depth in 0..=max_depth {
+        let mut matches = Vec::new();
+        let mut next_level = Vec::new();
+        for dir in current_level {
+            if depth > 0 && markers.iter().any(|marker| dir.join(marker).is_file()) {
+                matches.push(dir);
+                continue;
+            }
+            if depth == max_depth || visited >= MAX_NESTED_ROOT_SCAN_ENTRIES {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut children = Vec::new();
+            for entry in entries.flatten() {
+                visited += 1;
+                if visited > MAX_NESTED_ROOT_SCAN_ENTRIES {
+                    break;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if !kind.is_dir() || kind.is_symlink() {
+                    continue;
+                }
+                let name = entry.file_name();
+                if matches!(
+                    name.to_str(),
+                    Some(
+                        ".git"
+                            | ".slim"
+                            | "node_modules"
+                            | "target"
+                            | ".next"
+                            | ".nuxt"
+                            | ".venv"
+                            | "__pycache__"
+                            | ".cache"
+                            | "coverage"
+                            | "vendor"
+                            | "dist"
+                            | "build"
+                            | "out"
+                    )
+                ) {
+                    continue;
+                }
+                children.push(entry.path());
+            }
+            children.sort();
+            next_level.extend(children);
+        }
+        if !matches.is_empty() {
+            matches.sort();
+            return matches.into_iter().next();
+        }
+        if next_level.is_empty() {
+            break;
+        }
+        current_level = next_level;
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Resolves a server binary from an explicit configured path, then from a
-/// set of PATH-style directories. Windows extensions are probed first so the
-/// plain name also works on Unix.
+/// set of PATH-style directories. On Windows, executable extensions are probed;
+/// on Unix, only executable files are matched.
 pub fn resolve_binary_from_paths(
     configured: Option<&Path>,
     bin_name: &str,
@@ -92,7 +264,10 @@ pub fn resolve_binary_from_paths(
     if let Some(path) = configured {
         return path.is_file().then(|| path.to_path_buf());
     }
-    let extensions = ["", ".exe", ".cmd", ".bat"];
+    #[cfg(windows)]
+    let extensions: &[&str] = &["", ".exe", ".cmd", ".bat"];
+    #[cfg(not(windows))]
+    let extensions: &[&str] = &[""];
     // A relative or empty PATH entry would resolve against the process
     // directory (normally the workspace), letting a repository plant a binary.
     for dir in path_dirs.iter().filter(|dir| dir.is_absolute()) {
@@ -102,9 +277,38 @@ pub fn resolve_binary_from_paths(
             } else {
                 dir.join(format!("{bin_name}{ext}"))
             };
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
+        }
+    }
+    None
+}
+
+fn resolve_typescript_path_candidate(bin_name: &str, dir: &Path) -> Option<PathBuf> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    #[cfg(windows)]
+    let extensions: &[&str] = &["", ".exe", ".cmd", ".bat"];
+    // Keep `.cmd`/`.bat` probing available for explicit launcher layout tests
+    // and cross-platform npm shim resolution while requiring executable bit for
+    // bare Unix launchers.
+    #[cfg(not(windows))]
+    let extensions: &[&str] = &["", ".cmd", ".bat"];
+    for ext in extensions {
+        let candidate = if ext.is_empty() {
+            dir.join(bin_name)
+        } else {
+            dir.join(format!("{bin_name}{ext}"))
+        };
+        let valid = if ext.is_empty() {
+            is_executable_file(&candidate)
+        } else {
+            candidate.is_file()
+        };
+        if valid {
+            return Some(candidate);
         }
     }
     None
@@ -159,8 +363,17 @@ pub fn typescript_language_server_spec(command: String, args: Vec<String>) -> Se
 
 /// Resolves discovery for the rust-analyzer server against a workspace dir.
 pub fn discover_for_workspace(workspace: &Path, configured: Option<&Path>) -> DiscoveryResult {
-    let markers = ["Cargo.toml"];
-    let Some(root) = find_root_marker(workspace, &markers) else {
+    discover_for_workspace_with_hint(workspace, None, configured)
+}
+
+/// Resolves discovery for rust-analyzer using [`resolve_rust_root`].
+pub fn discover_for_workspace_with_hint(
+    workspace: &Path,
+    path_hint: Option<&Path>,
+    configured: Option<&Path>,
+) -> DiscoveryResult {
+    let root = resolve_rust_root(workspace, path_hint);
+    let Some(root) = root else {
         return DiscoveryResult {
             root: None,
             spec: None,
@@ -194,13 +407,27 @@ pub fn discover_for_workspace(workspace: &Path, configured: Option<&Path>) -> Di
     }
 }
 
-/// Resolves one built-in profile without starting it. JS/TS always uses the
-/// authorized workspace root; TypeScript chooses each document's project.
+/// Resolves one built-in profile without starting it. Fail-closed on workspace
+/// trust: `workspace/node_modules` is never executed unless the caller passes
+/// `project_trusted = true` via [`discover_server_with_trust`].
 pub fn discover_server(
     workspace: &Path,
     server_id: &str,
     configured: Option<&Path>,
     args: Option<&[String]>,
+) -> DiscoveryResult {
+    discover_server_with_trust(workspace, None, server_id, configured, args, false)
+}
+
+/// Resolves one built-in profile with explicit workspace trust and optional
+/// target file hint (used to locate nested Cargo roots inside monorepos).
+pub fn discover_server_with_trust(
+    workspace: &Path,
+    path_hint: Option<&Path>,
+    server_id: &str,
+    configured: Option<&Path>,
+    args: Option<&[String]>,
+    project_trusted: bool,
 ) -> DiscoveryResult {
     // A relative configured path follows the workspace, like MCP `cwd`, not
     // the process directory (which differs when a session resumes elsewhere).
@@ -213,7 +440,7 @@ pub fn discover_server(
     });
     let configured = configured.as_deref();
     if server_id == RUST_ANALYZER {
-        let mut result = discover_for_workspace(workspace, configured);
+        let mut result = discover_for_workspace_with_hint(workspace, path_hint, configured);
         if let (Some(spec), Some(args)) = (&mut result.spec, args) {
             spec.args = args.to_vec();
         }
@@ -233,7 +460,7 @@ pub fn discover_server(
     let path_dirs = std::env::var_os("PATH")
         .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
         .unwrap_or_default();
-    discover_typescript(&root, configured, args, &path_dirs)
+    discover_typescript(&root, configured, args, &path_dirs, project_trusted)
 }
 
 fn discover_typescript(
@@ -241,11 +468,18 @@ fn discover_typescript(
     configured: Option<&Path>,
     args: Option<&[String]>,
     path_dirs: &[PathBuf],
+    project_trusted: bool,
 ) -> DiscoveryResult {
     let server_args = args
         .map(<[String]>::to_vec)
         .unwrap_or_else(|| vec!["--stdio".into()]);
-    let resolved = resolve_typescript(workspace, configured, &server_args, path_dirs);
+    let resolved = resolve_typescript(
+        workspace,
+        configured,
+        &server_args,
+        path_dirs,
+        project_trusted,
+    );
     let (spec, reason) = match resolved {
         Ok(spec) => (spec, None),
         Err(reason) => (
@@ -266,6 +500,7 @@ fn resolve_typescript(
     configured: Option<&Path>,
     server_args: &[String],
     path_dirs: &[PathBuf],
+    project_trusted: bool,
 ) -> Result<ServerSpec, String> {
     if let Some(path) = configured {
         let launcher = path
@@ -273,21 +508,23 @@ fn resolve_typescript(
             .map_err(|_| "configured TypeScript Language Server path does not exist".to_owned())?;
         return resolve_typescript_launcher(&launcher, server_args, path_dirs);
     }
-    let local_package = workspace
-        .join("node_modules")
-        .join(TYPESCRIPT_LANGUAGE_SERVER);
-    if local_package.join("package.json").is_file() {
-        return node_spec(&package_entrypoint(&local_package)?, server_args, path_dirs);
+    // Executing repo-controlled JS from `workspace/node_modules` requires
+    // workspace trust, matching the `[lsp]` project-override trust boundary.
+    if project_trusted {
+        let local_package = workspace
+            .join("node_modules")
+            .join(TYPESCRIPT_LANGUAGE_SERVER);
+        if local_package.join("package.json").is_file() {
+            return node_spec(&package_entrypoint(&local_package)?, server_args, path_dirs);
+        }
     }
     // An unsupported launcher layout early on PATH must not hide a usable
     // install later on PATH; report the first failure when none works.
     let mut first_error = None;
     for directory in path_dirs {
-        let Some(launcher) = resolve_binary_from_paths(
-            None,
-            TYPESCRIPT_LANGUAGE_SERVER,
-            std::slice::from_ref(directory),
-        ) else {
+        let Some(launcher) =
+            resolve_typescript_path_candidate(TYPESCRIPT_LANGUAGE_SERVER, directory)
+        else {
             continue;
         };
         match resolve_typescript_launcher(&launcher, server_args, path_dirs) {
@@ -297,7 +534,12 @@ fn resolve_typescript(
         }
     }
     Err(first_error.unwrap_or_else(|| {
-        "TypeScript Language Server was not found in workspace node_modules or PATH".to_owned()
+        if project_trusted {
+            "TypeScript Language Server was not found in workspace node_modules or PATH".to_owned()
+        } else {
+            "TypeScript Language Server was not found on PATH (workspace node_modules requires trust)"
+                .to_owned()
+        }
     }))
 }
 
@@ -555,7 +797,7 @@ mod tests {
         let package = directory.package(&global);
         std::fs::write(global.join("typescript-language-server.cmd"), "npm shim").unwrap();
         let node = directory.node();
-        let result = discover_typescript(&directory.0, None, None, &[unsupported, global, node]);
+        let result = discover_typescript(&directory.0, None, None, &[unsupported, global, node], true);
         assert!(!result.binary_missing, "{:?}", result.unavailable_reason);
         assert_eq!(
             result.spec.unwrap().args[0],
@@ -569,18 +811,51 @@ mod tests {
     }
 
     #[test]
-    fn typescript_local_package_precedes_path_and_keeps_internal_entrypoint_args() {
+    fn typescript_local_package_precedes_path_when_trusted_and_is_blocked_when_untrusted() {
         let directory = TestDirectory::new();
         let local = directory.package(&directory.0);
         let global = directory.0.join("npm-global");
-        directory.package(&global);
+        let global_pkg = directory.package(&global);
         std::fs::write(
             global.join("typescript-language-server.cmd"),
             "untrusted shim contents",
         )
         .unwrap();
         let node = directory.node();
-        let result = discover_typescript(&directory.0, None, Some(&[]), &[global, node.clone()]);
+        // Untrusted workspace must ignore repo-local node_modules and use PATH.
+        let untrusted = discover_typescript(
+            &directory.0,
+            None,
+            Some(&[]),
+            &[global.clone(), node.clone()],
+            false,
+        );
+        assert!(!untrusted.binary_missing, "{:?}", untrusted.unavailable_reason);
+        assert_eq!(
+            untrusted.spec.unwrap().args[0],
+            global_pkg
+                .join("lib/cli.mjs")
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        );
+        // Untrusted workspace with no PATH install must refuse local node_modules.
+        let untrusted_only_local = discover_typescript(
+            &directory.0,
+            None,
+            Some(&[]),
+            std::slice::from_ref(&node),
+            false,
+        );
+        assert!(untrusted_only_local.binary_missing);
+        assert!(untrusted_only_local
+            .unavailable_reason
+            .unwrap()
+            .contains("trust"));
+
+        let result =
+            discover_typescript(&directory.0, None, Some(&[]), &[global, node.clone()], true);
         assert!(!result.binary_missing, "{:?}", result.unavailable_reason);
         let spec = result.spec.unwrap();
         assert_eq!(
@@ -626,7 +901,13 @@ mod tests {
         )
         .unwrap();
         let node = directory.node();
-        let result = discover_typescript(&directory.0, None, None, &[global.clone(), node.clone()]);
+        let result = discover_typescript(
+            &directory.0,
+            None,
+            None,
+            &[global.clone(), node.clone()],
+            false,
+        );
         assert!(!result.binary_missing, "{:?}", result.unavailable_reason);
         let spec = result.spec.unwrap();
         assert_eq!(
@@ -649,6 +930,7 @@ mod tests {
             Some(&global.join("typescript-language-server.cmd")),
             None,
             &[node],
+            false,
         );
         assert_eq!(explicit.spec, Some(spec));
     }
@@ -657,7 +939,7 @@ mod tests {
     fn typescript_missing_node_or_explicit_entrypoint_is_explained() {
         let directory = TestDirectory::new();
         directory.package(&directory.0);
-        let result = discover_typescript(&directory.0, None, None, &[]);
+        let result = discover_typescript(&directory.0, None, None, &[], true);
         assert!(result.binary_missing);
         assert!(result.unavailable_reason.unwrap().contains("Node"));
         let result = discover_typescript(
@@ -665,6 +947,7 @@ mod tests {
             Some(&directory.0.join("missing.mjs")),
             None,
             &[directory.node()],
+            true,
         );
         assert!(result.binary_missing);
         assert!(result.unavailable_reason.unwrap().contains("configured"));
@@ -681,11 +964,11 @@ mod tests {
         )
         .unwrap();
         let result =
-            discover_typescript(&directory.0, Some(&entrypoint), None, &[directory.node()]);
+            discover_typescript(&directory.0, Some(&entrypoint), None, &[directory.node()], true);
         assert!(result.unavailable_reason.unwrap().contains("package name"));
         std::fs::write(package.parent().unwrap().join("outside.mjs"), "export {};").unwrap();
         std::fs::write(package.join("package.json"), r#"{"name":"typescript-language-server","bin":{"typescript-language-server":"../outside.mjs"}}"#).unwrap();
-        let result = discover_typescript(&directory.0, None, None, &[directory.node()]);
+        let result = discover_typescript(&directory.0, None, None, &[directory.node()], true);
         assert!(result
             .unavailable_reason
             .unwrap()
@@ -699,7 +982,7 @@ mod tests {
         let global_package = directory.package(&global);
         std::fs::write(global.join("typescript-language-server.cmd"), "shim").unwrap();
         let paths = [global, directory.node()];
-        let before = discover_typescript(&directory.0, None, None, &paths)
+        let before = discover_typescript(&directory.0, None, None, &paths, true)
             .spec
             .unwrap();
         assert_eq!(
@@ -711,7 +994,7 @@ mod tests {
                 .to_string_lossy()
         );
         let local = directory.package(&directory.0);
-        let after = discover_typescript(&directory.0, None, None, &paths)
+        let after = discover_typescript(&directory.0, None, None, &paths, true)
             .spec
             .unwrap();
         assert_eq!(
@@ -772,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_binary_from_path_dirs_with_windows_extension() {
+    fn resolves_binary_from_path_dirs_requiring_executable_on_unix() {
         let dir = std::env::temp_dir().join(format!(
             "slim-lsp-bin2-{}-{}",
             std::process::id(),
@@ -782,10 +1065,125 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("rust-analyzer.exe"), "x").unwrap();
-        let resolved = resolve_binary_from_paths(None, "rust-analyzer", std::slice::from_ref(&dir))
-            .expect("path binary");
-        assert_eq!(resolved, dir.join("rust-analyzer.exe"));
+        #[cfg(windows)]
+        {
+            std::fs::write(dir.join("rust-analyzer.exe"), "x").unwrap();
+            let resolved =
+                resolve_binary_from_paths(None, "rust-analyzer", std::slice::from_ref(&dir))
+                    .expect("path binary");
+            assert_eq!(resolved, dir.join("rust-analyzer.exe"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = dir.join("rust-analyzer");
+            std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                resolve_binary_from_paths(None, "rust-analyzer", std::slice::from_ref(&dir))
+                    .is_none(),
+                "non-executable file on PATH must not resolve on Unix"
+            );
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let resolved =
+                resolve_binary_from_paths(None, "rust-analyzer", std::slice::from_ref(&dir))
+                    .expect("executable path binary");
+            assert_eq!(resolved, non_exec);
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_nested_cargo_root_for_monorepo_layout() {
+        let dir = TestDirectory::new();
+        std::fs::create_dir_all(dir.0.join("app/src")).unwrap();
+        std::fs::write(dir.0.join("app/Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+        let file = dir.0.join("app/src/main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let canonical_app = dir.0.join("app").canonicalize().unwrap();
+        assert_eq!(
+            find_nested_root_marker(&dir.0, &["Cargo.toml"], 2),
+            Some(dir.0.join("app"))
+        );
+        let with_hint = discover_for_workspace_with_hint(&dir.0, Some(&file), None);
+        assert_eq!(with_hint.root, Some(canonical_app.clone()));
+        let without_hint = discover_for_workspace_with_hint(&dir.0, None, None);
+        assert_eq!(without_hint.root, Some(canonical_app));
+    }
+
+    #[test]
+    fn multi_crate_cargo_workspace_resolves_workspace_root_not_member() {
+        let dir = TestDirectory::new();
+        std::fs::create_dir_all(dir.0.join("crates/member-a/src")).unwrap();
+        std::fs::write(
+            dir.0.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/member-a\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.0.join("crates/member-a/Cargo.toml"),
+            "[package]\nname = \"member-a\"\n",
+        )
+        .unwrap();
+        let member_file = dir.0.join("crates/member-a/src/lib.rs");
+        std::fs::write(&member_file, "pub fn a() {}\n").unwrap();
+        let canonical_root = dir.0.canonicalize().unwrap();
+        assert_eq!(
+            resolve_rust_root(&dir.0, Some(&member_file)),
+            Some(canonical_root.clone()),
+            "member file must resolve to workspace root Cargo.toml, not member crate"
+        );
+        assert_eq!(resolve_rust_root(&dir.0, None), Some(canonical_root));
+    }
+
+    #[test]
+    fn nested_monorepo_cargo_workspace_resolves_outermost_cargo_toml() {
+        let dir = TestDirectory::new();
+        std::fs::create_dir_all(dir.0.join("backend/crates/api/src")).unwrap();
+        std::fs::write(
+            dir.0.join("backend/Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/api\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.0.join("backend/crates/api/Cargo.toml"),
+            "[package]\nname = \"api\"\n",
+        )
+        .unwrap();
+        let api_file = dir.0.join("backend/crates/api/src/lib.rs");
+        std::fs::write(&api_file, "pub fn api() {}\n").unwrap();
+        let canonical_backend = dir.0.join("backend").canonicalize().unwrap();
+        assert_eq!(
+            resolve_rust_root(&dir.0, Some(&api_file)),
+            Some(canonical_backend),
+            "nested monorepo workspace must select outermost Cargo.toml under workspace"
+        );
+    }
+
+    #[test]
+    fn resolve_rust_root_with_hint_does_not_jump_to_unrelated_nested_fixture_crate() {
+        let dir = TestDirectory::new();
+        // Workspace opened inside `repo/crates/api/src`, while `repo/crates/api/Cargo.toml`
+        // sits above `workspace` and an unrelated fixture crate lives inside `workspace/fixtures/sample`.
+        std::fs::create_dir_all(dir.0.join("repo/crates/api/src/fixtures/sample/src")).unwrap();
+        std::fs::write(
+            dir.0.join("repo/crates/api/Cargo.toml"),
+            "[package]\nname = \"api\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.0.join("repo/crates/api/src/fixtures/sample/Cargo.toml"),
+            "[package]\nname = \"sample\"\n",
+        )
+        .unwrap();
+        let ws = dir.0.join("repo/crates/api/src");
+        let file = ws.join("lib.rs");
+        std::fs::write(&file, "pub fn api() {}\n").unwrap();
+        let canonical_api = dir.0.join("repo/crates/api").canonicalize().unwrap();
+        assert_eq!(
+            resolve_rust_root(&ws, Some(&file)),
+            Some(canonical_api),
+            "path_hint outside nested fixture crate must walk up to parent Cargo.toml, not jump into fixtures/sample"
+        );
     }
 }

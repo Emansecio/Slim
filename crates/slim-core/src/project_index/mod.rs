@@ -144,8 +144,11 @@ impl LocalWriteLog {
     }
 }
 
+static NEXT_DAEMON_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Process-wide singleton index for a single canonical workspace root.
 pub struct ProjectIndexDaemon {
+    instance_id: u64,
     canonical_root: PathBuf,
     fs_epoch: AtomicU64,
     external_fs_epoch: AtomicU64,
@@ -290,6 +293,7 @@ pub fn aggregate_stats() -> ProjectIndexStats {
 impl ProjectIndexDaemon {
     fn create(canonical_root: PathBuf) -> Arc<Self> {
         let daemon = Arc::new(Self {
+            instance_id: NEXT_DAEMON_ID.fetch_add(1, Ordering::Relaxed),
             canonical_root: canonical_root.clone(),
             fs_epoch: AtomicU64::new(1),
             external_fs_epoch: AtomicU64::new(1),
@@ -331,6 +335,13 @@ impl ProjectIndexDaemon {
             });
 
         daemon
+    }
+
+    /// Process-unique monotonic identifier for this daemon instance so callers
+    /// caching epoch cursors can detect daemon eviction + recreation even when
+    /// a newly created daemon starts back at `fs_epoch == 1`.
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     pub fn canonical_root(&self) -> &Path {
@@ -550,23 +561,36 @@ impl ProjectIndexDaemon {
         )
     }
 
-    /// Looks up a cached `code_intel` outcome valid for the current `fs_epoch`.
-    pub(crate) fn lookup_code_intel(&self, key: &str) -> Option<CachedCodeIntelOutcome> {
+    /// Looks up a cached `code_intel` outcome valid for the current `fs_epoch`
+    /// and backend `lsp_generation`. Returns `None` when the native filesystem
+    /// watcher is inactive so external disk edits can never be hidden behind a
+    /// stale cache entry.
+    pub(crate) fn lookup_code_intel(
+        &self,
+        key: &str,
+        lsp_generation: u64,
+    ) -> Option<CachedCodeIntelOutcome> {
+        if !self.watcher_active() {
+            return None;
+        }
         let epoch = self.fs_epoch();
-        lock_or_recover(&self.code_intel_cache).get(key, epoch)
+        lock_or_recover(&self.code_intel_cache).get(key, epoch, lsp_generation)
     }
 
-    /// Stores a clean, read-only `code_intel` outcome tagged with `epoch`.
+    /// Stores a clean, read-only `code_intel` outcome tagged with `epoch` and
+    /// `lsp_generation`. Skips caching when the native filesystem watcher is
+    /// inactive or `fs_epoch` advanced while the query ran.
     pub(crate) fn store_code_intel(
         &self,
         key: String,
         epoch: u64,
+        lsp_generation: u64,
         outcome: CachedCodeIntelOutcome,
     ) {
-        if self.fs_epoch() != epoch {
+        if !self.watcher_active() || self.fs_epoch() != epoch {
             return;
         }
-        lock_or_recover(&self.code_intel_cache).insert(key, epoch, outcome);
+        lock_or_recover(&self.code_intel_cache).insert(key, epoch, lsp_generation, outcome);
     }
 
     /// Synchronous invalidation/update invoked by `ToolRegistry` immediately
@@ -579,6 +603,11 @@ impl ProjectIndexDaemon {
     /// RAM and the watcher recognizes this write's FSEvents echo instead of
     /// re-indexing the file as an external change.
     pub fn notify_local_write(&self, abs_path: &Path, new_bytes: Option<&[u8]>) {
+        // Record the path in `local_writes` BEFORE advancing `fs_epoch` so
+        // incremental consumers (such as `slim-lsp`'s O(k) refresh path) never
+        // observe the new `fs_epoch` without seeing this path in
+        // `local_writes_since(...)`.
+        self.record_local_writes(&[abs_path.to_path_buf()]);
         self.fs_epoch.fetch_add(1, Ordering::AcqRel);
         self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
         *lock_or_recover(&self.tree_digest_cache) = None;

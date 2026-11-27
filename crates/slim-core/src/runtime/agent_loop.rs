@@ -1871,7 +1871,15 @@ impl Runtime {
             self.active_fork_channel_anchors = anchors;
             self.active_fork_context = Some(Arc::from(forked));
         }
-        let batch_result = self.execute_batch(ctx, st, active.event_start, calls).await;
+        let batch_result = self
+            .execute_batch(
+                ctx,
+                st,
+                active.event_start,
+                calls,
+                &active.provider_turn.responses_reasoning,
+            )
+            .await;
         self.active_fork_context = None;
         self.active_fork_channel_anchors.clear();
         let batch = batch_result?;
@@ -1908,6 +1916,7 @@ impl Runtime {
         st: &mut LoopState<'_>,
         event_start: usize,
         mut calls: Vec<ProviderToolCall>,
+        responses_reasoning: &[crate::provider::ResponsesReasoning],
     ) -> Result<ToolBatch, TurnExit> {
         let id = format!("slim-batch-{}-{}", st.turn, st.next_seq);
         if calls.iter().any(|call| call.id.trim().is_empty()) {
@@ -1918,10 +1927,9 @@ impl Runtime {
         // serves the assistant message appended after the batch.
         let assistant_text = assistant_text_since(&self.app, event_start);
         if let Some(journal) = self.app.run_journal.as_ref().filter(|_| !calls.is_empty()) {
-            let assistant = self.redact_message(ProviderMessage::assistant(
-                assistant_text.clone(),
-                calls.clone(),
-            ));
+            let mut assistant = ProviderMessage::assistant(assistant_text.clone(), calls.clone());
+            assistant.responses_reasoning = responses_reasoning.to_vec();
+            let assistant = self.redact_message(assistant);
             // The batch entry is synced (and may wait for the turn's
             // checkpoint): hand this worker's tasks over meanwhile.
             super::events::journal_io(|| {
@@ -2854,13 +2862,14 @@ impl Runtime {
         if let Some(handle) = &self.compaction_handle {
             self.token_estimator = handle.token_estimator();
         }
-        // Snapshot direct MCP tool definitions once per run so a lazy server
-        // finishing its handshake mid-run does not mutate `tools` and bust the
-        // provider prompt cache.
+        // Snapshot direct MCP tool definitions and promotions once per run so
+        // neither a lazy server handshake nor mid-run tool promotion mutates
+        // `tools` and busts the provider prompt cache.
         self.frozen_direct_mcp_tools = self
             .mcp
             .as_ref()
             .map(|manager| manager.direct_tool_definitions());
+        self.frozen_promoted_direct_mcp_tools = Some(self.promoted_direct_mcp_tools.clone());
         // Bound skill-discovery memoization to one loop run (unless preseeded by parent).
         self.skill_discovery_cache = self
             .preseeded_skill_discovery

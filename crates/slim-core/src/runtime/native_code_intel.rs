@@ -58,13 +58,15 @@ pub(super) async fn run_code_intel_request(
         }
     };
     let action = code_intel_action_name(&request);
-    let cache_slot = code_intel_cache_key(&request).and_then(|(ws, key)| {
+    let cache_scope = code_intel.cache_scope();
+    let lsp_generation_before = code_intel.cache_generation();
+    let cache_slot = code_intel_cache_key(&request, cache_scope).and_then(|(ws, key)| {
         let daemon = crate::project_index::for_workspace(&ws).ok()?;
         let epoch = daemon.fs_epoch();
         Some((daemon, key, epoch))
     });
     if let Some((daemon, key, _)) = &cache_slot {
-        if let Some(hit) = daemon.lookup_code_intel(key) {
+        if let Some(hit) = daemon.lookup_code_intel(key, lsp_generation_before) {
             return (hit.result, hit.presentation);
         }
     }
@@ -94,7 +96,14 @@ pub(super) async fn run_code_intel_request(
     // Error payloads ("error" key) are failures: governors and turn
     // accounting must not observe them as successful tool calls.
     let success = result.payload.get("error").is_none();
+    let lsp_generation_after = code_intel.cache_generation();
+    // Only cache when the backend generation stayed constant across the entire
+    // query: if a server spawned, crashed, evicted, or bumped workspace
+    // revision during or immediately after the call (after the pool Lease was
+    // dropped), we never store a potentially stale `revision` token under the
+    // new generation.
     let cacheable = success
+        && lsp_generation_before == lsp_generation_after
         && !result.meta.stale
         && result.meta.state == crate::codeintel::CodeIntelServerState::Ready
         && result.meta.completeness == crate::codeintel::CodeIntelCompleteness::Complete;
@@ -105,6 +114,7 @@ pub(super) async fn run_code_intel_request(
             daemon.store_code_intel(
                 key,
                 epoch,
+                lsp_generation_before,
                 crate::project_index::CachedCodeIntelOutcome {
                     result: tool_result.clone(),
                     presentation: Some(presentation.clone()),
@@ -115,13 +125,15 @@ pub(super) async fn run_code_intel_request(
     (tool_result, Some(presentation))
 }
 
-fn code_intel_cache_key(request: &CodeIntelRequest) -> Option<(PathBuf, String)> {
+fn code_intel_cache_key(request: &CodeIntelRequest, cache_scope: u64) -> Option<(PathBuf, String)> {
     match request {
-        CodeIntelRequest::Status { .. } => None,
+        // Status is live health; diagnostics can receive asynchronous
+        // publishDiagnostics updates without any filesystem change.
+        CodeIntelRequest::Status { .. } | CodeIntelRequest::Diagnostics(_) => None,
         CodeIntelRequest::Definition(q) => Some((
             q.workspace.clone(),
             format!(
-                "def|{}|{}:{}|{}|{}|{:?}|{:?}",
+                "{cache_scope:x}|def|{}|{}:{}|{}|{}|{:?}|{:?}",
                 q.path.display(),
                 q.line,
                 q.column,
@@ -134,7 +146,7 @@ fn code_intel_cache_key(request: &CodeIntelRequest) -> Option<(PathBuf, String)>
         CodeIntelRequest::References(q) => Some((
             q.workspace.clone(),
             format!(
-                "ref|{}|{}:{}|{}|{}|{:?}|{:?}",
+                "{cache_scope:x}|ref|{}|{}:{}|{}|{}|{:?}|{:?}",
                 q.path.display(),
                 q.line,
                 q.column,
@@ -147,7 +159,7 @@ fn code_intel_cache_key(request: &CodeIntelRequest) -> Option<(PathBuf, String)>
         CodeIntelRequest::Hover(q) => Some((
             q.workspace.clone(),
             format!(
-                "hov|{}|{}:{}|{:?}",
+                "{cache_scope:x}|hov|{}|{}:{}|{:?}",
                 q.path.display(),
                 q.line,
                 q.column,
@@ -157,15 +169,8 @@ fn code_intel_cache_key(request: &CodeIntelRequest) -> Option<(PathBuf, String)>
         CodeIntelRequest::Symbols(q) => Some((
             q.workspace.clone(),
             format!(
-                "sym|{:?}|{:?}|{:?}|{}|{}|{:?}",
+                "{cache_scope:x}|sym|{:?}|{:?}|{:?}|{}|{}|{:?}",
                 q.path, q.server, q.query, q.max_results, q.offset, q.revision
-            ),
-        )),
-        CodeIntelRequest::Diagnostics(q) => Some((
-            q.workspace.clone(),
-            format!(
-                "diag|{:?}|{:?}|{}|{}",
-                q.path, q.server, q.include_info, q.max_results
             ),
         )),
     }
@@ -348,7 +353,7 @@ impl Runtime {
         let slow = self.edited.slow_checks;
         let deadline = if concluded_green {
             POST_EDIT_DIAGNOSTICS_CONCLUDED_DEADLINE
-        } else if slow >= 2 && slow % 4 != 0 {
+        } else if slow >= 2 && !slow.is_multiple_of(4) {
             POST_EDIT_DIAGNOSTICS_SHORT_DEADLINE
         } else {
             POST_EDIT_DIAGNOSTICS_DEADLINE
@@ -367,5 +372,173 @@ impl Runtime {
         let report = report?;
         crate::codeintel::render_edit_diagnostics(&report, !concluded_green)
             .map(|note| self.redact_sensitive(&note))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codeintel::{
+        CodeIntelCompleteness, CodeIntelDiagnosticsQuery, CodeIntelMeta, CodeIntelOutcome,
+        CodeIntelPositionQuery, CodeIntelServerState, CodeIntelSymbolQuery, CodeIntelligence,
+    };
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    struct MockCodeIntel {
+        scope: u64,
+        generation: AtomicU64,
+        bump_during_call: bool,
+        completeness: CodeIntelCompleteness,
+        stale: bool,
+        calls: AtomicUsize,
+    }
+
+    impl MockCodeIntel {
+        fn new(scope: u64, generation: u64) -> Self {
+            Self {
+                scope,
+                generation: AtomicU64::new(generation),
+                bump_during_call: false,
+                completeness: CodeIntelCompleteness::Complete,
+                stale: false,
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn ready_outcome(&self, payload: serde_json::Value) -> CodeIntelOutcome {
+            if self.bump_during_call {
+                self.generation.fetch_add(1, Ordering::AcqRel);
+            }
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            CodeIntelOutcome {
+                meta: CodeIntelMeta {
+                    server: "rust-analyzer".into(),
+                    state: CodeIntelServerState::Ready,
+                    completeness: self.completeness,
+                    document_version: Some(1),
+                    stale: self.stale,
+                    elapsed_ms: 1,
+                },
+                payload,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CodeIntelligence for MockCodeIntel {
+        fn cache_scope(&self) -> u64 {
+            self.scope
+        }
+
+        fn cache_generation(&self) -> u64 {
+            self.generation.load(Ordering::Acquire)
+        }
+
+        async fn status(&self, _workspace: &Path) -> CodeIntelOutcome {
+            self.ready_outcome(serde_json::json!({ "servers": [] }))
+        }
+
+        async fn definition(&self, _query: &CodeIntelPositionQuery) -> CodeIntelOutcome {
+            self.ready_outcome(serde_json::json!({ "definitions": [] }))
+        }
+
+        async fn references(&self, _query: &CodeIntelPositionQuery) -> CodeIntelOutcome {
+            let gen = self.generation.load(Ordering::Acquire);
+            self.ready_outcome(serde_json::json!({ "references": [], "revision": gen }))
+        }
+
+        async fn hover(&self, _query: &CodeIntelPositionQuery) -> CodeIntelOutcome {
+            self.ready_outcome(serde_json::json!({ "hover": "fn foo()" }))
+        }
+
+        async fn symbols(&self, _query: &CodeIntelSymbolQuery) -> CodeIntelOutcome {
+            self.ready_outcome(serde_json::json!({ "symbols": [] }))
+        }
+
+        async fn diagnostics(&self, _query: &CodeIntelDiagnosticsQuery) -> CodeIntelOutcome {
+            self.ready_outcome(serde_json::json!({ "diagnostics": [] }))
+        }
+
+        async fn notify_file_changed(&self, _workspace: &Path, _path: &Path, _text: Option<String>) {}
+    }
+
+    #[tokio::test]
+    async fn code_intel_cache_respects_scope_generation_and_never_caches_diagnostics() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-core-ci-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lib.rs");
+        std::fs::write(&file, "fn foo() {}\n").unwrap();
+
+        let daemon = crate::project_index::for_workspace(&dir).unwrap();
+        let watcher_active = daemon.watcher_active();
+
+        let m1 = Arc::new(MockCodeIntel::new(101, 1));
+        let m1_trait: Arc<dyn CodeIntelligence> = m1.clone();
+        let hover_req = || {
+            Ok(CodeIntelRequest::Hover(CodeIntelPositionQuery {
+                workspace: dir.clone(),
+                path: file.clone(),
+                line: 1,
+                column: 4,
+                ..Default::default()
+            }))
+        };
+
+        let _ = run_code_intel_request(Some(m1_trait.clone()), hover_req(), None).await;
+        let _ = run_code_intel_request(Some(m1_trait.clone()), hover_req(), None).await;
+        if watcher_active {
+            assert_eq!(m1.calls.load(Ordering::Acquire), 1, "second call hits cache");
+        } else {
+            assert_eq!(
+                m1.calls.load(Ordering::Acquire),
+                2,
+                "without active watcher, cache must be bypassed"
+            );
+        }
+
+        // Bumping generation invalidates the cached entry at the same fs_epoch.
+        m1.generation.fetch_add(1, Ordering::AcqRel);
+        let _ = run_code_intel_request(Some(m1_trait.clone()), hover_req(), None).await;
+        if watcher_active {
+            assert_eq!(m1.calls.load(Ordering::Acquire), 2);
+        }
+
+        // Distinct manager scope on the same workspace never collides.
+        let m2 = Arc::new(MockCodeIntel::new(202, 2));
+        let m2_trait: Arc<dyn CodeIntelligence> = m2.clone();
+        let _ = run_code_intel_request(Some(m2_trait), hover_req(), None).await;
+        assert_eq!(m2.calls.load(Ordering::Acquire), 1);
+
+        // Diagnostics are never cached even when Ready + Complete.
+        let diag_req = || {
+            Ok(CodeIntelRequest::Diagnostics(CodeIntelDiagnosticsQuery {
+                workspace: dir.clone(),
+                path: Some(file.clone()),
+                ..Default::default()
+            }))
+        };
+        let before_diag = m1.calls.load(Ordering::Acquire);
+        let _ = run_code_intel_request(Some(m1_trait.clone()), diag_req(), None).await;
+        let _ = run_code_intel_request(Some(m1_trait.clone()), diag_req(), None).await;
+        assert_eq!(m1.calls.load(Ordering::Acquire), before_diag + 2);
+
+        // Generation advancing mid-query (e.g. cold start or post-lease crash)
+        // must never be stored in the cache.
+        let mut racy = MockCodeIntel::new(303, 1);
+        racy.bump_during_call = true;
+        let racy = Arc::new(racy);
+        let racy_trait: Arc<dyn CodeIntelligence> = racy.clone();
+        let _ = run_code_intel_request(Some(racy_trait.clone()), hover_req(), None).await;
+        let _ = run_code_intel_request(Some(racy_trait), hover_req(), None).await;
+        assert_eq!(racy.calls.load(Ordering::Acquire), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

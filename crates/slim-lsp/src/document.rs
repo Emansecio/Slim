@@ -36,7 +36,7 @@ fn content_hash(text: &str) -> u64 {
 
 /// Cheap identity used to detect likely external changes without rereading a
 /// complete file. Content is read only after this stamp changes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FileStamp {
     len: u64,
     modified_nanos: Option<u128>,

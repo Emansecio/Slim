@@ -126,6 +126,9 @@ impl Runtime {
             }
         }
         message
+            .responses_reasoning
+            .retain(|block| !block.contains_any_secret(&self.sensitive_values.0));
+        message
     }
 
     pub(super) fn redact_messages(&self, messages: &[ProviderMessage]) -> Vec<ProviderMessage> {

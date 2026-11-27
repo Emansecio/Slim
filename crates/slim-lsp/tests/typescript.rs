@@ -76,6 +76,7 @@ fn mock_manager_with_timeout(
         max_servers: 2,
         request_timeout: timeout,
         max_open_documents: 32,
+        project_trusted: false,
         servers: [
             (RUST_ANALYZER.to_owned(), options(rust)),
             (TYPESCRIPT_LANGUAGE_SERVER.to_owned(), options(typescript)),
@@ -846,5 +847,90 @@ async fn blocked_typescript_refresh_does_not_starve_ready_rust() {
         "{report:?}"
     );
     assert_eq!(report.files[1].errors.len(), 1, "{report:?}");
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_json_edit_keeps_tsserver_warm_and_semantic_queries_reach_complete() {
+    let workspace = Workspace::new();
+    let ts_file = workspace.write("src/app.ts", "export const x = 1;\n");
+    let data_json = workspace.write("fixtures/data.json", r#"{"count":1}"#);
+    workspace.write("tsconfig.json", r#"{"compilerOptions":{"strict":true}}"#);
+    let manager = mock_manager(json!({}), json!({"semanticFromDocument": true}));
+    let before_gen = manager.cache_generation();
+
+    let first = manager.hover(&position(&workspace, &ts_file)).await;
+    assert_eq!(
+        first.meta.completeness,
+        slim_core::codeintel::CodeIntelCompleteness::Complete,
+        "warm TS semantic response should mark completeness=Complete for caching: {first:?}"
+    );
+    let warm_gen = manager.cache_generation();
+    assert!(warm_gen > before_gen);
+
+    // Editing an unrelated JSON fixture must NOT restart tsserver.
+    std::fs::write(&data_json, r#"{"count":2}"#).unwrap();
+    let second = manager.hover(&position(&workspace, &ts_file)).await;
+    assert_eq!(
+        second.meta.completeness,
+        slim_core::codeintel::CodeIntelCompleteness::Complete,
+        "{second:?}"
+    );
+    assert_eq!(
+        manager.cache_generation(),
+        warm_gen,
+        "unrelated .json edit must not retire/restart tsserver"
+    );
+
+    // Editing tsconfig.json MUST still retire/restart tsserver.
+    std::fs::write(
+        workspace.0.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":false}}"#,
+    )
+    .unwrap();
+    let _third = manager.hover(&position(&workspace, &ts_file)).await;
+    assert!(
+        manager.cache_generation() > warm_gen,
+        "tsconfig.json edit must trigger a fresh tsserver generation"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monorepo_nested_cargo_root_and_workspace_boundary_are_respected() {
+    let workspace = Workspace::new();
+    let app_dir = workspace.0.join("app");
+    std::fs::create_dir_all(app_dir.join("src")).unwrap();
+    std::fs::write(
+        app_dir.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let main_rs = app_dir.join("src/main.rs");
+    std::fs::write(&main_rs, "fn main() {}\n").unwrap();
+    let manager = mock_manager(json!({"semanticFromDocument": true}), json!({}));
+
+    // Workspace root has no Cargo.toml, only app/Cargo.toml: rust-analyzer must
+    // still activate both with an explicit path and for workspace symbol queries.
+    let hover = manager.hover(&position(&workspace, &main_rs)).await;
+    assert_eq!(hover.meta.server, RUST_ANALYZER, "{hover:?}");
+    assert!(hover.payload.get("error").is_none(), "{hover:?}");
+
+    // A non-Rust, non-TS workspace must not silently fall back to TypeScript.
+    let empty_ws = Workspace::new();
+    empty_ws.write("README.md", "# hello\n");
+    let sym = manager
+        .symbols(&CodeIntelSymbolQuery {
+            workspace: empty_ws.0.clone(),
+            query: Some("main".into()),
+            max_results: 10,
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(
+        sym.meta.state,
+        slim_core::codeintel::CodeIntelServerState::Unavailable,
+        "workspace without Rust or JS/TS must not fall back to TypeScript: {sym:?}"
+    );
     manager.shutdown().await;
 }

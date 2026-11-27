@@ -17,13 +17,29 @@ pub(crate) fn canonical_root(root: &Path) -> Option<PathBuf> {
 
 pub(crate) fn existing_workspace_path(root: &Path, candidate: &Path) -> Option<PathBuf> {
     let root = canonical_root(root)?;
-    let candidate = std::fs::canonicalize(candidate).ok()?;
-    candidate.starts_with(&root).then_some(candidate)
+    existing_workspace_path_canonical_root(&root, candidate)
 }
 
+pub(crate) fn existing_workspace_path_canonical_root(
+    canonical_root: &Path,
+    candidate: &Path,
+) -> Option<PathBuf> {
+    let candidate = std::fs::canonicalize(candidate).ok()?;
+    candidate.starts_with(canonical_root).then_some(candidate)
+}
+
+#[cfg(test)]
 pub(crate) fn url_workspace_path(root: &Path, uri: &Url) -> Option<PathBuf> {
     let candidate = uri.to_file_path().ok()?;
     existing_workspace_path(root, &candidate)
+}
+
+pub(crate) fn url_workspace_path_canonical_root(
+    canonical_root: &Path,
+    uri: &Url,
+) -> Option<PathBuf> {
+    let candidate = uri.to_file_path().ok()?;
+    existing_workspace_path_canonical_root(canonical_root, &candidate)
 }
 
 #[cfg(test)]

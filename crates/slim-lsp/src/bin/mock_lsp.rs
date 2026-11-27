@@ -49,6 +49,9 @@ struct MockConfig {
     omit_diagnostic_version: bool,
     document_symbol_nested: bool,
     semantic_from_document: bool,
+    /// Advertises LSP 3.17 `diagnosticProvider` and responds to
+    /// `textDocument/diagnostic` with `full` / `unchanged` reports.
+    pull_diagnostics: bool,
 }
 
 struct Logger {
@@ -147,20 +150,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(gate) = &arguments.initialize_gate {
                     wait_for_gate(gate);
                 }
+                let mut capabilities = json!({
+                    "positionEncoding": config.position_encoding.clone(),
+                    "textDocumentSync": config.text_document_sync,
+                    "definitionProvider": true,
+                    "referencesProvider": true,
+                    "hoverProvider": true,
+                    "documentSymbolProvider": true,
+                    "workspaceSymbolProvider": true
+                });
+                if config.pull_diagnostics {
+                    capabilities["diagnosticProvider"] = json!({
+                        "interFileDependencies": false,
+                        "workspaceDiagnostics": false
+                    });
+                }
                 respond(
                     &mut writer,
                     &mut logger,
                     id,
                     json!({
-                        "capabilities": {
-                            "positionEncoding": config.position_encoding.clone(),
-                            "textDocumentSync": config.text_document_sync,
-                            "definitionProvider": true,
-                            "referencesProvider": true,
-                            "hoverProvider": true,
-                            "documentSymbolProvider": true,
-                            "workspaceSymbolProvider": true
-                        },
+                        "capabilities": capabilities,
                         "serverInfo": { "name": "slim-lsp-mock", "version": "1" }
                     }),
                 )?;
@@ -445,6 +455,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 respond(&mut writer, &mut logger, id, Value::Null)?;
             }
+            "textDocument/diagnostic" => {
+                let uri = uri_key(&params);
+                let text = documents.get(&uri).map(String::as_str).unwrap_or("");
+                let items = document_error_items(text);
+                let result_id = format!(
+                    "r-{}",
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("message").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("|")
+                );
+                let prev = params.get("previousResultId").and_then(Value::as_str);
+                let response = if prev == Some(result_id.as_str()) {
+                    json!({
+                        "kind": "unchanged",
+                        "resultId": result_id
+                    })
+                } else {
+                    json!({
+                        "kind": "full",
+                        "resultId": result_id,
+                        "items": items
+                    })
+                };
+                respond(&mut writer, &mut logger, id, response)?;
+            }
             "shutdown" => {
                 shutdown_requested = true;
                 respond(&mut writer, &mut logger, id, Value::Null)?;
@@ -531,6 +568,10 @@ impl MockConfig {
                 .unwrap_or(false),
             semantic_from_document: mock
                 .and_then(|value| value.get("semanticFromDocument"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            pull_diagnostics: mock
+                .and_then(|value| value.get("pullDiagnostics"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         }
@@ -652,6 +693,26 @@ fn uri_key(params: &Value) -> String {
         .to_owned()
 }
 
+fn document_error_items(text: &str) -> Vec<Value> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(line, content)| {
+            content.find("BROKEN").map(|column| {
+                json!({
+                    "range": {
+                        "start": { "line": line, "character": column },
+                        "end": { "line": line, "character": column + 6 }
+                    },
+                    "severity": 1,
+                    "code": "E0001",
+                    "source": "slim-lsp-mock",
+                    "message": content.trim()
+                })
+            })
+        })
+        .collect()
+}
+
 fn publish_document_errors<W: Write>(
     writer: &mut W,
     logger: &mut Logger,
@@ -666,25 +727,7 @@ fn publish_document_errors<W: Write>(
         .and_then(Value::as_i64)
         .unwrap_or(1)
         .saturating_add(config.diagnostic_version_delta);
-    let diagnostics = Value::Array(
-        text.lines()
-            .enumerate()
-            .filter_map(|(line, content)| {
-                content.find("BROKEN").map(|column| {
-                    json!({
-                        "range": {
-                            "start": { "line": line, "character": column },
-                            "end": { "line": line, "character": column + 6 }
-                        },
-                        "severity": 1,
-                        "code": "E0001",
-                        "source": "slim-lsp-mock",
-                        "message": content.trim()
-                    })
-                })
-            })
-            .collect(),
-    );
+    let diagnostics = Value::Array(document_error_items(text));
     if config.skip_unchanged && last_published.get(&uri) == Some(&diagnostics) {
         return Ok(());
     }

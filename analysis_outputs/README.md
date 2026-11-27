@@ -17,6 +17,8 @@ o código nem os contratos normativos** em [`docs/`](../docs/README.md) — cons
 | [QUICK-WINS-AGILIDADE-NATIVA-SLIM.md](QUICK-WINS-AGILIDADE-NATIVA-SLIM.md) | Quick wins de agilidade nativa |
 | [REVISAO-ECONOMIA-TOKENS-NATIVA-SLIM.md](REVISAO-ECONOMIA-TOKENS-NATIVA-SLIM.md) | Economia de tokens nativa |
 | [2026-11-13-AUDITORIA-20-AGENTES-BUGS-OTIMIZACOES.md](2026-11-13-AUDITORIA-20-AGENTES-BUGS-OTIMIZACOES.md) | Auditoria estática por 20 agentes em paralelo: ~21 bugs e ~42 otimizações deduplicadas (2026-11-13) |
+| [2026-11-25-RELATORIO-PERFORMANCE-52-OPORTUNIDADES-DESKTOP.md](2026-11-25-RELATORIO-PERFORMANCE-52-OPORTUNIDADES-DESKTOP.md) | 52 oportunidades de performance que afetam o Slim Desktop: onde, como e por quê (2026-11-25) |
+| [2026-11-25-PERFORMANCE-DESKTOP-STATUS.md](2026-11-25-PERFORMANCE-DESKTOP-STATUS.md) | Status das 52: 23 implementadas, 29 pendentes priorizadas, partes descartadas e validações pendentes (2026-11-25) |
 
 ## Auditorias por data
 

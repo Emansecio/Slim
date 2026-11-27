@@ -128,15 +128,17 @@ impl Runtime {
             let nb = b.get("name").and_then(Value::as_str).unwrap_or("");
             na.cmp(nb)
         });
+        let promoted = self
+            .frozen_promoted_direct_mcp_tools
+            .as_ref()
+            .unwrap_or(&self.promoted_direct_mcp_tools);
         let mut exposed = Vec::with_capacity(
-            crate::mcp::DEFERRED_DIRECT_TOOLS_THRESHOLD + self.promoted_direct_mcp_tools.len(),
+            crate::mcp::DEFERRED_DIRECT_TOOLS_THRESHOLD + promoted.len(),
         );
         let mut deferred = Vec::new();
         for (idx, def) in direct.into_iter().enumerate() {
             let name = def.get("name").and_then(Value::as_str).unwrap_or("");
-            if idx < crate::mcp::DEFERRED_DIRECT_TOOLS_THRESHOLD
-                || self.promoted_direct_mcp_tools.contains(name)
-            {
+            if idx < crate::mcp::DEFERRED_DIRECT_TOOLS_THRESHOLD || promoted.contains(name) {
                 exposed.push(def);
             } else {
                 deferred.push(def);
@@ -663,6 +665,24 @@ mod tests {
         assert!(exposed2
             .iter()
             .any(|v| v["name"].as_str() == Some("mcp__big__tool_17")));
+
+        // During an active run, promotions are buffered until the next run so
+        // `tools` stays byte-identical mid-run and preserves the prompt cache.
+        runtime.prepare_loop_capabilities(std::path::Path::new(".")).unwrap();
+        runtime
+            .promoted_direct_mcp_tools
+            .insert("mcp__big__tool_16".into());
+        let (mid_run_exposed, _) = runtime.split_direct_mcp_definitions();
+        assert!(!mid_run_exposed
+            .iter()
+            .any(|v| v["name"].as_str() == Some("mcp__big__tool_16")));
+
+        // Next run snapshots the promotion.
+        runtime.prepare_loop_capabilities(std::path::Path::new(".")).unwrap();
+        let (next_run_exposed, _) = runtime.split_direct_mcp_definitions();
+        assert!(next_run_exposed
+            .iter()
+            .any(|v| v["name"].as_str() == Some("mcp__big__tool_16")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

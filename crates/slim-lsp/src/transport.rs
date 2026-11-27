@@ -31,6 +31,8 @@ pub trait LspIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> LspIo for T {}
 
 pub type IoBox = Box<dyn LspIo>;
+pub type ReadBox = Box<dyn AsyncRead + Unpin + Send + 'static>;
+pub type WriteBox = Box<dyn AsyncWrite + Unpin + Send + 'static>;
 
 /// A notification pushed by the server (no response expected).
 #[derive(Debug, Clone)]
@@ -53,30 +55,11 @@ struct QueuedNotification {
     notification: ServerNotification,
 }
 
-/// Cheap size estimate for a queued notification — walks the JSON tree
-/// counting string bytes plus a small per-node overhead, without
-/// materializing a serialized copy of the payload.
-fn value_bytes(value: &Value) -> usize {
-    match value {
-        Value::String(text) => text.len().saturating_add(16),
-        Value::Array(items) => items
-            .iter()
-            .map(value_bytes)
-            .fold(16usize, usize::saturating_add),
-        Value::Object(map) => map
-            .iter()
-            .map(|(key, item)| key.len().saturating_add(value_bytes(item)))
-            .fold(16usize, usize::saturating_add),
-        _ => 24,
-    }
-}
-
 impl QueuedNotification {
-    fn new(notification: ServerNotification) -> Self {
-        let approx_bytes = notification
-            .method
-            .len()
-            .saturating_add(value_bytes(&notification.params));
+    fn new(notification: ServerNotification, wire_bytes: usize) -> Self {
+        // Use the exact wire frame byte length already known from
+        // Content-Length instead of walking the parsed JSON tree recursively.
+        let approx_bytes = wire_bytes.max(notification.method.len()).saturating_add(32);
         let class = match notification.method.as_str() {
             "textDocument/publishDiagnostics" => notification
                 .params
@@ -217,8 +200,8 @@ impl NotificationSender {
         }
     }
 
-    fn send(&self, notification: ServerNotification) {
-        let incoming = QueuedNotification::new(notification);
+    fn send(&self, notification: ServerNotification, wire_bytes: usize) {
+        let incoming = QueuedNotification::new(notification, wire_bytes);
         let mut state = self.inner.lock();
         if state.receiver_closed {
             drop(state);
@@ -561,7 +544,7 @@ async fn read_frame<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
     progress_timeout: Duration,
-) -> Result<Option<Value>, TransportError> {
+) -> Result<Option<(Value, usize)>, TransportError> {
     let mut header = Vec::with_capacity(128);
     loop {
         let mut line = Vec::new();
@@ -632,14 +615,14 @@ async fn read_frame<R: AsyncBufRead + Unpin>(
     }
     let message =
         serde_json::from_slice::<Value>(&body).map_err(|e| TransportError::Parse(e.to_string()))?;
-    Ok(Some(message))
+    Ok(Some((message, length)))
 }
 
 /// Streaming JSON-RPC 2.0 connection to one language server.
 ///
 /// Reader and writer are split so the read loop never blocks writes.
 pub struct LspTransport {
-    writer: Arc<Mutex<tokio::io::WriteHalf<IoBox>>>,
+    writer: Arc<Mutex<WriteBox>>,
     inner: Arc<TransportInner>,
     read_task: tokio::task::JoinHandle<()>,
     closed: Arc<AtomicBool>,
@@ -653,6 +636,23 @@ impl LspTransport {
         server_request_handler: ServerRequestHandler,
     ) -> (Self, NotificationReceiver) {
         let (reader, writer) = tokio::io::split(io);
+        Self::from_split(
+            Box::new(reader),
+            Box::new(writer),
+            options,
+            server_request_handler,
+        )
+    }
+
+    /// Constructs a transport from already-independent reader and writer
+    /// halves (e.g. child stdout and stdin) without `tokio::io::split` BiLock
+    /// contention.
+    pub fn from_split(
+        reader: ReadBox,
+        writer: WriteBox,
+        options: TransportOptions,
+        server_request_handler: ServerRequestHandler,
+    ) -> (Self, NotificationReceiver) {
         let writer = Arc::new(Mutex::new(writer));
         let inner = Arc::new(TransportInner {
             next_id: AtomicI64::new(1),
@@ -683,8 +683,8 @@ impl LspTransport {
     }
 
     async fn read_loop(
-        reader: tokio::io::ReadHalf<IoBox>,
-        writer: Arc<Mutex<tokio::io::WriteHalf<IoBox>>>,
+        reader: ReadBox,
+        writer: Arc<Mutex<WriteBox>>,
         inner: Arc<TransportInner>,
         notify_tx: NotificationSender,
         server_request_handler: ServerRequestHandler,
@@ -717,7 +717,7 @@ impl LspTransport {
                     break;
                 }
             };
-            let Some(message) = frame else {
+            let Some((message, wire_bytes)) = frame else {
                 closed.store(true, Ordering::Release);
                 Self::fail_all_pending(&inner, TransportError::ServerClosed).await;
                 break;
@@ -794,7 +794,7 @@ impl LspTransport {
                 .unwrap_or("")
                 .to_owned();
             let params = message.get("params").cloned().unwrap_or(Value::Null);
-            notify_tx.send(ServerNotification { method, params });
+            notify_tx.send(ServerNotification { method, params }, wire_bytes);
         }
         notify_tx.close();
         closed.store(true, Ordering::Release);
@@ -902,6 +902,33 @@ impl LspTransport {
             .await
     }
 
+    /// Fire-and-forget notification serialized directly from a typed payload,
+    /// avoiding an intermediate `serde_json::Value` allocation.
+    pub(crate) async fn notify_typed<P: serde::Serialize>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<(), TransportError> {
+        #[derive(serde::Serialize)]
+        struct Envelope<'a, T: serde::Serialize> {
+            jsonrpc: &'static str,
+            method: &'a str,
+            params: &'a T,
+        }
+        let envelope = Envelope {
+            jsonrpc: "2.0",
+            method,
+            params,
+        };
+        self.write_payload(
+            method,
+            &envelope,
+            deadline_after(self.inner.options.request_timeout),
+            None,
+        )
+        .await
+    }
+
     pub(crate) async fn notify_with_timeout(
         &self,
         method: &str,
@@ -913,10 +940,10 @@ impl LspTransport {
             .await
     }
 
-    async fn write_payload(
+    async fn write_payload<T: serde::Serialize>(
         &self,
         method: &str,
-        payload: &Value,
+        payload: &T,
         deadline: tokio::time::Instant,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), TransportError> {
@@ -1011,13 +1038,13 @@ async fn await_bounded<T>(
     }
 }
 
-async fn write_bounded(
-    writer: &Mutex<tokio::io::WriteHalf<IoBox>>,
+async fn write_bounded<T: serde::Serialize>(
+    writer: &Mutex<WriteBox>,
     closed: &AtomicBool,
     max_bytes: usize,
     deadline: tokio::time::Instant,
     method: &str,
-    payload: &Value,
+    payload: &T,
     cancellation: Option<&CancellationToken>,
 ) -> Result<(), TransportError> {
     let mut guard = await_bounded(method, deadline, cancellation, async {
@@ -1109,12 +1136,13 @@ impl Drop for LspTransport {
     }
 }
 
-/// Writes one framed JSON-RPC message (header + body atomically).
-pub(crate) async fn write_message<W: AsyncWrite + Unpin>(
+/// Writes one framed JSON-RPC message (header + body in one contiguous write).
+pub(crate) async fn write_message<W: AsyncWrite + Unpin, T: serde::Serialize>(
     writer: &mut W,
     max_bytes: usize,
-    message: &Value,
+    message: &T,
 ) -> Result<(), TransportError> {
+    use std::io::Write as _;
     let body = serde_json::to_vec(message).map_err(|e| TransportError::Protocol(e.to_string()))?;
     if body.len() > max_bytes {
         return Err(TransportError::MessageTooLarge {
@@ -1122,13 +1150,11 @@ pub(crate) async fn write_message<W: AsyncWrite + Unpin>(
             limit: max_bytes,
         });
     }
-    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    let mut frame = Vec::with_capacity(32 + body.len());
+    let _ = write!(&mut frame, "Content-Length: {}\r\n\r\n", body.len());
+    frame.extend_from_slice(&body);
     writer
-        .write_all(header.as_bytes())
-        .await
-        .map_err(|e| TransportError::Io(e.to_string()))?;
-    writer
-        .write_all(&body)
+        .write_all(&frame)
         .await
         .map_err(|e| TransportError::Io(e.to_string()))?;
     writer
@@ -1170,6 +1196,7 @@ mod tests {
             .await
             .expect("valid frame")
             .expect("frame before EOF")
+            .0
     }
 
     async fn send(stream: &mut (impl AsyncWrite + Unpin), message: Value) {
@@ -1303,13 +1330,15 @@ mod tests {
             assert_eq!(
                 read_frame(&mut reader, 16384, Duration::from_secs(5))
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .map(|(msg, _)| msg),
                 Some(message)
             );
             assert_eq!(
                 read_frame(&mut reader, 16384, Duration::from_secs(5))
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .map(|(msg, _)| msg),
                 Some(Value::Null)
             );
         };
@@ -1908,20 +1937,30 @@ mod tests {
     async fn mailbox_byte_budget_evicts_lower_value_traffic() {
         let (sender, mut receiver) = NotificationSender::channel(64, 1500);
         for index in 0..3 {
-            sender.send(ServerNotification {
-                method: "window/logMessage".into(),
-                params: json!({ "message": "x".repeat(600), "index": index }),
-            });
+            let params = json!({ "message": "x".repeat(600), "index": index });
+            let wire_bytes = params.to_string().len();
+            sender.send(
+                ServerNotification {
+                    method: "window/logMessage".into(),
+                    params,
+                },
+                wire_bytes,
+            );
         }
         // ~700 bytes each: only two fit (~1400) and the third is dropped —
         // unclassified traffic may never displace queued items.
-        sender.send(ServerNotification {
-            method: "textDocument/publishDiagnostics".into(),
-            params: json!({
-                "uri": "file:///workspace/main.rs",
-                "diagnostics": [{ "message": "y".repeat(900) }],
-            }),
+        let diag_params = json!({
+            "uri": "file:///workspace/main.rs",
+            "diagnostics": [{ "message": "y".repeat(900) }],
         });
+        let diag_wire_bytes = diag_params.to_string().len();
+        sender.send(
+            ServerNotification {
+                method: "textDocument/publishDiagnostics".into(),
+                params: diag_params,
+            },
+            diag_wire_bytes,
+        );
         // ~1000 bytes: the diagnostics displaces both queued logMessages.
         let notification = receiver.recv().await.expect("diagnostics delivered");
         assert_eq!(notification.method, "textDocument/publishDiagnostics");
@@ -1965,5 +2004,35 @@ mod tests {
             other => panic!("expected a structured remote error: {other:?}"),
         }
         server_task.await.expect("mock server task");
+    }
+
+    #[tokio::test]
+    async fn from_split_roundtrips_without_bilock_split() {
+        let (client_in, mut server_out) = tokio::io::duplex(4096);
+        let (mut server_in, client_out) = tokio::io::duplex(4096);
+        let (transport, _notifications) = LspTransport::from_split(
+            Box::new(client_in),
+            Box::new(client_out),
+            TransportOptions::default(),
+            Box::new(|_, _| Ok(Value::Null)),
+        );
+        let server_task = tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(&mut server_in);
+            let req = read_frame(&mut reader, 65536, Duration::from_secs(2))
+                .await
+                .unwrap()
+                .unwrap()
+                .0;
+            write_message(
+                &mut server_out,
+                65536,
+                &json!({"jsonrpc":"2.0", "id": req["id"], "result": "split-ok"}),
+            )
+            .await
+            .unwrap();
+        });
+        let result = transport.request("example/split", json!({})).await.unwrap();
+        assert_eq!(result, "split-ok");
+        server_task.await.unwrap();
     }
 }

@@ -440,6 +440,22 @@ pub trait CodeIntelligence: Send + Sync {
         true
     }
 
+    /// Process-unique scope identifier for this backend instance so distinct
+    /// manager configurations or trust decisions for the same workspace never
+    /// share cached `code_intel` entries in `ProjectIndexDaemon`.
+    fn cache_scope(&self) -> u64 {
+        0
+    }
+
+    /// Monotonic generation bumped when backend server state changes without a
+    /// filesystem write (e.g. server respawn, idle eviction, shutdown, or
+    /// workspace revision advance). Used to prevent cached pagination tokens
+    /// (`revision`) from surviving a server restart and causing stale-revision
+    /// loops.
+    fn cache_generation(&self) -> u64 {
+        0
+    }
+
     /// Best-effort background warm-up before a tool call completes.
     /// Never mutates files or surfaces errors.
     async fn prewarm_file(

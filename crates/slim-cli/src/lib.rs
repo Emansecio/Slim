@@ -37,14 +37,16 @@ pub use headless::{
     render_provider_text, render_provider_verbose_text, render_text, run_fake_headless,
     run_provider_headless, run_provider_headless_with_options, run_provider_headless_with_resume,
     run_provider_headless_with_resume_and_options, run_provider_headless_with_session,
-    run_provider_headless_with_session_and_options, CodeIntelligenceHandle, HeadlessRequest,
-    HeadlessResult, InProcessMcpServer, InProcessMcpToolHandler, InProcessMcpToolSpec, McpHandle,
-    OutputFormat, ProviderHeadlessResult, ProviderRequest, ProviderRunOptions, ToolJobOutputFact,
+    run_provider_headless_with_session_and_options, shutdown_handles_blocking,
+    CodeIntelligenceHandle, HeadlessRequest,
+    HeadlessResult, InProcessMcpServer, InProcessMcpToolHandler, InProcessMcpToolSpec,
+    LspPoolHandle, McpHandle, OutputFormat, ProviderHeadlessResult, ProviderRequest, ProviderRunOptions, ToolJobOutputFact,
     ToolProcessFact, UsageCostSummary, MAX_IMAGE_BYTES,
 };
 pub use mcp_cli::run_mcp_cli;
 pub use tui::{
-    build_project_code_intelligence, build_project_mcp_handle, prewarm_provider,
+    build_project_code_intelligence, build_project_code_intelligence_with_pool,
+    build_project_mcp_handle, build_shared_lsp_pool, prewarm_provider,
     prewarm_provider_endpoint, reconcile_project_mcp_handle, run_provider_tui_turn, run_tui,
     shared_runtime, spawn_embedded_runtime, spawn_embedded_runtime_deferred,
     spawn_embedded_runtime_deferred_with_extras, spawn_tui_runtime, spawn_tui_runtime_with_resume,

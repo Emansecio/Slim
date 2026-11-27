@@ -154,6 +154,7 @@ fn manager_with_mock_args(
             idle_shutdown: None,
             max_servers: 2,
             request_timeout: Duration::from_secs(3),
+            project_trusted: false,
             servers,
             max_open_documents: 8,
         },
@@ -620,6 +621,7 @@ async fn manager_keeps_lease_for_the_entire_slow_query() {
             idle_shutdown: Some(Duration::ZERO),
             max_servers: 1,
             request_timeout: Duration::from_secs(3),
+            project_trusted: false,
             servers: mock_servers(json!({
                 "mock": {
                     "logPath": log.to_string_lossy(),
@@ -2343,6 +2345,7 @@ fn cold_start_manager(
             idle_shutdown: None,
             max_servers: 1,
             request_timeout: Duration::from_secs(3),
+            project_trusted: false,
             servers: mock_servers(server_config),
             max_open_documents: 8,
         },

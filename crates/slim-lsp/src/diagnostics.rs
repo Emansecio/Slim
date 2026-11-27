@@ -30,7 +30,7 @@ pub fn error_key(item: &Diagnostic) -> ErrorKey {
 }
 
 pub fn is_error(item: &Diagnostic) -> bool {
-    item.severity == Some(DiagnosticSeverity::ERROR)
+    matches!(item.severity, None | Some(DiagnosticSeverity::ERROR))
 }
 
 impl StoredDiagnostics {
@@ -52,6 +52,10 @@ pub struct StoredDiagnostics {
     pub uri: Url,
     /// The document version this batch was published for, when the server sent one.
     pub version: Option<i64>,
+    /// LSP 3.17 pull diagnostic resultId (for incremental `previousResultId`).
+    pub result_id: Option<String>,
+    /// Document synchronization sequence observed when this batch was stored.
+    pub sync_seq: u64,
     /// A document sync happened after this publication (including reopen).
     pub stale: bool,
     pub total: usize,
@@ -91,7 +95,18 @@ impl DiagnosticsStore {
     /// Stores one publishDiagnostics payload; newest wins, capped per URI.
     /// URIs are evicted oldest-inserted-first (FIFO), so a recent file is
     /// never dropped while a stale one survives.
-    pub fn set(&mut self, uri: Url, version: Option<i64>, mut items: Vec<Diagnostic>) {
+    pub fn set(&mut self, uri: Url, version: Option<i64>, items: Vec<Diagnostic>) {
+        self.set_with_meta(uri, version, None, 0, items);
+    }
+
+    pub fn set_with_meta(
+        &mut self,
+        uri: Url,
+        version: Option<i64>,
+        result_id: Option<String>,
+        sync_seq: u64,
+        mut items: Vec<Diagnostic>,
+    ) {
         self.revision = self.revision.wrapping_add(1);
         let total = items.len();
         let total_without_info = items.iter().filter(|item| included(item, false)).count();
@@ -137,6 +152,8 @@ impl DiagnosticsStore {
             StoredDiagnostics {
                 uri,
                 version,
+                result_id,
+                sync_seq,
                 stale: false,
                 total,
                 total_without_info,
@@ -144,6 +161,45 @@ impl DiagnosticsStore {
                 items,
             },
         );
+    }
+
+    /// Marks an existing diagnostic entry as still valid for a newer document
+    /// version after a pull `textDocument/diagnostic` `unchanged` response.
+    /// Requires the stored entry's `result_id` to still match the
+    /// `previous_result_id` sent on the pull request so an intervening push
+    /// publication or LRU eviction can never stamp mismatched items as fresh.
+    pub fn mark_unchanged(
+        &mut self,
+        uri: &Url,
+        version: Option<i64>,
+        expected_previous_result_id: Option<&str>,
+        result_id: Option<String>,
+        sync_seq: u64,
+    ) -> bool {
+        let Some(expected) = expected_previous_result_id else {
+            return false;
+        };
+        let Some(stored) = self.by_uri.get_mut(uri) else {
+            return false;
+        };
+        if stored.result_id.as_deref() != Some(expected) {
+            return false;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        stored.version = version;
+        if result_id.is_some() {
+            stored.result_id = result_id;
+        }
+        stored.sync_seq = sync_seq;
+        stored.stale = false;
+        true
+    }
+
+    pub fn remove(&mut self, uri: &Url) {
+        if self.by_uri.remove(uri).is_some() {
+            self.insertion_order.retain(|existing| existing != uri);
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     pub fn get(&self, uri: &Url) -> Option<&StoredDiagnostics> {
@@ -428,5 +484,45 @@ mod tests {
         let stored = store.get(&uri).expect("stored").items[0].message.clone();
         assert!(stored.ends_with("[truncated]"));
         assert!(stored.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES + 16);
+    }
+
+    #[test]
+    fn omitted_severity_counts_as_error_consistently() {
+        let mut item = diag(0, DiagnosticSeverity::ERROR, "implicit error");
+        item.severity = None;
+        assert!(is_error(&item));
+        let mut store = DiagnosticsStore::new(10, 4);
+        let uri = url("D:/demo/main.rs");
+        store.set(uri.clone(), Some(1), vec![item]);
+        let keys = store.get(&uri).unwrap().error_keys().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].1, "implicit error");
+    }
+
+    #[test]
+    fn mark_unchanged_requires_matching_previous_result_id() {
+        let mut store = DiagnosticsStore::new(10, 4);
+        let uri = url("D:/demo/main.rs");
+        store.set_with_meta(
+            uri.clone(),
+            Some(1),
+            Some("r1".into()),
+            1,
+            vec![diag(1, DiagnosticSeverity::ERROR, "err")],
+        );
+        // Matching previous result_id succeeds and advances version & sync_seq.
+        assert!(store.mark_unchanged(&uri, Some(2), Some("r1"), Some("r2".into()), 2));
+        let stored = store.get(&uri).unwrap();
+        assert_eq!(stored.version, Some(2));
+        assert_eq!(stored.result_id.as_deref(), Some("r2"));
+        assert_eq!(stored.sync_seq, 2);
+
+        // Mismatched or absent expected_previous_result_id fails (e.g. push overwrote entry).
+        assert!(!store.mark_unchanged(&uri, Some(3), Some("r1"), Some("r3".into()), 3));
+        assert!(!store.mark_unchanged(&uri, Some(3), None, Some("r3".into()), 3));
+
+        // Evicted/removed URI returns false instead of fabricating empty diagnostics.
+        store.remove(&uri);
+        assert!(!store.mark_unchanged(&uri, Some(3), Some("r2"), Some("r3".into()), 3));
     }
 }

@@ -72,6 +72,7 @@ fn manager_with_mock(
             idle_shutdown: None,
             max_servers: 2,
             request_timeout: Duration::from_secs(3),
+            project_trusted: false,
             servers: [(
                 RUST_ANALYZER.into(),
                 ServerOptions {
@@ -220,7 +221,7 @@ async fn new_and_removed_closed_files_notify_the_server_before_queries() {
 }
 
 #[tokio::test]
-async fn project_inputs_and_deleted_open_files_retire_the_server_generation() {
+async fn project_inputs_retire_generation_while_deleted_open_files_close_cleanly() {
     let dir = TestDir::new("project-refresh");
     let first = write_workspace(dir.path(), "fn first() {}\n");
     let second = dir.path().join("src/second.rs");
@@ -258,11 +259,9 @@ async fn project_inputs_and_deleted_open_files_retire_the_server_generation() {
         .instance()
         .id();
     assert_ne!(generation, renewed);
+    let canonical_second = std::fs::canonicalize(&second).unwrap();
     manager.hover(&query(dir.path(), &second)).await;
-    std::fs::remove_file(second).unwrap();
-    let response = manager.hover(&query(dir.path(), &first)).await;
-    assert!(response.payload.get("error").is_none(), "{response:?}");
-    let final_generation = pool
+    assert!(pool
         .acquire_warm(
             &root,
             &rust_analyzer_spec(mock_binary()),
@@ -272,8 +271,30 @@ async fn project_inputs_and_deleted_open_files_retire_the_server_generation() {
         .await
         .unwrap()
         .instance()
-        .id();
-    assert_ne!(renewed, final_generation);
+        .document_is_open(&canonical_second)
+        .await);
+    std::fs::remove_file(&second).unwrap();
+    let response = manager.hover(&query(dir.path(), &first)).await;
+    assert!(response.payload.get("error").is_none(), "{response:?}");
+    let warm = pool
+        .acquire_warm(
+            &root,
+            &rust_analyzer_spec(mock_binary()),
+            &config,
+            &json!({"rust-analyzer": config}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        renewed,
+        warm.instance().id(),
+        "deleting an open file should send didClose without killing the warm server"
+    );
+    assert!(
+        !warm.instance().document_is_open(&canonical_second).await,
+        "deleted open file must be removed from DocumentStore"
+    );
+    drop(warm);
     pool.close_all().await;
 }
 

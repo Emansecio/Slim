@@ -251,9 +251,12 @@ pub struct Runtime {
     /// Direct MCP tool definitions snapshotted once per run so a lazy MCP
     /// server connecting mid-run never mutates `tools` and busts prompt cache.
     frozen_direct_mcp_tools: Option<Vec<Value>>,
-    /// Direct MCP tool names promoted to full schemas during this session
-    /// (append-only to preserve the cached tool prefix).
+    /// Direct MCP tool names promoted to full schemas during this session;
+    /// applied on the next run when `prepare_loop_capabilities` snapshots them.
     promoted_direct_mcp_tools: std::collections::BTreeSet<String>,
+    /// Snapshot of `promoted_direct_mcp_tools` for the active run so mid-run
+    /// promotions never mutate `tools` and invalidate the provider prompt cache.
+    frozen_promoted_direct_mcp_tools: Option<std::collections::BTreeSet<String>>,
     /// Compact structured working memory updated as tools succeed.
     scratchpad: scratchpad::SessionScratchpad,
     /// Whether the active adapter steers a provider prompt cache (higher
@@ -358,6 +361,7 @@ impl Runtime {
             pause_gate: None,
             frozen_direct_mcp_tools: None,
             promoted_direct_mcp_tools: std::collections::BTreeSet::new(),
+            frozen_promoted_direct_mcp_tools: None,
             scratchpad: scratchpad::SessionScratchpad::default(),
             prompt_cache_active: false,
             cache_write_penalty: 1,
