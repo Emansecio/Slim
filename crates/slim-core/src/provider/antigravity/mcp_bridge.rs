@@ -1,7 +1,8 @@
 //! Loopback NDJSON MCP server for `agy acp --ide-mcp-port`.
 //! Advertises Slim's tool definitions once per process and parks each
 //! `tools/call` on a `oneshot` until the host supplies the tool result on the
-//! next runtime turn.
+//! next runtime turn. One `agy` process keeps a single connection for all its
+//! ACP sessions, so each call carries the session it belongs to.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
@@ -12,6 +13,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
+/// `tools/call` `_meta` key where `agy` stamps the ACP session that made the call.
+const CONVERSATION_ID_META: &str = "antigravity.google/conversation_id";
 
 #[derive(Clone, Debug)]
 pub struct McpToolDefinition {
@@ -43,6 +46,8 @@ impl McpToolOutput {
 }
 
 pub struct ParkedToolCall {
+    /// ACP session that made the call; `None` when `agy` did not stamp one.
+    pub session_id: Option<String>,
     pub call_id: String,
     pub name: String,
     pub arguments: Value,
@@ -236,6 +241,11 @@ async fn handle_connection(
                     .and_then(|p| p.get("arguments"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                let session_id = params
+                    .and_then(|p| p.get("_meta"))
+                    .and_then(|meta| meta.get(CONVERSATION_ID_META))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 let is_known = tools_state.read().await.known.contains(&name);
                 if !is_known {
                     let resp = json!({
@@ -253,6 +263,7 @@ async fn handle_connection(
                 let call_id = format!("agy_call_{seq}_{}", id_fragment(&id));
                 let (reply_tx, reply_rx) = oneshot::channel();
                 let parked = ParkedToolCall {
+                    session_id,
                     call_id,
                     name,
                     arguments,

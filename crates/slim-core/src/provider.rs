@@ -311,6 +311,11 @@ pub enum ProviderEvent {
     UsageBreakdown {
         usage: UsageBreakdown,
     },
+    /// Anthropic-reported split of cache creation tokens by TTL tier (5m vs 1h).
+    CacheWriteTtl {
+        ephemeral_5m_tokens: Option<u64>,
+        ephemeral_1h_tokens: Option<u64>,
+    },
     /// Additive terminal usage for the request.
     Usage {
         input_tokens: u64,
@@ -507,6 +512,12 @@ pub(crate) struct ProviderCallTelemetry {
     /// HTTP version the response came back on (`"http/1.1"`, `"h2"`, ...);
     /// `None` when no HTTP response arrived or the transport is not HTTP.
     pub http_version: Option<&'static str>,
+    /// Reasoning effort level carried by the request body, when present.
+    pub effort: Option<String>,
+    /// Short hex fingerprint of the system prompt sent on this call.
+    pub system_fingerprint: Option<String>,
+    /// Short hex fingerprint of the tool definitions sent on this call.
+    pub tools_fingerprint: Option<String>,
 }
 
 /// Token usage of one provider call, so prompt-cache behavior can be read per
@@ -518,12 +529,21 @@ pub(crate) struct ProviderCallUsage {
     /// Absent when the provider did not split cached from uncached input.
     pub cache_read_tokens: Option<u64>,
     pub cache_write_tokens: Option<u64>,
+    /// Absent when the provider did not report per-TTL cache creation breakdown.
+    pub cache_write_5m_tokens: Option<u64>,
+    pub cache_write_1h_tokens: Option<u64>,
 }
 
 impl ProviderCallUsage {
     /// The cache-aware breakdown when one arrived with known figures, else
     /// the plain input/output totals.
-    fn from_observed(breakdown: Option<UsageBreakdown>, plain: Option<(u64, u64)>) -> Option<Self> {
+    fn from_observed(
+        breakdown: Option<UsageBreakdown>,
+        plain: Option<(u64, u64)>,
+        cache_write_ttl: Option<(Option<u64>, Option<u64>)>,
+    ) -> Option<Self> {
+        let (cache_write_5m_tokens, cache_write_1h_tokens) =
+            cache_write_ttl.unwrap_or((None, None));
         breakdown
             .filter(|usage| !usage.usage_unknown)
             .map(|usage| Self {
@@ -531,6 +551,8 @@ impl ProviderCallUsage {
                 output_tokens: usage.output_tokens,
                 cache_read_tokens: Some(usage.cache_read_tokens),
                 cache_write_tokens: Some(usage.cache_write_tokens),
+                cache_write_5m_tokens,
+                cache_write_1h_tokens,
             })
             .or_else(|| {
                 plain.map(|(input_tokens, output_tokens)| Self {
@@ -538,6 +560,8 @@ impl ProviderCallUsage {
                     output_tokens,
                     cache_read_tokens: None,
                     cache_write_tokens: None,
+                    cache_write_5m_tokens,
+                    cache_write_1h_tokens,
                 })
             })
     }
@@ -805,15 +829,17 @@ pub enum ThinkingFragment {
 /// Opaque reasoning state: Responses reasoning items and Anthropic thinking
 /// blocks. It is valid only for the adapter instance that issued it; a new
 /// model/account/transport must not inherit encrypted state.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResponsesReasoning {
     scope_id: u64,
     model: String,
+    #[serde(default)]
     pub(crate) provenance: u64,
     pub(crate) item: Value,
     /// Anthropic binds a thinking block to the tools, system and messages
     /// before it ([`thinking_binding_positions`]): the fingerprint of those
     /// in the request that produced it. Absent for Responses items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) binding: Option<u64>,
 }
 
@@ -868,6 +894,40 @@ impl ResponsesReasoning {
 
     fn is_anthropic_thinking(&self) -> bool {
         self.binding.is_some()
+    }
+
+    /// True when this block is a signed Anthropic `thinking` or
+    /// `redacted_thinking` block safe to persist in durable history so a
+    /// resumed process preserves prompt-cache prefix compatibility.
+    pub(crate) fn is_durable_anthropic_thinking(&self) -> bool {
+        if self.binding.is_none() {
+            return false;
+        }
+        match self.item.get("type").and_then(Value::as_str) {
+            Some("thinking") => self
+                .item
+                .get("signature")
+                .and_then(Value::as_str)
+                .is_some_and(|sig| !sig.is_empty()),
+            Some("redacted_thinking") => self
+                .item
+                .get("data")
+                .and_then(Value::as_str)
+                .is_some_and(|data| !data.is_empty()),
+            _ => false,
+        }
+    }
+
+    /// True when the visible `thinking` text contains any registered secret.
+    /// Signed blocks cannot be edited without breaking Anthropic's signature,
+    /// so durable redaction drops matching blocks instead of mutating them.
+    pub(crate) fn contains_any_secret(&self, secrets: &[String]) -> bool {
+        let Some(text) = self.item.get("thinking").and_then(Value::as_str) else {
+            return false;
+        };
+        secrets
+            .iter()
+            .any(|secret| !secret.is_empty() && text.contains(secret.as_str()))
     }
 }
 
@@ -1036,6 +1096,16 @@ impl ProviderMessage {
         self
     }
 
+    /// Keeps only signed Anthropic thinking blocks that contain none of
+    /// `secrets`, clearing all other opaque reasoning state before durable
+    /// persistence.
+    pub fn retain_durable_reasoning(&mut self, secrets: &[String]) {
+        self.responses_reasoning.retain(|block| {
+            block.is_durable_anthropic_thinking() && !block.contains_any_secret(secrets)
+        });
+        self.chat_reasoning = None;
+    }
+
     /// Adapter-scoped continuation token from the provider that produced this
     /// message. Durable JSONL never stores it; same-process callers reuse it
     /// so opaque reasoning can be sent on the next request.
@@ -1058,8 +1128,9 @@ impl ProviderMessage {
     }
 }
 
-/// Scope id from live history that belongs to `model`. Cold durable history
-/// has no continuation state, so this is `None` after a process restart.
+/// Scope id from history that belongs to `model`. Live turns carry it in
+/// memory; durable history restores signed Anthropic thinking blocks via
+/// `thinking.blocks.v1` facts so resumed processes keep the same scope.
 pub fn history_response_cache_scope(history: &[ProviderMessage], model: &str) -> Option<u64> {
     history.iter().rev().find_map(|message| {
         let scope = message.response_cache_scope_id()?;
@@ -1118,8 +1189,15 @@ pub(crate) fn provider_reasoning_scope_fingerprint(
             account_id,
         } => {
             canonical_push(&mut identity, "oauth");
-            canonical_push(&mut identity, access_token);
-            canonical_push(&mut identity, account_id.as_deref().unwrap_or(""));
+            // Prefer stable account identity over the rotating access token so
+            // token refreshes and process restarts preserve reasoning provenance.
+            if let Some(account_id) = account_id.as_deref().filter(|id| !id.is_empty()) {
+                canonical_push(&mut identity, "account");
+                canonical_push(&mut identity, account_id);
+            } else {
+                canonical_push(&mut identity, "token");
+                canonical_push(&mut identity, access_token);
+            }
         }
     }
     canonical_push(&mut identity, model_uid);
@@ -1201,6 +1279,7 @@ impl ThinkingDisplay {
     }
 }
 
+#[derive(Clone)]
 pub struct ProviderConfig {
     pub kind: ProviderKind,
     pub endpoint: String,
@@ -2010,6 +2089,8 @@ pub struct PreparedProviderRequest {
     thinking_binding: Option<u64>,
     /// The body asks for reasoning/thinking output (never response-cacheable).
     requests_reasoning: bool,
+    /// Reasoning effort carried by the body, captured once for call telemetry.
+    reasoning_effort: Option<String>,
     /// Per-request identifier for stateful Connect adapters (e.g. Devin).
     pub(crate) connect_request_id: Option<u64>,
     /// Top-level fields of `body` when it is exactly `serde_json`'s encoding of
@@ -2161,6 +2242,7 @@ impl PreparedProviderRequest {
             .filter(|_| adapter.wire_kind() == ProviderKind::Anthropic)
             .map(thinking_binding_of_request);
         let requests_reasoning = body_value.is_some_and(body_requests_reasoning);
+        let reasoning_effort = body_value.and_then(body_reasoning_effort);
         Self {
             url,
             headers,
@@ -2178,6 +2260,7 @@ impl PreparedProviderRequest {
             turn_routing: None,
             thinking_binding,
             requests_reasoning,
+            reasoning_effort,
             connect_request_id: None,
             layout: layout.as_ref().map(|layout| layout.fields.clone()),
             input_delta_items: layout.and_then(|layout| layout.input_delta_items),
@@ -2250,6 +2333,7 @@ impl PreparedProviderRequest {
             turn_routing: None,
             thinking_binding: None,
             requests_reasoning,
+            reasoning_effort: None,
             connect_request_id: None,
             layout: None,
             input_delta_items: None,
@@ -2641,6 +2725,15 @@ pub trait ProviderAdapter {
                 message: "adapter does not speak the ACP protocol".into(),
             })
         })
+    }
+    /// A copy of this adapter bound to a provider-side conversation of its own,
+    /// for a subagent that would otherwise share the parent's. `None` when
+    /// requests carry no conversation state the two could mix up.
+    fn fork_conversation(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
     }
     /// Notifies the adapter when the HTTP response failed with a non-2xx status
     /// so adapters with cached short-lived auth tokens can evict them.
@@ -3732,6 +3825,7 @@ impl PreparedProviderRequest {
             turn_routing: None,
             thinking_binding: self.thinking_binding,
             requests_reasoning: body_requests_reasoning(light),
+            reasoning_effort: body_reasoning_effort(light),
             connect_request_id: None,
             layout: Some(new_fields),
             input_delta_items: self.input_delta_items.clone(),
@@ -4396,6 +4490,19 @@ impl<A> Clone for HttpProviderClient<A> {
     }
 }
 
+impl<A: ProviderAdapter> HttpProviderClient<A> {
+    /// A client for a conversation that runs alongside this one (a subagent):
+    /// it shares the connection pool and cache, on an adapter of its own when
+    /// the provider keeps per-conversation state.
+    pub fn fork_conversation(&self) -> Self {
+        let mut fork = self.clone();
+        if let Some(adapter) = self.adapter.fork_conversation() {
+            fork.adapter = Arc::new(adapter);
+        }
+        fork
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProviderTimeouts {
     pub connect: Duration,
@@ -4997,9 +5104,9 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
 
     /// Optimizes a cache-friendly in-place compaction request without altering
     /// its cached tool/message prefix: enforces `output_cap`, applies
-    /// `closing_tool_choice`, lowers effort to `"low"` where supported, drops
-    /// discarded reasoning summaries, and strips Anthropic top-level
-    /// `cache_control` writes while keeping read breakpoints intact.
+    /// `closing_tool_choice` and `"low"` effort on wires where doing so keeps
+    /// the cache intact (skipping both on the Anthropic wire), and strips
+    /// Anthropic top-level `cache_control` writes while keeping read breakpoints.
     pub(crate) fn prepare_in_place_compaction(
         &self,
         request: PreparedProviderRequest,
@@ -5012,9 +5119,15 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             message: "in-place compaction request body is invalid JSON".into(),
         };
         let has_tools = request.tools_nonempty().ok_or_else(invalid)?;
-        let tool_choice = self.adapter.closing_tool_choice().filter(|_| has_tools);
-        let low_effort = self.adapter.compaction_low_effort();
         let anthropic_wire = self.adapter.wire_kind() == ProviderKind::Anthropic;
+        // On Anthropic wire, changing `tool_choice` or `output_config.effort`
+        // invalidates the cached message prefix on the largest call of the run.
+        let tool_choice = (!anthropic_wire)
+            .then(|| self.adapter.closing_tool_choice().filter(|_| has_tools))
+            .flatten();
+        let low_effort = (!anthropic_wire)
+            .then(|| self.adapter.compaction_low_effort())
+            .flatten();
         let edit = |body: &mut Value| {
             let mut changed = false;
             if output_cap > 0 {
@@ -5026,8 +5139,10 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                 body["tool_choice"] = choice.clone();
                 changed = true;
             }
-            changed |=
-                apply_compaction_effort_and_thinking(body, low_effort, false, anthropic_wire);
+            if low_effort.is_some() {
+                changed |=
+                    apply_compaction_effort_and_thinking(body, low_effort, false, anthropic_wire);
+            }
             if anthropic_wire {
                 if let Some(object) = body.as_object_mut() {
                     if object.remove("cache_control").is_some() {
@@ -5571,6 +5686,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         // per-call telemetry fact.
         let mut observed_usage = None::<(u64, u64)>;
         let mut observed_breakdown = None::<UsageBreakdown>;
+        let mut observed_cache_write_ttl = None::<(Option<u64>, Option<u64>)>;
         // Keep accounting outside the cancellable future so an error, wall
         // deadline or cancellation does not discard usage already received.
         let mut call_started = false;
@@ -5584,6 +5700,11 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             .turn_routing
             .as_ref()
             .and_then(|routing| routing.observe_items(&request.input_item_hashes));
+        let effort = request.reasoning_effort.clone();
+        let system_fingerprint = (request.stable_prefixes.system != 0)
+            .then(|| format!("{:016x}", request.stable_prefixes.system));
+        let tools_fingerprint = (request.stable_prefixes.tools != 0)
+            .then(|| format!("{:016x}", request.stable_prefixes.tools));
         let provider = provider_kind_name(self.adapter.kind()).to_owned();
         let model = self.adapter.model().to_owned();
         let call_started_at = Instant::now();
@@ -5606,6 +5727,18 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                             Some(observed_breakdown.map_or(*usage, |previous| {
                                 merge_usage_breakdowns(previous, *usage)
                             }));
+                    }
+                    ProviderEvent::CacheWriteTtl {
+                        ephemeral_5m_tokens,
+                        ephemeral_1h_tokens,
+                    } => {
+                        observed_cache_write_ttl = Some(match observed_cache_write_ttl {
+                            Some((prev_5m, prev_1h)) => (
+                                merge_optional_max(prev_5m, *ephemeral_5m_tokens),
+                                merge_optional_max(prev_1h, *ephemeral_1h_tokens),
+                            ),
+                            None => (*ephemeral_5m_tokens, *ephemeral_1h_tokens),
+                        });
                     }
                     _ => {}
                 }
@@ -5743,12 +5876,19 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                 code,
                 retry_after_ms,
                 request_encoding,
-                usage: ProviderCallUsage::from_observed(observed_breakdown, observed_usage),
+                usage: ProviderCallUsage::from_observed(
+                    observed_breakdown,
+                    observed_usage,
+                    observed_cache_write_ttl,
+                ),
                 input_items,
                 reused_input_items,
                 turn_state,
                 delta_transport,
                 http_version,
+                effort,
+                system_fingerprint,
+                tools_fingerprint,
             })?;
         }
         let _saw_done = result?;
@@ -5794,21 +5934,34 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProviderEvent>();
             let fut = self.adapter.stream_acp(&self.client, request, tx);
             tokio::pin!(fut);
+            let mut saw_first_semantic = false;
+            let mut deliver_acp = |ev: ProviderEvent| {
+                if !saw_first_semantic
+                    && (matches!(ev, ProviderEvent::ReasoningStarted)
+                        || provider_events_have_semantic_output(std::slice::from_ref(&ev)))
+                {
+                    saw_first_semantic = true;
+                    on_event(ProviderEvent::Phase {
+                        phase: ProviderPhase::FirstSemantic,
+                        elapsed_ms: elapsed_millis(started),
+                    });
+                }
+                on_speculative(&ev);
+                on_event(ev);
+            };
             let outcome = loop {
                 tokio::select! {
                     biased;
                     maybe_ev = rx.recv() => {
                         if let Some(ev) = maybe_ev {
-                            on_speculative(&ev);
-                            on_event(ev);
+                            deliver_acp(ev);
                         }
                     }
                     res = &mut fut => break res,
                 }
             };
             while let Ok(ev) = rx.try_recv() {
-                on_speculative(&ev);
-                on_event(ev);
+                deliver_acp(ev);
             }
             return outcome;
         }
@@ -6206,6 +6359,13 @@ where
     });
 }
 
+fn merge_optional_max(previous: Option<u64>, current: Option<u64>) -> Option<u64> {
+    match (previous, current) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 fn merge_usage_breakdowns(previous: UsageBreakdown, current: UsageBreakdown) -> UsageBreakdown {
     UsageBreakdown {
         uncached_input_tokens: previous
@@ -6248,6 +6408,7 @@ fn provider_events_have_semantic_output(events: &[ProviderEvent]) -> bool {
         | ProviderEvent::ContentBlockStop { .. }
         | ProviderEvent::UsagePartial { .. }
         | ProviderEvent::UsageBreakdown { .. }
+        | ProviderEvent::CacheWriteTtl { .. }
         | ProviderEvent::Usage { .. }
         | ProviderEvent::ResponseCacheHit
         | ProviderEvent::ResponseId(_)
@@ -6883,6 +7044,7 @@ impl ProviderEventRedactor {
             ProviderEvent::Usage { .. }
             | ProviderEvent::UsagePartial { .. }
             | ProviderEvent::UsageBreakdown { .. }
+            | ProviderEvent::CacheWriteTtl { .. }
             | ProviderEvent::ResponseCacheHit
             | ProviderEvent::ResponseId(_)
             | ProviderEvent::Phase { .. }
@@ -7978,6 +8140,7 @@ fn provider_event_retained_bytes(event: &ProviderEvent) -> usize {
         | ProviderEvent::ReasoningEnded
         | ProviderEvent::ContentBlockStop { .. }
         | ProviderEvent::UsageBreakdown { .. }
+        | ProviderEvent::CacheWriteTtl { .. }
         | ProviderEvent::Usage { .. }
         | ProviderEvent::UsagePartial { .. }
         | ProviderEvent::ResponseCacheHit
@@ -8081,6 +8244,34 @@ fn body_requests_reasoning(body: &Value) -> bool {
             })
 }
 
+/// Extracts the reasoning effort level carried by a prepared request body.
+fn body_reasoning_effort(body: &Value) -> Option<String> {
+    body.get("output_config")
+        .and_then(|cfg| cfg.get("effort"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            body.get("reasoning")
+                .and_then(|cfg| cfg.get("effort"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| body.get("reasoning_effort").and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Extracts Anthropic's per-TTL cache creation breakdown (`5m` vs `1h`) when
+/// reported under `usage.cache_creation`.
+fn anthropic_cache_write_ttl(usage: &Value) -> Option<(Option<u64>, Option<u64>)> {
+    let created = usage.get("cache_creation")?;
+    let t5m = created
+        .get("ephemeral_5m_input_tokens")
+        .and_then(Value::as_u64);
+    let t1h = created
+        .get("ephemeral_1h_input_tokens")
+        .and_then(Value::as_u64);
+    (t5m.is_some() || t1h.is_some()).then_some((t5m, t1h))
+}
+
 /// Identity of a "kind" of request for the response cache's ineligibility
 /// streaks: provider, model, tool set and whether reasoning was requested.
 /// Agent-loop turns (tools + reasoning) and one-shot completions such as
@@ -8151,6 +8342,7 @@ fn compact_provider_event(event: &mut ProviderEvent) {
         | ProviderEvent::ReasoningEnded
         | ProviderEvent::ContentBlockStop { .. }
         | ProviderEvent::UsageBreakdown { .. }
+        | ProviderEvent::CacheWriteTtl { .. }
         | ProviderEvent::UsagePartial { .. }
         | ProviderEvent::Usage { .. }
         | ProviderEvent::ResponseCacheHit
@@ -8179,7 +8371,9 @@ fn prepare_cached_events(events: Vec<ProviderEvent>) -> Option<Vec<ProviderEvent
                     terminal_usage = Some((input_tokens, output_tokens));
                     continue;
                 }
-                ProviderEvent::UsageBreakdown { .. } => continue,
+                ProviderEvent::UsageBreakdown { .. } | ProviderEvent::CacheWriteTtl { .. } => {
+                    continue
+                }
                 _ => return None,
             }
         }
@@ -8188,7 +8382,7 @@ fn prepare_cached_events(events: Vec<ProviderEvent>) -> Option<Vec<ProviderEvent
             | ProviderEvent::ToolCallProgress { .. }
             | ProviderEvent::ResponseId(_) => {}
             ProviderEvent::ResponseCacheHit => return None,
-            ProviderEvent::UsageBreakdown { .. } => {}
+            ProviderEvent::UsageBreakdown { .. } | ProviderEvent::CacheWriteTtl { .. } => {}
             ProviderEvent::Usage {
                 input_tokens,
                 output_tokens,
@@ -9969,9 +10163,11 @@ impl ProviderAdapter for AnthropicAdapter {
     fn with_adaptive_reasoning_effort(
         &self,
         request: PreparedProviderRequest,
-        effort: &str,
+        _effort: &str,
     ) -> PreparedProviderRequest {
-        lower_request_reasoning_effort(self, request, effort)
+        // On Anthropic wire, changing top-level `output_config.effort` mid-session
+        // invalidates cached message prefixes (matching `prepare_keep_alive_ping`).
+        request
     }
 
     fn supports_serialized_thinking_disable(&self) -> bool {
@@ -10016,9 +10212,20 @@ impl ProviderAdapter for AnthropicAdapter {
     }
 
     fn materialize_prompt_cache_intent(&self, body: &mut Value) {
+        const ANTHROPIC_HISTORY_1H_MIN_BYTES: usize = 32 * 1024;
         let capabilities = self.capabilities();
+        let official = is_official_anthropic_endpoint(&self.config.endpoint);
+        let promote_history_1h = official
+            && anthropic_prefix_before_last_assistant_reaches(body, ANTHROPIC_HISTORY_1H_MIN_BYTES);
         if capabilities.supports_top_level_cache_control {
-            body["cache_control"] = Self::cache_control();
+            // Anthropic does not upgrade a 5-minute cache entry to 1h on later
+            // reads: once the prefix crosses the threshold, write the automatic
+            // top-level breakpoint with `ttl: "1h"` so pauses of 5–60 min hit.
+            let mut top_marker = Self::cache_control();
+            if promote_history_1h {
+                top_marker["ttl"] = json!("1h");
+            }
+            body["cache_control"] = top_marker;
         }
         if !capabilities.supports_explicit_cache_breakpoints {
             return;
@@ -10029,7 +10236,6 @@ impl ProviderAdapter for AnthropicAdapter {
         // First party, that prefix is kept for an hour: a pause between user
         // turns outlasts the five-minute default. A one-hour entry must come
         // before the five-minute ones, which this order guarantees.
-        let official = is_official_anthropic_endpoint(&self.config.endpoint);
         let mut system_marked = false;
         if let Some(system) = body
             .get("system")
@@ -10067,19 +10273,13 @@ impl ProviderAdapter for AnthropicAdapter {
         // 1h TTL (preserving strict `1h` before `5m` ordering) and promote the
         // previous-request tail breakpoint to 1h TTL once the conversation prefix
         // exceeds ~8k tokens (32 KiB).
-        const ANTHROPIC_HISTORY_1H_MIN_BYTES: usize = 32 * 1024;
         let mut anchor_marker = Self::cache_control();
         if official {
             anchor_marker["ttl"] = json!("1h");
         }
         mark_shared_prefix_anchor(body, anchor_marker);
         let mut tail_marker = Self::cache_control();
-        if official
-            && anthropic_prefix_before_last_assistant_reaches(
-                body,
-                ANTHROPIC_HISTORY_1H_MIN_BYTES,
-            )
-        {
+        if promote_history_1h {
             tail_marker["ttl"] = json!("1h");
         }
         mark_previous_request_tail(body, tail_marker);
@@ -10234,6 +10434,14 @@ impl ProviderAdapter for AnthropicAdapter {
                             output_tokens: 0,
                             input_complete: direct_input.is_some(),
                             output_complete: false,
+                        });
+                    }
+                    if let Some((ephemeral_5m_tokens, ephemeral_1h_tokens)) =
+                        anthropic_cache_write_ttl(usage)
+                    {
+                        events.push(ProviderEvent::CacheWriteTtl {
+                            ephemeral_5m_tokens,
+                            ephemeral_1h_tokens,
                         });
                     }
                 }
@@ -10412,6 +10620,14 @@ impl ProviderAdapter for AnthropicAdapter {
                                 reasoning_tokens,
                                 usage_unknown: false,
                             },
+                        });
+                    }
+                    if let Some((ephemeral_5m_tokens, ephemeral_1h_tokens)) =
+                        anthropic_cache_write_ttl(usage)
+                    {
+                        events.push(ProviderEvent::CacheWriteTtl {
+                            ephemeral_5m_tokens,
+                            ephemeral_1h_tokens,
                         });
                     }
                     if let Some(output_tokens) = output_tokens {
@@ -12788,8 +13004,10 @@ mod continuation_scope_tests {
             .prepare_in_place_compaction(base_req, 8_192)
             .unwrap();
         let in_place_body: Value = serde_json::from_slice(in_place.body()).unwrap();
-        assert_eq!(in_place_body["output_config"]["effort"], "low");
-        assert_eq!(in_place_body["tool_choice"], json!({"type": "none"}));
+        // On Anthropic wire, effort and tool_choice stay untouched so the
+        // cached message prefix remains valid during in-place compaction.
+        assert_eq!(in_place_body["output_config"]["effort"], "high");
+        assert!(in_place_body.get("tool_choice").is_none());
         assert!(
             in_place_body.get("cache_control").is_none(),
             "top-level cache_control write must be stripped for in_place"
@@ -12932,7 +13150,9 @@ mod continuation_scope_tests {
             .adapter()
             .with_adaptive_reasoning_effort(full, "low");
         let lowered_body: Value = serde_json::from_slice(lowered.body()).unwrap();
-        assert_eq!(lowered_body["output_config"]["effort"], "low");
+        // Anthropic wire keeps top-level effort constant to avoid busting the
+        // conversation prompt cache.
+        assert_eq!(lowered_body["output_config"]["effort"], "high");
 
         let eph = client
             .prepare_ephemeral_messages(&[ProviderMessage::user("short title")])
@@ -14291,21 +14511,24 @@ fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
                 (current > output_cap).then_some(output_cap)
             });
         }
-        if let Some(choice) = self.adapter.closing_tool_choice() {
-            if body.get("tools").is_some_and(|tools| {
-                tools.as_array().is_some_and(|items| !items.is_empty())
-            }) {
-                body["tool_choice"] = choice;
-                changed = true;
+        let anthropic_wire = self.adapter.wire_kind() == ProviderKind::Anthropic;
+        if !anthropic_wire {
+            if let Some(choice) = self.adapter.closing_tool_choice() {
+                if body.get("tools").is_some_and(|tools| {
+                    tools.as_array().is_some_and(|items| !items.is_empty())
+                }) {
+                    body["tool_choice"] = choice;
+                    changed = true;
+                }
             }
+            changed |= apply_compaction_effort_and_thinking(
+                &mut body,
+                self.adapter.compaction_low_effort(),
+                false,
+                anthropic_wire,
+            );
         }
-        changed |= apply_compaction_effort_and_thinking(
-            &mut body,
-            self.adapter.compaction_low_effort(),
-            false,
-            self.adapter.wire_kind() == ProviderKind::Anthropic,
-        );
-        if self.adapter.wire_kind() == ProviderKind::Anthropic {
+        if anthropic_wire {
             if let Some(object) = body.as_object_mut() {
                 if object.remove("cache_control").is_some() {
                     changed = true;
@@ -14504,6 +14727,7 @@ fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
             turn_routing: request.turn_routing.clone(),
             thinking_binding: request.thinking_binding,
             requests_reasoning: request.requests_reasoning,
+            reasoning_effort: request.reasoning_effort.clone(),
             connect_request_id: request.connect_request_id,
             layout: request.layout.clone(),
             input_delta_items: request.input_delta_items.clone(),
@@ -14940,5 +15164,176 @@ mod request_compression_tests {
         let mut two = frame.clone();
         two.extend_from_slice(&frame);
         assert!(compress_request_body(&two, RequestCompression::Gzip, true).is_none());
+    }
+
+    #[test]
+    fn anthropic_top_level_cache_control_uses_1h_ttl_above_threshold() {
+        let official = AnthropicAdapter::new(
+            ProviderConfig::anthropic("https://api.anthropic.com", "claude-opus-4-6", "k")
+                .with_system_prompt("system"),
+        )
+        .unwrap();
+        let small = vec![
+            ProviderMessage::user("hi"),
+            ProviderMessage::assistant("ok", Vec::new()),
+            ProviderMessage::user("next"),
+        ];
+        let small_req = official
+            .prepare_messages_request_with_tools_checked(&small, &[])
+            .unwrap();
+        let small_body: Value = serde_json::from_slice(&small_req.body).unwrap();
+        assert_eq!(small_body["cache_control"], json!({"type": "ephemeral"}));
+
+        let big_user = "x".repeat(36 * 1024);
+        let large = vec![
+            ProviderMessage::user(big_user),
+            ProviderMessage::assistant("ok", Vec::new()),
+            ProviderMessage::user("next"),
+        ];
+        let large_req = official
+            .prepare_messages_request_with_tools_checked(&large, &[])
+            .unwrap();
+        let large_body: Value = serde_json::from_slice(&large_req.body).unwrap();
+        assert_eq!(
+            large_body["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+
+        let proxy = AnthropicAdapter::new(
+            ProviderConfig::anthropic("https://proxy.example.test", "claude-opus-4-6", "k")
+                .with_system_prompt("system"),
+        )
+        .unwrap();
+        let proxy_req = proxy
+            .prepare_messages_request_with_tools_checked(&large, &[])
+            .unwrap();
+        let proxy_body: Value = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert_eq!(proxy_body["cache_control"], json!({"type": "ephemeral"}));
+    }
+
+    #[test]
+    fn anthropic_adaptive_effort_and_in_place_compaction_preserve_cache_keys() {
+        let adapter = AnthropicAdapter::new(
+            ProviderConfig::anthropic("https://api.anthropic.com", "claude-opus-4-6", "k")
+                .with_reasoning_effort("high"),
+        )
+        .unwrap();
+        let tools = vec![json!({
+            "name": "read",
+            "description": "read",
+            "input_schema": {"type": "object"}
+        })];
+        let messages = vec![ProviderMessage::user("check")];
+        let prepared = adapter
+            .prepare_messages_request_with_tools_checked(&messages, &tools)
+            .unwrap();
+        let after_adaptive = adapter.with_adaptive_reasoning_effort(prepared, "low");
+        let adaptive_body: Value = serde_json::from_slice(&after_adaptive.body).unwrap();
+        assert_eq!(adaptive_body["output_config"]["effort"], "high");
+
+        let client = HttpProviderClient::new(adapter, Duration::from_secs(5)).unwrap();
+        let compacted = client
+            .prepare_in_place_compaction(after_adaptive, 512)
+            .unwrap();
+        let compacted_body: Value = serde_json::from_slice(&compacted.body).unwrap();
+        assert_eq!(compacted_body["output_config"]["effort"], "high");
+        assert!(compacted_body.get("tool_choice").is_none());
+        assert!(compacted_body.get("cache_control").is_none());
+        assert_eq!(compacted_body["max_tokens"], 512);
+    }
+
+    #[test]
+    fn oauth_reasoning_scope_uses_account_id_across_token_refresh() {
+        let first = provider_reasoning_scope_fingerprint(
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com",
+            &ProviderAuth::OAuth {
+                access_token: "token-a".into(),
+                account_id: Some("acct-123".into()),
+            },
+            "claude-opus-4-6",
+        );
+        let refreshed = provider_reasoning_scope_fingerprint(
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com",
+            &ProviderAuth::OAuth {
+                access_token: "token-b".into(),
+                account_id: Some("acct-123".into()),
+            },
+            "claude-opus-4-6",
+        );
+        let other_account = provider_reasoning_scope_fingerprint(
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com",
+            &ProviderAuth::OAuth {
+                access_token: "token-b".into(),
+                account_id: Some("acct-999".into()),
+            },
+            "claude-opus-4-6",
+        );
+        assert_eq!(first, refreshed);
+        assert_ne!(first, other_account);
+    }
+
+    #[test]
+    fn retain_durable_reasoning_keeps_signed_anthropic_and_drops_secrets() {
+        let mut message = ProviderMessage::assistant("ok", Vec::new());
+        let signed = ResponsesReasoning::anthropic_thinking(
+            7,
+            "claude-opus-4-6".into(),
+            json!({"type": "thinking", "thinking": "safe plan", "signature": "sig-ok"}),
+            42,
+        );
+        let secret_block = ResponsesReasoning::anthropic_thinking(
+            7,
+            "claude-opus-4-6".into(),
+            json!({"type": "thinking", "thinking": "leaked sk-secret-123", "signature": "sig-2"}),
+            42,
+        );
+        let unsigned = ResponsesReasoning::anthropic_thinking(
+            7,
+            "claude-opus-4-6".into(),
+            json!({"type": "thinking", "thinking": "no sig", "signature": ""}),
+            42,
+        );
+        let responses_item =
+            ResponsesReasoning::responses_item(7, "gpt-5".into(), json!({"type": "reasoning"}));
+        message.responses_reasoning = vec![signed.clone(), secret_block, unsigned, responses_item];
+        message.retain_durable_reasoning(&["sk-secret-123".into()]);
+        assert_eq!(message.responses_reasoning, vec![signed]);
+    }
+
+    #[test]
+    fn anthropic_parse_event_extracts_cache_write_ttl_split_and_effort() {
+        let adapter = AnthropicAdapter::new(
+            ProviderConfig::anthropic("https://api.anthropic.com", "claude-opus-4-6", "k")
+                .with_reasoning_effort("high"),
+        )
+        .unwrap();
+        let req = adapter
+            .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &[])
+            .unwrap();
+        assert_eq!(req.reasoning_effort.as_deref(), Some("high"));
+
+        let events = adapter
+            .parse_event(&json!({
+                "type": "message_start",
+                "message": {
+                    "usage": {
+                        "input_tokens": 10,
+                        "cache_creation_input_tokens": 1200,
+                        "cache_read_input_tokens": 5000,
+                        "cache_creation": {
+                            "ephemeral_5m_input_tokens": 200,
+                            "ephemeral_1h_input_tokens": 1000
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+        assert!(events.contains(&ProviderEvent::CacheWriteTtl {
+            ephemeral_5m_tokens: Some(200),
+            ephemeral_1h_tokens: Some(1000),
+        }));
     }
 }

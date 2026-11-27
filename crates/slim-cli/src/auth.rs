@@ -835,7 +835,10 @@ pub(crate) fn lock_oauth_refresh(
 }
 
 fn oauth_refresh_lock_path(auth_file: &Path, provider: &str) -> Result<PathBuf, AuthError> {
-    if !matches!(provider, "anthropic" | "openai-codex" | "xai") {
+    if !matches!(
+        provider,
+        "anthropic" | "openai-codex" | "xai" | "antigravity-cli"
+    ) {
         return Err(AuthError::InvalidPath);
     }
     let parent = auth_file
@@ -1588,6 +1591,25 @@ use native_acl::NativeAuthFile;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_oauth_provider_gets_its_own_refresh_lock_and_nothing_else_does() {
+        use crate::oauth::OAuthProvider::{Anthropic, AntigravityCli, OpenAiCodex, Xai};
+        let dir = std::env::temp_dir().join(format!("slim-refresh-lock-{}", std::process::id()));
+        let auth_file = dir.join("auth.json");
+        let mut locks = std::collections::HashSet::new();
+        for provider in [Anthropic, OpenAiCodex, Xai, AntigravityCli] {
+            let lock = oauth_refresh_lock_path(&auth_file, provider.key())
+                .unwrap_or_else(|error| panic!("{}: {error}", provider.key()));
+            assert_eq!(lock.parent(), fs::canonicalize(&dir).ok().as_deref());
+            assert!(locks.insert(lock), "{} shares a refresh lock", provider.key());
+        }
+        assert_eq!(
+            oauth_refresh_lock_path(&auth_file, "../escape"),
+            Err(AuthError::InvalidPath)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn redact_with_secrets_replaces_longest_first_on_overlap() {

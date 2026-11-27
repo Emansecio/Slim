@@ -2549,6 +2549,33 @@ impl ProviderAdapter for DevinAdapter {
         values
     }
 
+    /// A subagent threads its turns on a cascade of its own. On the parent's
+    /// it would interleave two conversations on one server thread, and each
+    /// would evict the other's append-only prefix cache on every turn.
+    fn fork_conversation(&self) -> Option<Self> {
+        Some(Self {
+            endpoint: self.endpoint.clone(),
+            model_id: self.model_id.clone(),
+            api_key: self.api_key.clone(),
+            cascade_id: random_uuid(),
+            max_output_tokens: self.max_output_tokens,
+            system_prompt: self.system_prompt.clone(),
+            response_cache_scope_id: self.response_cache_scope_id,
+            model_router: self.model_router,
+            reasoning_effort: self.reasoning_effort.clone(),
+            chat_model_uid: self.chat_model_uid.clone(),
+            parallel_tool_calls: self.parallel_tool_calls,
+            history_bytes: AtomicUsize::new(0),
+            next_pending_id: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            stream_history_bytes: Mutex::new(HashMap::new()),
+            stream: Mutex::new(DevinStreamState::default()),
+            assignments: Arc::new(AssignmentMemo::default()),
+            tools_memo: Mutex::new(ToolsMemo::default()),
+            prompt_prefix_cache: Mutex::new(PromptPrefixCache::default()),
+        })
+    }
+
     fn system_prompt_for_budget(&self) -> Option<&str> {
         self.system_prompt.as_deref()
     }
@@ -3998,6 +4025,35 @@ mod tests {
         assert!(super::super::request_compression_rejected(url));
         assert!(is_compression_refusal(refusal));
         assert!(!is_compression_refusal(br#"{"error":{"code":"unimplemented","message":"no such method"}}"#));
+    }
+
+    #[test]
+    fn forked_conversation_keeps_its_own_cascade_and_prefix_cache() {
+        let parent = adapter().with_system_prompt("sys");
+        let fork = parent.fork_conversation().expect("devin forks conversations");
+        assert_ne!(parent.cascade_id, fork.cascade_id);
+        assert_eq!(fork.model_id, parent.model_id);
+        assert_eq!(fork.system_prompt, parent.system_prompt);
+        assert_eq!(fork.response_cache_scope_id, parent.response_cache_scope_id);
+
+        let parent_turn = [ProviderMessage::user("parent question")];
+        let fork_turn = [
+            ProviderMessage::user("subagent task"),
+            ProviderMessage::assistant("working", Vec::new()),
+            ProviderMessage::user("go on"),
+        ];
+        let from_parent = parent.build_pending(&parent_turn, &[], None, true);
+        let from_fork = fork.build_pending(&fork_turn, &[], None, true);
+        assert_eq!(from_parent.cascade_id, parent.cascade_id);
+        assert_eq!(from_fork.cascade_id, fork.cascade_id);
+
+        // The subagent's turn left the parent's cached prefix alone.
+        let prefix_len = |adapter: &DevinAdapter| {
+            let cache = adapter.prompt_prefix_cache.lock().unwrap();
+            (cache.cascade_id.clone(), cache.entries.len())
+        };
+        assert_eq!(prefix_len(&parent), (parent.cascade_id.clone(), 1));
+        assert_eq!(prefix_len(&fork), (fork.cascade_id.clone(), 3));
     }
 
     #[test]

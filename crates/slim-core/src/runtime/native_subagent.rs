@@ -491,7 +491,7 @@ impl<A: ProviderAdapter + Send + Sync + 'static> SubagentSpawner for ConcreteSub
         &self,
         args: SubagentRunArgs,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>> {
-        let client = self.client.clone();
+        let client = self.client.fork_conversation();
         let mode = if args.readonly {
             crate::OperatingMode::ReadOnly
         } else {

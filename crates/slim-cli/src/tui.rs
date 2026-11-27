@@ -2222,6 +2222,10 @@ pub struct EmbeddedRuntimeExtras {
     pub cache_keep_alive: Option<bool>,
     pub shared_mcp: Option<crate::headless::McpHandle>,
     pub shared_code_intelligence: Option<crate::headless::CodeIntelligenceHandle>,
+    /// When `true`, the host owns code-intelligence provisioning (including
+    /// when `shared_code_intelligence` is `None` because LSP is disabled), so
+    /// startup must not build a separate unmanaged private pool.
+    pub external_code_intelligence_managed: bool,
     pub skip_restored_transcript: bool,
 }
 
@@ -2276,6 +2280,42 @@ pub fn build_project_code_intelligence(
         .map(crate::headless::CodeIntelligenceHandle::new)
 }
 
+/// Builds a process-wide shared [`crate::headless::LspPoolHandle`] respecting
+/// global `slim.toml` `[lsp]` pool settings (`max_servers`,
+/// `idle_shutdown_minutes`) with a host-provided `max_servers_floor`.
+pub fn build_shared_lsp_pool(max_servers_floor: usize) -> crate::headless::LspPoolHandle {
+    let defaults = crate::config::LspConfig::default();
+    let global_lsp = crate::config::global_config_path()
+        .and_then(|path| crate::config::FileConfig::load(&path).ok().flatten())
+        .and_then(|cfg| cfg.lsp);
+    let max_servers = global_lsp
+        .as_ref()
+        .and_then(|lsp| lsp.max_servers)
+        .unwrap_or(defaults.max_servers)
+        .max(max_servers_floor)
+        .max(1);
+    let idle_shutdown_minutes = global_lsp
+        .as_ref()
+        .and_then(|lsp| lsp.idle_shutdown_minutes)
+        .unwrap_or(defaults.idle_shutdown_minutes);
+    crate::headless::LspPoolHandle::new(max_servers, idle_shutdown_minutes)
+}
+
+/// Builds a workspace-scoped [`CodeIntelligenceHandle`] backed by an existing
+/// shared [`crate::headless::LspPoolHandle`]. Each workspace keeps its own
+/// layered `[lsp]` configuration and trust decision without duplicating or
+/// leaking language-server processes across projects.
+pub fn build_project_code_intelligence_with_pool(
+    cwd: &Path,
+    trust_project: bool,
+    pool: &crate::headless::LspPoolHandle,
+) -> Option<crate::headless::CodeIntelligenceHandle> {
+    let layered = crate::config::load_layered_for(cwd).ok()?;
+    let trust = crate::code_intel::project_trust(&layered.lsp, cwd, trust_project);
+    crate::code_intel::build_code_intelligence_with_pool(&layered.lsp, trust.trusted, pool.pool())
+        .map(crate::headless::CodeIntelligenceHandle::new)
+}
+
 /// Exposes the shared multi-threaded Tokio runtime for in-process desktop hosts
 /// (avoiding ephemeral per-call `tokio::runtime::Builder` instances).
 pub fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
@@ -2307,13 +2347,13 @@ pub fn spawn_embedded_runtime_deferred_with_extras(
     let oauth = OAuthService::production()
         .map_err(|error| TuiError::new(ExitCode::Auth, error.to_string()))?;
     let workspace_root = workspace_root.into();
-    // A host-provided code intelligence replaces the startup's below, so the
-    // startup does not build one.
+    // A host-provided (or host-managed disabled) code intelligence replaces
+    // startup's default builder so no unmanaged private pool is spawned.
     let mut startup = prepare_tui_in_with(
         args,
         &oauth,
         Some(&workspace_root),
-        extras.shared_code_intelligence.is_none(),
+        !extras.external_code_intelligence_managed && extras.shared_code_intelligence.is_none(),
     )?;
     startup.options.workspace_root = Some(workspace_root);
     if startup.options.adaptive_reasoning.is_none()
@@ -2353,9 +2393,11 @@ pub fn spawn_embedded_runtime_deferred_with_extras(
         startup.options.mcp = Some(shared_mcp);
         startup.options.shared_mcp_external = true;
     }
+    if extras.external_code_intelligence_managed || extras.shared_code_intelligence.is_some() {
+        startup.options.shared_code_intelligence_external = true;
+    }
     if let Some(shared_ci) = extras.shared_code_intelligence {
         startup.options.code_intelligence = Some(shared_ci);
-        startup.options.shared_code_intelligence_external = true;
     }
     let initial_prompt = startup.initial_prompt.take();
     let (runtime, channels) = spawn_tui_session(startup, oauth).map_err(tui_provider_error)?;
@@ -3369,9 +3411,7 @@ pub fn prewarm_provider(
                         let cwd = cwd.unwrap_or_else(|| {
                             std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
                         });
-                        let key = session_id
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| format!("desktop-prewarm-{}", std::process::id()));
+                        let key = session_id.filter(|s| !s.trim().is_empty());
                         slim_core::provider::prewarm_antigravity_host(cred, cwd, key, model, effort);
                     }
                 }
@@ -3422,21 +3462,18 @@ fn run_worker(
                 if let Ok(cred) =
                     slim_core::provider::AntigravityCliAdapter::credential_from_api_key(&request.api_key)
                 {
-                    let session_key = startup
-                        .options
-                        .provider_session_id
-                        .clone()
-                        .unwrap_or_else(|| format!("tui-{}", std::process::id()));
                     let prewarm_cwd = startup
                         .options
                         .workspace_root
                         .clone()
                         .or_else(|| std::env::current_dir().ok())
                         .unwrap_or_else(std::env::temp_dir);
+                    // A turn runs under its durable session's id, unknown
+                    // until the first prompt: warm the process alone.
                     slim_core::provider::prewarm_antigravity_host(
                         cred,
                         prewarm_cwd,
-                        session_key,
+                        None,
                         Some(request.model.clone()),
                         Some(startup.effort.id().to_owned()),
                     );

@@ -20,6 +20,9 @@ const AGY_OAUTH_CLIENT_SECRET_B64: &str = match option_env!("SLIM_AGY_OAUTH_CLIE
     None => "",
 };
 const TOKEN_REL_PATH: &str = "antigravity-cli/antigravity-oauth-token";
+const KEYCHAIN_SERVICE: &str = "gemini";
+const KEYCHAIN_ACCOUNT: &str = "antigravity";
+const KEYCHAIN_SECRET_PREFIX: &str = "go-keyring-base64:";
 const EXPIRY_SKEW_MS: u64 = 60_000;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -196,18 +199,71 @@ pub fn parse_agy_stored_credentials(value: &Value) -> Result<AgyCredential, Stri
 
 pub fn export_agy_credentials(gemini_dir: &Path) -> Result<AgyCredential, String> {
     let direct = gemini_dir.join(TOKEN_REL_PATH);
-    let path = if direct.is_file() {
-        direct
+    let file_path = if direct.is_file() {
+        Some(direct)
     } else {
-        find_oauth_token_file(gemini_dir).ok_or_else(|| {
-            "Antigravity CLI did not write a token file during sign-in".to_owned()
-        })?
+        find_oauth_token_file(gemini_dir)
     };
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|_| "Antigravity CLI did not write a token file during sign-in".to_owned())?;
-    let val: Value = serde_json::from_str(&raw)
-        .map_err(|_| "Antigravity CLI token file is not valid JSON".to_owned())?;
+    if let Some(path) = file_path {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|_| "Antigravity CLI did not write a token file during sign-in".to_owned())?;
+        let val: Value = serde_json::from_str(&raw)
+            .map_err(|_| "Antigravity CLI token file is not valid JSON".to_owned())?;
+        return parse_agy_stored_credentials(&val);
+    }
+    // agy 1.5.17 on macOS ignores SSH_TTY and persists the consumer grant in
+    // the login keychain (`gemini` / `antigravity`, `go-keyring-base64:` JSON).
+    if let Some(secret) = read_macos_keychain_secret() {
+        return parse_agy_keychain_credentials(&secret);
+    }
+    Err("Antigravity CLI did not write a token file during sign-in".to_owned())
+}
+
+/// Decodes the `go-keyring-base64:` envelope `agy` writes to the macOS login keychain.
+pub fn parse_agy_keychain_credentials(secret: &str) -> Result<AgyCredential, String> {
+    let trimmed = secret.trim();
+    let encoded = trimmed
+        .strip_prefix(KEYCHAIN_SECRET_PREFIX)
+        .unwrap_or(trimmed);
+    if encoded.is_empty() {
+        return Err(
+            "Antigravity CLI keychain credential is not a go-keyring payload; sign in again"
+                .to_owned(),
+        );
+    }
+    let decoded = decode_b64_std(encoded)
+        .or_else(|| decode_b64_url(encoded))
+        .ok_or_else(|| {
+            "Antigravity CLI keychain credential is not a go-keyring payload; sign in again"
+                .to_owned()
+        })?;
+    let val: Value = serde_json::from_str(&decoded)
+        .map_err(|_| "Antigravity CLI keychain credential is not valid JSON".to_owned())?;
     parse_agy_stored_credentials(&val)
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_keychain_secret() -> Option<String> {
+    let output = std::process::Command::new("security")
+        .args([
+            "find-generic-password",
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-a",
+            KEYCHAIN_ACCOUNT,
+            "-w",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_macos_keychain_secret() -> Option<String> {
+    None
 }
 
 fn find_oauth_token_file(dir: &Path) -> Option<std::path::PathBuf> {
@@ -331,10 +387,8 @@ pub async fn refresh_agy_credentials(
         .and_then(Value::as_str)
         .map(extract_jwt_identity)
         .unwrap_or((None, None));
-    if let (Some(prev), Some(next)) = (cred.account_id.as_deref(), next_sub.as_deref()) {
-        if prev != next {
-            return Err("Antigravity CLI credential refresh changed account identity".into());
-        }
+    if identity_changed(cred, next_email.as_deref(), next_sub.as_deref()) {
+        return Err("Antigravity CLI credential refresh changed account identity".into());
     }
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -349,6 +403,22 @@ pub async fn refresh_agy_credentials(
         email: next_email.or_else(|| cred.email.clone()),
         account_id: next_sub.or_else(|| cred.account_id.clone()),
     })
+}
+
+/// Whether a refreshed token names another account than `cred`. Callers that
+/// store a single identity keep the login's e-mail or, without one, its
+/// account id, in either field: each is checked against the token's identity
+/// of its own kind, never an e-mail against a `sub`.
+fn identity_changed(cred: &AgyCredential, next_email: Option<&str>, next_sub: Option<&str>) -> bool {
+    [cred.account_id.as_deref(), cred.email.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|known| !known.is_empty())
+        .any(|known| match (known.contains('@'), next_email, next_sub) {
+            (true, Some(email), _) => !known.eq_ignore_ascii_case(email),
+            (false, _, Some(sub)) => known != sub,
+            _ => false,
+        })
 }
 
 fn extract_jwt_identity(jwt: &str) -> (Option<String>, Option<String>) {
@@ -413,19 +483,28 @@ fn decode_b64_bytes(input: &str, url_safe: bool) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Parses RFC-3339 UTC timestamps (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`) into Unix ms.
+/// Parses RFC-3339 timestamps (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`) into Unix ms.
 pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<u64> {
     let s = s.trim();
-    let (date, rest) = s.split_once('T')?;
+    let (date, rest) = s.split_once('T').or_else(|| s.split_once('t'))?;
     let mut d = date.split('-');
     let year: i64 = d.next()?.parse().ok()?;
     let month: u32 = d.next()?.parse().ok()?;
     let day: u32 = d.next()?.parse().ok()?;
-    let time_part = rest
-        .strip_suffix('Z')
-        .or_else(|| rest.strip_suffix('z'))
-        .or_else(|| rest.split_once('+').map(|(t, _)| t))?;
-    let (hms, frac) = time_part.split_once('.').map_or((time_part, ""), |(a, b)| (a, b));
+    let (time_part, offset_secs): (&str, i64) = if let Some(t) =
+        rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z'))
+    {
+        (t, 0)
+    } else if let Some((t, tz)) = rest.rsplit_once('+') {
+        (t, parse_tz_offset_secs(tz)?)
+    } else if let Some((t, tz)) = rest.rsplit_once('-') {
+        (t, -parse_tz_offset_secs(tz)?)
+    } else {
+        return None;
+    };
+    let (hms, frac) = time_part
+        .split_once('.')
+        .map_or((time_part, ""), |(a, b)| (a, b));
     let mut t = hms.split(':');
     let hour: u64 = t.next()?.parse().ok()?;
     let min: u64 = t.next()?.parse().ok()?;
@@ -443,8 +522,19 @@ pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<u64> {
         }
         std::str::from_utf8(&digits).ok()?.parse().ok()?
     };
-    let total_secs = days.checked_mul(86_400)? + hour * 3600 + min * 60 + sec;
-    Some(total_secs.saturating_mul(1000).saturating_add(ms))
+    let local_secs = i64::try_from(days.checked_mul(86_400)? + hour * 3600 + min * 60 + sec).ok()?;
+    let utc_secs = u64::try_from(local_secs.checked_sub(offset_secs)?).ok()?;
+    Some(utc_secs.saturating_mul(1000).saturating_add(ms))
+}
+
+fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
+    let (h, m) = tz.split_once(':')?;
+    let hours: i64 = h.parse().ok()?;
+    let mins: i64 = m.parse().ok()?;
+    if !(0..=23).contains(&hours) || !(0..=59).contains(&mins) {
+        return None;
+    }
+    Some(hours * 3600 + mins * 60)
 }
 
 /// Formats Unix milliseconds as `YYYY-MM-DDTHH:MM:SSZ`.
@@ -482,4 +572,45 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = mp + if mp < 10 { 3 } else { -9 };
     let y = y + i64::from(m <= 2);
     (y, m as u32, d as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn credential(email: Option<&str>, account_id: Option<&str>) -> AgyCredential {
+        AgyCredential {
+            access: "ya29.test".into(),
+            refresh: "1//ref".into(),
+            expires_ms: 0,
+            email: email.map(str::to_owned),
+            account_id: account_id.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn refresh_of_the_same_account_keeps_its_identity() {
+        // The CLI stores the login's e-mail and passes it in both fields.
+        let stored = credential(Some("dev@example.com"), Some("dev@example.com"));
+        assert!(!identity_changed(&stored, Some("Dev@Example.com"), Some("1093")));
+        // An e-mail is never compared with the token's `sub`.
+        assert!(!identity_changed(&stored, None, Some("1093")));
+        let by_sub = credential(None, Some("1093"));
+        assert!(!identity_changed(&by_sub, Some("dev@example.com"), Some("1093")));
+        // Nothing known, or a token without identity, cannot contradict.
+        assert!(!identity_changed(&credential(None, None), Some("x@example.com"), Some("7")));
+        assert!(!identity_changed(&credential(Some(""), Some("")), None, Some("7")));
+        assert!(!identity_changed(&stored, None, None));
+    }
+
+    #[test]
+    fn refresh_into_another_account_is_detected() {
+        let stored = credential(Some("dev@example.com"), Some("dev@example.com"));
+        assert!(identity_changed(&stored, Some("other@example.com"), Some("1093")));
+        let by_sub = credential(None, Some("1093"));
+        assert!(identity_changed(&by_sub, Some("dev@example.com"), Some("2204")));
+        let both = credential(Some("dev@example.com"), Some("1093"));
+        assert!(identity_changed(&both, Some("dev@example.com"), Some("2204")));
+        assert!(identity_changed(&both, Some("other@example.com"), Some("1093")));
+    }
 }

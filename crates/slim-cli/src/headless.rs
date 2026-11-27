@@ -120,6 +120,112 @@ fn executable_identity_from_path(path: &Path) -> ExecutableIdentity {
     }
 }
 
+/// Runs an async future to completion on the shared TUI runtime without
+/// panicking if the caller happens to already be executing inside a Tokio
+/// runtime thread.
+fn run_blocking_on_shared_rt<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let _ = std::thread::spawn(move || {
+            if let Ok(rt) = crate::tui::shared_tui_runtime() {
+                rt.block_on(fut);
+            }
+        })
+        .join();
+    } else if let Ok(rt) = crate::tui::shared_tui_runtime() {
+        rt.block_on(fut);
+    }
+}
+
+/// Gracefully shuts down a batch of shared [`McpHandle`]s and an optional
+/// [`LspPoolHandle`] concurrently, bounded by `timeout`. On timeout expiry,
+/// aborts in-flight teardown tasks and awaits their drop briefly so
+/// `ServerProcess::drop` kills detached child process groups before process exit.
+pub fn shutdown_handles_blocking(
+    mcps: Vec<McpHandle>,
+    lsp_pool: Option<LspPoolHandle>,
+    timeout: std::time::Duration,
+) {
+    if mcps.is_empty() && lsp_pool.is_none() {
+        return;
+    }
+    let effective_timeout = timeout.max(std::time::Duration::from_millis(250));
+    run_blocking_on_shared_rt(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        for mcp in mcps {
+            tasks.spawn(async move {
+                mcp.disconnect_all().await;
+            });
+        }
+        if let Some(pool) = lsp_pool {
+            tasks.spawn(async move {
+                pool.shutdown().await;
+            });
+        }
+        let drain = async {
+            while tasks.join_next().await.is_some() {}
+        };
+        if tokio::time::timeout(effective_timeout, drain)
+            .await
+            .is_err()
+        {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                tasks.shutdown(),
+            )
+            .await;
+        }
+    });
+}
+
+/// Shared process pool handle for hosts that isolate per-workspace
+/// [`CodeIntelligenceHandle`] configs and trust decisions while sharing one
+/// language-server process budget across workspaces.
+#[derive(Clone)]
+pub struct LspPoolHandle(Arc<slim_lsp::LspProcessPool>);
+
+impl LspPoolHandle {
+    pub fn new(max_servers: usize, idle_shutdown_minutes: u64) -> Self {
+        let config = slim_lsp::PoolConfig {
+            idle_shutdown: Some(std::time::Duration::from_secs(
+                idle_shutdown_minutes.saturating_mul(60),
+            )),
+            max_servers: max_servers.max(1),
+            ..Default::default()
+        };
+        Self(slim_lsp::LspProcessPool::new(config))
+    }
+
+    pub(crate) fn pool(&self) -> Arc<slim_lsp::LspProcessPool> {
+        Arc::clone(&self.0)
+    }
+
+    /// Gracefully shuts down every server in the shared pool asynchronously.
+    pub async fn shutdown(&self) {
+        self.0.close_all().await;
+    }
+
+    /// Gracefully shuts down every server in the shared pool on app exit.
+    /// Safe to call both outside and inside an active Tokio runtime.
+    pub fn shutdown_blocking(&self) {
+        let pool = Arc::clone(&self.0);
+        run_blocking_on_shared_rt(async move {
+            pool.close_all().await;
+        });
+    }
+}
+
+impl std::fmt::Debug for LspPoolHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LspPoolHandle")
+            .field("pool", &"shared")
+            .finish()
+    }
+}
+
 /// Cloneable identity for one application-scoped LSP manager. Equality is
 /// pointer identity so ProviderRunOptions remains deterministic in tests.
 #[derive(Clone)]
@@ -134,15 +240,18 @@ impl CodeIntelligenceHandle {
         &self.0
     }
 
-    pub(crate) async fn shutdown(&self) {
+    /// Shuts down all managed LSP servers asynchronously.
+    pub async fn shutdown(&self) {
         self.0.shutdown().await;
     }
 
     /// Shuts down all managed LSP servers synchronously on the shared runtime.
+    /// Safe to call both outside and inside an active Tokio runtime.
     pub fn shutdown_blocking(&self) {
-        if let Ok(rt) = crate::tui::shared_tui_runtime() {
-            rt.block_on(self.0.shutdown());
-        }
+        let manager = Arc::clone(&self.0);
+        run_blocking_on_shared_rt(async move {
+            manager.shutdown().await;
+        });
     }
 }
 
@@ -177,11 +286,18 @@ impl McpHandle {
         &self.0
     }
 
+    /// Disconnects all managed MCP servers asynchronously.
+    pub async fn disconnect_all(&self) {
+        self.0.disconnect_all().await;
+    }
+
     /// Disconnects all managed MCP servers synchronously on the shared runtime.
+    /// Safe to call both outside and inside an active Tokio runtime.
     pub fn disconnect_all_blocking(&self) {
-        if let Ok(rt) = crate::tui::shared_tui_runtime() {
-            rt.block_on(self.0.disconnect_all());
-        }
+        let manager = Arc::clone(&self.0);
+        run_blocking_on_shared_rt(async move {
+            manager.disconnect_all().await;
+        });
     }
 }
 
@@ -1804,8 +1920,7 @@ fn redact_durable_message(mut message: ProviderMessage, secrets: &[String]) -> P
             }
         }
     }
-    message.responses_reasoning.clear();
-    message.chat_reasoning = None;
+    message.retain_durable_reasoning(secrets);
     message
 }
 
@@ -2367,14 +2482,17 @@ pub(crate) fn provider_runtime_handle() -> Result<tokio::runtime::Handle, Provid
 fn attach_local_code_intelligence(
     options: &mut ProviderRunOptions,
 ) -> (Option<CodeIntelligenceHandle>, Vec<String>) {
-    if options.code_intelligence.is_some() {
+    if options.code_intelligence.is_some() || options.shared_code_intelligence_external {
         return (None, Vec::new());
     }
-    let Ok(layered) = crate::config::load_layered() else {
+    let workspace = options
+        .workspace_root
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let Ok(layered) = crate::config::load_layered_for(&workspace) else {
         return (None, Vec::new());
     };
-    // load_layered reads the project slim.toml from the process directory.
-    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let trust = crate::code_intel::project_trust(&layered.lsp, &workspace, options.trust_project);
     let warnings = trust
         .notice
@@ -2518,10 +2636,6 @@ pub(crate) async fn execute_provider_turn_async(
         if let Ok(cred) =
             slim_core::provider::AntigravityCliAdapter::credential_from_api_key(&request.api_key)
         {
-            let session_key = options
-                .provider_session_id
-                .clone()
-                .unwrap_or_else(|| format!("headless-{}", std::process::id()));
             let prewarm_cwd = options
                 .workspace_root
                 .clone()
@@ -2530,7 +2644,7 @@ pub(crate) async fn execute_provider_turn_async(
             slim_core::provider::prewarm_antigravity_host(
                 cred,
                 prewarm_cwd,
-                session_key,
+                options.provider_session_id.clone(),
                 Some(request.model.clone()),
                 options.reasoning_effort.clone(),
             );
