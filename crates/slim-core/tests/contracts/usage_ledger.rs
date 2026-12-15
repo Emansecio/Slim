@@ -19,6 +19,7 @@ fn ledger_separates_request_cost_drivers_and_execution_outcomes() {
                 serialized_chars: 350,
                 estimated_tokens: 95,
                 context_window_tokens: 200_000,
+                context_tokens: 95,
             },
         ),
         SessionEvent::new(
@@ -119,6 +120,7 @@ fn ledger_separates_request_cost_drivers_and_execution_outcomes() {
                 serialized_chars: 7,
                 estimated_tokens: 5,
                 context_window_tokens: 200_000,
+                context_tokens: 5,
             },
         ),
         SessionEvent::new(
@@ -261,6 +263,7 @@ fn local_response_cache_hit_is_known_zero_provider_usage() {
                 serialized_chars: 50,
                 estimated_tokens: 14,
                 context_window_tokens: 1_000,
+                context_tokens: 14,
             },
         ),
         SessionEvent::new(2, EventKind::ResponseCacheHit),
@@ -297,6 +300,7 @@ fn compaction_input_overflow_marks_the_ledger() {
                 serialized_chars: 0,
                 estimated_tokens: 0,
                 context_window_tokens: u64::MAX,
+                context_tokens: 0,
             },
         ),
         SessionEvent::new(
@@ -345,6 +349,7 @@ fn compaction_request_events(
                 serialized_chars: 0,
                 estimated_tokens: input,
                 context_window_tokens: 1_000,
+                context_tokens: input,
             },
         ),
         SessionEvent::new(
@@ -409,6 +414,7 @@ fn cross_component_input_overflow_marks_the_ledger() {
                 serialized_chars: 0,
                 estimated_tokens: 0,
                 context_window_tokens: u64::MAX,
+                context_tokens: 0,
             },
         ),
         SessionEvent::new(

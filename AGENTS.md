@@ -1,24 +1,45 @@
-Conclua com a menor solução correta, verificável e sustentável, gastando o menor trabalho que comprova o resultado: leia o alvo, valide o comportamento tocado e pare. Entenda o pedido antes de agir; análise não autoriza alteração. RULES.md é o protocolo consultivo de evidência (R1–R12, incidentes e checklist §4): detalha como provar o que este arquivo exige. Em conflito, vale este arquivo — obrigação nova ou alterada entra aqui, e o RULES.md apenas a detalha. Não transforme exemplos ou histórico em obrigação.
-Evidência antes de conclusão: nada está feito sem prova desta sessão — leia o caminho antes de citá-lo, não apresente análise como execução, declare "não verifiquei" em vez de inferir, e trate doc datado, screenshot e binário existente como passado até revalidar; o protocolo completo está em RULES.md R1–R6.
-Tarefas simples: informe e execute. Risco ou vários passos: plano curto com escopo e critérios. Pergunte só decisão material; explicite suposições e prossiga nas rotinas.
-Pedido de implementação cobre correção, execução e validação até os critérios; não peça nova autorização para etapas já abrangidas.
-Comece no fluxo afetado. Corrija a causa demonstrada e a consistência necessária; preserve contratos; não limpe, renomeie nem cubra hipóteses.
-Prefira padrões e infraestrutura existentes. Entregue comportamento funcional, sem stubs/TODOs; trate falhas previsíveis sem fallback silencioso.
-Um agente por padrão; delegue só partes independentes. Use skills/ferramentas pertinentes; não instale nada nem altere config global; não crie relatórios, backups ou infra auxiliar sem pedido. No PowerShell (Windows), descarte saída com `| Out-Null`, `$null = ...` ou `> $null`; nunca `> nul`/`2> nul`. No macOS, use `>/dev/null 2>&1`. Espera acima de 30 segundos é proibida: nenhum comando pode usar `sleep`/`Start-Sleep`, polling ou timeout de execução maior que 30 segundos; operação mais longa roda em background e é acompanhada pela ferramenta de job, sem `sleep` de espera.
-Antes de editar, confira status/diff. Preserve trabalho alheio; conflito direto exige esclarecimento. Sem commit, push ou alteração fora do escopo sem pedido explícito; alterar código do Slim inclui publicar o binário no PATH ao final. Não altere funções de restrição, segurança ou delimitação sem avisar antes.
-Git, testes, troca de branch e restore não são automaticamente seguros; não use reset --hard, git clean ou restaurações destrutivas. Ao desfazer, reverta só o que você introduziu.
-Valide o comportamento alterado com a menor checagem que o cobre e pare: mudança só documental não roda teste; mudança de código roda um único comando — o teste que nomeia o comportamento (`cargo test -p <crate> --lib <módulo>` ou `cargo test -p <crate> --test <arquivo> <filtro>`) ou, quando a dúvida for só de compilação, `cargo check -p <crate>`. Localize o alvo por busca (`rg -l '<símbolo>' crates tests`): mudou X, rode o teste que cita X, não a suíte que o contém. Suíte do crate, grupo de integração, `cargo test --workspace`, refresh com `--test`/`-Test`, `e2e_v1`, `e2e_offline`, `smoke_workspace`, gates `real_*` e `--ignored` só a pedido explícito do usuário; `--ignored` segue exigindo a dependência externa já instalada. Proibido por padrão: suíte completa, `--workspace`, build release, doc-tests, repetir check aprovado sem mudança, falha ou dúvida nova, e `--no-run` antes dos mesmos testes. Crate não alterado e sem dependência do que mudou não é testado; um processo Cargo por vez neste checkout, `target/` preservado. Depois do check necessário, publique com o refresh sem suíte. O script de refresh publica o binário no PATH e encerra o fluxo normal de edição do Slim: no macOS, `./refresh-slim.sh` instala em `~/.local/bin/slim` (`--test` roda a suíte completa antes, `--fast` compila sem LTO, `--keep` mantém `target/`); no Windows, `.\refresh-slim.ps1` (`-Test`). Onde RULES.md e `release/README.md` citam `.ps1` ou `Slim.exe`, no macOS valem `refresh-slim.sh` e `~/.local/bin/slim`. Não enfraqueça testes. Corrija regressões causadas; relate falhas preexistentes sem absorvê-las.
-Revise o diff e encerre ao atender os critérios. Resuma o que mudou, o que foi verificado e o que não foi; use o checklist de RULES.md §4 e marque o não aplicável. Não prometa o que não mediu.
+# AGENTS.md: Slim
 
-Documentação: `README.md` é a entrada curta; `docs/README.md` indexa contratos, arquitetura e planos; `CHANGELOG.md`, `docs/history/`, `release/history/` e `analysis_outputs/` são históricos. O deploy vigente fica somente em `release/README.md`. Não apresente relatório datado como estado atual sem revalidar o código. Ao criar ou mover documentação, atualize o índice pertinente e valide links relativos. `tests/` contém integração entre crates registrada em `crates/slim-cli/Cargo.toml`.
+Harness de coding agent em Rust (`crates/slim-core`, `crates/slim-cli`, `crates/slim-tui`, `crates/slim-lsp`). Este arquivo é a política operacional do repositório; `docs/history/RULES-legacy.md` preserva apenas o histórico de incidentes.
 
-## Filosofia de implementação, revisão e entrega
+## Escopo, evidência e segurança
 
-- **Código simples e escopo estrito:** implemente o que foi discutido com o código mais simples possível — simples significa fácil de ler e manter, não necessariamente menor. Não mexa fora do escopo: se encontrar algo fora do escopo, aponte em vez de alterar.
-- **Revisão pós-mudança e limpeza de resíduos:** ao terminar, revise as suas mudanças procurando qualquer tipo de bug, deadcode, gargalos, casos de borda, tratamento de erro, regressões e custo desnecessário em caminhos quentes. Se algo foi substituído ou modificado, remova os resíduos que ficaram para trás (funções, tipos, imports, flags, arquivos e comentários sem uso); antes de remover, confirme com busca no projeto (`rg`) que nada mais depende deles. Não faça otimização sem medir.
-- **Testes, build e lint:** rode testes, build e lint (`cargo clippy` / `cargo check`) das partes afetadas, adicione testes para o comportamento novo e corrija o que falhar.
-- **Entrega de Release e confirmação do binário (CLI/TUI):** ao finalizar alterações de código do Slim, gere o build de Release e substitua o binário publicado no PATH com `./refresh-slim.sh` no macOS (`~/.local/bin/slim`) ou `.\refresh-slim.ps1` no Windows (`%USERPROFILE%\bin`), encerrando antes qualquer instância antiga que impeça a substituição ou que precise recarregar o binário novo. Confirme que o binário resolvido no PATH (`which slim` / `slim --version`) é de fato o build novo comparando versão e data de modificação com o binário recém-gerado em `target/release/`. Se não bater, descubra por quê e corrija antes de dizer que terminou.
+- Leia o fluxo afetado antes de editar ou afirmar fatos; trate docs datados, screenshots antigos e binários instalados como histórico até revalidar.
+- Mantenha a solução simples e restrita ao escopo pedido; aponte problemas fora do escopo sem alterá-los.
+- Confira `git status`/`git diff` antes de editar e preserve trabalho alheio. Sem commit, push, `reset --hard`, `git clean` ou alterações em funções de segurança/sandbox/restrição sem autorização explícita.
+- Nunca use `sleep` ou polling bloqueante acima de 30s; operações longas rodam em background.
 
-## Persistência operacional
+## Testes, build e lint
 
-Não encerre por erro recuperável, tentativa malsucedida, teste falhando, caminho incorreto ou resultado parcial. Diagnostique, ajuste a abordagem e continue pelas alternativas razoáveis dentro do escopo; não esconda falhas nem reduza critérios de validação. Não peça confirmação nem pause por decisões técnicas rotineiras já abrangidas pelo pedido. Respeite as restrições, limites de autoridade e gates deste arquivo. Pare apenas quando o objetivo estiver concluído e validado ou quando um impedimento real exigir necessariamente decisão/intervenção do usuário (ou da autoridade indicada neste arquivo); diferencie-o de dificuldade solucionável e, se bloquear, apresente evidências, tentativas e a ação exata necessária.
+- **Mudança só documental:** não rode testes.
+- **Mudança de código:** rode apenas o teste focado que cobre o comportamento alterado (`cargo test -p <crate> --lib <módulo>` ou `cargo test -p <crate> --test <arquivo> <filtro>`, localizado via `rg -l '<símbolo>' crates tests`) e `cargo check`/`cargo clippy` nos crates afetados. Adicione testes de regressão para bugs corrigidos e comportamento novo.
+- **Gates pesados só sob pedido explícito:** suíte completa do crate, `cargo test --workspace`, `./refresh-slim.sh --test`, `e2e_v1`, `e2e_offline`, `smoke_workspace`, `real_*` e `--ignored` (exceto `visual_snapshots` em mudanças visuais).
+- Mantenha um único processo Cargo por vez neste checkout e preserve `target/`.
+
+## Verificação visual da TUI
+
+- `docs/DESIGN-SLIM-TUI.md` §§2-29 é o contrato normativo da TUI (layout, motion, degradação e paleta). Alterações de contrato passam pela spec primeiro.
+- Após mudanças visuais ou de layout na TUI, gere snapshots com `cargo test -p slim-tui --test visual_snapshots -- --ignored --test-threads 1` e inspecione diretamente os PNGs renderizados antes de concluir.
+
+## Deploy local e gotchas de ambiente
+
+- **Identidade do binário estático:** `~/.local/bin/slim` no macOS (`%USERPROFILE%\bin\Slim.exe` no Windows) é uma cópia estática que não acompanha o checkout automaticamente. Toda alteração de código do Slim termina publicando o binário com `./refresh-slim.sh` (sem `--test` se os checks focados passaram; `--keep` preserva `target/`, `--fast` compila sem LTO). Confirme depois que `which slim`, `slim --version` e a data de modificação batem com o build gerado. Nunca sobrescreva um binário arm64 em uso no lugar (`refresh-slim.sh` usa `install` + `mv` para evitar `Killed: 9`).
+- **Toolchain Rust (`RUSTC`/`CARGO`):** mantenha `rustc`, `rustdoc` e `cargo` no mesmo toolchain. Se variáveis herdadas `RUSTC`/`CARGO` apontarem para uma instalação antiga/inválida, ajuste ou remova somente no processo da tarefa para evitar erro `E0514` e cache misto em `target/`.
+
+## Documentação e handoffs
+
+- `README.md` é a visão geral; `docs/README.md` indexa os docs ativos; `release/README.md` registra o deploy vigente; `tests/` contém integração entre crates registrada em `crates/slim-cli/Cargo.toml`.
+- `CHANGELOG.md`, `docs/history/`, `release/history/` e `analysis_outputs/` são históricos. Ao mover docs, atualize os índices e valide links relativos.
+- Ao mudar de fase ou encerrar uma etapa de trabalho longo, grave um `HANDOFF.md` conciso (objetivo, estado atual, checks executados, próximo passo e caminhos exatos) e siga em uma nova sessão ou fork em vez de compactar contexto no meio da tarefa.
+
+## Estilo de comunicação (ASD-STE100)
+
+Escreva todas as respostas ao usuário em aproximadamente 80% do tom ASD-STE100 (Inglês Técnico Simplificado).
+
+- Frases curtas: máximo de 20 palavras para instruções, 25 para descrições.
+- Uma instrução por frase; comece as instruções com um verbo.
+- Voz ativa, tempos verbais simples, uma palavra para cada significado.
+- Mantenha nomes técnicos (comandos, nomes de processos, caminhos de arquivos) inalterados, mas sempre explique do que se trata quando a explicação usando os termos for insuficiente para entendimento de quem não é especialista.
+- Os 20% de margem: use uma frase menos rígida quando o STE estrito tornar o significado menos claro.
+
+Use esse tom em todas as respostas voltadas ao usuário neste projeto, desde a primeira mensagem de uma sessão.

@@ -2501,6 +2501,21 @@ fn an_embedded_host_uses_the_stored_login_of_the_provider_it_names() {
     // Nothing stored, or a kind without OAuth: no login.
     let found = super::oauth_session_for_kind(ProviderKind::Xai, None, |_| Ok(None)).unwrap();
     assert_eq!(found, None);
+    let mut agy_asked = Vec::new();
+    let found = super::oauth_session_for_kind(
+        ProviderKind::AntigravityCli,
+        Some((OAuthProvider::OpenAiCodex, credential("codex"))),
+        |provider| {
+            agy_asked.push(provider);
+            Ok(Some(credential("agy-saved")))
+        },
+    )
+    .unwrap();
+    assert_eq!(agy_asked, [OAuthProvider::AntigravityCli]);
+    assert_eq!(
+        found,
+        Some((OAuthProvider::AntigravityCli, credential("agy-saved")))
+    );
     let found = super::oauth_session_for_kind(ProviderKind::OpenCodeGo, None, |_| {
         panic!("no OAuth provider for API-key kinds")
     })
@@ -2511,4 +2526,36 @@ fn an_embedded_host_uses_the_stored_login_of_the_provider_it_names() {
         Err(super::TuiError::new(crate::ExitCode::Auth, "store"))
     });
     assert!(failed.is_err());
+}
+
+#[test]
+fn antigravity_prewarm_credential_matches_oauth_request_key_and_version() {
+    let oauth_cred = super::OAuthCredential {
+        access: "ya29.live-access-token".into(),
+        refresh: "1//live-refresh-token".into(),
+        expires: 1_900_000_000_000,
+        account_id: Some("dev@example.com".into()),
+    };
+    let prewarm_cred = super::agy_credential_from_oauth(&oauth_cred);
+    let req = super::oauth_request(
+        super::OAuthProvider::AntigravityCli,
+        &oauth_cred,
+        slim_core::OperatingMode::Auto,
+        None,
+        Some("gemini-4-neon"),
+    )
+    .unwrap();
+    let runtime_cred =
+        slim_core::provider::AntigravityCliAdapter::credential_from_api_key(&req.api_key).unwrap();
+    assert_eq!(
+        slim_core::provider::agy_credential_key(&prewarm_cred),
+        slim_core::provider::agy_credential_key(&runtime_cred),
+        "prewarm must hash to the same account_key as real turns so agy processes and spares hit"
+    );
+    assert_eq!(
+        slim_core::provider::agy_credential_version(&prewarm_cred),
+        slim_core::provider::agy_credential_version(&runtime_cred),
+        "prewarm must hash to the same credential_version as real turns"
+    );
+    assert!(!super::default_antigravity_prewarm_tools().is_empty());
 }

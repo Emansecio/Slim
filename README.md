@@ -17,70 +17,45 @@ sessões, compactação e integração LSP em um único workspace.
 
 ## Começo rápido
 
-Requer Rust stable com toolchain MSVC e `cargo` no `PATH`.
-
-```powershell
-git clone https://github.com/Emansecio/Slim.git
-cd Slim
-.\bootstrap.ps1
-.\bootstrap.ps1 -Test -Deploy
-```
-
-Sem configuração de provider, o Slim pode abrir no fluxo offline/fake. Para os
-fluxos autenticados, abra a TUI e use `/login`, ou configure a variável de
-ambiente documentada para o provider escolhido.
-
-```powershell
-slim
-slim --headless --fake --prompt "hello"
-```
-
-### macOS
+### macOS (ambiente principal)
 
 Requer Rust stable (`rustup`) e as Command Line Tools do Xcode.
 
 ```sh
+git clone https://github.com/Emansecio/Slim.git
+cd Slim
 ./refresh-slim.sh          # release + instalação em ~/.local/bin/slim + smoke
-./refresh-slim.sh --keep   # mantém target/ para rebuilds (o padrão limpa)
+./refresh-slim.sh --keep   # mantém target/ para rebuilds (veja ./refresh-slim.sh e release/README.md)
 ```
 
-No macOS a ferramenta `shell` executa scripts com `bash --noprofile --norc -c`
-(PowerShell não é necessário), as skills usam `run.sh` por padrão (`.ps1`
-continua indo para `pwsh`), credenciais ficam em `~/.slim/auth.json` com modo
-`0600`, o clipboard usa `pbcopy`/`pbpaste`/`osascript` e o OAuth abre o
-navegador com `open`. SIGINT/SIGTERM/SIGHUP encerram os processos das
-ferramentas antes de o Slim sair.
+No macOS a ferramenta `shell` executa scripts com `bash --noprofile --norc -c`, as skills usam `run.sh` por padrão (`.ps1` segue para `pwsh`), credenciais ficam em `~/.slim/auth.json` (`0600`), o clipboard usa `pbcopy`/`pbpaste`/`osascript` e o OAuth abre o navegador com `open`. SIGINT/SIGTERM/SIGHUP encerram os processos das ferramentas antes de o Slim sair.
 
-Veja [BOOTSTRAP.md](BOOTSTRAP.md) para instalação em uma máquina limpa e a
-[referência detalhada de CLI/runtime](docs/reference/CLI-AND-RUNTIME.md) para
+### Windows
+
+Requer Rust stable com toolchain MSVC e `cargo` no `PATH`. Use `.\bootstrap.ps1` (veja [BOOTSTRAP.md](BOOTSTRAP.md)) e `.\refresh-slim.ps1` (opções documentadas em [release/README.md](release/README.md)).
+
+### Execução
+
+Sem configuração de provider, o Slim abre no fluxo offline/fake. Para fluxos autenticados, abra a TUI e use `/login`, ou configure a variável de ambiente do provider escolhido.
+
+```sh
+slim
+slim --headless --fake --prompt "hello"
+```
+
+Veja a [referência detalhada de CLI/runtime](docs/reference/CLI-AND-RUNTIME.md) para
 configuração, providers, MCP, autenticação e contratos operacionais.
 
 ## Build, testes e instalação local
 
-```powershell
-cargo build --workspace
-.\refresh-slim.ps1          # release + cópia para o PATH + smoke
-.\refresh-slim.ps1 -Test    # inclui cargo test --workspace; só a pedido explícito
-.\refresh-slim.ps1 -FastBuild # ciclo local com menos otimização; veja release/README.md
-```
-
-Rode o mínimo que cobre o que foi alterado: um comando por mudança, nenhum
-quando a mudança é só documental.
+Rode o mínimo que cobre o que foi alterado (nenhum teste em mudança só documental):
 
 ```sh
-cargo test -p slim-core --lib run_guards   # o teste que nomeia o comportamento
-cargo check -p slim-core                   # alternativa, quando a dúvida é só compilação
+cargo test -p slim-core --lib run_guards   # teste focado no comportamento alterado
+cargo check -p slim-core                   # alternativa para checagem de compilação
 ```
 
-Suíte do crate, integração completa, `cargo test --workspace` e o refresh com
-`-Test`/`--test` só a pedido explícito. Crate não alterado e sem dependência do
-que mudou não precisa ser testado. A publicação normal é o refresh sem suíte
-(`./refresh-slim.sh`, `.\refresh-slim.ps1`).
-
-O comando `slim` instalado é uma cópia estática em
-`%USERPROFILE%\bin\Slim.exe`; ele não acompanha o checkout automaticamente.
-Alterações no código do Slim devem terminar pelo fluxo de publicação descrito em
-[AGENTS.md](AGENTS.md) e [RULES.md](RULES.md).
+Suíte do crate, `cargo test --workspace` e o refresh com `--test`/`-Test` só sob pedido explícito. O comando `slim` instalado (`~/.local/bin/slim` no macOS; `%USERPROFILE%\bin\Slim.exe` no Windows) é uma cópia estática que não acompanha o checkout automaticamente; após alterar código, publique via `./refresh-slim.sh` (ou `.\refresh-slim.ps1` no Windows) conforme [AGENTS.md](AGENTS.md).
 
 ## Configuração
 
@@ -155,9 +130,7 @@ respeita `Retry-After` e mantém a causa da parada na conversa. Consulte a
 
 - [Índice canônico](docs/README.md)
 - [Contrato visual e funcional da TUI](docs/DESIGN-SLIM-TUI.md)
-- [Arquitetura](docs/RUST-CLI.md)
 - [Plano de implementação](docs/PLANO-IMPLEMENTACAO.md)
-- [Próximas etapas](docs/PROXIMAS-ETAPAS-AGENTE.md)
 - [Referência detalhada de CLI e runtime](docs/reference/CLI-AND-RUNTIME.md)
 - [Histórico de mudanças](CHANGELOG.md)
 - [Auditorias e evidências](analysis_outputs/README.md)
@@ -165,9 +138,9 @@ respeita `Retry-After` e mantém a causa da parada na conversa. Consulte a
 
 ## Contribuição por agentes
 
-Leia [AGENTS.md](AGENTS.md) e as seções pertinentes de [RULES.md](RULES.md)
-antes de alterar o checkout. Preserve trabalho não relacionado e não use
-relatórios históricos como fonte do estado atual sem revalidar o código.
+Leia [AGENTS.md](AGENTS.md) antes de alterar o checkout. Preserve trabalho não
+relacionado e não use relatórios históricos como fonte do estado atual sem
+revalidar o código.
 
 ## Licença
 

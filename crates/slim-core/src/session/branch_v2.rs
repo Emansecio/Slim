@@ -1,14 +1,15 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use super::jsonl_repo::JsonlRepo;
 use super::resume::{preflight_session, PreflightStatus};
-use super::schema_v2::{DurableRecord, DurableSessionHeader};
+use super::schema_v2::{DurableOperationKind, DurableRecord, DurableSessionHeader};
 use super::SessionFormat;
 use crate::context::{
-    apply_compaction, compaction_prefix_fingerprint, estimate_context_tokens,
-    fit_summary_for_persistence, prepare_compaction, CompactionPolicy, CompactionReason,
-    ContextUsage, SummaryRequest,
+    apply_compaction, compaction_prefix_fingerprint, compute_file_lists, estimate_context_tokens,
+    fit_summary_for_persistence, prepare_compaction, validate_and_repair_summary, CompactionPolicy,
+    CompactionReason, ContextUsage, SummaryRequest,
 };
 
 /// Metadata returned by the richer branch API (`create_durable_branch_compacted`).
@@ -20,6 +21,7 @@ pub struct DurableBranch {
     pub parent_id: String,
     pub cutoff_seq: u64,
     pub next_seq: u64,
+    pub skipped_checkpoints: Vec<super::SkippedCheckpoint>,
 }
 
 /// Copy a confirmed v2 prefix into a new durable child without repairing or
@@ -119,21 +121,78 @@ fn prepare_durable_branch(
         Some(parent_id.clone()),
         Some(cutoff_seq),
     );
-    let records = report
+    let (records, trailing): (Vec<_>, Vec<_>) = report
         .records
         .into_iter()
-        .filter(|record| record.seq() <= cutoff_seq)
+        .partition(|record| record.seq() <= cutoff_seq);
+    if has_open_operation(&records) {
+        return Err(invalid_input(
+            "branch cutoff splits an unfinished operation",
+        ));
+    }
+    let included_entries: Vec<&super::DurableEntry> = records
+        .iter()
+        .filter_map(|record| match record {
+            DurableRecord::Entry { entry, .. } => Some(entry),
+            _ => None,
+        })
         .collect();
+    if super::transcript::has_pending_tool_calls(included_entries.iter().copied())
+        .map_err(invalid_input)?
+    {
+        return Err(invalid_input(
+            "branch cutoff splits an incomplete tool-call batch",
+        ));
+    }
+    let included_entry_ids: BTreeSet<&str> = included_entries
+        .iter()
+        .map(|entry| entry.entry_id.as_str())
+        .collect();
+    let splits_entry_fact = trailing.iter().any(|record| match record {
+        DurableRecord::Fact { fact, .. }
+            if matches!(
+                fact.namespace.as_str(),
+                "tool.presentation.v1" | "thinking.blocks.v1"
+            ) =>
+        {
+            included_entry_ids.contains(fact.key.as_str())
+        }
+        _ => false,
+    });
+    if splits_entry_fact {
+        return Err(invalid_input(
+            "branch cutoff omits trailing metadata facts for an included entry",
+        ));
+    }
     Ok(PreparedBranch {
         branch: DurableBranch {
             path: child_path,
             parent_id,
             cutoff_seq,
             next_seq,
+            skipped_checkpoints: Vec::new(),
         },
         header: child_header,
         records,
     })
+}
+
+fn has_open_operation(records: &[DurableRecord]) -> bool {
+    let mut open = BTreeSet::<&str>::new();
+    for record in records {
+        let DurableRecord::Operation { operation, .. } = record else {
+            continue;
+        };
+        match operation.kind {
+            DurableOperationKind::Finished { .. } | DurableOperationKind::Aborted => {
+                open.remove(operation.operation_id.as_str());
+            }
+            _ => {
+                open.insert(&operation.operation_id);
+            }
+        }
+    }
+    !open.is_empty()
 }
 
 /// Prepare and summarize the confirmed prefix, then publish child and checkpoint
@@ -147,6 +206,31 @@ pub async fn create_durable_branch_compacted<F, Fut>(
     path: impl AsRef<Path>,
     child_id: &str,
     cutoff_seq: u64,
+    summarize: F,
+) -> io::Result<DurableBranch>
+where
+    F: FnMut(SummaryRequest) -> Fut,
+    Fut: std::future::Future<Output = io::Result<String>>,
+{
+    create_durable_branch_compacted_with_policy(
+        path,
+        child_id,
+        cutoff_seq,
+        &CompactionPolicy::default(),
+        0,
+        &[],
+        summarize,
+    )
+    .await
+}
+
+pub async fn create_durable_branch_compacted_with_policy<F, Fut>(
+    path: impl AsRef<Path>,
+    child_id: &str,
+    cutoff_seq: u64,
+    policy: &CompactionPolicy,
+    context_window_tokens: u64,
+    sensitive_values: &[String],
     mut summarize: F,
 ) -> io::Result<DurableBranch>
 where
@@ -159,9 +243,10 @@ where
     // the new checkpoint chains onto one that really applies).
     let rebuilt = super::rebuild_provider_history(&prepared.records)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    prepared.branch.skipped_checkpoints = rebuilt.skipped_checkpoints;
     let (history, history_ids) = (rebuilt.messages, rebuilt.entry_ids);
-    let policy = CompactionPolicy::default();
-    let preparation = prepare_compaction(&history, &policy.settings(), ContextUsage::default())
+    let settings = policy.effective_settings_for_window(context_window_tokens);
+    let preparation = prepare_compaction(&history, &settings, ContextUsage::default())
         .ok_or_else(|| invalid_input("nothing to compact"))?;
     let first_kept_entry_id = history_ids
         .get(preparation.first_kept_index)
@@ -184,8 +269,14 @@ where
     if text.trim().is_empty() {
         return Err(invalid_input("branch compaction summary is invalid"));
     }
+    let redacted = crate::redaction::redact_credentials(&crate::runtime::redact_values(
+        sensitive_values,
+        &text,
+    ));
+    let file_lists = compute_file_lists(&preparation.file_ops);
+    let repaired = validate_and_repair_summary(&redacted, &file_lists.modified_files, &[]);
     let fitted =
-        fit_summary_for_persistence(&text, &preparation.file_ops, policy.summary_max_bytes)
+        fit_summary_for_persistence(&repaired, &preparation.file_ops, policy.summary_max_bytes)
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let seq = prepared.branch.next_seq;
     let following_seq = seq

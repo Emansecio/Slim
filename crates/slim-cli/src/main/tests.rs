@@ -72,3 +72,19 @@ fn benchmark_label_values_are_not_positional_prompts() {
     assert!(!has_positional_prompt(&args));
     assert!(known_options_without_prompt(&args));
 }
+
+#[test]
+fn mcp_config_and_anthropic_fast_keep_stdin_prompt_mode() {
+    let valid = args(&[
+        "--headless",
+        "--anthropic-fast",
+        "--mcp-config",
+        "custom mcp.toml",
+    ]);
+    assert!(!has_positional_prompt(&valid));
+    assert!(known_options_without_prompt(&valid));
+
+    let missing_value = args(&["--headless", "--mcp-config"]);
+    assert!(!has_positional_prompt(&missing_value));
+    assert!(!known_options_without_prompt(&missing_value));
+}

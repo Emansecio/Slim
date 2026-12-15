@@ -21,6 +21,7 @@ const UNKNOWN: &str = "unknown";
 /// `definitions` use the Slim tool format (`{name, description, input_schema}`);
 /// entries without a string `name` are skipped. Every function resolves to the
 /// tool's textual output.
+#[cfg(test)]
 pub(super) fn declarations(namespace: &str, definitions: &[Value]) -> String {
     let mut out = format!("declare const {namespace}: {{\n");
     for definition in definitions {
@@ -41,6 +42,84 @@ pub(super) fn declarations(namespace: &str, definitions: &[Value]) -> String {
     }
     out.push_str("};");
     out
+}
+
+/// Token-compact TypeScript declaration block for the `codemode` tool schema:
+/// omits redundant JSDoc prose, `:Promise<string>` suffixes, and verbose inline
+/// structured return shapes (still exposed via `describeTool`) while preserving
+/// every method name, parameter name, type, and optionality.
+pub(super) fn declarations_compact(namespace: &str, definitions: &[Value]) -> String {
+    let mut out = format!(
+        "// async; returns string unless noted (structured?:true->read:{{path,content,lines,first_line,total_lines,next_offset,complete}}|search:{{hits:[{{path,line,text,context}}],total,next_cursor,capped}}|list:{{entries,total,next_cursor}})\ndeclare const {namespace}: {{\n"
+    );
+    for definition in definitions {
+        let Some(name) = definition.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let schema = definition.get("input_schema").unwrap_or(&Value::Null);
+        let returns = definition
+            .get("return_type")
+            .and_then(Value::as_str)
+            .unwrap_or("string");
+        let compact_ret = if returns == "string" || returns.starts_with("string |") {
+            None
+        } else if returns == "Record<string, unknown>" {
+            Some("object")
+        } else {
+            Some(returns)
+        };
+        let param = if allows_omitted_argument(schema) {
+            "a?"
+        } else {
+            "a"
+        };
+        let raw_args = ts_type_compact(schema);
+        let compact_args = if raw_args.len() <= MAX_SIGNATURE_BYTES {
+            raw_args
+        } else {
+            UNKNOWN.to_owned()
+        };
+        out.push_str(&property_key(name));
+        out.push('(');
+        out.push_str(param);
+        out.push(':');
+        out.push_str(&compact_args);
+        out.push(')');
+        if let Some(ret) = compact_ret {
+            out.push(':');
+            push_compact_type_str(&mut out, ret);
+        }
+        out.push_str(";\n");
+    }
+    out.push_str("};");
+    out
+}
+
+fn push_compact_type_str(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 2 < bytes.len() && &bytes[i..i + 3] == b" | " {
+            out.push('|');
+            i += 3;
+        } else if i + 1 < bytes.len() && &bytes[i..i + 2] == b": " {
+            out.push(':');
+            i += 2;
+        } else if i + 1 < bytes.len() && &bytes[i..i + 2] == b"; " {
+            out.push(';');
+            i += 2;
+        } else if i + 1 < bytes.len() && &bytes[i..i + 2] == b"{ " {
+            out.push('{');
+            i += 2;
+        } else if i + 1 < bytes.len() && &bytes[i..i + 2] == b" }" {
+            out.push('}');
+            i += 2;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
 }
 
 /// Signature of one function, `name(args: T): Promise<R>;`, preceded by a
@@ -91,7 +170,12 @@ fn allows_omitted_argument(schema: &Value) -> bool {
 
 /// TypeScript type of a JSON Schema; depth and size limits degrade to `unknown`.
 pub(super) fn ts_type(schema: &Value) -> String {
-    render(schema, 0).text
+    render(schema, 0, false).text
+}
+
+/// Token-compact TypeScript type rendered in a single pass without post-hoc `String::replace`.
+fn ts_type_compact(schema: &Value) -> String {
+    render(schema, 0, true).text
 }
 
 /// A rendered type and whether it is a bare union or intersection, which needs
@@ -126,13 +210,13 @@ impl Ty {
     }
 }
 
-fn render(schema: &Value, depth: usize) -> Ty {
+fn render(schema: &Value, depth: usize, compact: bool) -> Ty {
     if depth > MAX_DEPTH {
         return Ty::unknown();
     }
     let ty = match schema {
         Value::Bool(false) => Ty::simple("never"),
-        Value::Object(schema) => render_object_schema(schema, depth),
+        Value::Object(schema) => render_object_schema(schema, depth, compact),
         _ => Ty::unknown(),
     };
     if ty.text.len() > MAX_TYPE_BYTES {
@@ -142,7 +226,7 @@ fn render(schema: &Value, depth: usize) -> Ty {
     }
 }
 
-fn render_object_schema(schema: &Map<String, Value>, depth: usize) -> Ty {
+fn render_object_schema(schema: &Map<String, Value>, depth: usize, compact: bool) -> Ty {
     if let Some(value) = schema.get("const") {
         return literal(value).map_or_else(Ty::unknown, Ty::simple);
     }
@@ -157,28 +241,28 @@ fn render_object_schema(schema: &Map<String, Value>, depth: usize) -> Ty {
             };
             members.push(Ty::simple(text));
         }
-        return union(members);
+        return union(members, compact);
     }
     match schema.get("type") {
-        Some(Value::String(kind)) => return render_kind(kind, schema, depth),
+        Some(Value::String(kind)) => return render_kind(kind, schema, depth, compact),
         Some(Value::Array(kinds)) => {
             let mut members = Vec::with_capacity(kinds.len());
             for kind in kinds {
                 let Some(kind) = kind.as_str() else {
                     return Ty::unknown();
                 };
-                members.push(render_kind(kind, schema, depth));
+                members.push(render_kind(kind, schema, depth, compact));
             }
-            return union(members);
+            return union(members, compact);
         }
         Some(_) => return Ty::unknown(),
         None => {}
     }
     if schema.contains_key("properties") || schema.contains_key("additionalProperties") {
-        return render_kind("object", schema, depth);
+        return render_kind("object", schema, depth, compact);
     }
     if schema.contains_key("items") {
-        return render_kind("array", schema, depth);
+        return render_kind("array", schema, depth, compact);
     }
     // Combinators define the type only when nothing above did; beside a `type`
     // or `properties` they are validation constraints (for example alternative
@@ -190,9 +274,9 @@ fn render_object_schema(schema: &Map<String, Value>, depth: usize) -> Ty {
             };
             let members = branches
                 .iter()
-                .map(|branch| render(branch, depth + 1))
+                .map(|branch| render(branch, depth + 1, compact))
                 .collect();
-            return union(members);
+            return union(members, compact);
         }
     }
     if let Some(branches) = schema.get("allOf") {
@@ -201,14 +285,14 @@ fn render_object_schema(schema: &Map<String, Value>, depth: usize) -> Ty {
         };
         let members = branches
             .iter()
-            .map(|branch| render(branch, depth + 1))
+            .map(|branch| render(branch, depth + 1, compact))
             .collect();
         return intersection(members);
     }
     Ty::unknown()
 }
 
-fn render_kind(kind: &str, schema: &Map<String, Value>, depth: usize) -> Ty {
+fn render_kind(kind: &str, schema: &Map<String, Value>, depth: usize, compact: bool) -> Ty {
     match kind {
         "string" => Ty::simple("string"),
         "number" | "integer" => Ty::simple("number"),
@@ -216,16 +300,16 @@ fn render_kind(kind: &str, schema: &Map<String, Value>, depth: usize) -> Ty {
         "null" => Ty::simple("null"),
         "array" => match schema.get("items") {
             Some(items @ (Value::Object(_) | Value::Bool(_))) => {
-                Ty::simple(format!("{}[]", render(items, depth + 1).grouped()))
+                Ty::simple(format!("{}[]", render(items, depth + 1, compact).grouped()))
             }
             _ => Ty::simple("unknown[]"),
         },
-        "object" => render_object(schema, depth),
+        "object" => render_object(schema, depth, compact),
         _ => Ty::unknown(),
     }
 }
 
-fn render_object(schema: &Map<String, Value>, depth: usize) -> Ty {
+fn render_object(schema: &Map<String, Value>, depth: usize, compact: bool) -> Ty {
     let properties = schema.get("properties").and_then(Value::as_object);
     let required = schema.get("required").and_then(Value::as_array);
     let is_required = |name: &str| {
@@ -233,7 +317,7 @@ fn render_object(schema: &Map<String, Value>, depth: usize) -> Ty {
     };
     let index = match schema.get("additionalProperties") {
         Some(Value::Bool(false)) => None,
-        Some(extra @ Value::Object(_)) => Some(render(extra, depth + 1).text),
+        Some(extra @ Value::Object(_)) => Some(render(extra, depth + 1, compact).text),
         _ => Some(UNKNOWN.to_owned()),
     };
     let Some(properties) = properties.filter(|properties| !properties.is_empty()) else {
@@ -244,14 +328,16 @@ fn render_object(schema: &Map<String, Value>, depth: usize) -> Ty {
     };
     let mut fields = Vec::with_capacity(properties.len() + 1);
     let mut size = 0;
+    let colon = if compact { ":" } else { ": " };
+    let sep = if compact { ";" } else { "; " };
     for (name, property) in properties {
         let optional = if is_required(name) { "" } else { "?" };
         let field = format!(
-            "{}{optional}: {}",
+            "{}{optional}{colon}{}",
             property_key(name),
-            render(property, depth + 1).text
+            render(property, depth + 1, compact).text
         );
-        size += field.len() + 2;
+        size += field.len() + sep.len();
         if size > MAX_TYPE_BYTES {
             return Ty::unknown();
         }
@@ -260,13 +346,21 @@ fn render_object(schema: &Map<String, Value>, depth: usize) -> Ty {
     // An open object keeps its declared fields and admits extra keys; when no
     // extra keys are described, the index signature stays implicit and short.
     if let Some(value) = index.filter(|_| schema.contains_key("additionalProperties")) {
-        fields.push(format!("[key: string]: {value}"));
+        if compact {
+            fields.push(format!("[key:string]:{value}"));
+        } else {
+            fields.push(format!("[key: string]: {value}"));
+        }
     }
-    Ty::simple(format!("{{ {} }}", fields.join("; ")))
+    if compact {
+        Ty::simple(format!("{{{}}}", fields.join(sep)))
+    } else {
+        Ty::simple(format!("{{ {} }}", fields.join(sep)))
+    }
 }
 
-fn union(members: Vec<Ty>) -> Ty {
-    combine(members, " | ", true)
+fn union(members: Vec<Ty>, compact: bool) -> Ty {
+    combine(members, if compact { "|" } else { " | " }, true)
 }
 
 fn intersection(members: Vec<Ty>) -> Ty {

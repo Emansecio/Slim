@@ -1,4 +1,4 @@
-const PROTOCOL_SUFFIXES: [&str; 3] = ["/chat/completions", "/responses", "/messages"];
+const PROTOCOL_SUFFIXES: [&str; 4] = ["/chat/completions", "/responses", "/messages", "/models"];
 
 /// Replaces a trailing known protocol route of `endpoint` with `route`,
 /// keeping any query string or fragment.

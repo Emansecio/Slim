@@ -286,7 +286,12 @@ impl CommandCodeAdapter {
                 if let Some(effort) = reasoning_effort.filter(|value| !value.is_empty()) {
                     config = config.with_reasoning_effort(effort);
                 }
-                WireAdapter::Chat(OpenAiCompatibleAdapter::new(config)?)
+                WireAdapter::Chat(
+                    OpenAiCompatibleAdapter::new(config)?
+                        .with_closing_tool_choice(true)
+                        .with_prompt_cache_key(super::is_openai_gpt_model(model))
+                        .with_chat_cache_breakpoints(super::is_chat_cache_breakpoint_model(model)),
+                )
             }
             CommandCodeApi::AnthropicMessages => {
                 let mut config = ProviderConfig::anthropic_bearer(
@@ -297,7 +302,12 @@ impl CommandCodeAdapter {
                 if let Some(effort) = reasoning_effort {
                     config = config.with_reasoning_effort(effort);
                 }
-                WireAdapter::Messages(AnthropicAdapter::new(config)?)
+                let is_claude = model.to_ascii_lowercase().contains("claude");
+                WireAdapter::Messages(
+                    AnthropicAdapter::new(config)?
+                        .with_closing_tool_choice(true)
+                        .with_eager_input_streaming(is_claude),
+                )
             }
         };
         Ok(Self {
@@ -319,6 +329,17 @@ impl CommandCodeAdapter {
 
     pub fn with_max_output_tokens(mut self, tokens: u32) -> Self {
         self.wire.set_max_output_tokens(tokens);
+        self
+    }
+
+    pub fn with_session_id(mut self, session_id: &str) -> Self {
+        match &mut self.wire {
+            WireAdapter::Chat(adapter) => adapter.set_session_id(session_id),
+            WireAdapter::Responses(wire) => {
+                wire.set_conversation_key(super::opencode::opaque_session_id(session_id));
+            }
+            WireAdapter::Messages(_) => {}
+        }
         self
     }
 
@@ -346,8 +367,20 @@ impl ProviderAdapter for CommandCodeAdapter {
         }
     }
 
+    fn fork_conversation(&self) -> Option<Self> {
+        Some(Self {
+            model_id: self.model_id.clone(),
+            api: self.api,
+            wire: self.wire.fork_conversation()?,
+        })
+    }
+
     fn model(&self) -> &str {
         &self.model_id
+    }
+
+    fn accepts_tool_result_images(&self) -> bool {
+        matches!(self.wire, WireAdapter::Messages(_))
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -362,6 +395,46 @@ impl ProviderAdapter for CommandCodeAdapter {
         super::gateway_reasoning_levels(self.kind(), &self.model_id)
             .contains(&"low")
             .then_some("low")
+    }
+
+    fn with_adaptive_reasoning_effort(
+        &self,
+        request: PreparedProviderRequest,
+        effort: &str,
+    ) -> PreparedProviderRequest {
+        if self.wire_kind() == ProviderKind::Anthropic {
+            return request;
+        }
+        if super::gateway_reasoning_levels(self.kind(), &self.model_id).contains(&effort) {
+            super::lower_request_reasoning_effort(self, request, effort)
+        } else {
+            request
+        }
+    }
+
+    fn supports_serialized_thinking_disable(&self) -> bool {
+        self.wire_kind() == ProviderKind::Anthropic
+    }
+
+    fn soft_compaction_window_cap(&self) -> Option<u64> {
+        (self.wire_kind() == ProviderKind::Anthropic
+            && self.model_id.to_ascii_lowercase().contains("claude"))
+        .then_some(185_000)
+    }
+
+    fn fast_compaction_model(&self) -> Option<(&'static str, u64)> {
+        let lower = self.model_id.to_ascii_lowercase();
+        if lower.contains("flash")
+            || lower.contains("fast")
+            || lower.contains("haiku")
+            || lower.contains("mini")
+        {
+            return None;
+        }
+        match self.api {
+            CommandCodeApi::AnthropicMessages => Some(("claude-haiku-4-5-20251001", 200_000)),
+            CommandCodeApi::ChatCompletions => Some(("deepseek/deepseek-v4.1-flash", 1_000_000)),
+        }
     }
 
     fn materialize_prompt_cache_intent(&self, body: &mut Value) {
@@ -409,20 +482,20 @@ impl ProviderAdapter for CommandCodeAdapter {
         messages: &[ProviderMessage],
         tools: &[Value],
     ) -> Result<PreparedProviderRequest, ProviderError> {
-        let prepared = self
+        Ok(self
             .wire
-            .prepare_messages_request_with_tools_checked(self, messages, tools)?;
-        Ok(prepared.with_routing_identity(self.kind(), self.wire_kind(), self.model()))
+            .prepare_messages_request_with_tools_checked(self, messages, tools)?
+            .with_routing_identity(self.kind(), self.wire_kind(), self.model()))
     }
 
     fn prepare_compaction_request_checked(
         &self,
         messages: &[ProviderMessage],
     ) -> Result<PreparedProviderRequest, ProviderError> {
-        let prepared = self
+        Ok(self
             .wire
-            .prepare_compaction_request_checked(self, messages)?;
-        Ok(prepared.with_routing_identity(self.kind(), self.wire_kind(), self.model()))
+            .prepare_compaction_request_checked(self, messages)?
+            .with_routing_identity(self.kind(), self.wire_kind(), self.model()))
     }
 
     fn parse_event(&self, value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {

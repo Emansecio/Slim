@@ -5,12 +5,14 @@
 //! ACP sessions, so each call carries the session it belongs to.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, RwLock};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 /// `tools/call` `_meta` key where `agy` stamps the ACP session that made the call.
@@ -23,11 +25,10 @@ pub struct McpToolDefinition {
     pub input_schema: Value,
 }
 
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum McpContent {
     Text(String),
-    Image { data: String, mime_type: String },
+    Image { media_type: String, data: String },
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +43,22 @@ impl McpToolOutput {
             content: vec![McpContent::Text(text.into())],
             is_error,
         }
+    }
+
+    pub fn text_and_images(
+        text: impl Into<String>,
+        images: Vec<(String, String)>,
+        is_error: bool,
+    ) -> Self {
+        let text = text.into();
+        let mut content = Vec::with_capacity(images.len() + 1);
+        if !text.is_empty() || images.is_empty() {
+            content.push(McpContent::Text(text));
+        }
+        for (media_type, data) in images {
+            content.push(McpContent::Image { media_type, data });
+        }
+        Self { content, is_error }
     }
 }
 
@@ -58,7 +75,7 @@ type SharedWriter = Arc<Mutex<tokio::net::tcp::OwnedWriteHalf>>;
 
 struct BridgeToolsState {
     known: HashSet<String>,
-    listed: Arc<Vec<Value>>,
+    listed_json: Arc<String>,
 }
 
 impl BridgeToolsState {
@@ -73,9 +90,10 @@ impl BridgeToolsState {
                 "inputSchema": t.input_schema,
             }));
         }
+        let listed_json = serde_json::to_string(&listed).unwrap_or_else(|_| "[]".to_owned());
         Self {
             known,
-            listed: Arc::new(listed),
+            listed_json: Arc::new(listed_json),
         }
     }
 }
@@ -85,6 +103,8 @@ pub struct McpBridge {
     shutdown: Option<oneshot::Sender<()>>,
     tools_state: Arc<RwLock<BridgeToolsState>>,
     writers: Arc<Mutex<Vec<Weak<Mutex<tokio::net::tcp::OwnedWriteHalf>>>>>,
+    tools_list_count: Arc<AtomicU64>,
+    tools_list_notify: Arc<Notify>,
 }
 
 impl McpBridge {
@@ -103,8 +123,12 @@ impl McpBridge {
         let tools_state = Arc::new(RwLock::new(BridgeToolsState::from_definitions(tools)));
         let writers: Arc<Mutex<Vec<Weak<Mutex<tokio::net::tcp::OwnedWriteHalf>>>>> =
             Arc::new(Mutex::new(Vec::new()));
+        let tools_list_count = Arc::new(AtomicU64::new(0));
+        let tools_list_notify = Arc::new(Notify::new());
         let accept_tools = Arc::clone(&tools_state);
         let accept_writers = Arc::clone(&writers);
+        let accept_list_count = Arc::clone(&tools_list_count);
+        let accept_list_notify = Arc::clone(&tools_list_notify);
         tokio::spawn(async move {
             loop {
                 let accept = tokio::select! {
@@ -115,8 +139,18 @@ impl McpBridge {
                 let tools_state = Arc::clone(&accept_tools);
                 let writers = Arc::clone(&accept_writers);
                 let call_tx = call_tx.clone();
+                let list_count = Arc::clone(&accept_list_count);
+                let list_notify = Arc::clone(&accept_list_notify);
                 tokio::spawn(async move {
-                    handle_connection(stream, tools_state, writers, call_tx).await;
+                    handle_connection(
+                        stream,
+                        tools_state,
+                        writers,
+                        call_tx,
+                        list_count,
+                        list_notify,
+                    )
+                    .await;
                 });
             }
         });
@@ -125,6 +159,8 @@ impl McpBridge {
             shutdown: Some(shutdown_tx),
             tools_state,
             writers,
+            tools_list_count,
+            tools_list_notify,
         })
     }
 
@@ -134,7 +170,30 @@ impl McpBridge {
 
     /// Updates advertised tools in-place and notifies connected MCP clients so a
     /// prewarmed `agy acp` process can adopt the real tool set without restart.
+    #[cfg(test)]
     pub async fn update_tools(&self, tools: Vec<McpToolDefinition>) {
+        let _ = self.update_tools_inner(tools).await;
+    }
+
+    /// Updates advertised tools and, if a client is connected, waits up to `wait`
+    /// for it to re-fetch `tools/list` so the next `session/prompt` never races
+    /// ahead of `notifications/tools/list_changed`.
+    pub async fn update_tools_and_sync(&self, tools: Vec<McpToolDefinition>, wait: Duration) {
+        let before = self.tools_list_count.load(Ordering::Acquire);
+        let notified = self.tools_list_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let active_count = self.update_tools_inner(tools).await;
+        if active_count == 0 || wait.is_zero() {
+            return;
+        }
+        if self.tools_list_count.load(Ordering::Acquire) > before {
+            return;
+        }
+        let _ = tokio::time::timeout(wait, notified).await;
+    }
+
+    async fn update_tools_inner(&self, tools: Vec<McpToolDefinition>) -> usize {
         {
             let mut state = self.tools_state.write().await;
             *state = BridgeToolsState::from_definitions(tools);
@@ -145,15 +204,17 @@ impl McpBridge {
             guard.iter().filter_map(Weak::upgrade).collect()
         };
         if active.is_empty() {
-            return;
+            return 0;
         }
         let notice = json!({
             "jsonrpc": "2.0",
             "method": "notifications/tools/list_changed",
         });
+        let count = active.len();
         for writer in active {
             send_json(&writer, &notice).await;
         }
+        count
     }
 
     pub fn close(&mut self) {
@@ -174,6 +235,8 @@ async fn handle_connection(
     tools_state: Arc<RwLock<BridgeToolsState>>,
     writers: Arc<Mutex<Vec<Weak<Mutex<tokio::net::tcp::OwnedWriteHalf>>>>>,
     call_tx: mpsc::UnboundedSender<ParkedToolCall>,
+    tools_list_count: Arc<AtomicU64>,
+    tools_list_notify: Arc<Notify>,
 ) {
     let _ = stream.set_nodelay(true);
     let (reader, writer) = stream.into_split();
@@ -221,12 +284,20 @@ async fn handle_connection(
             }
             "tools/list" => {
                 if let Some(id) = id {
-                    let listed = Arc::clone(&tools_state.read().await.listed);
-                    send_json(
-                        &writer,
-                        &json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": *listed } }),
-                    )
-                    .await;
+                    let listed_json = Arc::clone(&tools_state.read().await.listed_json);
+                    if let Ok(id_json) = serde_json::to_string(&id) {
+                        let mut line = String::with_capacity(listed_json.len() + id_json.len() + 48);
+                        line.push_str(r#"{"jsonrpc":"2.0","id":"#);
+                        line.push_str(&id_json);
+                        line.push_str(r#","result":{"tools":"#);
+                        line.push_str(&listed_json);
+                        line.push_str("}}\n");
+                        let mut w = writer.lock().await;
+                        let _ = w.write_all(line.as_bytes()).await;
+                        let _ = w.flush().await;
+                    }
+                    tools_list_count.fetch_add(1, Ordering::Release);
+                    tools_list_notify.notify_waiters();
                 }
             }
             "tools/call" => {
@@ -291,9 +362,11 @@ async fn handle_connection(
                         .into_iter()
                         .map(|c| match c {
                             McpContent::Text(text) => json!({ "type": "text", "text": text }),
-                            McpContent::Image { data, mime_type } => {
-                                json!({ "type": "image", "data": data, "mimeType": mime_type })
-                            }
+                            McpContent::Image { media_type, data } => json!({
+                                "type": "image",
+                                "data": data,
+                                "mimeType": media_type,
+                            }),
                         })
                         .collect();
                     let resp = json!({
@@ -335,5 +408,109 @@ async fn send_json(writer: &Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHa
         let mut guard = writer.lock().await;
         let _ = guard.write_all(line.as_bytes()).await;
         let _ = guard.flush().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tools_call_serializes_image_and_text_content_blocks() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut bridge = McpBridge::start(
+            vec![McpToolDefinition {
+                name: "read".into(),
+                description: "Read".into(),
+                input_schema: json!({"type": "object"}),
+            }],
+            tx,
+        )
+        .await
+        .unwrap();
+
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", bridge.port()))
+            .await
+            .unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "read", "arguments": { "path": "shot.png" } }
+        });
+        writer
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        let parked = rx.recv().await.unwrap();
+        let _ = parked.reply.send(McpToolOutput::text_and_images(
+            "[image shot.png]",
+            vec![("image/png".into(), "AQID".into())],
+            false,
+        ));
+
+        let line = lines.next_line().await.unwrap().unwrap();
+        let resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(resp["id"], 7);
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(
+            resp["result"]["content"],
+            json!([
+                { "type": "text", "text": "[image shot.png]" },
+                { "type": "image", "data": "AQID", "mimeType": "image/png" }
+            ])
+        );
+        bridge.close();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn update_tools_and_sync_waits_for_client_tools_list() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut bridge = McpBridge::start(Vec::new(), tx).await.unwrap();
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", bridge.port()))
+            .await
+            .unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+
+        // Client task responds to notifications/tools/list_changed with tools/list.
+        let client_task = tokio::spawn(async move {
+            let notice: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(notice["method"], "notifications/tools/list_changed");
+            writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\",\"params\":{}}\n")
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            let listed: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(listed["result"]["tools"][0]["name"], "read");
+        });
+
+        // Give handle_connection a tick to register the writer.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let started = std::time::Instant::now();
+        bridge
+            .update_tools_and_sync(
+                vec![McpToolDefinition {
+                    name: "read".into(),
+                    description: "Read".into(),
+                    input_schema: json!({"type": "object"}),
+                }],
+                Duration::from_secs(2),
+            )
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "update_tools_and_sync should return right after client tools/list"
+        );
+        client_task.await.unwrap();
+        bridge.close();
     }
 }

@@ -9,14 +9,18 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ignore::WalkBuilder;
 
+use crate::project_index::ProjectIndexDaemon;
 use crate::runtime::CancellationToken;
-use crate::tools::{is_macos_metadata_file, resolve_workspace_path_from_root, SKIP_DIR_NAMES};
+use crate::tools::{
+    is_macos_metadata_file, resolve_workspace_path_from_root,
+    resolve_workspace_path_from_root_with_daemon, SKIP_DIR_NAMES,
+};
 
 /// Listing is a completion aid; it must never block the caller for long.
 const LIST_TIME_BUDGET: Duration = Duration::from_millis(1500);
@@ -61,7 +65,97 @@ pub(crate) struct GlobListing {
 const GLOB_MAX_ENTRIES: usize = 1000;
 const GLOB_SCAN_LIMIT: usize = 20_000;
 const GLOB_TIME_BUDGET: Duration = Duration::from_secs(5);
+const GLOB_MATCHER_CACHE_CAP: usize = 32;
 
+struct CachedGlobMatcher {
+    search_root: PathBuf,
+    pattern: String,
+    overrides: Arc<ignore::overrides::Override>,
+}
+
+static GLOB_MATCHER_CACHE: OnceLock<Mutex<VecDeque<CachedGlobMatcher>>> = OnceLock::new();
+
+fn cached_glob_overrides(
+    search_root: &Path,
+    pattern: &str,
+) -> Result<Arc<ignore::overrides::Override>, String> {
+    let cache = GLOB_MATCHER_CACHE
+        .get_or_init(|| Mutex::new(VecDeque::with_capacity(GLOB_MATCHER_CACHE_CAP)));
+    {
+        let mut guard = match cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(pos) = guard
+            .iter()
+            .position(|entry| entry.pattern == pattern && entry.search_root == search_root)
+        {
+            if let Some(entry) = guard.remove(pos) {
+                let overrides = Arc::clone(&entry.overrides);
+                guard.push_back(entry);
+                return Ok(overrides);
+            }
+        }
+    }
+    let mut override_builder = ignore::overrides::OverrideBuilder::new(search_root);
+    override_builder
+        .add(pattern)
+        .map_err(|error| format!("invalid glob pattern: {error}"))?;
+    let overrides = override_builder
+        .build()
+        .map_err(|error| format!("invalid glob pattern: {error}"))?;
+    if overrides.num_whitelists() == 0 {
+        return Err("glob pattern must be a positive include pattern".into());
+    }
+    let overrides = Arc::new(overrides);
+    {
+        let mut guard = match cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.retain(|entry| !(entry.pattern == pattern && entry.search_root == search_root));
+        if guard.len() >= GLOB_MATCHER_CACHE_CAP {
+            guard.pop_front();
+        }
+        guard.push_back(CachedGlobMatcher {
+            search_root: search_root.to_path_buf(),
+            pattern: pattern.to_owned(),
+            overrides: Arc::clone(&overrides),
+        });
+    }
+    Ok(overrides)
+}
+
+fn normalized_sub_path_candidate(
+    canonical_workspace: &Path,
+    sub_path: &str,
+) -> Result<PathBuf, String> {
+    let raw = Path::new(sub_path);
+    if raw.as_os_str().is_empty() {
+        return Err("path must not be empty".into());
+    }
+    if raw.is_absolute() {
+        return Err("absolute paths are not allowed; use a workspace-relative path".into());
+    }
+    let mut relative = PathBuf::new();
+    for component in raw.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => relative.push(part),
+            Component::ParentDir => {
+                if !relative.pop() {
+                    return Err("path escapes the workspace".into());
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err("absolute paths are not allowed; use a workspace-relative path".into());
+            }
+        }
+    }
+    Ok(canonical_workspace.join(relative))
+}
+
+#[cfg(test)]
 pub(crate) fn glob_workspace_files(
     canonical_workspace: &Path,
     sub_path: Option<&str>,
@@ -69,25 +163,59 @@ pub(crate) fn glob_workspace_files(
     max_entries: usize,
     cancel: Option<&CancellationToken>,
 ) -> Result<GlobListing, String> {
+    glob_workspace_files_with_daemon(
+        canonical_workspace,
+        sub_path,
+        pattern,
+        max_entries,
+        cancel,
+        None,
+    )
+}
+
+pub(crate) fn glob_workspace_files_with_daemon(
+    canonical_workspace: &Path,
+    sub_path: Option<&str>,
+    pattern: Option<&str>,
+    max_entries: usize,
+    cancel: Option<&CancellationToken>,
+    daemon: Option<&ProjectIndexDaemon>,
+) -> Result<GlobListing, String> {
     if !(1..=GLOB_MAX_ENTRIES).contains(&max_entries) {
         return Err(format!("glob max_entries must be 1-{GLOB_MAX_ENTRIES}"));
     }
+    let owned_daemon = if daemon.is_none() {
+        crate::project_index::for_workspace(canonical_workspace).ok()
+    } else {
+        None
+    };
+    let active_daemon = daemon.or(owned_daemon.as_deref());
+
     let search_root = match sub_path {
         None | Some(".") => canonical_workspace.to_path_buf(),
         Some("") => return Err("path must not be empty".into()),
         Some(sub_path) => {
-            let resolved = resolve_workspace_path_from_root(canonical_workspace, sub_path)?;
-            let metadata = fs::metadata(&resolved).map_err(|error| {
-                if error.kind() == io::ErrorKind::NotFound {
-                    "glob path does not exist".to_owned()
-                } else {
-                    format!("glob path cannot be read: {error}")
+            let candidate = normalized_sub_path_candidate(canonical_workspace, sub_path)?;
+            if active_daemon.is_some_and(|d| d.has_clean_dir(&candidate)) {
+                candidate
+            } else {
+                let resolved = resolve_workspace_path_from_root_with_daemon(
+                    canonical_workspace,
+                    sub_path,
+                    active_daemon,
+                )?;
+                let metadata = fs::metadata(&resolved).map_err(|error| {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        "glob path does not exist".to_owned()
+                    } else {
+                        format!("glob path cannot be read: {error}")
+                    }
+                })?;
+                if !metadata.is_dir() {
+                    return Err("glob path is not a directory".into());
                 }
-            })?;
-            if !metadata.is_dir() {
-                return Err("glob path is not a directory".into());
+                resolved
             }
-            resolved
         }
     };
     let pattern = pattern.unwrap_or("*");
@@ -100,23 +228,14 @@ pub(crate) fn glob_workspace_files(
     if pattern.starts_with('/') || pattern.split(['/', '\\']).any(|segment| segment == "..") {
         return Err("glob pattern must stay relative inside the workspace".into());
     }
-    let mut override_builder = ignore::overrides::OverrideBuilder::new(&search_root);
-    override_builder
-        .add(pattern)
-        .map_err(|error| format!("invalid glob pattern: {error}"))?;
-    let overrides = override_builder
-        .build()
-        .map_err(|error| format!("invalid glob pattern: {error}"))?;
-    if overrides.num_whitelists() == 0 {
-        return Err("glob pattern must be a positive include pattern".into());
-    }
+    let overrides = cached_glob_overrides(&search_root, pattern)?;
 
     let started = Instant::now();
     let cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
 
     // Fast path: match the glob against the ProjectIndexDaemon's in-memory file
     // list (already sorted by depth then path) with early exit at `max_entries`.
-    if let Ok(daemon) = crate::project_index::for_workspace(canonical_workspace) {
+    if let Some(daemon) = active_daemon {
         let (tree, _) = daemon.all_files_arc();
         if !tree.truncated {
             let sub_prefix = search_root
@@ -1030,5 +1149,51 @@ mod tests {
         let refreshed = list_workspace_files(&canonical, 16, None).unwrap();
         assert_eq!(refreshed.files, vec!["first.txt", "second.txt"]);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn glob_workspace_files_with_daemon_caches_matchers_and_uses_clean_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "slim-glob-daemon-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(root.join("src/nested/mod.rs"), "pub fn b() {}\n").unwrap();
+        let canonical = fs::canonicalize(&root).unwrap();
+        let daemon = crate::project_index::for_workspace(&canonical).unwrap();
+        // Materialize clean tree so `has_clean_dir` covers `src`.
+        let _ = daemon.all_files_arc();
+
+        let with_d = glob_workspace_files_with_daemon(
+            &canonical,
+            Some("src"),
+            Some("**/*.rs"),
+            10,
+            None,
+            Some(daemon.as_ref()),
+        )
+        .expect("glob with daemon");
+        assert_eq!(with_d.files, vec!["src/lib.rs", "src/nested/mod.rs"]);
+        assert!(!with_d.truncated);
+
+        // Compiled matcher LRU returns identical Arc on repeat lookup.
+        let m1 = cached_glob_overrides(&canonical.join("src"), "**/*.rs").unwrap();
+        let m2 = cached_glob_overrides(&canonical.join("src"), "**/*.rs").unwrap();
+        assert!(Arc::ptr_eq(&m1, &m2));
+
+        // Confinement still rejects escaping sub_path.
+        assert!(glob_workspace_files_with_daemon(
+            &canonical,
+            Some("../outside"),
+            Some("*.rs"),
+            10,
+            None,
+            Some(daemon.as_ref()),
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

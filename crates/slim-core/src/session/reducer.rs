@@ -179,7 +179,14 @@ fn apply_record(state: &mut DurableState, record: &DurableRecord) {
             }
         }
         DurableRecord::Compaction { checkpoint, .. } => {
-            state.compaction_checkpoint = Some(checkpoint.clone());
+            let eligible_anchor = state.entries.is_empty()
+                || state
+                    .entries
+                    .get(&checkpoint.first_kept_entry_id)
+                    .is_some_and(|entry| !matches!(entry.role, super::schema_v2::DurableEntryRole::Tool));
+            if !checkpoint.summary.trim().is_empty() && eligible_anchor {
+                state.compaction_checkpoint = Some(checkpoint.clone());
+            }
         }
     }
 }

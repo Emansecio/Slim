@@ -20,6 +20,9 @@ impl DurableEntry {
             "tool" => DurableEntryRole::Tool,
             _ => return Err("unsupported durable conversation role"),
         };
+        let content_blocks = message
+            .recorded_content_blocks
+            .unwrap_or(message.content_blocks);
         Ok(Self {
             entry_id,
             role,
@@ -28,7 +31,7 @@ impl DurableEntry {
             operation_id,
             tool_call_id: message.tool_call_id,
             tool_calls: message.tool_calls,
-            content_blocks: message.content_blocks,
+            content_blocks,
         })
     }
 }
@@ -101,12 +104,22 @@ pub fn provider_messages_from_records<'a>(
             .get("output")
             .and_then(serde_json::Value::as_str)
             .ok_or("durable tool presentation fact has no output")?;
+        let content_blocks = match value.get("content_blocks") {
+            Some(blocks) => Some(
+                serde_json::from_value::<Vec<crate::provider::ProviderContentBlock>>(
+                    blocks.clone(),
+                )
+                .map_err(|_| "durable tool presentation fact has invalid content_blocks")?,
+            ),
+            None => None,
+        };
         projections.insert(
             fact.key.clone(),
             ToolPresentationFact {
                 name: name.to_owned(),
                 call_id: call_id.to_owned(),
                 output: output.to_owned(),
+                content_blocks,
             },
         );
     }
@@ -127,6 +140,9 @@ pub fn provider_messages_from_records<'a>(
                 return Err("durable tool presentation call ID does not match entry");
             }
             entry.content.clone_from(&projection.output);
+            if let Some(blocks) = &projection.content_blocks {
+                entry.content_blocks.clone_from(blocks);
+            }
         }
         entries.push(entry);
     }
@@ -151,7 +167,17 @@ pub fn provider_messages_from_records<'a>(
             return Err("durable tool presentation call ID does not match call");
         }
     }
+    if !thinking_by_entry.is_empty() {
+        return Err("durable thinking blocks fact has no matching assistant entry");
+    }
     Ok(messages)
+}
+
+pub(super) fn has_pending_tool_calls<'a>(
+    entries: impl IntoIterator<Item = &'a DurableEntry>,
+) -> Result<bool, &'static str> {
+    let (_, pending) = decode_entries(entries)?;
+    Ok(!pending.is_empty())
 }
 
 #[derive(Clone, Debug)]
@@ -159,6 +185,7 @@ struct ToolPresentationFact {
     name: String,
     call_id: String,
     output: String,
+    content_blocks: Option<Vec<crate::provider::ProviderContentBlock>>,
 }
 
 type PendingCalls<'a> = BTreeMap<&'a str, (&'a str, &'a str)>;
@@ -394,5 +421,57 @@ mod tests {
                 .unwrap(),
             serde_json::from_str::<serde_json::Value>(old).unwrap()
         );
+    }
+
+    #[test]
+    fn tool_presentation_fact_round_trips_content_blocks() {
+        let blocks = vec![ProviderContentBlock::image("image/png", "AQID")];
+        let records = vec![
+            DurableRecord::Entry {
+                seq: 1,
+                entry: DurableEntry::from_provider_message(
+                    "u1".into(),
+                    None,
+                    "op1".into(),
+                    ProviderMessage::user("check image"),
+                )
+                .unwrap(),
+            },
+            DurableRecord::Entry {
+                seq: 2,
+                entry: DurableEntry::from_provider_message(
+                    "a1".into(),
+                    Some("u1".into()),
+                    "op1".into(),
+                    ProviderMessage::assistant("", vec![call("c1")]),
+                )
+                .unwrap(),
+            },
+            DurableRecord::Entry {
+                seq: 3,
+                entry: DurableEntry::from_provider_message(
+                    "t1".into(),
+                    Some("a1".into()),
+                    "op1".into(),
+                    ProviderMessage::tool("read", "c1", "[image shot.png]"),
+                )
+                .unwrap(),
+            },
+            DurableRecord::Fact {
+                seq: 4,
+                fact: super::super::DurableFact {
+                    namespace: "tool.presentation.v1".into(),
+                    key: "t1".into(),
+                    value: serde_json::json!({
+                        "name": "read",
+                        "call_id": "c1",
+                        "output": "[image shot.png]",
+                        "content_blocks": blocks,
+                    }),
+                },
+            },
+        ];
+        let replayed = provider_messages_from_records(&records).unwrap();
+        assert_eq!(replayed[2].content_blocks, blocks);
     }
 }

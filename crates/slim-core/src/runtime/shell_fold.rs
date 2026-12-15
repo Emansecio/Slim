@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 
-const MIN_FOLD_BYTES: usize = 1_536;
+const MIN_FOLD_BYTES: usize = 768;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CommandFlavor {
@@ -114,25 +114,28 @@ pub(crate) fn fold_shell_output(command: &str, raw_output: &str, success: bool) 
         CommandFlavor::JsBuild => fold_js_build(rest, success),
         CommandFlavor::Docker => fold_docker(rest, success),
         CommandFlavor::Git => fold_git(rest, success),
-        CommandFlavor::Generic => super::distill::distill_generic_log(rest),
+        CommandFlavor::Generic => super::distill::distill_json_for_model(rest)
+            .map(|d| d.text)
+            .or_else(|| super::distill::distill_generic_log(rest)),
     }
+    .or_else(|| super::distill::distill_json_for_model(rest).map(|d| d.text))
     .or_else(|| super::distill::distill_generic_log(rest))?;
-    let mut out = String::with_capacity(folded_body.len() + 128);
+    let mut out = String::with_capacity(folded_body.len() + 64);
     if let Some(h) = header {
         out.push_str(h);
         out.push('\n');
     }
     out.push_str(folded_body.trim_end());
     let orig_len = raw_output.len();
-    let approx_final = out.len() + 72;
-    if approx_final > orig_len.saturating_mul(65) / 100 {
+    let approx_final = out.len() + 48;
+    if approx_final > orig_len.saturating_mul(75) / 100 {
         return None;
     }
     let _ = write!(
         out,
-        "\n[folded {} -> {} bytes; use artifact_read if full output was stored]",
+        "\n[folded {}->{}B; full in artifact]",
         orig_len,
-        out.len() + 64
+        out.len() + 36
     );
     Some(out)
 }
@@ -549,5 +552,28 @@ mod tests {
     fn small_output_is_returned_unfolded() {
         let small = "exit_code=0\nstdout:\ntest result: ok. 1 passed\n";
         assert!(fold_shell_output("cargo test", small, true).is_none());
+    }
+
+    #[test]
+    fn json_shell_output_is_distilled_preserving_exit_header() {
+        let items: Vec<serde_json::Value> = (1..=15)
+            .map(|i| {
+                serde_json::json!({
+                    "number": i,
+                    "state": "OPEN",
+                    "author": "thiago",
+                    "title": format!("Task item {i}")
+                })
+            })
+            .collect();
+        let raw = format!(
+            "exit 0\n{}",
+            serde_json::to_string_pretty(&serde_json::Value::Array(items)).unwrap()
+        );
+        let folded = fold_shell_output("gh issue list --json number,state,author,title", &raw, true)
+            .expect("JSON shell output should distill");
+        assert!(folded.starts_with("exit 0\n"));
+        assert!(folded.contains("author=thiago") && folded.contains("state=OPEN"), "{folded}");
+        assert!(folded.len() * 100 < raw.len() * 50);
     }
 }

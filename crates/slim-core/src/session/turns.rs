@@ -101,29 +101,30 @@ impl From<io::Error> for TurnError {
     }
 }
 
+/// Enumerate the user-prompt turns of an already-loaded healthy durable v2 preflight
+/// without re-reading the session JSONL from disk.
+pub fn list_turns_from_preflight(preflight: &SessionPreflight) -> Result<Vec<TurnInfo>, TurnError> {
+    validate_healthy_v2(preflight)?;
+    Ok(scan_turns(&preflight.records))
+}
+
 /// Enumerate the user-prompt turns of a healthy durable v2 session in order.
 /// Reads the file through `preflight_session`, so the 64 MiB cap applies.
 pub fn list_turns(path: &Path) -> Result<Vec<TurnInfo>, TurnError> {
-    Ok(scan_turns(&healthy_v2(path)?.records))
+    let report = healthy_v2(path)?;
+    Ok(scan_turns(&report.records))
 }
 
-/// Create a new session whose history is everything before turn `turn_index`
-/// and return its path (`<sessions dir>/<child_id>.jsonl`, so the file stem
-/// equals the header id as `tui-` session discovery requires).
-///
-/// The child header records the source as `parent_id` and the last copied
-/// sequence as `cutoff_seq`. The source is not modified. Refused when the
-/// source is not healthy v2, the turn does not exist or has not finished, or
-/// an earlier operation is still open. Turn 0 yields a header-only child
-/// (`cutoff_seq` is `None`, or the last pre-prompt record when facts precede
-/// the first prompt); that is a valid resumable empty session.
-pub fn fork_session_before_turn(
-    path: &Path,
+/// Forks from an already-loaded healthy durable v2 preflight before `turn_index`
+/// and returns both the new child path and its in-memory [`SessionPreflight`] so
+/// callers never need to re-parse the parent or the newly written child JSONL.
+pub fn fork_session_before_turn_from_preflight(
+    report: &SessionPreflight,
     turn_index: usize,
     child_id: &str,
-) -> Result<PathBuf, TurnError> {
+) -> Result<(PathBuf, SessionPreflight), TurnError> {
     validate_child_id(child_id).map_err(|error| TurnError::InvalidChildId(error.to_string()))?;
-    let report = healthy_v2(path)?;
+    validate_healthy_v2(report)?;
     let turns = scan_turns(&report.records);
     let turn = turns.get(turn_index).ok_or(TurnError::TurnOutOfRange {
         index: turn_index,
@@ -165,11 +166,29 @@ pub fn fork_session_before_turn(
         Some(parent_id),
         prefix.last().map(DurableRecord::seq),
     );
-    drop(JsonlRepo::create_with_records(
-        &child_path,
-        child_header,
-        prefix,
-    )?);
+    let repo = JsonlRepo::create_with_records(&child_path, child_header, prefix)?;
+    let child_preflight = SessionPreflight::from_open_repo(&repo);
+    drop(repo);
+    Ok((child_path, child_preflight))
+}
+
+/// Create a new session whose history is everything before turn `turn_index`
+/// and return its path (`<sessions dir>/<child_id>.jsonl`, so the file stem
+/// equals the header id as `tui-` session discovery requires).
+///
+/// The child header records the source as `parent_id` and the last copied
+/// sequence as `cutoff_seq`. The source is not modified. Refused when the
+/// source is not healthy v2, the turn does not exist or has not finished, or
+/// an earlier operation is still open. Turn 0 yields a header-only child
+/// (`cutoff_seq` is `None`, or the last pre-prompt record when facts precede
+/// the first prompt); that is a valid resumable empty session.
+pub fn fork_session_before_turn(
+    path: &Path,
+    turn_index: usize,
+    child_id: &str,
+) -> Result<PathBuf, TurnError> {
+    let report = healthy_v2(path)?;
+    let (child_path, _) = fork_session_before_turn_from_preflight(&report, turn_index, child_id)?;
     Ok(child_path)
 }
 
@@ -266,11 +285,10 @@ pub fn peek_session(path: &Path, max_head_bytes: usize) -> io::Result<SessionPee
     })
 }
 
-fn healthy_v2(path: &Path) -> Result<SessionPreflight, TurnError> {
-    let report = preflight_session(path)?;
+fn validate_healthy_v2(report: &SessionPreflight) -> Result<(), TurnError> {
     if report.format != Some(SessionFormat::DurableV2) {
-        return Err(match report.status {
-            PreflightStatus::Invalid { message } => TurnError::NotHealthy(message),
+        return Err(match &report.status {
+            PreflightStatus::Invalid { message } => TurnError::NotHealthy(message.clone()),
             _ => TurnError::UnsupportedSchema,
         });
     }
@@ -280,6 +298,12 @@ fn healthy_v2(path: &Path) -> Result<SessionPreflight, TurnError> {
     {
         return Err(TurnError::NotHealthy(format!("{:?}", report.status)));
     }
+    Ok(())
+}
+
+fn healthy_v2(path: &Path) -> Result<SessionPreflight, TurnError> {
+    let report = preflight_session(path)?;
+    validate_healthy_v2(&report)?;
     Ok(report)
 }
 

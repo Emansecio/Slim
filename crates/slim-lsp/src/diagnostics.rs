@@ -56,6 +56,9 @@ pub struct StoredDiagnostics {
     pub result_id: Option<String>,
     /// Document synchronization sequence observed when this batch was stored.
     pub sync_seq: u64,
+    /// Monotonic receipt timestamp used to enforce settle windows and validate
+    /// versionless push publications against the document's latest sync.
+    pub received_at: std::time::Instant,
     /// A document sync happened after this publication (including reopen).
     pub stale: bool,
     pub total: usize,
@@ -154,6 +157,7 @@ impl DiagnosticsStore {
                 version,
                 result_id,
                 sync_seq,
+                received_at: std::time::Instant::now(),
                 stale: false,
                 total,
                 total_without_info,
@@ -191,6 +195,7 @@ impl DiagnosticsStore {
             stored.result_id = result_id;
         }
         stored.sync_seq = sync_seq;
+        stored.received_at = std::time::Instant::now();
         stored.stale = false;
         true
     }

@@ -151,7 +151,7 @@ struct DependencyDelta {
 }
 
 impl CausalGovernor {
-    /// Stop only when the completed batch has no progress or uncertain boundary.
+    /// Stop requested by a tuning loop; repeats and stagnant turns only warn.
     pub(super) fn stop_requested(&self) -> bool {
         self.stop_requested
     }
@@ -443,11 +443,8 @@ impl CausalGovernor {
         };
         let action = match occurrence {
             1 => CausalShadowAction::Observe,
-            2 => CausalShadowAction::WouldWarn,
-            _ if turn.confidence == CausalConfidence::High => CausalShadowAction::WouldStop,
             _ => CausalShadowAction::WouldWarn,
         };
-        self.note_stop(action);
         let mut observations = vec![GovernorObservation::Anomaly {
             batch_id: turn.last_batch_id,
             call_id: turn.last_call_id,
@@ -705,9 +702,8 @@ impl CausalGovernor {
         {
             CausalShadowAction::WouldWarn
         } else {
-            repetition_action(kind, occurrence, pending.confidence)
+            repetition_action(kind, occurrence)
         };
-        self.note_stop(action);
         vec![pending.anomaly(
             kind,
             evidence_id,
@@ -967,16 +963,10 @@ fn confidence_for(spec: ToolOperationalSpec) -> CausalConfidence {
     }
 }
 
-fn repetition_action(
-    kind: CausalAnomalyKind,
-    occurrence: u32,
-    confidence: CausalConfidence,
-) -> CausalShadowAction {
+fn repetition_action(kind: CausalAnomalyKind, occurrence: u32) -> CausalShadowAction {
     match occurrence {
         1 if kind == CausalAnomalyKind::RepeatedFailure => CausalShadowAction::WouldReject,
         1 => CausalShadowAction::WouldReuse,
-        2 => CausalShadowAction::WouldWarn,
-        _ if confidence == CausalConfidence::High => CausalShadowAction::WouldStop,
         _ => CausalShadowAction::WouldWarn,
     }
 }

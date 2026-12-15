@@ -64,6 +64,7 @@ fn has_positional_prompt(args: &[String]) -> bool {
                 | "--thinking-display"
                 | "--experiment-id"
                 | "--task-id"
+                | "--mcp-config"
         ) {
             index += 2;
             continue;
@@ -84,9 +85,10 @@ fn known_options_without_prompt(args: &[String]) -> bool {
             "--recover" => return false,
             "--plan" | "--read-only" | "--code" | "--verbose" | "--jsonl" | "--headless"
             | "--tui" | "--fake" | "--abandon-pending" | "--fast" | "--normal"
-            | "--adaptive-reasoning" | "--trust-project" => {}
+            | "--anthropic-fast" | "--adaptive-reasoning" | "--trust-project" => {}
             "--prompt" | "--provider" | "--model" | "--endpoint" | "--session" | "--resume"
-            | "--image" | "--effort" | "--thinking-display" | "--experiment-id" | "--task-id" => {
+            | "--image" | "--effort" | "--thinking-display" | "--experiment-id" | "--task-id"
+            | "--mcp-config" => {
                 if args.get(index + 1).is_none() {
                     return false;
                 }

@@ -56,13 +56,80 @@ pub(super) fn message_payload_bytes(messages: &[ProviderMessage]) -> usize {
         .sum()
 }
 
+pub(super) fn estimate_message_chars<A: ProviderAdapter>(
+    adapter: &A,
+    message: &ProviderMessage,
+) -> u64 {
+    const MESSAGE_ENVELOPE_CHARS: u64 = 256;
+    const TOOL_ENVELOPE_CHARS: u64 = 128;
+    let scalar_chars = [
+        Some(message.role.as_str()),
+        Some(message.content.as_str()),
+        message.name.as_deref(),
+        message.tool_call_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(estimate_json_string_chars)
+    .fold(0_u64, u64::saturating_add);
+    let call_chars = message.tool_calls.iter().fold(0_u64, |total, call| {
+        total
+            .saturating_add(TOOL_ENVELOPE_CHARS)
+            .saturating_add(estimate_json_string_chars(&call.id))
+            .saturating_add(estimate_json_string_chars(&call.name))
+            .saturating_add(estimate_json_string_chars(&call.arguments))
+    });
+    let block_chars = message.content_blocks.iter().fold(0_u64, |total, block| {
+        let payload = match block {
+            crate::provider::ProviderContentBlock::Text(text) => estimate_json_string_chars(text),
+            // An attachment costs a fixed number of tokens whatever its
+            // base64 bytes are: Pi's figure, not the length of its payload.
+            crate::provider::ProviderContentBlock::Image { media_type, .. }
+            | crate::provider::ProviderContentBlock::Audio { media_type, .. }
+            | crate::provider::ProviderContentBlock::File { media_type, .. } => {
+                estimate_json_string_chars(media_type)
+                    .saturating_add(crate::context::ESTIMATED_ATTACHMENT_CHARS)
+            }
+            crate::provider::ProviderContentBlock::Unsupported { kind } => {
+                estimate_json_string_chars(kind)
+            }
+        };
+        total
+            .saturating_add(MESSAGE_ENVELOPE_CHARS)
+            .saturating_add(payload)
+    });
+    MESSAGE_ENVELOPE_CHARS
+        .saturating_add(scalar_chars)
+        .saturating_add(call_chars)
+        .saturating_add(block_chars)
+        .saturating_add(
+            message
+                .chat_reasoning
+                .as_ref()
+                .filter(|state| state.belongs_to(adapter))
+                .map_or(0, |state| {
+                    state.details.iter().fold(
+                        estimate_json_string_chars(&state.content),
+                        |total, detail| total.saturating_add(estimate_json_chars(detail)),
+                    )
+                }),
+        )
+        .saturating_add(
+            message
+                .responses_reasoning
+                .iter()
+                .filter(|state| state.belongs_to(adapter))
+                .map(|state| estimate_json_chars(&state.item))
+                .sum::<u64>(),
+        )
+}
+
 pub(super) fn estimate_unprepared_request_chars<A: ProviderAdapter>(
     adapter: &A,
     messages: &[ProviderMessage],
     tools: &[Value],
     system_prompt_override: Option<&str>,
 ) -> Option<u64> {
-    const MESSAGE_ENVELOPE_CHARS: u64 = 256;
     const TOOL_ENVELOPE_CHARS: u64 = 128;
     // Without the adapter's envelope bound there is no estimate at all; ask
     // before scanning so adapters without one skip the whole walk.
@@ -71,69 +138,7 @@ pub(super) fn estimate_unprepared_request_chars<A: ProviderAdapter>(
         .or_else(|| adapter.system_prompt_for_budget())
         .map_or(0, estimate_json_string_chars);
     let message_chars = messages.iter().fold(0_u64, |total, message| {
-        let scalar_chars = [
-            Some(message.role.as_str()),
-            Some(message.content.as_str()),
-            message.name.as_deref(),
-            message.tool_call_id.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(estimate_json_string_chars)
-        .fold(0_u64, u64::saturating_add);
-        let call_chars = message.tool_calls.iter().fold(0_u64, |total, call| {
-            total
-                .saturating_add(TOOL_ENVELOPE_CHARS)
-                .saturating_add(estimate_json_string_chars(&call.id))
-                .saturating_add(estimate_json_string_chars(&call.name))
-                .saturating_add(estimate_json_string_chars(&call.arguments))
-        });
-        let block_chars = message.content_blocks.iter().fold(0_u64, |total, block| {
-            let payload = match block {
-                crate::provider::ProviderContentBlock::Text(text) => {
-                    estimate_json_string_chars(text)
-                }
-                // An attachment costs a fixed number of tokens whatever its
-                // base64 bytes are: Pi's figure, not the length of its payload.
-                crate::provider::ProviderContentBlock::Image { media_type, .. }
-                | crate::provider::ProviderContentBlock::Audio { media_type, .. }
-                | crate::provider::ProviderContentBlock::File { media_type, .. } => {
-                    estimate_json_string_chars(media_type)
-                        .saturating_add(crate::context::ESTIMATED_ATTACHMENT_CHARS)
-                }
-                crate::provider::ProviderContentBlock::Unsupported { kind } => {
-                    estimate_json_string_chars(kind)
-                }
-            };
-            total
-                .saturating_add(MESSAGE_ENVELOPE_CHARS)
-                .saturating_add(payload)
-        });
-        total
-            .saturating_add(MESSAGE_ENVELOPE_CHARS)
-            .saturating_add(scalar_chars)
-            .saturating_add(call_chars)
-            .saturating_add(block_chars)
-            .saturating_add(
-                message
-                    .chat_reasoning
-                    .as_ref()
-                    .filter(|state| state.belongs_to(adapter))
-                    .map_or(0, |state| {
-                        state.details.iter().fold(
-                            estimate_json_string_chars(&state.content),
-                            |total, detail| total.saturating_add(estimate_json_chars(detail)),
-                        )
-                    }),
-            )
-            .saturating_add(
-                message
-                    .responses_reasoning
-                    .iter()
-                    .filter(|state| state.belongs_to(adapter))
-                    .map(|state| estimate_json_chars(&state.item))
-                    .sum::<u64>(),
-            )
+        total.saturating_add(estimate_message_chars(adapter, message))
     });
     let tool_chars = tools
         .iter()

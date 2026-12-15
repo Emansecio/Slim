@@ -1607,7 +1607,6 @@ fn refusal_answers_carry_the_request_id_and_never_leave_a_list_hanging() {
 fn a_run_finishing_delivery_still_answers_session_commands() {
     let (sink, control_rx, data_rx) = super::cancel_tests::sink_for_tests();
     let mut run = super::PendingRun {
-        jobs: None,
         run_id: 7,
         admission: None,
         result: None,
@@ -1634,6 +1633,7 @@ fn a_run_finishing_delivery_still_answers_session_commands() {
             &mut false,
             &None,
             &Default::default(),
+            None,
         );
         assert!(!shutdown);
     }
@@ -1652,7 +1652,6 @@ fn a_run_finishing_delivery_still_answers_session_commands() {
 fn a_run_finishing_delivery_refuses_mcp_changes_and_still_serves_a_waiting_sign_in() {
     let (sink, _control_rx, data_rx) = super::cancel_tests::sink_for_tests();
     let mut run = super::PendingRun {
-        jobs: None,
         run_id: 7,
         admission: None,
         result: None,
@@ -1675,6 +1674,7 @@ fn a_run_finishing_delivery_refuses_mcp_changes_and_still_serves_a_waiting_sign_
             &mut false,
             &None,
             &logins,
+            None,
         ));
     };
     // Changes wait for the run: the user is told, in Portuguese.

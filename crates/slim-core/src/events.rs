@@ -117,6 +117,17 @@ impl EventKind {
         }
     }
 
+    /// Routine context pruning (proactive observation masking or pre-compaction
+    /// micro-prune). Recorded in the event stream for telemetry without firing
+    /// post-run overflow warnings.
+    pub fn context_pruned(detail: &str) -> Self {
+        Self::ProviderPhase {
+            phase: ProviderPhase::Compacting,
+            elapsed_ms: 0,
+            detail: Some(detail.to_owned()),
+        }
+    }
+
     /// The message of a history cut down to fit the window, when this event
     /// is one.
     pub fn context_trim_notice(&self) -> Option<&str> {
@@ -197,6 +208,7 @@ pub enum EventKind {
         output_tokens: u64,
     },
     ResponseCacheHit,
+    ToolQueueContinuation,
     GoalAssurance {
         verified: bool,
     },
@@ -432,6 +444,13 @@ pub enum EventKind {
         estimated_tokens: u64,
         #[serde(default)]
         context_window_tokens: u64,
+        /// Effective context size the model holds for this request: the last
+        /// provider-reported usage anchor plus the estimated trailing messages
+        /// (or the full local estimate without an anchor). Stateful providers
+        /// (ACP) keep the real context on their side, so `estimated_tokens` of
+        /// the local request may be far smaller. Zero on legacy records.
+        #[serde(default)]
+        context_tokens: u64,
     },
     RequestCompleted {
         #[serde(default)]

@@ -614,13 +614,15 @@ fn code_mode_finish_concludes_in_one_turn_and_verifies_goal_assurance() {
 }
 
 #[test]
-fn code_mode_governor_stops_stagnant_read_loops_and_read_plus_error_streaks() {
+fn code_mode_governor_warns_stagnant_read_loops_and_stops_read_plus_error_streaks() {
     let root = TempRoot::new("codemode-guards");
     std::fs::write(root.path().join("a.txt"), "hello\n").unwrap();
 
-    // Part A: repeated identical read-only cells stop via CausalGovernor (NoProgress).
+    // Part A: repeated identical read-only cells warn without stopping the run.
     let (client, provider_a) = provider(
         vec![
+            ("codemode", json!({"code": "return await slim.read({ path: 'a.txt' });"})),
+            ("codemode", json!({"code": "return await slim.read({ path: 'a.txt' });"})),
             ("codemode", json!({"code": "return await slim.read({ path: 'a.txt' });"})),
             ("codemode", json!({"code": "return await slim.read({ path: 'a.txt' });"})),
             ("codemode", json!({"code": "return await slim.read({ path: 'a.txt' });"})),
@@ -641,9 +643,22 @@ fn code_mode_governor_stops_stagnant_read_loops_and_read_plus_error_streaks() {
         ))
         .unwrap();
     let requests_a = provider_a.join().unwrap();
-    assert_eq!(result_a.stop, AgentLoopStop::NoProgress);
-    assert_eq!(result_a.turns, 4);
-    assert_eq!(requests_a.len(), 5);
+    assert_eq!(result_a.stop, AgentLoopStop::ProviderCompleted);
+    assert_eq!(result_a.turns, 7);
+    assert_eq!(requests_a.len(), 7);
+    let wire = |request: &Value| serde_json::to_string(request).unwrap();
+    assert!(!wire(&requests_a[1]).contains("repeated evidence without a relevant state change"));
+    for (index, request) in requests_a.iter().enumerate().skip(2) {
+        let body = wire(request);
+        assert!(
+            body.contains("repeated evidence without a relevant state change"),
+            "request {index} must warn the model"
+        );
+        assert!(
+            !body.contains("Execution stopped because repeated tool work"),
+            "request {index} must not stop the run"
+        );
+    }
 
     // Part B: 3 zero-effect cells that read then throw the same error stop via LoopGuard.
     let (client, provider_b) = provider(

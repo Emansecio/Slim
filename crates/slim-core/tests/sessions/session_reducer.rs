@@ -544,3 +544,72 @@ fn started_operation_requires_existing_matching_input_entry() {
     ));
     assert_eq!(state, before);
 }
+
+#[test]
+fn lote4_reducer_ignores_blank_or_tool_anchored_compaction_checkpoint_without_failing_session() {
+    let user_entry = DurableRecord::Entry {
+        seq: 1,
+        entry: DurableEntry {
+            entry_id: "entry-user".into(),
+            role: DurableEntryRole::User,
+            content: "hi".into(),
+            parent_entry_id: None,
+            operation_id: "op-1".into(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            content_blocks: Vec::new(),
+        },
+    };
+    let tool_entry = DurableRecord::Entry {
+        seq: 2,
+        entry: DurableEntry {
+            entry_id: "entry-tool".into(),
+            role: DurableEntryRole::Tool,
+            content: "result".into(),
+            parent_entry_id: None,
+            operation_id: "op-1".into(),
+            tool_call_id: Some("call-1".into()),
+            tool_calls: Vec::new(),
+            content_blocks: Vec::new(),
+        },
+    };
+    let blank_cp = DurableRecord::Compaction {
+        seq: 3,
+        checkpoint: CompactionCheckpoint {
+            checkpoint_id: "compact-blank".into(),
+            summary: "   \n ".into(),
+            first_kept_entry_id: "entry-user".into(),
+            prefix_fingerprint: "0123456789abcdef".into(),
+            previous_checkpoint_id: None,
+            tokens_before: 100,
+            tokens_after: 50,
+            input_tokens: None,
+            output_tokens: None,
+            duration_ms: 0,
+            reason: CompactionReason::Manual,
+            read_files: vec![],
+            modified_files: vec![],
+        },
+    };
+    let tool_cp = DurableRecord::Compaction {
+        seq: 4,
+        checkpoint: CompactionCheckpoint {
+            checkpoint_id: "compact-tool".into(),
+            summary: "## Goal\nValid".into(),
+            first_kept_entry_id: "entry-tool".into(),
+            prefix_fingerprint: "0123456789abcdef".into(),
+            previous_checkpoint_id: None,
+            tokens_before: 100,
+            tokens_after: 50,
+            input_tokens: None,
+            output_tokens: None,
+            duration_ms: 0,
+            reason: CompactionReason::Manual,
+            read_files: vec![],
+            modified_files: vec![],
+        },
+    };
+    let state = restore_records(&[user_entry, tool_entry, blank_cp, tool_cp])
+        .expect("session stays valid while skipping invalid checkpoints");
+    assert_eq!(state.compaction_checkpoint(), None);
+}

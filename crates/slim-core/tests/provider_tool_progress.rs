@@ -167,3 +167,77 @@ fn a_registered_secret_in_a_streaming_tool_call_is_never_shown() {
         "{details:?}"
     );
 }
+
+#[test]
+fn sse_keepalive_while_thinking_emits_heartbeat_and_tool_progress_closes_thinking() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut request = [0_u8; 64 * 1024];
+        let _ = stream.read(&mut request);
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .expect("headers");
+        // Model starts reasoning, then pauses while the server sends SSE keepalive comments.
+        let think = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"reasoning_content":"analyzing"}}]})
+        );
+        stream.write_all(think.as_bytes()).expect("think");
+        stream.flush().expect("flush think");
+        thread::sleep(Duration::from_millis(2_100));
+        stream.write_all(b": keepalive\n\n").expect("keepalive");
+        stream.flush().expect("flush keepalive");
+        thread::sleep(Duration::from_millis(100));
+        // Then model transitions into writing a tool call.
+        stream
+            .write_all(tool_chunk("{\"path\":\"src/lib.rs\",\"content\":\"fn a(){}\"}", true).as_bytes())
+            .expect("tool");
+        stream.flush().expect("flush tool");
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        let finish = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})
+        );
+        let _ = stream.write_all(finish.as_bytes());
+    });
+    let seen = events_before_release(address, Duration::from_millis(2_600));
+    release_tx.send(()).ok();
+    server.join().expect("server");
+
+    let thinking_heartbeat = seen.iter().any(|(_, kind)| {
+        matches!(
+            kind,
+            EventKind::ProviderPhase {
+                phase: ProviderPhase::FirstSemantic,
+                elapsed_ms,
+                detail: Some(detail),
+            } if *elapsed_ms > 0 && detail == "Thinking"
+        )
+    });
+    assert!(
+        thinking_heartbeat,
+        "expected transient Thinking heartbeat from SSE keepalive, got {seen:?}"
+    );
+    let thinking_end_pos = seen
+        .iter()
+        .position(|(_, kind)| matches!(kind, EventKind::ThinkingEnded));
+    let preparing_pos = seen.iter().position(|(_, kind)| {
+        matches!(
+            kind,
+            EventKind::ProviderPhase {
+                phase: ProviderPhase::PreparingTool,
+                elapsed_ms,
+                ..
+            } if *elapsed_ms > 0
+        )
+    });
+    assert!(
+        matches!((thinking_end_pos, preparing_pos), (Some(end), Some(prep)) if end < prep),
+        "ToolCallProgress must close ThinkingEnded before emitting PreparingTool with elapsed_ms > 0: {seen:?}"
+    );
+}

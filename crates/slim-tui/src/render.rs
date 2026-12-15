@@ -604,47 +604,49 @@ impl<'a> HeightIndex<'a> {
         blocks: &'a [Block],
         width: u16,
         cache: &mut WrapCache,
-        prev_memo: Option<&HeightIndexMemo>,
+        prev_memo: Option<Arc<HeightIndexMemo>>,
         dirty_from: usize,
     ) -> Self {
-        let resume = prev_memo.filter(|_| dirty_from > 0).and_then(|prev| {
-            if prev.spans.is_empty()
-                || dirty_from > prev.block_count
-                || prev.block_count > blocks.len()
-            {
-                return None;
-            }
-            let span_idx = prev
-                .spans
-                .partition_point(|&(_, _, _, end)| end <= dirty_from);
-            let mut resume_span_idx = span_idx.saturating_sub(1);
-            let is_groupable_span = |idx: usize| -> bool {
-                let (_, _, start, end) = prev.spans[idx];
-                blocks.get(start..end).is_some_and(|slice| {
-                    slice.iter().all(|block| {
-                        matches!(
-                            block.kind(),
-                            BlockKind::Tool(_)
-                                | BlockKind::Thinking(_)
-                                | BlockKind::QueuedUser(_)
-                        )
+        let resume = prev_memo
+            .filter(|_| dirty_from > 0)
+            .and_then(|prev| {
+                if prev.spans.is_empty()
+                    || dirty_from > prev.block_count
+                    || prev.block_count > blocks.len()
+                {
+                    return None;
+                }
+                let span_idx = prev
+                    .spans
+                    .partition_point(|&(_, _, _, end)| end <= dirty_from);
+                let mut resume_span_idx = span_idx.saturating_sub(1);
+                let is_groupable_span = |idx: usize| -> bool {
+                    let (_, _, start, end) = prev.spans[idx];
+                    blocks.get(start..end).is_some_and(|slice| {
+                        slice.iter().all(|block| {
+                            matches!(
+                                block.kind(),
+                                BlockKind::Tool(_)
+                                    | BlockKind::Thinking(_)
+                                    | BlockKind::QueuedUser(_)
+                            )
+                        })
                     })
-                })
-            };
-            // Step back across contiguous spans that can group or bridge with
-            // blocks at or after `dirty_from` (e.g. Tool -> Thinking -> Tool).
-            while resume_span_idx > 0 && is_groupable_span(resume_span_idx) {
-                resume_span_idx -= 1;
-            }
-            if resume_span_idx == 0 {
-                return None;
-            }
-            let (resume_prefix, _, resume_block_idx, _) = prev.spans[resume_span_idx];
-            if resume_block_idx == 0 || resume_block_idx > blocks.len() {
-                return None;
-            }
-            Some((prev, resume_span_idx, resume_prefix, resume_block_idx))
-        });
+                };
+                // Step back across contiguous spans that can group or bridge with
+                // blocks at or after `dirty_from` (e.g. Tool -> Thinking -> Tool).
+                while resume_span_idx > 0 && is_groupable_span(resume_span_idx) {
+                    resume_span_idx -= 1;
+                }
+                if resume_span_idx == 0 {
+                    return None;
+                }
+                let (resume_prefix, _, resume_block_idx, _) = prev.spans[resume_span_idx];
+                if resume_block_idx == 0 || resume_block_idx > blocks.len() {
+                    return None;
+                }
+                Some((prev, resume_span_idx, resume_prefix, resume_block_idx))
+            });
 
         let (mut block_rows, mut spans, mut prefix, mut index) = if let Some((
             prev,
@@ -653,13 +655,26 @@ impl<'a> HeightIndex<'a> {
             resume_block_idx,
         )) = resume
         {
-            let mut block_rows = prev.block_rows.clone();
-            for block in &blocks[resume_block_idx..] {
-                block_rows.remove(&block.id);
+            // Mutate the prior memo in-place when uniquely owned (99.9% of
+            // streaming frames), avoiding O(N) HashMap clones & Vec reallocs.
+            match Arc::try_unwrap(prev) {
+                Ok(mut owned) => {
+                    for block in &blocks[resume_block_idx..] {
+                        owned.block_rows.remove(&block.id);
+                    }
+                    owned.spans.truncate(resume_span_idx);
+                    (owned.block_rows, owned.spans, resume_prefix, resume_block_idx)
+                }
+                Err(shared) => {
+                    let mut block_rows = shared.block_rows.clone();
+                    for block in &blocks[resume_block_idx..] {
+                        block_rows.remove(&block.id);
+                    }
+                    let mut spans = Vec::with_capacity(blocks.len());
+                    spans.extend_from_slice(&shared.spans[..resume_span_idx]);
+                    (block_rows, spans, resume_prefix, resume_block_idx)
+                }
             }
-            let mut spans = Vec::with_capacity(blocks.len());
-            spans.extend_from_slice(&prev.spans[..resume_span_idx]);
-            (block_rows, spans, resume_prefix, resume_block_idx)
         } else {
             (
                 HashMap::with_capacity(blocks.len()),
@@ -1384,22 +1399,24 @@ impl WrapCache {
                 total_rows: memo.total_rows,
             };
         }
-        let prev_memo = if dirty_from > 0 {
+        let prev_key = if dirty_from > 0 {
             self.height_indexes
-                .iter()
-                .filter(|((c, f, w), _)| {
-                    *f == fold_rev && *w == width && *c >= dirty_base_content_rev
-                })
-                .max_by_key(|((c, _, _), _)| *c)
-                .map(|(_, memo)| Arc::clone(memo))
+                .keys()
+                .copied()
+                .filter(|(c, f, w)| *f == fold_rev && *w == width && *c >= dirty_base_content_rev)
+                .max_by_key(|(c, _, _)| *c)
         } else {
             None
         };
+        // Take ownership of the prior memo when we are about to evict it anyway
+        // (same width, older content_rev), allowing `build_incremental` to mutate
+        // its HashMap and Vec in place via `Arc::try_unwrap`.
+        let prev_memo = prev_key.and_then(|k| self.height_indexes.remove(&k));
         let index = HeightIndex::build_incremental(
             blocks,
             width,
             self,
-            prev_memo.as_deref(),
+            prev_memo,
             dirty_from,
         );
         self.height_indexes.retain(|(c, f, w), _| {
@@ -1416,6 +1433,7 @@ impl WrapCache {
         *memoized(&mut self.streaming_blocks_memo, content_rev, || {
             blocks
                 .iter()
+                .rev()
                 .any(|block| block.lifecycle == crate::block::BlockLifecycle::Streaming)
         })
     }
@@ -1447,6 +1465,7 @@ impl WrapCache {
     /// superset of the live ones at any later time; callers apply the same
     /// window test and get what a full scan would. A clock that moves back
     /// rescans.
+    #[cfg(test)]
     pub(crate) fn transition_stamps(
         &mut self,
         blocks: &[Block],
@@ -1454,10 +1473,39 @@ impl WrapCache {
         now_ms: u64,
         window_ms: u64,
     ) -> &[u64] {
+        self.transition_stamps_incremental(blocks, content_rev, 0, u64::MAX, now_ms, window_ms)
+    }
+
+    pub(crate) fn transition_stamps_incremental(
+        &mut self,
+        blocks: &[Block],
+        content_rev: u64,
+        dirty_from: usize,
+        dirty_base_content_rev: u64,
+        now_ms: u64,
+        window_ms: u64,
+    ) -> &[u64] {
         let live = |stamp: &u64| stamp.saturating_add(window_ms) > now_ms;
         match &mut self.transition_stamps_memo {
             Some(memo) if memo.content_rev == content_rev && memo.now_ms <= now_ms => {
                 memo.stamps.retain(live);
+                memo.now_ms = now_ms;
+            }
+            Some(memo)
+                if dirty_from > 0
+                    && dirty_from <= blocks.len()
+                    && memo.content_rev >= dirty_base_content_rev
+                    && memo.now_ms <= now_ms =>
+            {
+                memo.stamps.retain(live);
+                for block in &blocks[dirty_from..] {
+                    for stamp in [block.started_ms, block.ended_ms].into_iter().flatten() {
+                        if live(&stamp) && !memo.stamps.contains(&stamp) {
+                            memo.stamps.push(stamp);
+                        }
+                    }
+                }
+                memo.content_rev = content_rev;
                 memo.now_ms = now_ms;
             }
             slot => {

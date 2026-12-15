@@ -220,15 +220,208 @@ fn run_with_runner(
     })
 }
 
-/// Outside Windows a script runs as `bash --noprofile --norc -c <script>`:
-/// no setup or epilogue is needed, the exit status is already the last
-/// command's, and skipping the rc files keeps each call fast and free of
-/// user aliases.
+/// Outside Windows a simple command with no shell metacharacters, expansions,
+/// env assignments, or shell builtins/keywords — optionally with simple safe
+/// single/double-quoted arguments — is resolved directly on PATH to skip the
+/// extra `bash --noprofile --norc -c` fork+exec (~5-8 ms per call). Everything
+/// else runs via `bash --noprofile --norc -c <script>` (or `/bin/sh`).
+#[cfg(not(windows))]
+fn parse_direct_unix_argv(command: &str) -> Option<Vec<String>> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut argv: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let mut arg = String::new();
+        while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t') {
+            match bytes[i] {
+                b'\'' => {
+                    // Single-quoted literal: everything until closing `'` is
+                    // literal in POSIX/bash; reject newlines for simplicity.
+                    i += 1;
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != b'\'' {
+                        if matches!(bytes[i], b'\n' | b'\r') {
+                            return None;
+                        }
+                        i += 1;
+                    }
+                    if i >= bytes.len() {
+                        return None; // unclosed quote
+                    }
+                    arg.push_str(&trimmed[start..i]);
+                    i += 1; // skip closing `'`
+                }
+                b'"' => {
+                    // Double-quoted literal: reject `$`, `` ` ``, `\`, `!`, and
+                    // newlines so expansions/escapes always run under bash.
+                    i += 1;
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        if matches!(bytes[i], b'$' | b'`' | b'\\' | b'!' | b'\n' | b'\r') {
+                            return None;
+                        }
+                        i += 1;
+                    }
+                    if i >= bytes.len() {
+                        return None; // unclosed quote
+                    }
+                    arg.push_str(&trimmed[start..i]);
+                    i += 1; // skip closing `"`
+                }
+                b'|' | b'&' | b';' | b'>' | b'<' | b'$' | b'`' | b'*' | b'?' | b'[' | b']'
+                | b'{' | b'}' | b'(' | b')' | b'~' | b'#' | b'!' | b'\\' | b'\n' | b'\r' => {
+                    return None;
+                }
+                _ => {
+                    let start = i;
+                    while i < bytes.len()
+                        && !matches!(
+                            bytes[i],
+                            b' ' | b'\t'
+                                | b'\''
+                                | b'"'
+                                | b'|'
+                                | b'&'
+                                | b';'
+                                | b'>'
+                                | b'<'
+                                | b'$'
+                                | b'`'
+                                | b'*'
+                                | b'?'
+                                | b'['
+                                | b']'
+                                | b'{'
+                                | b'}'
+                                | b'('
+                                | b')'
+                                | b'~'
+                                | b'#'
+                                | b'!'
+                                | b'\\'
+                                | b'\n'
+                                | b'\r'
+                        )
+                    {
+                        i += 1;
+                    }
+                    arg.push_str(&trimmed[start..i]);
+                }
+            }
+        }
+        argv.push(arg);
+    }
+    if argv.is_empty() {
+        return None;
+    }
+    Some(argv)
+}
+
+#[cfg(not(windows))]
+fn try_direct_unix_exec(
+    runner: &ProcessRunner,
+    command: &str,
+) -> Option<(PathBuf, Vec<OsString>)> {
+    let mut argv = parse_direct_unix_argv(command)?;
+    let prog = argv.remove(0);
+    if prog.is_empty() || prog.contains('=') || prog.starts_with('-') {
+        return None;
+    }
+    // Keep all bash/POSIX shell builtins and reserved words on bash so semantics never diverge.
+    if matches!(
+        prog.as_str(),
+        "cd" | "export"
+            | "unset"
+            | "set"
+            | "eval"
+            | "exec"
+            | "exit"
+            | "return"
+            | "source"
+            | "."
+            | ":"
+            | "alias"
+            | "unalias"
+            | "type"
+            | "command"
+            | "builtin"
+            | "hash"
+            | "ulimit"
+            | "umask"
+            | "jobs"
+            | "fg"
+            | "bg"
+            | "wait"
+            | "kill"
+            | "trap"
+            | "read"
+            | "shift"
+            | "test"
+            | "echo"
+            | "printf"
+            | "pwd"
+            | "true"
+            | "false"
+            | "local"
+            | "declare"
+            | "typeset"
+            | "readonly"
+            | "let"
+            | "shopt"
+            | "times"
+            | "getopts"
+            | "fc"
+            | "history"
+            | "help"
+            | "enable"
+            | "dirs"
+            | "pushd"
+            | "popd"
+            | "suspend"
+            | "logout"
+            | "time"
+            | "if"
+            | "then"
+            | "else"
+            | "elif"
+            | "fi"
+            | "for"
+            | "while"
+            | "until"
+            | "do"
+            | "done"
+            | "case"
+            | "esac"
+            | "in"
+            | "select"
+            | "function"
+            | "coproc"
+    ) {
+        return None;
+    }
+    let resolved = runner.resolver().resolve(&prog).ok().flatten()?;
+    let args = argv.into_iter().map(OsString::from).collect();
+    Some((resolved, args))
+}
+
 #[cfg(not(windows))]
 fn shell_invocation(
     runner: &ProcessRunner,
     command: &str,
 ) -> Result<(PathBuf, Vec<OsString>), ToolError> {
+    if let Some(direct) = try_direct_unix_exec(runner, command) {
+        return Ok(direct);
+    }
     let program = runner.resolve_unix_shell()?.ok_or_else(|| ToolError::Io {
         message: "no bash or /bin/sh was found".into(),
     })?;
@@ -331,6 +524,32 @@ fn powershell_program(runner: &ProcessRunner) -> Result<PathBuf, ToolError> {
 /// unchanged. Applied before the size cap so noise does not consume it; raw
 /// logs are never passed through it.
 pub(crate) fn normalize_shell_text(text: &str) -> String {
+    normalize_shell_text_cow(text).into_owned()
+}
+
+/// Zero-allocation variant of [`normalize_shell_text`] returning `Cow::Borrowed`
+/// when `text` has no control/escape sequences, PowerShell scaffolding, native
+/// error frames, or 3+ consecutive identical lines.
+pub(crate) fn normalize_shell_text_cow(text: &str) -> std::borrow::Cow<'_, str> {
+    // Fast path: clean printable ASCII/UTF-8 with no ESC, CR, or control chars
+    // skips the per-character frame state machine completely.
+    let needs_clean = text
+        .bytes()
+        .any(|b| b < 0x20 && b != b'\n' && b != b'\t' || b == 0x7f || b == 0xc2);
+    if !needs_clean {
+        return match strip_script_scaffolding(text) {
+            std::borrow::Cow::Borrowed(s) => match strip_native_error_frames(s) {
+                std::borrow::Cow::Borrowed(s2) => collapse_repeated_lines_cow(s2),
+                std::borrow::Cow::Owned(owned) => {
+                    std::borrow::Cow::Owned(collapse_repeated_lines_cow(&owned).into_owned())
+                }
+            },
+            std::borrow::Cow::Owned(owned) => {
+                let framed = strip_native_error_frames(&owned);
+                std::borrow::Cow::Owned(collapse_repeated_lines_cow(&framed).into_owned())
+            }
+        };
+    }
     let mut cleaned = String::with_capacity(text.len());
     let mut frame = String::new();
     let mut last_frame = String::new();
@@ -371,9 +590,9 @@ pub(crate) fn normalize_shell_text(text: &str) -> String {
         }
     }
     finish_line(&mut cleaned, &mut frame, &mut last_frame);
-    collapse_repeated_lines(&strip_native_error_frames(&strip_script_scaffolding(
-        &cleaned,
-    )))
+    let unscaffolded = strip_script_scaffolding(&cleaned);
+    let unframed = strip_native_error_frames(&unscaffolded);
+    std::borrow::Cow::Owned(collapse_repeated_lines_cow(&unframed).into_owned())
 }
 
 /// Shortest tail of the (ASCII) setup that is recognized when PowerShell shows only
@@ -500,12 +719,12 @@ fn strip_native_error_frames(text: &str) -> std::borrow::Cow<'_, str> {
     kept.concat().into()
 }
 
-fn collapse_repeated_lines(text: &str) -> String {
+fn collapse_repeated_lines_cow(text: &str) -> std::borrow::Cow<'_, str> {
     fn line_at(text: &str, start: usize) -> &str {
         let rest = &text[start..];
-        &rest[..rest.find('\n').map_or(rest.len(), |at| at + 1)]
+        &rest[..memchr::memchr(b'\n', rest.as_bytes()).map_or(rest.len(), |at| at + 1)]
     }
-    let mut collapsed = String::with_capacity(text.len());
+    let mut collapsed: Option<String> = None;
     let mut start = 0;
     while start < text.len() {
         let line = line_at(text, start);
@@ -532,15 +751,25 @@ fn collapse_repeated_lines(text: &str) -> String {
                 if original.ends_with('\n') { "\n" } else { "" }
             );
             if marker.len() < original.len() {
-                collapsed.push_str(&marker);
+                let out = collapsed.get_or_insert_with(|| {
+                    let mut buf = String::with_capacity(text.len());
+                    buf.push_str(&text[..start]);
+                    buf
+                });
+                out.push_str(&marker);
                 start = end;
                 continue;
             }
         }
-        collapsed.push_str(original);
+        if let Some(out) = collapsed.as_mut() {
+            out.push_str(original);
+        }
         start = end;
     }
-    collapsed
+    match collapsed {
+        Some(owned) => std::borrow::Cow::Owned(owned),
+        None => std::borrow::Cow::Borrowed(text),
+    }
 }
 
 #[cfg(test)]
@@ -845,6 +1074,59 @@ mod tests {
             "a\na\nb\nb\n",
         ] {
             assert_eq!(normalize_shell_text(text), text);
+            assert!(
+                matches!(normalize_shell_text_cow(text), std::borrow::Cow::Borrowed(_)),
+                "clean text should take zero-alloc Cow::Borrowed fast path: {text:?}"
+            );
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn direct_unix_exec_supports_safe_quotes_and_rejects_expansions() {
+        let root = fixture_root("direct-quotes");
+        let fake = write_executable(&root, "fake");
+        let runner = runner_for(&root);
+
+        // Safe single and double quotes, adjacent quotes, empty arg, globs inside quotes.
+        let (prog, args) = try_direct_unix_exec(
+            &runner,
+            r#"fake --msg "hello world" --glob='*.rs' 'literal $HOME | ok' "" pre"mid"'suf'"#,
+        )
+        .expect("safe quoted command should resolve directly");
+        assert_eq!(prog, fake);
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("--msg"),
+                OsString::from("hello world"),
+                OsString::from("--glob=*.rs"),
+                OsString::from("literal $HOME | ok"),
+                OsString::from(""),
+                OsString::from("premidsuf"),
+            ]
+        );
+
+        // Unsafe / shell-semantic constructs must fall back to bash (None).
+        for unsafe_cmd in [
+            r#"fake "hello $HOME""#,
+            r#"fake "hello `id`""#,
+            r#"fake "escaped \"quote\"""#,
+            "fake 'unclosed",
+            r#"fake "unclosed"#,
+            "fake *.rs",
+            "fake a | fake b",
+            "FOO=bar fake",
+            "fake ~/file",
+            "echo 'hello'",
+            "if true",
+        ] {
+            assert!(
+                try_direct_unix_exec(&runner, unsafe_cmd).is_none(),
+                "must fall back to bash: {unsafe_cmd}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -32,38 +32,92 @@ impl ArgumentShape {
 }
 
 /// The arguments text the executor will parse (fence stripped, one string
-/// layer unwrapped, invalid escapes repaired) and its shape. The shape is the
-/// outcome of parsing that returned text, obtained without reparsing it.
-pub(super) fn object_arguments(raw: &str) -> (Cow<'_, str>, ArgumentShape) {
+/// layer unwrapped, invalid escapes repaired), its shape, and the parsed JSON
+/// object wrapped in an `Arc<Value>` when valid so callers across validation,
+/// scheduling, preparation, and presentation can reuse it without reparsing.
+pub(super) fn parse_object_arguments(
+    raw: &str,
+) -> (Cow<'_, str>, ArgumentShape, Option<Arc<Value>>) {
     let trimmed = strip_json_fence(raw.trim());
     let shape = match serde_json::from_str::<Value>(trimmed) {
-        Ok(Value::Object(_)) => return (Cow::Borrowed(trimmed), ArgumentShape::Object),
+        Ok(value @ Value::Object(_)) => {
+            return (
+                Cow::Borrowed(trimmed),
+                ArgumentShape::Object,
+                Some(Arc::new(value)),
+            );
+        }
         Ok(Value::String(inner)) => {
-            if serde_json::from_str::<Value>(&inner).is_ok_and(|value| value.is_object()) {
-                return (Cow::Owned(inner), ArgumentShape::Object);
+            if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(&inner) {
+                return (
+                    Cow::Owned(inner),
+                    ArgumentShape::Object,
+                    Some(Arc::new(value)),
+                );
             }
-            if let Some(repaired) = repaired_json_object(&inner) {
-                return (Cow::Owned(repaired), ArgumentShape::Object);
+            if let Some((repaired, value)) = repaired_json_object_value(&inner) {
+                return (
+                    Cow::Owned(repaired),
+                    ArgumentShape::Object,
+                    Some(Arc::new(value)),
+                );
             }
             ArgumentShape::NotObject
         }
         Ok(_) => ArgumentShape::NotObject,
         Err(error) => ArgumentShape::Invalid(error),
     };
-    match repaired_json_object(trimmed) {
-        Some(repaired) => (Cow::Owned(repaired), ArgumentShape::Object),
-        None => (Cow::Borrowed(trimmed), shape),
+    match repaired_json_object_value(trimmed) {
+        Some((repaired, value)) => (
+            Cow::Owned(repaired),
+            ArgumentShape::Object,
+            Some(Arc::new(value)),
+        ),
+        None => (Cow::Borrowed(trimmed), shape, None),
+    }
+}
+
+/// The arguments text the executor will parse (fence stripped, one string
+/// layer unwrapped, invalid escapes repaired) and its shape. The shape is the
+/// outcome of parsing that returned text, obtained without reparsing it.
+pub(super) fn object_arguments(raw: &str) -> (Cow<'_, str>, ArgumentShape) {
+    let (normalized, shape, _) = parse_object_arguments(raw);
+    (normalized, shape)
+}
+
+/// Lazily memoized `Arc<Value>` cache indexed by batch position so scheduling,
+/// barrier checks, MCP dispatch, and post-processing parse each call's JSON
+/// arguments at most once.
+pub(super) struct BatchParsedArgs {
+    slots: Vec<std::sync::OnceLock<Option<Arc<Value>>>>,
+}
+
+impl BatchParsedArgs {
+    pub(super) fn new(len: usize) -> Self {
+        Self {
+            slots: (0..len).map(|_| std::sync::OnceLock::new()).collect(),
+        }
+    }
+
+    pub(super) fn get(&self, index: usize, raw: &str) -> Option<&Arc<Value>> {
+        self.slots
+            .get(index)?
+            .get_or_init(|| serde_json::from_str::<Value>(raw).ok().map(Arc::new))
+            .as_ref()
+    }
+
+    pub(super) fn get_cloned(&self, index: usize, raw: &str) -> Option<Arc<Value>> {
+        self.get(index, raw).map(Arc::clone)
     }
 }
 
 /// A strict-parseable object is left to the caller; otherwise only invalid
 /// string escapes are repaired and the result is kept when it now parses as an
 /// object. This keeps every other malformed payload failing closed.
-pub(super) fn repaired_json_object(candidate: &str) -> Option<String> {
+fn repaired_json_object_value(candidate: &str) -> Option<(String, Value)> {
     let repaired = repair_invalid_json_escapes(candidate)?;
-    serde_json::from_str::<Value>(&repaired)
-        .is_ok_and(|value| value.is_object())
-        .then_some(repaired)
+    let value = serde_json::from_str::<Value>(&repaired).ok()?;
+    value.is_object().then_some((repaired, value))
 }
 
 /// Doubles the backslash of escapes `serde_json` rejects inside strings: `\`
@@ -135,5 +189,24 @@ pub(super) fn assign_missing_call_ids(calls: &mut [ProviderToolCall], batch_id: 
         if call.id.is_empty() {
             call.id = format!("{batch_id}-tool-{index}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_object_arguments_returns_shared_arc_value_and_batch_cache_reuses_it() {
+        let (text, shape, parsed) = parse_object_arguments("```json\n{\"path\":\"a.rs\"}\n```");
+        assert_eq!(text.as_ref(), r#"{"path":"a.rs"}"#);
+        assert!(shape.is_object());
+        assert_eq!(parsed.expect("parsed")["path"], "a.rs");
+
+        let cache = BatchParsedArgs::new(2);
+        let first = cache.get_cloned(0, r#"{"server":"fs","list":true}"#).unwrap();
+        let second = cache.get_cloned(0, r#"{"server":"fs","list":true}"#).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(cache.get(1, "not-json").is_none());
     }
 }

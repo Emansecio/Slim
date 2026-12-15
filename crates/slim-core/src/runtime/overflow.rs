@@ -35,6 +35,8 @@ const OVERFLOW_PATTERNS: &[&[Part]] = &[
     &[Lit("prompt exceeds max length")],
     // Anthropic request byte-size overflow (HTTP 413).
     &[Lit("request_too_large")],
+    // Anthropic combined input + max_tokens overflow.
+    &[Lit("input length and max_tokens exceed context limit")],
     // Amazon Bedrock.
     &[Lit("input is too long for requested model")],
     // OpenAI (Completions and Responses).
@@ -59,14 +61,15 @@ const OVERFLOW_PATTERNS: &[&[Part]] = &[
         DigitsComma,
         Lit(")"),
     ],
-    // Google (Gemini).
+    // Google (Gemini / Vertex).
     &[Lit("input token count"), Gap, Lit("exceeds the maximum")],
+    &[Lit("request payload size exceeds the limit")],
     // xAI (Grok).
     &[Lit("maximum prompt length is "), Digits],
     // Groq.
     &[Lit("reduce the length of the messages")],
     // OpenRouter (most backends).
-    &[Lit("maximum context length is "), Digits, Lit(" tokens")],
+    &[Lit("maximum context length is "), DigitsComma, Lit(" tokens")],
     // OpenRouter and Poolside.
     &[
         Lit("exceeds "),
@@ -78,11 +81,11 @@ const OVERFLOW_PATTERNS: &[&[Part]] = &[
     // Together AI.
     &[
         Lit("input ("),
-        Digits,
+        DigitsComma,
         Lit(" tokens) is longer than the model"),
         Any(&["'s", "s", ""]),
         Lit(" context length ("),
-        Digits,
+        DigitsComma,
         Lit(" tokens)"),
     ],
     // GitHub Copilot.
@@ -98,7 +101,7 @@ const OVERFLOW_PATTERNS: &[&[Part]] = &[
     // Mistral.
     &[
         Lit("too large for model with "),
-        Digits,
+        DigitsComma,
         Lit(" maximum context length"),
     ],
     // DS4 server.
@@ -197,7 +200,7 @@ pub(super) fn is_context_overflow_message(message: &str) -> bool {
     let lower = message.to_lowercase();
     if NON_OVERFLOW_PREFIXES
         .iter()
-        .any(|prefix| lower.starts_with(prefix))
+        .any(|prefix| lower.contains(prefix))
         || NON_OVERFLOW_PATTERNS
             .iter()
             .any(|pattern| contains_match(&lower, pattern))
@@ -273,6 +276,29 @@ mod tests {
         assert!(!is_context_overflow_message("exceeds the limit of many"));
         assert!(!is_context_overflow_message(
             "maximum context length is 8192 words"
+        ));
+    }
+
+    #[test]
+    fn lote2_overflow_patterns_cover_anthropic_gemini_commas_and_prefixed_throttling() {
+        assert!(is_context_overflow_message(
+            "input length and max_tokens exceed context limit: 180000 + 32000 > 200000"
+        ));
+        assert!(is_context_overflow_message(
+            "Request payload size exceeds the limit: 20971520 bytes."
+        ));
+        assert!(is_context_overflow_message(
+            "This endpoint's maximum context length is 128,000 tokens."
+        ));
+        assert!(is_context_overflow_message(
+            "The input (140,000 tokens) is longer than the model's context length (128,000 tokens)."
+        ));
+        assert!(is_context_overflow_message(
+            "Prompt too large for model with 128,000 maximum context length"
+        ));
+        // Prefixed Bedrock throttling must not be classified as overflow.
+        assert!(!is_context_overflow_message(
+            "HTTP 400: Throttling error: Too many tokens, please wait"
         ));
     }
 }

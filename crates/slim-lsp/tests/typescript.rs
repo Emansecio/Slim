@@ -329,7 +329,7 @@ async fn first_workspace_symbol_query_opens_one_nearest_source_from_the_existing
         assert_eq!(outcome.meta.server, TYPESCRIPT_LANGUAGE_SERVER);
         assert_eq!(
             outcome.meta.completeness,
-            slim_core::codeintel::CodeIntelCompleteness::Unknown
+            slim_core::codeintel::CodeIntelCompleteness::Complete
         );
         assert!(outcome.payload.get("error").is_none(), "{outcome:?}");
     }
@@ -628,6 +628,10 @@ async fn cancellation_during_diagnostic_wait_or_settle_does_not_return_ready() {
         );
         if publishes {
             warm(&manager, &workspace, &source).await;
+            // Modify the file so `diagnostics()` synchronizes a fresh version
+            // and enters the settle window (an unmodified file with settled
+            // diagnostics now returns immediately in 0 ms).
+            workspace.write("src/source.ts", "const value = 2;\n");
         } else {
             let _ = manager.hover(&position(&workspace, &source)).await;
         }
@@ -642,7 +646,7 @@ async fn cancellation_during_diagnostic_wait_or_settle_does_not_return_ready() {
             tokio::spawn(async move { manager.diagnostics(&query).await })
         };
         wait_for_leases(&manager, 1).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(
             !task.is_finished(),
             "wait/settle must still be pending before cancellation"

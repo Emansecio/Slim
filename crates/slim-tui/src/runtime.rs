@@ -250,7 +250,9 @@ fn run_loop(
                 &mut stream_prefetched,
             )
         };
-        channels.lane_space.notify();
+        if !control_events.is_empty() || !stream_events.is_empty() {
+            channels.lane_space.notify_waiter();
+        }
         let data_barrier = control_requires_data_barrier(&control_events);
         let mut stream_events = Some(stream_events);
         if data_barrier {
@@ -273,7 +275,6 @@ fn run_loop(
                 dirty = true;
             }
         }
-        channels.lane_space.notify();
         for event in control_events {
             update_visible_stream_state(&event, &mut visible_stream_started);
             let effects = queue.reduce(&mut state, Action::UiEventReceived(event))?;
@@ -556,6 +557,22 @@ fn update_visible_stream_state(event: &crate::api::UiEvent, visible_stream_start
     }
 }
 
+/// Stream-lane events that cannot merge with adjacent deltas (lifecycle,
+/// tool boundaries, approvals, user echoes, errors) should render immediately
+/// at the end of the current batch instead of waiting for the 16 ms coalescing
+/// window, while staying on `events_data` to preserve FIFO order after deltas.
+fn event_requires_immediate_flush(event: &crate::api::UiEvent) -> bool {
+    !matches!(
+        event,
+        crate::api::UiEvent::AssistantDelta { .. }
+            | crate::api::UiEvent::ThinkingDelta { .. }
+            | crate::api::UiEvent::ToolProgress { .. }
+            | crate::api::UiEvent::UsageEstimate { .. }
+            | crate::api::UiEvent::UsageEstimateForRun { .. }
+            | crate::api::UiEvent::UsagePartial { .. }
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reduce_stream_events(
     queue: &mut crate::prompt_queue::PersistentQueue,
@@ -568,8 +585,12 @@ fn reduce_stream_events(
     events: Vec<crate::api::UiEvent>,
     force_flush: bool,
 ) -> io::Result<()> {
+    let mut flush_after = force_flush;
     for event in events {
         update_visible_stream_state(&event, visible_stream_started);
+        if event_requires_immediate_flush(&event) {
+            flush_after = true;
+        }
         let first_visible = !*visible_stream_started
             && matches!(
                 &event,
@@ -590,7 +611,7 @@ fn reduce_stream_events(
             }
         }
     }
-    if force_flush {
+    if flush_after {
         for event in coalescer.flush() {
             let effects = queue.reduce(state, Action::UiEventReceived(event))?;
             run_effects(channels, clipboard_tx, effects)?;
@@ -1862,9 +1883,11 @@ fn next_transition_visual_deadline_ms(
             .as_ref()
             .map(|execution| execution.ended_ms),
     );
-    for &stamp in cache.transition_stamps(
+    for &stamp in cache.transition_stamps_incremental(
         state.blocks(),
         state.revisions.content,
+        state.dirty_from_block(),
+        state.dirty_base_content_rev(),
         now_ms,
         INFO_TOAST_HIGHLIGHT_MS,
     ) {

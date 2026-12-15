@@ -813,7 +813,8 @@ pub fn upsert_mcp_server_to(
 }
 
 /// Replaces `[mcp.servers.<name>]` outright (no merge with an existing
-/// entry); used by `import --force`.
+/// entry); used by tests.
+#[cfg(test)]
 pub fn replace_mcp_server_to(
     path: &Path,
     name: &str,
@@ -831,6 +832,52 @@ pub fn mcp_server_defined_in(path: &Path, name: &str) -> Result<bool, String> {
     Ok(mcp_servers_table(&mut table).contains_key(name))
 }
 
+/// Returns all server names configured under `[mcp.servers]` in `path`.
+pub fn mcp_server_names_in(path: &Path) -> Result<Vec<String>, String> {
+    let _write_guard = CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut table = read_config_table_locked(path)?;
+    Ok(mcp_servers_table(&mut table).keys().cloned().collect())
+}
+
+/// Applies many server entries in one read/parse/write pass under `CONFIG_WRITE_LOCK`.
+/// Returns `(written, kept_existing)`.
+pub fn apply_mcp_servers_to(
+    path: &Path,
+    servers: &BTreeMap<String, FileMcpServerConfig>,
+    replace_existing: bool,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    for (name, server) in servers {
+        if server.command.is_some() && server.url.is_some() {
+            return Err(format!(
+                "mcp.servers.{name}: set either command (stdio) or url (http), not both"
+            ));
+        }
+    }
+    let _write_guard = CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut table = read_config_table_locked(path)?;
+    let mut written = Vec::new();
+    let mut kept_existing = Vec::new();
+    {
+        let entry = mcp_servers_table(&mut table);
+        for (name, server) in servers {
+            if !replace_existing && entry.contains_key(name) {
+                kept_existing.push(name.clone());
+                continue;
+            }
+            write_mcp_server_fields(entry, name, server, replace_existing);
+            written.push(name.clone());
+        }
+    }
+    if !written.is_empty() {
+        write_config_table_locked(path, &table)?;
+    }
+    Ok((written, kept_existing))
+}
+
 fn write_mcp_server(
     path: &Path,
     name: &str,
@@ -846,7 +893,16 @@ fn write_mcp_server(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut table = read_config_table_locked(path)?;
-    let entry = mcp_servers_table(&mut table);
+    write_mcp_server_fields(mcp_servers_table(&mut table), name, server, replace);
+    write_config_table_locked(path, &table)
+}
+
+fn write_mcp_server_fields(
+    entry: &mut toml::Table,
+    name: &str,
+    server: &FileMcpServerConfig,
+    replace: bool,
+) {
     let mut fields = match entry.remove(name) {
         Some(toml::Value::Table(existing)) if !replace => existing,
         _ => toml::Table::new(),
@@ -930,7 +986,6 @@ fn write_mcp_server(
         merge_into_table(&mut fields, "oauth", update);
     }
     entry.insert(name.to_owned(), toml::Value::Table(fields));
-    write_config_table_locked(path, &table)
 }
 
 /// Deletes `[mcp.servers.<name>]` from the first layer that defines it

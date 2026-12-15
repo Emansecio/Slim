@@ -701,7 +701,7 @@ fn finish_oauth_output(output: CliOutput, context: Option<HeadlessOAuthContext>)
     }
 }
 
-const UNSUPPORTED_PROVIDER_MESSAGE: &str = "unsupported provider; use openai-compatible, openai-codex, anthropic, opencode-go, opencode-zen, clinepass, command-code, xai, open-design, or devin";
+const UNSUPPORTED_PROVIDER_MESSAGE: &str = "unsupported provider; use openai-compatible, openai-codex, anthropic, opencode-go, opencode-zen, clinepass, command-code, xai, open-design, devin, or antigravity-cli";
 
 /// Maps a provider name (flag, `SLIM_PROVIDER`, stored key) to its kind; the
 /// error is the user-facing refusal shared by the headless and TUI entries.

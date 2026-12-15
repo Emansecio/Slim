@@ -11,12 +11,14 @@ workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+aho-corasick = "1"
 ignore = "0.4"
 async-trait = "0.1"
 bytes = "1"
 flate2 = "1.1"
 futures-util = "0.3"
 httpdate = "1.0.3"
+memchr = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "http2", "gzip", "zstd"] }
 rquickjs = "0.14"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -38,6 +40,14 @@ harness = false
 
 [[bench]]
 name = "compaction_selector"
+harness = false
+
+[[bench]]
+name = "universal_speed"
+harness = false
+
+[[bench]]
+name = "codemode_speed"
 harness = false
 
 # Unused here; keeps `-p slim-core` on the workspace feature set (see root Cargo.toml).

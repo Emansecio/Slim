@@ -775,6 +775,9 @@ pub enum UiEvent {
         cache_read_tokens: u64,
         cause: String,
     },
+    SpeculativeCompactionReady {
+        ready: bool,
+    },
     RequestCompleted {
         provider_latency_ms: u64,
     },
@@ -842,6 +845,13 @@ pub enum UiEvent {
     },
     SubagentsChanged {
         subagents: Vec<slim_core::runtime::SubagentInfo>,
+    },
+    SubagentUsageDelta {
+        uncached_input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        output_tokens: u64,
+        reasoning_tokens: u64,
     },
     JobOutput {
         id: String,
@@ -918,10 +928,12 @@ impl UiEvent {
             Self::UsagePartial { .. }
                 | Self::Usage { .. }
                 | Self::UsageBreakdown { .. }
+                | Self::SubagentUsageDelta { .. }
                 | Self::UsageEstimate { .. }
                 | Self::UsageEstimateForRun { .. }
                 | Self::ContextTelemetry { .. }
                 | Self::CacheDriftDetected { .. }
+                | Self::SpeculativeCompactionReady { .. }
                 | Self::RequestCompleted { .. }
         )
     }
@@ -998,7 +1010,9 @@ impl UiEvent {
                     slim_core::ProviderPhase::FirstByte => {
                         "Stream open · waiting for content".to_owned()
                     }
-                    slim_core::ProviderPhase::FirstSemantic => "Provider responding".to_owned(),
+                    slim_core::ProviderPhase::FirstSemantic => detail
+                        .filter(|text| !text.trim().is_empty())
+                        .unwrap_or_else(|| "Provider responding".to_owned()),
                     slim_core::ProviderPhase::PreparingTool => detail.map_or_else(
                         || "Preparing tool".to_owned(),
                         |name| format!("Preparing tool · {name}"),
@@ -1216,6 +1230,7 @@ impl UiEvent {
             | slim_core::EventKind::CausalBoundaryObserved { .. }
             | slim_core::EventKind::CausalAnomalyDetected { .. }
             | slim_core::EventKind::ResponseCacheHit
+            | slim_core::EventKind::ToolQueueContinuation
             | slim_core::EventKind::GoalAssurance { .. }
             | slim_core::EventKind::ToolEvidenceReused { .. }
             | slim_core::EventKind::ToolEvidenceElided { .. }
@@ -1350,14 +1365,21 @@ impl UiEvent {
                 message,
             }),
             slim_core::EventKind::ContextSnapshot {
+                request_kind: slim_core::RequestKind::ProviderTurn,
                 estimated_tokens,
                 context_window_tokens,
+                context_tokens,
                 ..
             } => Some(Self::UsageEstimate {
                 request_id,
-                context_tokens: estimated_tokens,
+                context_tokens: if context_tokens > 0 {
+                    context_tokens
+                } else {
+                    estimated_tokens
+                },
                 context_window_tokens,
             }),
+            slim_core::EventKind::ContextSnapshot { .. } => None,
         }
     }
 }
@@ -2364,6 +2386,7 @@ impl UiEvent {
                 | Self::SessionCleared { .. }
                 | Self::JobsChanged { .. }
                 | Self::SubagentsChanged { .. }
+                | Self::SubagentUsageDelta { .. }
                 | Self::JobOutput { .. }
                 | Self::PromptRunCompleted { .. }
                 | Self::PromptRunStopped { .. }
@@ -2386,6 +2409,7 @@ impl UiEvent {
                 | Self::UsageEstimateForRun { .. }
                 | Self::ContextTelemetry { .. }
                 | Self::CacheDriftDetected { .. }
+                | Self::SpeculativeCompactionReady { .. }
                 | Self::RequestCompleted { .. }
                 | Self::ToolStarted { .. }
                 | Self::ToolPrepared { .. }
@@ -3080,6 +3104,7 @@ mod tests {
                 cache_read_tokens: 100,
                 cause: "tools".into(),
             },
+            UiEvent::SpeculativeCompactionReady { ready: true },
             UiEvent::RunCompleted { run_id: 1 },
         ] {
             assert!(!event.is_control());
@@ -3110,6 +3135,80 @@ mod tests {
             })
         );
         assert!(UiEvent::RunCancelled { run_id: 1 }.is_control());
+    }
+
+    #[test]
+    fn from_core_ignores_compaction_context_snapshot() {
+        let compaction_snapshot = SessionEvent::new(
+            1,
+            EventKind::ContextSnapshot {
+                request_kind: slim_core::RequestKind::Compaction,
+                provider: "openai".into(),
+                model: "gpt-fast".into(),
+                system_bytes: 10,
+                tool_schema_bytes: 0,
+                history_bytes: 20,
+                tool_result_bytes: 0,
+                serialized_chars: 100,
+                estimated_tokens: 25,
+                context_window_tokens: 32_000,
+                context_tokens: 0,
+            },
+        );
+        assert_eq!(UiEvent::from_core(compaction_snapshot), None);
+
+        let turn_snapshot = SessionEvent::new(
+            2,
+            EventKind::ContextSnapshot {
+                request_kind: slim_core::RequestKind::ProviderTurn,
+                provider: "openai".into(),
+                model: "gpt-main".into(),
+                system_bytes: 100,
+                tool_schema_bytes: 200,
+                history_bytes: 300,
+                tool_result_bytes: 400,
+                serialized_chars: 4000,
+                estimated_tokens: 1000,
+                context_window_tokens: 128_000,
+                context_tokens: 0,
+            },
+        );
+        assert_eq!(
+            UiEvent::from_core(turn_snapshot),
+            Some(UiEvent::UsageEstimate {
+                request_id: 2,
+                context_tokens: 1000,
+                context_window_tokens: 128_000,
+            })
+        );
+    }
+
+    #[test]
+    fn from_core_uses_effective_context_tokens_over_local_estimate() {
+        let snapshot = SessionEvent::new(
+            3,
+            EventKind::ContextSnapshot {
+                request_kind: slim_core::RequestKind::ProviderTurn,
+                provider: "antigravity-cli".into(),
+                model: "gemini-4-neon".into(),
+                system_bytes: 100,
+                tool_schema_bytes: 200,
+                history_bytes: 300,
+                tool_result_bytes: 400,
+                serialized_chars: 4000,
+                estimated_tokens: 1000,
+                context_window_tokens: 1_000_000,
+                context_tokens: 858_859,
+            },
+        );
+        assert_eq!(
+            UiEvent::from_core(snapshot),
+            Some(UiEvent::UsageEstimate {
+                request_id: 3,
+                context_tokens: 858_859,
+                context_window_tokens: 1_000_000,
+            })
+        );
     }
 
     #[test]

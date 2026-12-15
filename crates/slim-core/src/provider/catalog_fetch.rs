@@ -9,10 +9,11 @@ fn build_catalog_request(
     url: &str,
     api_key: &str,
 ) -> reqwest::RequestBuilder {
-    client
-        .get(url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .timeout(CATALOG_REQUEST_TIMEOUT)
+    let mut req = client.get(url).timeout(CATALOG_REQUEST_TIMEOUT);
+    if !api_key.trim().is_empty() {
+        req = req.header("Authorization", format!("Bearer {api_key}"));
+    }
+    req
 }
 
 /// Downloads a provider model catalog with a hard size bound. `label` names

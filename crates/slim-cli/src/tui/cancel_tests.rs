@@ -674,7 +674,6 @@ fn exact_full_pending_delivery_services_cancel_without_losing_truth() {
     }
     let cancellation = CancellationToken::new();
     let mut run = PendingRun {
-        jobs: None,
         run_id: 7,
         admission: None,
         result: None,
@@ -697,7 +696,8 @@ fn exact_full_pending_delivery_services_cancel_without_losing_truth() {
             &sink,
             &mut false,
             &None,
-            &Default::default()
+            &Default::default(),
+            None
         ),
         PendingDeliveryStep::Complete
     );
@@ -728,7 +728,6 @@ fn exact_full_pending_delivery_services_shutdown() {
     }
     let cancellation = CancellationToken::new();
     let mut run = PendingRun {
-        jobs: None,
         run_id: 7,
         admission: None,
         result: None,
@@ -751,7 +750,8 @@ fn exact_full_pending_delivery_services_shutdown() {
             &sink,
             &mut false,
             &None,
-            &Default::default()
+            &Default::default(),
+            None
         ),
         PendingDeliveryStep::Shutdown
     );
@@ -774,7 +774,6 @@ fn exact_full_pending_delivery_queues_unbound_interaction_ack_without_blocking()
     }
     let request_id = InteractionRequestId("pending-input".into());
     let mut run = PendingRun {
-        jobs: None,
         run_id: 7,
         admission: None,
         result: None,
@@ -802,7 +801,8 @@ fn exact_full_pending_delivery_queues_unbound_interaction_ack_without_blocking()
             &sink,
             &mut false,
             &None,
-            &Default::default()
+            &Default::default(),
+            None
         ),
         PendingDeliveryStep::Pending
     );
@@ -823,7 +823,8 @@ fn exact_full_pending_delivery_queues_unbound_interaction_ack_without_blocking()
             &sink,
             &mut false,
             &None,
-            &Default::default()
+            &Default::default(),
+            None
         ),
         PendingDeliveryStep::Complete
     );
@@ -853,7 +854,6 @@ fn exact_full_pending_delivery_queues_unbound_interaction_ack_without_blocking()
 fn pending_run_cancel_is_recorded_and_interrupts_projector() {
     let cancellation = CancellationToken::new();
     let mut run = PendingRun {
-        jobs: None,
         run_id: 1,
         admission: None,
         result: Some(Ok(Ok(execution(ExitCode::Success)))),

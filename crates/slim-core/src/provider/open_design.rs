@@ -249,6 +249,7 @@ pub async fn fetch_open_design_catalog(
 pub struct OpenDesignAdapter {
     inner: OpenAiCompatibleAdapter,
     model_id: String,
+    accepts_images: bool,
 }
 
 impl OpenDesignAdapter {
@@ -263,15 +264,27 @@ impl OpenDesignAdapter {
                 message: format!("unsupported Open Design model: {model}"),
             });
         }
+        let accepts_images = open_design_model(model).is_some_and(|m| m.accepts_images);
         let mut config = ProviderConfig::openai(endpoint, model, api_key);
         if let Some(effort) = reasoning_effort.filter(|e| !e.is_empty()) {
             config = config.with_reasoning_effort(effort);
         }
-        let inner = OpenAiCompatibleAdapter::new(config)?;
+        let inner = OpenAiCompatibleAdapter::new(config)?
+            .with_tool_result_images(accepts_images)
+            .with_closing_tool_choice(true)
+            .with_prompt_cache_key(super::is_openai_gpt_model(model))
+            .with_chat_cache_breakpoints(super::is_chat_cache_breakpoint_model(model));
         Ok(Self {
             inner,
             model_id: model.into(),
+            accepts_images,
         })
+    }
+
+    pub fn with_accepts_images(mut self, accepts_images: bool) -> Self {
+        self.accepts_images = accepts_images;
+        self.inner = self.inner.with_tool_result_images(accepts_images);
+        self
     }
 
     pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
@@ -288,6 +301,15 @@ impl OpenDesignAdapter {
         self.inner.config.max_output_tokens = tokens.max(1);
         self
     }
+
+    pub fn with_session_id(mut self, session_id: &str) -> Self {
+        self.inner = self.inner.with_session_id(session_id);
+        self
+    }
+
+    fn is_claude_model(&self) -> bool {
+        self.model_id.to_ascii_lowercase().contains("claude")
+    }
 }
 
 impl ProviderAdapter for OpenDesignAdapter {
@@ -299,8 +321,20 @@ impl ProviderAdapter for OpenDesignAdapter {
         ProviderKind::OpenAiCompatible
     }
 
+    fn fork_conversation(&self) -> Option<Self> {
+        Some(Self {
+            inner: self.inner.fork_conversation()?,
+            model_id: self.model_id.clone(),
+            accepts_images: self.accepts_images,
+        })
+    }
+
     fn model(&self) -> &str {
         &self.model_id
+    }
+
+    fn accepts_tool_result_images(&self) -> bool {
+        self.accepts_images
     }
     fn capabilities(&self) -> ProviderCapabilities {
         self.inner.capabilities()
@@ -314,6 +348,29 @@ impl ProviderAdapter for OpenDesignAdapter {
         super::gateway_reasoning_levels(self.kind(), &self.model_id)
             .contains(&"low")
             .then_some("low")
+    }
+
+    fn with_adaptive_reasoning_effort(
+        &self,
+        request: PreparedProviderRequest,
+        effort: &str,
+    ) -> PreparedProviderRequest {
+        if self.is_claude_model() {
+            return request;
+        }
+        if super::gateway_reasoning_levels(self.kind(), &self.model_id).contains(&effort) {
+            super::lower_request_reasoning_effort(self, request, effort)
+        } else {
+            request
+        }
+    }
+
+    fn fast_compaction_model(&self) -> Option<(&'static str, u64)> {
+        let lower = self.model_id.to_ascii_lowercase();
+        if lower.contains("flash") || lower.contains("fast") || lower.contains("haiku") || lower.contains("mini") {
+            return None;
+        }
+        Some(("deepseek-v4.1-flash", 1_000_000))
     }
 
     fn materialize_prompt_cache_intent(&self, body: &mut Value) {

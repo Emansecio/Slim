@@ -22,6 +22,7 @@ struct EventQueue {
     state: Mutex<EventQueueState>,
     not_empty: Condvar,
     not_full: Condvar,
+    not_empty_async: tokio::sync::Notify,
 }
 
 fn lock_event_queue(queue: &EventQueue) -> MutexGuard<'_, EventQueueState> {
@@ -77,6 +78,7 @@ impl SessionEventSender {
             }),
             not_empty: Condvar::new(),
             not_full: Condvar::new(),
+            not_empty_async: tokio::sync::Notify::new(),
         });
         (
             Self {
@@ -104,6 +106,7 @@ impl SessionEventSender {
         state.events.push_back(event);
         state.high_watermark = state.high_watermark.max(state.events.len());
         self.queue.not_empty.notify_one();
+        self.queue.not_empty_async.notify_one();
         Ok(())
     }
 
@@ -123,6 +126,7 @@ impl SessionEventSender {
                 state.events.push_back(event.take().expect("pending event"));
                 state.high_watermark = state.high_watermark.max(state.events.len());
                 self.queue.not_empty.notify_one();
+                self.queue.not_empty_async.notify_one();
                 return SendOutcome::Sent;
             }
             if self.cancellation.is_cancelled() {
@@ -133,6 +137,7 @@ impl SessionEventSender {
                     state.events.remove(index);
                     state.events.push_back(event.take().expect("pending event"));
                     self.queue.not_empty.notify_one();
+                    self.queue.not_empty_async.notify_one();
                     return SendOutcome::Sent;
                 }
             }
@@ -183,6 +188,7 @@ impl Drop for SessionEventSender {
         state.sender_count = state.sender_count.saturating_sub(1);
         if state.sender_count == 0 {
             self.queue.not_empty.notify_all();
+            self.queue.not_empty_async.notify_waiters();
         }
     }
 }
@@ -256,6 +262,22 @@ impl SessionEventReceiver {
 
     pub fn try_iter(&self) -> impl Iterator<Item = SessionEvent> + '_ {
         std::iter::from_fn(move || self.try_recv().ok())
+    }
+
+    /// Asynchronously receives the next event without pinning a blocking OS thread.
+    pub async fn recv_async(&self) -> Option<SessionEvent> {
+        loop {
+            let notified = self.queue.not_empty_async.notified();
+            tokio::pin!(notified);
+            // Register the waiter BEFORE checking the queue so a concurrent
+            // `notify_waiters()` on sender drop can never be missed.
+            notified.as_mut().enable();
+            match self.try_recv() {
+                Ok(event) => return Some(event),
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => notified.await,
+            }
+        }
     }
 }
 
@@ -381,6 +403,17 @@ impl AppHandle {
         self.event_sender = Some(sender);
     }
 
+    pub(crate) fn event_sender(&self) -> Option<SessionEventSender> {
+        self.event_sender.clone()
+    }
+
+    pub(crate) fn replace_event_sender(
+        &mut self,
+        sender: Option<SessionEventSender>,
+    ) -> Option<SessionEventSender> {
+        std::mem::replace(&mut self.event_sender, sender)
+    }
+
     pub fn set_run_journal(&mut self, journal: Arc<Mutex<crate::session::ManualRunJournal>>) {
         self.run_journal = Some(journal);
     }
@@ -393,17 +426,21 @@ impl AppHandle {
             return Err("event sequence must increase");
         }
         self.last_event_seq = Some(event.seq);
-        if !try_coalesce_event_vec(&mut self.events, &event) {
-            self.events.push(event.clone());
-        }
-        // Final tool output goes through the bounded queue with its terminal;
-        // only transient progress and text deltas are cancel-droppable.
-        if self
-            .event_sender
-            .as_ref()
-            .is_some_and(|sender| sender.send_interruptible(event) == SendOutcome::Disconnected)
-        {
-            self.event_sender = None;
+        if self.event_sender.is_some() {
+            if !try_coalesce_event_vec(&mut self.events, &event) {
+                self.events.push(event.clone());
+            }
+            // Final tool output goes through the bounded queue with its terminal;
+            // only transient progress and text deltas are cancel-droppable.
+            if self
+                .event_sender
+                .as_ref()
+                .is_some_and(|sender| sender.send_interruptible(event) == SendOutcome::Disconnected)
+            {
+                self.event_sender = None;
+            }
+        } else if !try_coalesce_event_vec(&mut self.events, &event) {
+            self.events.push(event);
         }
         Ok(())
     }
@@ -416,14 +453,18 @@ impl AppHandle {
             return Err("event sequence must increase");
         }
         self.last_event_seq = Some(event.seq);
-        if !try_coalesce_event_vec(&mut self.events, &event) {
-            self.events.push(event.clone());
-        }
-        if let Some(sender) = &self.event_sender {
-            match sender.try_send(event) {
-                Ok(()) | Err(TrySendError::Full(_)) => {}
-                Err(TrySendError::Disconnected(_)) => self.event_sender = None,
+        if self.event_sender.is_some() {
+            if !try_coalesce_event_vec(&mut self.events, &event) {
+                self.events.push(event.clone());
             }
+            if let Some(sender) = &self.event_sender {
+                match sender.try_send(event) {
+                    Ok(()) | Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Disconnected(_)) => self.event_sender = None,
+                }
+            }
+        } else if !try_coalesce_event_vec(&mut self.events, &event) {
+            self.events.push(event);
         }
         Ok(())
     }
@@ -1001,5 +1042,28 @@ mod tests {
             EventKind::ToolProgress { preview, .. } if preview == "other latest"
         ));
         assert_eq!(app.events()[1].seq, 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recv_async_never_misses_concurrent_send_or_sender_drop() {
+        for _ in 0..64 {
+            let (tx, rx) = SessionEventSender::bounded(8, CancellationToken::new());
+            let producer = tokio::spawn(async move {
+                let _ = tx.try_send(SessionEvent::new(
+                    1,
+                    EventKind::AssistantTextDelta { text: "ok".into() },
+                ));
+                drop(tx);
+            });
+            let first = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv_async())
+                .await
+                .expect("recv_async timed out waiting for event");
+            assert!(first.is_some());
+            let second = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv_async())
+                .await
+                .expect("recv_async timed out waiting for disconnect");
+            assert!(second.is_none());
+            producer.await.unwrap();
+        }
     }
 }

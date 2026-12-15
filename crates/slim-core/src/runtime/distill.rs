@@ -13,12 +13,12 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 
-const MIN_JSON_DISTILL_BYTES: usize = 1_024;
+const MIN_JSON_DISTILL_BYTES: usize = 512;
 const MAX_JSON_DISTILL_BYTES: usize = 4 * 1024 * 1024;
-const MIN_TABLE_ITEMS: usize = 4;
+const MIN_TABLE_ITEMS: usize = 3;
 const MAX_TABLE_COLS: usize = 20;
-const MAX_CELL_CHARS: usize = 240;
-const MIN_LOG_DISTILL_BYTES: usize = 1_536;
+const MAX_CELL_CHARS: usize = 200;
+const MIN_LOG_DISTILL_BYTES: usize = 1_024;
 
 /// Result of distilling a JSON payload into a compact model-facing string.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,6 +38,10 @@ pub(crate) fn distill_json_for_model(raw: &str) -> Option<DistilledJson> {
     }
     let trimmed = raw.trim();
     if !(trimmed.starts_with('[') || trimmed.starts_with('{')) {
+        return None;
+    }
+    let outer_ws = orig.saturating_sub(trimmed.len());
+    if !may_benefit_from_json_distill(trimmed, outer_ws) {
         return None;
     }
     let value: Value = serde_json::from_str(trimmed).ok()?;
@@ -61,8 +65,8 @@ pub(crate) fn distill_json_for_model(raw: &str) -> Option<DistilledJson> {
     };
 
     let distilled_bytes = candidate.len();
-    // Require at least 30% byte reduction to justify rewriting the shape.
-    if distilled_bytes > orig.saturating_mul(70) / 100 {
+    // Require at least 20% byte reduction to justify rewriting the shape.
+    if distilled_bytes > orig.saturating_mul(80) / 100 {
         return None;
     }
     Some(DistilledJson {
@@ -71,6 +75,81 @@ pub(crate) fn distill_json_for_model(raw: &str) -> Option<DistilledJson> {
         original_bytes: orig,
         distilled_bytes,
     })
+}
+
+/// Cheap single-pass lexical pre-scan before paying for `serde_json::from_str`.
+/// Returns `false` only when `trimmed` is already compact JSON that cannot
+/// trigger table rendering (`[{`), pruning (`null`, `""`, `[]`, `{}`,
+/// `"signature"`), whitespace stripping, or escape shortening (`\u`, `\/`).
+fn may_benefit_from_json_distill(trimmed: &str, outer_ws: usize) -> bool {
+    let b = trimmed.as_bytes();
+    let len = b.len();
+    let mut i = 0;
+    let mut in_string = false;
+    let mut str_start = 0usize;
+    let mut prev_structural = 0u8;
+    let mut ws_outside = outer_ws;
+    if ws_outside >= 16 {
+        return true;
+    }
+    while i < len {
+        let ch = b[i];
+        if in_string {
+            if ch == b'\\' {
+                if matches!(b.get(i + 1), Some(b'u' | b'/')) {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            if ch == b'"' {
+                let slen = i - str_start;
+                if slen == 0 || (slen == 9 && &b[str_start..i] == b"signature") {
+                    return true;
+                }
+                in_string = false;
+                prev_structural = b'"';
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'"' => {
+                in_string = true;
+                str_start = i + 1;
+            }
+            b' ' | b'\n' | b'\r' | b'\t' => {
+                ws_outside += 1;
+                if ws_outside >= 16 {
+                    return true;
+                }
+            }
+            b'n' => return true, // `null` literal outside strings
+            b'{' => {
+                if prev_structural == b'[' {
+                    return true;
+                }
+                prev_structural = b'{';
+            }
+            b'}' => {
+                if prev_structural == b'{' {
+                    return true;
+                }
+                prev_structural = b'}';
+            }
+            b']' => {
+                if prev_structural == b'[' {
+                    return true;
+                }
+                prev_structural = b']';
+            }
+            other => {
+                prev_structural = other;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn try_render_envelope_table(map: &Map<String, Value>) -> Option<String> {
@@ -136,11 +215,12 @@ fn try_render_table(
 
     // Keep columns that appear in at least 10% of rows (capped at MAX_TABLE_COLS).
     let min_presence = (items.len() / 10).max(1);
-    let active_cols: Vec<&str> = key_order
+    let qualifying_cols: Vec<&str> = key_order
         .into_iter()
         .filter(|k| key_counts.get(k).copied().unwrap_or(0) >= min_presence)
-        .take(MAX_TABLE_COLS)
         .collect();
+    let dropped_cols = qualifying_cols.len().saturating_sub(MAX_TABLE_COLS);
+    let active_cols: Vec<&str> = qualifying_cols.into_iter().take(MAX_TABLE_COLS).collect();
     if active_cols.is_empty() {
         return None;
     }
@@ -199,6 +279,9 @@ fn try_render_table(
     if var_cols.is_empty() {
         return Some(out.trim_end().to_owned());
     }
+    if dropped_cols > 0 {
+        let _ = writeln!(out, "dropped_cols: {dropped_cols}");
+    }
     let _ = writeln!(out, "cols: {}", var_cols.join(" | "));
     for item in items {
         let Some(obj) = item.as_object() else { continue };
@@ -256,8 +339,24 @@ fn format_cell(v: &Value) -> String {
 fn prune_json_value(v: &Value) -> Value {
     match v {
         Value::Object(map) => {
+            let has_ts_signature = map
+                .get("signature")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let sig_has_jsdoc = has_ts_signature
+                && map
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.starts_with("/** "));
             let mut pruned = Map::new();
             for (k, val) in map {
+                if has_ts_signature
+                    && (k == "inputSchema"
+                        || k == "outputSchema"
+                        || (sig_has_jsdoc && k == "description"))
+                {
+                    continue;
+                }
                 let p = prune_json_value(val);
                 if !is_empty_value(&p) {
                     pruned.insert(k.clone(), p);
@@ -325,7 +424,7 @@ pub(crate) fn distill_generic_log(raw: &str) -> Option<String> {
     }
     let cleaned = strip_ansi_and_cr(raw);
     let lines: Vec<&str> = cleaned.lines().collect();
-    if lines.len() < 40 {
+    if lines.len() < 25 {
         return None;
     }
 
@@ -340,18 +439,24 @@ pub(crate) fn distill_generic_log(raw: &str) -> Option<String> {
         .collect();
 
     let total = lines.len();
-    let head_keep = 20usize;
-    let tail_start = total.saturating_sub(30);
+    let head_keep = 12usize;
+    let tail_start = total.saturating_sub(18);
     let mut emitted_templates: HashMap<String, usize> = HashMap::new();
     let mut out = String::with_capacity(cleaned.len() / 2);
     let mut collapsed_lines = 0usize;
 
+    let mut unmentioned_omitted = 0usize;
+    let mut emitted_omission_marker = false;
     for (idx, (&line, tmpl)) in lines.iter().zip(templates.iter()).enumerate() {
         let is_important = is_signal_line(line);
         let in_head_or_tail = idx < head_keep || idx >= tail_start;
         let freq = counts.get(tmpl).copied().unwrap_or(1);
 
         if is_important || (in_head_or_tail && freq < 8) {
+            if unmentioned_omitted > 0 && idx >= tail_start && !emitted_omission_marker {
+                let _ = writeln!(out, "[... {unmentioned_omitted} non-signal lines omitted ...]");
+                emitted_omission_marker = true;
+            }
             out.push_str(line);
             out.push('\n');
             continue;
@@ -370,17 +475,25 @@ pub(crate) fn distill_generic_log(raw: &str) -> Option<String> {
         }
 
         if in_head_or_tail {
+            if unmentioned_omitted > 0 && idx >= tail_start && !emitted_omission_marker {
+                let _ = writeln!(out, "[... {unmentioned_omitted} non-signal lines omitted ...]");
+                emitted_omission_marker = true;
+            }
             out.push_str(line);
             out.push('\n');
         } else {
             collapsed_lines += 1;
+            unmentioned_omitted += 1;
         }
+    }
+    if unmentioned_omitted > 0 && !emitted_omission_marker {
+        let _ = writeln!(out, "[... {unmentioned_omitted} non-signal lines omitted ...]");
     }
 
     if collapsed_lines == 0 {
         return None;
     }
-    if out.len() > raw.len().saturating_mul(70) / 100 {
+    if out.len() > raw.len().saturating_mul(75) / 100 {
         return None;
     }
     Some(out.trim_end().to_owned())
@@ -520,5 +633,48 @@ mod tests {
         assert!(distilled.contains("similar lines:"));
         assert!(!distilled.contains("\x1b["));
         assert!(distilled.len() * 100 < log.len() * 50);
+    }
+
+    #[test]
+    fn json_prescan_skips_already_compact_non_prunable_json_and_accepts_candidates() {
+        // Compact JSON with source code containing spaces, `{}`, `[]`, `null` inside strings
+        // must be rejected by the cheap pre-scan without parsing.
+        let code_body = "fn main() { let arr = []; let x = null;    let y = 1; }\n".repeat(20);
+        let compact = serde_json::to_string(&json!({
+            "path": "src/lib.rs",
+            "lines": 40,
+            "content": code_body,
+            "tags": ["rust", "core"]
+        }))
+        .unwrap();
+        assert!(compact.len() >= MIN_JSON_DISTILL_BYTES);
+        assert!(
+            !may_benefit_from_json_distill(&compact, 0),
+            "already-compact JSON without nulls/empties/object-arrays should short-circuit"
+        );
+        assert!(distill_json_for_model(&compact).is_none());
+
+        // Compact object array still passes pre-scan and distills to a table.
+        let compact_rows = serde_json::to_string(&json!({
+            "items": (0..20).map(|i| json!({"id": i, "kind": "file", "path": format!("src/f{i}.rs")})).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        assert!(may_benefit_from_json_distill(&compact_rows, 0));
+        assert_eq!(
+            distill_json_for_model(&compact_rows).unwrap().kind,
+            "JSON->table"
+        );
+
+        // Compact JSON with pruned nulls/empties still passes pre-scan.
+        let with_nulls = serde_json::to_string(&json!({
+            "id": 1,
+            "a": Value::Null,
+            "b": "",
+            "c": [],
+            "d": {},
+            "payload": "ok"
+        }))
+        .unwrap();
+        assert!(may_benefit_from_json_distill(&with_nulls, 0));
     }
 }

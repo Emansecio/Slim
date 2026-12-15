@@ -1122,6 +1122,7 @@ fn protocol_failure_retains_later_usage_without_publishing_more_content() {
                 serialized_chars: 0,
                 estimated_tokens: 0,
                 context_window_tokens: 0,
+                context_tokens: 0,
             },
         ))
         .unwrap();
@@ -2785,11 +2786,12 @@ fn todo_reviews_are_bounded_and_do_not_invent_statuses() {
         title: "verify".into(),
         status: "in_progress".into(),
     }];
-    // First reminder rides the already-needed turn immediately after task creation.
-    assert!(cadence.after_batch(&items));
-    for _ in 0..3 {
+    // Creating a todo list does not immediately trigger a redundant progress review.
+    assert!(!cadence.after_batch(&items));
+    for _ in 0..7 {
         assert!(!cadence.after_batch(&items));
     }
+    // Single reminder after 8 unchanged batches, then silent for the rest of the run.
     assert!(cadence.after_batch(&items));
     for _ in 0..20 {
         assert!(!cadence.after_batch(&items));
@@ -2801,7 +2803,7 @@ fn todo_reviews_are_bounded_and_do_not_invent_statuses() {
         items[0].status = status.into();
         let mut fresh = TodoCadence::default();
         assert!(!fresh.before_final(&items));
-        for _ in 0..5 {
+        for _ in 0..10 {
             assert!(!fresh.after_batch(&items));
         }
     }
@@ -2810,6 +2812,65 @@ fn todo_reviews_are_bounded_and_do_not_invent_statuses() {
     }))
     .unwrap();
     assert_eq!(legacy.id, None);
+}
+
+#[test]
+fn verify_before_finish_ignores_docs_only_edits_and_recognizes_local_scripts() {
+    assert!(!agent_loop::has_code_or_build_mutation(&[
+        "README.md".into(),
+        "docs/guide.mdx".into(),
+        "CHANGELOG.md".into(),
+    ]));
+    assert!(agent_loop::has_code_or_build_mutation(&[
+        "README.md".into(),
+        "src/lib.rs".into(),
+    ]));
+    assert!(agent_loop::has_code_or_build_mutation(&[]));
+
+    for cmd in [
+        "./scripts/check.sh",
+        "cd app && ./scripts/check.sh --fast",
+        "pnpm check",
+        "just test",
+        "cargo nextest run",
+        "zig test src/main.zig",
+    ] {
+        let call = ProviderToolCall {
+            id: "c1".into(),
+            name: "shell".into(),
+            arguments: json!({"command": cmd}).to_string(),
+        };
+        assert!(
+            agent_loop::is_verification_check_call(&call),
+            "expected verification check recognition for `{cmd}`"
+        );
+    }
+    let non_check = ProviderToolCall {
+        id: "c2".into(),
+        name: "shell".into(),
+        arguments: json!({"command": "ls -la"}).to_string(),
+    };
+    assert!(!agent_loop::is_verification_check_call(&non_check));
+}
+
+#[test]
+fn format_initial_budget_limits_and_without_workspace_snapshot_strip_marker() {
+    let uncapped = AgentLoopConfig::default();
+    assert_eq!(agent_loop::format_initial_budget_limits(&uncapped), None);
+
+    let bounded = AgentLoopConfig {
+        max_turns: 12,
+        time_budget: Some(std::time::Duration::from_secs(300)),
+        max_total_tokens: Some(50_000),
+        ..AgentLoopConfig::default()
+    };
+    let line = agent_loop::format_initial_budget_limits(&bounded).expect("limits line");
+    assert!(line.contains("12 turns"), "{line}");
+    assert!(line.contains("5.0 min wall time"), "{line}");
+    assert!(line.contains("50000 total tokens"), "{line}");
+
+    let prompt = format!("fix auth{}{}", workspace::RESOURCE_BUDGET_MARKER, format!(" {line}"));
+    assert_eq!(workspace::without_workspace_snapshot(&prompt), "fix auth");
 }
 
 #[test]
@@ -2843,7 +2904,7 @@ fn a_batch_of_results_shares_one_presentation_budget() {
         (results, presentations)
     };
     // A batch under the cap is untouched.
-    let (results, presentations) = present(4);
+    let (results, presentations) = present(2);
     for (result, presentation) in results.iter().zip(&presentations) {
         assert_eq!(presentation.text, result.output);
         assert!(presentation.complete);
@@ -2897,7 +2958,7 @@ fn present_results(
 
 #[test]
 fn small_and_repeated_results_are_not_charged_to_the_batch_cap() {
-    let page = |letter: &str| letter.repeat(16 * 1024);
+    let page = |letter: &str| letter.repeat(7 * 1024);
     // Six large reads and a receipt: the receipt is under an equal share of
     // the cap and reaches the model whole; the reads share the rest.
     let receipt =
@@ -2914,7 +2975,8 @@ fn small_and_repeated_results_are_not_charged_to_the_batch_cap() {
     assert!(reads <= AgentLoopConfig::DEFAULT_MAX_BATCH_RESULT_BYTES + 6 * 128);
     assert!(presented[..6]
         .iter()
-        .all(|presentation| !presentation.complete && presentation.text.len() > 8 * 1024));
+        .all(|presentation| !presentation.complete
+            && presentation.text.len() > AgentLoopConfig::DEFAULT_MAX_BATCH_RESULT_BYTES / 8));
 
     // Two of five reads are already in context: they cost a pointer, so the
     // three new ones fit the cap and are not cut.
@@ -2970,13 +3032,79 @@ fn anthropic_refusal_and_context_window_stops_are_filtered_and_truncated() {
     use recovery::ProviderTurnStop;
     for (reason, stop) in [
         ("refusal", ProviderTurnStop::Filtered),
-        ("model_context_window_exceeded", ProviderTurnStop::Truncated),
+        (
+            "model_context_window_exceeded",
+            ProviderTurnStop::ContextWindowExceeded,
+        ),
         ("max_tokens", ProviderTurnStop::Truncated),
         ("end_turn", ProviderTurnStop::Normal),
     ] {
         assert_eq!(classify_provider_stop_reason(reason, &[]).unwrap(), stop);
     }
     assert!(classify_provider_stop_reason("pause_turn_unknown", &[]).is_err());
+
+    // R1: parsed Anthropic 413 `request_too_large` and shadowed metadata codes must classify as overflow.
+    let anthropic_413 = ProviderError::Api {
+        metadata: Box::new(crate::provider::ProviderErrorMetadata {
+            status: Some(413),
+            error_type: Some("request_too_large".into()),
+            code: None,
+            detail_code: Some("generic_detail".into()),
+            retry_after: None,
+        }),
+        message: "Request exceeds the maximum size".into(),
+    };
+    assert!(recovery::is_context_overflow_error(&anthropic_413));
+
+    // R6: is_fast_model_rejection must NOT match arbitrary HTTP 400/422 or overflow errors.
+    assert!(!compaction_foreground::is_fast_model_rejection(
+        &ProviderError::Http {
+            status: 400,
+            message: "prompt is too long".into(),
+            retry_after: None,
+        }
+    ));
+    assert!(!compaction_foreground::is_fast_model_rejection(
+        &ProviderError::Http {
+            status: 400,
+            message: "image exceeds 5 MiB limit".into(),
+            retry_after: None,
+        }
+    ));
+    assert!(compaction_foreground::is_fast_model_rejection(
+        &ProviderError::Http {
+            status: 404,
+            message: "model 'fast-x' not found".into(),
+            retry_after: None,
+        }
+    ));
+
+    // R5: shrink_history_to_fit elides earlier tool images in a single-prompt multi-turn tool loop.
+    let mut single_prompt = vec![
+        ProviderMessage::user("inspect screenshots"),
+        ProviderMessage::assistant("", vec![crate::provider::ProviderToolCall {
+            id: "c1".into(),
+            name: "screenshot".into(),
+            arguments: "{}".into(),
+        }]),
+        ProviderMessage::tool("screenshot", "c1", "captured").with_content_blocks(vec![
+            crate::provider::ProviderContentBlock::image("image/png", "A".repeat(2048)),
+        ]),
+        ProviderMessage::assistant("", vec![crate::provider::ProviderToolCall {
+            id: "c2".into(),
+            name: "screenshot".into(),
+            arguments: "{}".into(),
+        }]),
+        ProviderMessage::tool("screenshot", "c2", "captured2").with_content_blocks(vec![
+            crate::provider::ProviderContentBlock::image("image/png", "B".repeat(2048)),
+        ]),
+    ];
+    let mut step = 1usize; // elide_earlier_tool_images step
+    let stats = history_elision::shrink_history_to_fit(&mut single_prompt, &mut step)
+        .expect("must elide earlier tool image even when latest_user == 0");
+    assert_eq!(stats.elided, 1);
+    assert!(single_prompt[2].content_blocks.is_empty());
+    assert_eq!(single_prompt[4].content_blocks.len(), 1);
 }
 
 #[test]
@@ -2990,14 +3118,14 @@ fn the_models_own_todo_updates_do_not_spend_the_stale_list_reminder() {
         }]
     };
     let mut cadence = TodoCadence::default();
-    // Creation, then two updates of the model's own: only creation is nudged.
-    assert!(cadence.after_batch(&item("pending")));
+    // Creation and model updates do not nudge or consume the stale-list reminder.
+    assert!(!cadence.after_batch(&item("pending")));
     assert!(!cadence.after_batch(&item("in_progress")));
     let mut updated = item("in_progress");
     updated[0].reason = Some("waiting".into());
     assert!(!cadence.after_batch(&updated));
-    // The list then goes stale: the second reminder is still available.
-    for _ in 0..3 {
+    // The list then goes stale for 8 unchanged batches: the single reminder fires.
+    for _ in 0..7 {
         assert!(!cadence.after_batch(&updated));
     }
     assert!(cadence.after_batch(&updated));
@@ -3866,6 +3994,31 @@ fn multimodal_requests_are_not_eligible_for_text_estimator_calibration() {
 
     assert!(messages_are_text_only(&[text]));
     assert!(!messages_are_text_only(&[image]));
+}
+
+#[test]
+fn only_providers_whose_usage_measures_the_serialized_request_calibrate() {
+    use crate::provider::{provider_kind_name, usage_measures_serialized_request, ProviderKind};
+    assert!(!usage_measures_serialized_request(provider_kind_name(
+        ProviderKind::AntigravityCli
+    )));
+    for kind in [
+        ProviderKind::OpenAiCompatible,
+        ProviderKind::OpenAiCodex,
+        ProviderKind::Anthropic,
+        ProviderKind::OpenCodeGo,
+        ProviderKind::OpenCodeZen,
+        ProviderKind::ClinePass,
+        ProviderKind::CommandCode,
+        ProviderKind::Xai,
+        ProviderKind::OpenDesign,
+        ProviderKind::Devin,
+    ] {
+        assert!(
+            usage_measures_serialized_request(provider_kind_name(kind)),
+            "{kind:?} must keep calibrating its local request estimate"
+        );
+    }
 }
 
 #[test]

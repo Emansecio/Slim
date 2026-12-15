@@ -93,11 +93,31 @@ pub fn kill_process_tree(pid: u32) {
         .output();
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 pub fn kill_process_tree(pid: u32) {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    if raw_pid <= 0 {
+        return;
+    }
     // Negative PID targets the process group the server was spawned in (see
     // StdioProcessFactory::spawn); fall back to the bare PID for processes
-    // that are not group leaders.
+    // that are not group leaders. Direct `libc::kill` avoids spawning
+    // subprocesses inside `Drop`.
+    // SAFETY: `raw_pid > 0` guarantees `-raw_pid` is strictly negative and
+    // never `-1` (which would broadcast to every process).
+    let group_ok = unsafe { libc::kill(-raw_pid, libc::SIGKILL) } == 0;
+    if !group_ok {
+        // SAFETY: `raw_pid > 0` addresses one specific process.
+        unsafe {
+            libc::kill(raw_pid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(all(not(windows), not(unix)))]
+pub fn kill_process_tree(pid: u32) {
     let group = std::process::Command::new("kill")
         .args(["-9", &format!("-{pid}")])
         .output();
@@ -171,5 +191,20 @@ mod tests {
         assert!(bounded.ends_with('x'));
         // The kept suffix must be ~the full limit, not len - limit.
         assert!(bounded.len() >= STDERR_TAIL_BYTES - 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_process_tree_terminates_child_directly_via_libc_kill() {
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30").process_group(0);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        let pid = child.id().expect("child pid");
+        kill_process_tree(pid);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+            .await
+            .expect("child must exit promptly after libc::kill")
+            .expect("wait status");
+        assert!(!status.success(), "SIGKILL must terminate child cleanly");
     }
 }

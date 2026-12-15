@@ -7,20 +7,23 @@ pub(super) fn push_runtime_event(
 ) -> Result<(), ProviderError> {
     let persistence = if crate::session::ManualRunJournal::event_persists_to_journal(&kind) {
         if let Some(journal) = &app.run_journal {
-            let record = || {
-                lock_journal(journal)
-                    .and_then(|mut journal| journal.record_event(&kind).map_err(journal_error))
-            };
-            // An append the journal syncs to disk stalls the thread for the
-            // fsync. On a multi-thread runtime that thread is one of few workers
-            // (the provider stream and MCP share them), so it hands its tasks
-            // over for the duration instead of holding them.
-            if crate::session::ManualRunJournal::event_reaches_disk(&kind)
-                && on_multi_thread_runtime()
+            // Only hand the worker thread over via `block_in_place` when this
+            // event will actually sync to disk (or write an artifact); unsynced
+            // journal appends and deferred read-only/wave outputs stay inline.
+            if on_multi_thread_runtime()
+                && crate::session::ManualRunJournal::event_reaches_disk(&kind)
             {
-                tokio::task::block_in_place(record)
+                let mut guard = lock_journal(journal)?;
+                if guard.will_sync_event(&kind) {
+                    tokio::task::block_in_place(|| {
+                        guard.record_event(&kind).map_err(journal_error)
+                    })
+                } else {
+                    guard.record_event(&kind).map_err(journal_error)
+                }
             } else {
-                record()
+                lock_journal(journal)
+                    .and_then(|mut guard| guard.record_event(&kind).map_err(journal_error))
             }
         } else {
             Ok(())

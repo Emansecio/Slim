@@ -205,19 +205,19 @@ impl DurableAppendValidator {
         records: &[DurableRecord],
     ) -> io::Result<()> {
         for (index, record) in records.iter().enumerate() {
-            let seq_check = if index == 0 {
-                validate_next(prefix, record.seq())
+            if index == 0 {
+                validate_next(prefix, record.seq())?;
             } else {
-                validate_next(&records[..index], record.seq())
-            };
-            if let Err(err) = seq_check.and_then(|()| {
-                self.apply_one(
-                    prefix,
-                    &records[..index],
-                    record,
-                    io::ErrorKind::InvalidInput,
-                )
-            }) {
+                validate_next(&records[..index], record.seq())?;
+            }
+        }
+        for (index, record) in records.iter().enumerate() {
+            if let Err(err) = self.apply_one(
+                prefix,
+                &records[..index],
+                record,
+                io::ErrorKind::InvalidInput,
+            ) {
                 if let Ok(restored) = Self::from_records(prefix) {
                     *self = restored;
                 }

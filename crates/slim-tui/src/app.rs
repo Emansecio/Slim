@@ -4721,6 +4721,14 @@ impl AppState {
                 ..
             } => {
                 self.compaction_tokens = Some((tokens_before, tokens_after));
+                self.context_tokens = tokens_after;
+                self.request_context_base_tokens = tokens_after;
+                self.context_exact = false;
+                self.request_usage = None;
+                self.request_usage_finalized = false;
+                self.request_usage_overflowed = false;
+                self.request_estimate_open = false;
+                self.revisions.status += 1;
             }
             UiEvent::CompactionState { .. } => {}
             UiEvent::FatalError { run_id, message } => {
@@ -4754,8 +4762,10 @@ impl AppState {
                 }
             }
             UiEvent::SubagentsChanged { .. }
+            | UiEvent::SubagentUsageDelta { .. }
             | UiEvent::ContextTelemetry { .. }
-            | UiEvent::CacheDriftDetected { .. } => {}
+            | UiEvent::CacheDriftDetected { .. }
+            | UiEvent::SpeculativeCompactionReady { .. } => {}
             UiEvent::Shutdown => self.shutdown = true,
         }
     }
@@ -4875,5 +4885,37 @@ mod tests {
             skill_names: Vec::new(),
         });
         assert_eq!(state.active_turn_blocks().len(), 1);
+    }
+
+    #[test]
+    fn compaction_state_updates_context_tokens_and_clears_open_request_usage() {
+        let mut state = AppState::default();
+        state.apply_event(UiEvent::RunStarted {
+            run_id: 1,
+            max_mutating_tool_calls: 0,
+            max_read_tool_calls: 0,
+            max_turns: 0,
+        });
+        state.apply_event(UiEvent::UsageEstimate {
+            request_id: 1,
+            context_tokens: 150_000,
+            context_window_tokens: 200_000,
+        });
+        state.apply_event(UiEvent::Usage {
+            input_tokens: 5_000,
+            output_tokens: 500,
+        });
+        state.apply_event(UiEvent::CompactionState {
+            state: slim_core::context::CompactionStatus::Applied,
+            reason: slim_core::context::CompactionReason::Manual,
+            tokens_before: 150_000,
+            tokens_after: 18_000,
+            duration_ms: 400,
+        });
+        state.apply_event(UiEvent::CompactionCompleted);
+        state.apply_event(UiEvent::RunCompleted { run_id: 1 });
+
+        assert_eq!(state.context_tokens, 18_000);
+        assert_eq!(state.context_window_tokens, 200_000);
     }
 }

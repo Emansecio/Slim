@@ -27,7 +27,10 @@ pub use crate::context::CompactionReason;
 pub use attempts::{
     Attempt, AttemptErrorClass, AttemptLedger, AttemptLedgerError, RetryAttempt, RetryPlanError,
 };
-pub use branch_v2::{branch_v2, create_durable_branch_compacted, DurableBranch};
+pub use branch_v2::{
+    branch_v2, create_durable_branch_compacted, create_durable_branch_compacted_with_policy,
+    DurableBranch,
+};
 pub use capabilities::{
     AuthorizationGrant, AuthorizationRequirement, CapabilityCatalog, CapabilityDescriptor,
     CapabilityDispatch, CapabilityDispatcher, CapabilityExecutionState, CapabilityKind,
@@ -80,8 +83,8 @@ pub use transcript::{
     provider_messages_from_entries, provider_messages_from_records, recovery_tool_results,
 };
 pub use turns::{
-    fork_session_before_turn, fork_session_completed, list_turns, peek_session, SessionPeek,
-    TurnError, TurnInfo,
+    fork_session_before_turn, fork_session_before_turn_from_preflight, fork_session_completed,
+    list_turns, list_turns_from_preflight, peek_session, SessionPeek, TurnError, TurnInfo,
 };
 
 pub(crate) const CURRENT_SCHEMA_VERSION: u32 = 1;

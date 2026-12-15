@@ -457,3 +457,41 @@ fn opencode_rejects_max_output_above_model_metadata() {
         },
     );
 }
+
+#[test]
+fn resolve_verify_before_finish_defaults_off_and_verify_command_respects_env() {
+    with_env(
+        &[
+            ("SLIM_VERIFY_BEFORE_FINISH", None),
+            ("SLIM_VERIFY_COMMAND", None),
+        ],
+        || {
+            assert!(!super::resolve_verify_before_finish());
+            assert_eq!(super::resolve_verify_command(None), None);
+            assert_eq!(
+                super::resolve_verify_command(Some("  cargo test  ")),
+                Some("cargo test".into())
+            );
+        },
+    );
+    with_env(
+        &[
+            ("SLIM_VERIFY_BEFORE_FINISH", Some("1")),
+            ("SLIM_VERIFY_COMMAND", Some("  ./scripts/check.sh  ")),
+        ],
+        || {
+            assert!(super::resolve_verify_before_finish());
+            assert_eq!(
+                super::resolve_verify_command(None),
+                Some("./scripts/check.sh".into())
+            );
+            assert_eq!(
+                super::resolve_verify_command(Some("pytest")),
+                Some("pytest".into())
+            );
+        },
+    );
+    with_env(&[("SLIM_VERIFY_BEFORE_FINISH", Some("false"))], || {
+        assert!(!super::resolve_verify_before_finish());
+    });
+}

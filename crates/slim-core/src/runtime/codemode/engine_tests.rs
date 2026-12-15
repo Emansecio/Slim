@@ -11,7 +11,7 @@ enum Event {
 /// `null`.
 async fn serve(
     code: &str,
-    natives: &[&str],
+    natives: &'static [&'static str],
     timeout: Duration,
     run: CancellationToken,
     mut on_call: impl FnMut(&Cell, u32, String, Value),
@@ -33,17 +33,12 @@ async fn serve(
 /// [`serve`] with explicit limits.
 async fn serve_with(
     code: &str,
-    natives: &[&str],
+    natives: &'static [&'static str],
     limits: engine::Limits,
     run: CancellationToken,
     mut on_call: impl FnMut(&Cell, u32, String, Value),
 ) -> Result<String, String> {
-    let mut cell = engine::spawn(
-        code.into(),
-        run,
-        limits,
-        natives.iter().map(|name| (*name).to_owned()).collect(),
-    );
+    let mut cell = engine::spawn(code.into(), run, limits, natives);
     loop {
         let event = tokio::select! {
             result = &mut cell.worker => Event::Worker(result.unwrap().finish(None)),
@@ -52,16 +47,18 @@ async fn serve_with(
         match event {
             Event::Worker(result) => return result,
             Event::Request(None) => return (&mut cell.worker).await.unwrap().finish(None),
-            Event::Request(Some(Request::Call {
-                ticket,
-                name,
-                arguments,
-                ..
-            })) => on_call(&cell, ticket, name, arguments),
+            Event::Request(Some(Request::Call(call))) => {
+                on_call(&cell, call.ticket, call.name, call.arguments)
+            }
+            Event::Request(Some(Request::CallBatch(calls))) => {
+                for call in calls {
+                    on_call(&cell, call.ticket, call.name, call.arguments);
+                }
+            }
             Event::Request(Some(Request::Helper { .. })) => {
                 cell.reply_helper(Ok(Value::Null));
             }
-            Event::Request(Some(Request::Returned)) => {}
+            Event::Request(Some(Request::StoreAsync(_) | Request::Returned)) => {}
         }
     }
 }
@@ -289,7 +286,7 @@ async fn calls_not_awaited_still_run_after_the_program_returns() {
             wall: SECOND,
             cpu: SECOND,
         },
-        Vec::new(),
+        &[],
     );
     let mut seen = Vec::new();
     let output = loop {
@@ -300,16 +297,26 @@ async fn calls_not_awaited_still_run_after_the_program_returns() {
         match event {
             Event::Worker(result) => break result,
             Event::Request(None) => break (&mut cell.worker).await.unwrap().finish(None),
-            Event::Request(Some(Request::Call {
-                ticket,
-                name,
-                arguments,
-                ..
-            })) => {
-                seen.push(format!("{name} {}", arguments["id"].as_str().unwrap()));
-                cell.settle(ticket, Ok(json!({})));
+            Event::Request(Some(Request::Call(call))) => {
+                seen.push(format!(
+                    "{} {}",
+                    call.name,
+                    call.arguments["id"].as_str().unwrap()
+                ));
+                cell.settle(call.ticket, Ok(json!({})));
+            }
+            Event::Request(Some(Request::CallBatch(calls))) => {
+                for call in calls {
+                    seen.push(format!(
+                        "{} {}",
+                        call.name,
+                        call.arguments["id"].as_str().unwrap()
+                    ));
+                    cell.settle(call.ticket, Ok(json!({})));
+                }
             }
             Event::Request(Some(Request::Returned)) => seen.push("returned".into()),
+            Event::Request(Some(Request::StoreAsync(_))) => {}
             Event::Request(Some(Request::Helper { .. })) => unreachable!(),
         }
     };
@@ -401,7 +408,7 @@ async fn payload_variants_finish_helper_and_warm_runtime_isolation() {
             wall: SECOND,
             cpu: SECOND,
         },
-        vec!["read".into(), "glob".into()],
+        &["read", "glob"],
     );
     let output = loop {
         let event = tokio::select! {
@@ -411,14 +418,32 @@ async fn payload_variants_finish_helper_and_warm_runtime_isolation() {
         match event {
             Event::Worker(result) => break result.unwrap(),
             Event::Request(None) => break (&mut cell.worker).await.unwrap().finish(None).unwrap(),
-            Event::Request(Some(Request::Call { ticket, name, .. })) => {
-                if name == "slim.read" {
+            Event::Request(Some(Request::Call(call))) => {
+                if call.name == "slim.read" {
                     cell.settle(
-                        ticket,
+                        call.ticket,
                         Ok(engine::Payload::Text("line1\n\"quoted\"\\raw".into())),
                     );
                 } else {
-                    cell.settle(ticket, Ok(engine::Payload::Json(r#"{"files":["a.rs"]}"#.into())));
+                    cell.settle(
+                        call.ticket,
+                        Ok(engine::Payload::Json(r#"{"files":["a.rs"]}"#.into())),
+                    );
+                }
+            }
+            Event::Request(Some(Request::CallBatch(calls))) => {
+                for call in calls {
+                    if call.name == "slim.read" {
+                        cell.settle(
+                            call.ticket,
+                            Ok(engine::Payload::Text("line1\n\"quoted\"\\raw".into())),
+                        );
+                    } else {
+                        cell.settle(
+                            call.ticket,
+                            Ok(engine::Payload::Json(r#"{"files":["a.rs"]}"#.into())),
+                        );
+                    }
                 }
             }
             Event::Request(Some(Request::Helper { command })) => {
@@ -427,7 +452,7 @@ async fn payload_variants_finish_helper_and_warm_runtime_isolation() {
                 }
                 cell.reply_helper(Ok(Value::Null));
             }
-            Event::Request(Some(Request::Returned)) => {}
+            Event::Request(Some(Request::StoreAsync(_) | Request::Returned)) => {}
         }
     };
     let parsed: Value = serde_json::from_str(&output).unwrap();
@@ -559,7 +584,8 @@ fn readonly_program_classifier_is_fail_closed() {
         "await slim.write({ path: 'a', content: 'x' });",
         "await slim.patch({ path: 'a', edits: [] });",
         "await slim.patchMany([]);",
-        "await slim.shell({ command: 'ls' });",
+        "await slim.shell({ command: 'cargo test' });",
+        "await slim.shell({ command: 'rm -rf foo' });",
         "await tools.call('mcp.s.t', {});",
         "store('k', 1); return await slim.read({ path: 'a' });",
         "const m = 'write'; await slim[m]({});",
@@ -615,4 +641,232 @@ async fn native_grep_and_diff_helpers_match_contract_and_warm_runtime_survives_j
     assert_eq!(v["gRegex"][0]["line"], 3);
     assert_eq!(v["dSame"], "");
     assert_eq!(v["dChanged"], "@@ -1,3 +1,3 @@\n a\n-b\n+x\n c");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ts_pre_stripper_handles_regex_multiline_types_generic_arrows_and_console_dedup() {
+    let out = serve(
+        r#"
+        type Mode =
+          | "fast"
+          | "safe";
+        const re = /"quoted":\s*\/\//;
+        const pick = <T>(val: T, fallback: T): T => val ?? fallback;
+        let caught: string = "";
+        try {
+            throw new Error("ok");
+        } catch (e: unknown) {
+            caught = String((e as Error).message);
+        }
+        const m: Mode = pick("fast", "safe");
+        const label = `mode=${`${m}`} ${re.test('"quoted": //')}`;
+        const result = { m, caught, label, pad: "x".repeat(40) };
+        console.log(result);
+        return result;
+        "#,
+        &["read"],
+        SECOND,
+        CancellationToken::new(),
+        |_, _, _, _| {},
+    )
+    .await
+    .unwrap();
+    assert!(!out.contains("\nconsole:\n"), "duplicate console should be deduplicated: {out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["m"], "fast");
+    assert_eq!(v["caught"], "ok");
+    assert_eq!(v["label"], "mode=fast true");
+}
+
+#[test]
+fn strictly_readonly_allows_safe_template_interpolations_and_rejects_mutations_inside() {
+    assert!(engine::is_strictly_readonly_program(
+        r#"
+        const paths = Array.from({length: 4}, (_, i) => `src/mod_${i}/file_${i}.rs`);
+        const files = await slim.readMany(paths);
+        return Object.entries(files).map(([k, v]) => `## ${k}\n${v}`).join("\n");
+        "#
+    ));
+    assert!(!engine::is_strictly_readonly_program(
+        r#"
+        const out = `${await slim.write({ path: "a.rs", content: "x" })}`;
+        return out;
+        "#
+    ));
+    assert!(!engine::is_strictly_readonly_program(
+        r#"const bad = `unclosed ${slim.read({ path: "a.rs" })"#
+    ));
+}
+
+#[test]
+fn strictly_readonly_handles_regex_local_vars_destructuring_and_allowlisted_shell() {
+    // Regex literals containing mutating words must not trigger false rejects.
+    assert!(engine::is_strictly_readonly_program(
+        r#"
+        const re = /patch|write|tools\.call|store\(/g;
+        const text = await slim.read('src/lib.rs');
+        return re.test(text);
+        "#
+    ));
+    // Local variables named `tools`, `patch`, `write`, `store`, `finish` are safe.
+    assert!(engine::is_strictly_readonly_program(
+        r#"
+        const tools = ['a', 'b'];
+        const patch = tools.length;
+        const write = patch + 1;
+        const prev = load('cached');
+        const st = await slim.stat(['Cargo.toml']);
+        const art = await slim.readArtifact({ id: 'art-1', offset: 0, max_bytes: 256 });
+        return { write, prev, st, art };
+        "#
+    ));
+    // Allowlisted readonly shell commands are allowed; non-allowlisted or dynamic are rejected.
+    assert!(engine::is_strictly_readonly_program(
+        r#"return await slim.shell('git status --short');"#
+    ));
+    assert!(engine::is_strictly_readonly_program(
+        r#"return await slim.shell({ command: 'ls -la', readonly: true });"#
+    ));
+    assert!(!engine::is_strictly_readonly_program(
+        r#"return await slim.shell('cargo test');"#
+    ));
+    assert!(!engine::is_strictly_readonly_program(
+        r#"const c = 'ls'; return await slim.shell(c);"#
+    ));
+    assert!(!engine::is_strictly_readonly_program(
+        r#"return await slim.shell('ls; rm -rf /tmp/x');"#
+    ));
+    // Destructuring readonly properties from `slim` is allowed; mutating/rest is rejected.
+    assert!(engine::is_strictly_readonly_program(
+        r#"
+        const { read, readMany: rm, stat } = slim;
+        const [a, b] = await Promise.all([read('a.rs'), rm(['b.rs']), stat(['a.rs'])]);
+        return { a, b };
+        "#
+    ));
+    assert!(!engine::is_strictly_readonly_program(
+        r#"const { read, write } = slim; return await write({ path: 'a', content: 'b' });"#
+    ));
+    assert!(!engine::is_strictly_readonly_program(
+        r#"const { read, ...rest } = slim; return await rest.write({ path: 'a', content: 'b' });"#
+    ));
+    // Dynamic indexing, host mutators, MCP tools, eval/Function/globalThis remain rejected.
+    for rejected in [
+        "return await slim['write']({ path: 'a', content: 'b' });",
+        "return await tools.call('mcp.s.t', {});",
+        "return await tools['call']('mcp.s.t', {});",
+        "store('k', 1); return 1;",
+        "finish('done'); return 1;",
+        "return eval('1+1');",
+        "return Function('return 1')();",
+        "return globalThis.slim.read('a');",
+        "const s = slim; return s;",
+    ] {
+        assert!(
+            !engine::is_strictly_readonly_program(rejected),
+            "program should be rejected as non-readonly: {rejected}"
+        );
+    }
+}
+
+#[test]
+fn has_likely_ts_syntax_avoids_js_false_positives() {
+    for plain_js in [
+        "const f = ({ a: x, b: y }) => x + y; return f({ a: 1, b: 2 });",
+        "const ok = true; const v = ok ? (1 + 2) : 3; return v;",
+        "const w = (ok ? a : b);",
+        "const items = [{ id: 1 }]; return items.map(({ id: key }) => key);",
+        "const obj = { a: (1), b: [2] }; return obj;",
+    ] {
+        assert!(
+            !engine::has_likely_ts_syntax(plain_js),
+            "plain JS should not trigger TS heuristic: {plain_js}"
+        );
+    }
+    for ts_code in [
+        "function f(x: number) { return x; }",
+        "const g = (x: string) => x;",
+        "const h = (x): number => x;",
+        "try { x(); } catch (e: unknown) {}",
+        "interface Foo { a: number }",
+        "type Alias = string | number;",
+    ] {
+        assert!(
+            engine::has_likely_ts_syntax(ts_code),
+            "TypeScript code should trigger TS heuristic: {ts_code}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_batch_and_completion_batch_roundtrip_with_lazy_lines() {
+    let mut cell = engine::spawn(
+        r#"
+        const [a, b, c] = await Promise.all([
+            slim.read('a.rs', { structured: true }),
+            slim.read('b.rs', { structured: true }),
+            slim.read('c.rs', { structured: true }),
+        ]);
+        return {
+            paths: [a.path, b.path, c.path],
+            aLines: a.lines,
+            bLines: b.lines,
+            cTotal: c.total_lines,
+        };
+        "#
+        .to_string(),
+        CancellationToken::new(),
+        engine::Limits {
+            wall: SECOND,
+            cpu: SECOND,
+        },
+        &["read"],
+    );
+    let mut saw_batch_size = 0usize;
+    let out = loop {
+        tokio::select! {
+            req = cell.requests.recv() => match req {
+                Some(engine::Request::CallBatch(calls)) => {
+                    saw_batch_size = calls.len();
+                    let batch: Vec<_> = calls
+                        .into_iter()
+                        .map(|call| {
+                            let path = call.arguments["path"].as_str().unwrap_or("").to_owned();
+                            let raw = format!("{path}-l1\n{path}-l2\n");
+                            let end = raw.len();
+                            let text: Arc<str> = Arc::from(raw);
+                            (
+                                call.ticket,
+                                Ok(engine::Payload::ReadStructured(Arc::new(
+                                    engine::StructuredReadSlice {
+                                        path,
+                                        text,
+                                        start: 0,
+                                        end,
+                                        first_line: 1,
+                                        total_lines: 2,
+                                        next_offset: None,
+                                        complete: true,
+                                    },
+                                ))),
+                            )
+                        })
+                        .collect();
+                    cell.settle_batch(batch);
+                }
+                Some(engine::Request::Call(call)) => {
+                    cell.settle(call.ticket, Ok(engine::Payload::Text("unexpected".into())));
+                }
+                Some(_) => {}
+                None => break (&mut cell.worker).await.unwrap(),
+            },
+            res = &mut cell.worker => break res.unwrap(),
+        }
+    };
+    assert_eq!(saw_batch_size, 3, "Promise.all in one tick should batch into Request::CallBatch");
+    let v: Value = serde_json::from_str(&out.result.unwrap()).unwrap();
+    assert_eq!(v["paths"], json!(["a.rs", "b.rs", "c.rs"]));
+    assert_eq!(v["aLines"], json!(["a.rs-l1", "a.rs-l2"]));
+    assert_eq!(v["bLines"], json!(["b.rs-l1", "b.rs-l2"]));
+    assert_eq!(v["cTotal"], 2);
 }

@@ -43,6 +43,12 @@ pub struct RequestUsage {
     pub estimated_input_tokens: u64,
     pub estimation_error_tokens: i64,
     pub failed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub queued_tool_continuation: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl RequestUsage {
@@ -57,7 +63,11 @@ impl RequestUsage {
     /// Whether the request's input tokens are a measured provider figure that
     /// may train the token estimator.
     pub(crate) fn usable_for_calibration(&self) -> bool {
-        !self.usage_unknown && !self.response_cache_hit && !self.cancelled && !self.failed
+        !self.usage_unknown
+            && !self.response_cache_hit
+            && !self.cancelled
+            && !self.failed
+            && !self.queued_tool_continuation
     }
 
     fn input_tokens_overflowed(&self) -> bool {
@@ -120,6 +130,7 @@ struct OpenRequest {
     input_usage_known: bool,
     output_usage_known: bool,
     no_progress: bool,
+    queued_tool_continuation: bool,
 }
 
 impl OpenRequest {
@@ -178,6 +189,10 @@ impl OpenRequest {
                 self.usage.cancelled = *cancelled;
                 self.usage.failed = *failed;
             }
+            EventKind::ToolQueueContinuation => {
+                self.queued_tool_continuation = true;
+                self.usage.queued_tool_continuation = true;
+            }
             _ => {}
         }
     }
@@ -194,13 +209,19 @@ impl OpenRequest {
             self.usage.uncached_input_tokens = self.fallback_input_tokens;
             self.usage.output_tokens = self.fallback_output_tokens;
         }
-        self.usage.usage_unknown |=
-            !self.saw_terminal_usage || !self.input_usage_known || !self.output_usage_known;
-        if !self.usage.usage_unknown && !self.usage.response_cache_hit {
-            self.usage.estimation_error_tokens = signed_difference(
-                self.usage.estimated_input_tokens,
-                self.usage.total_input_tokens(),
-            );
+        let pure_queued_drain = self.queued_tool_continuation
+            && !self.saw_breakdown
+            && !self.saw_terminal_usage
+            && !self.saw_partial_usage;
+        if !pure_queued_drain {
+            self.usage.usage_unknown |=
+                !self.saw_terminal_usage || !self.input_usage_known || !self.output_usage_known;
+            if !self.usage.usage_unknown && !self.usage.response_cache_hit {
+                self.usage.estimation_error_tokens = signed_difference(
+                    self.usage.estimated_input_tokens,
+                    self.usage.total_input_tokens(),
+                );
+            }
         }
     }
 }
@@ -253,7 +274,8 @@ impl LedgerBuilder {
             | EventKind::Usage { .. }
             | EventKind::ResponseCacheHit
             | EventKind::ProviderPhase { .. }
-            | EventKind::RequestCompleted { .. } => {
+            | EventKind::RequestCompleted { .. }
+            | EventKind::ToolQueueContinuation => {
                 if let Some(request) = &mut self.open {
                     request.apply(kind, &mut self.totals.overflowed);
                 }
@@ -487,7 +509,9 @@ impl UsageTotals {
     }
 
     fn fold_provider_turn(&mut self, usage: RequestUsage, no_progress: bool) {
-        bump!(self, provider_turns, 1);
+        if !usage.queued_tool_continuation {
+            bump!(self, provider_turns, 1);
+        }
         sum!(
             self, usage, &mut self.overflowed;
             uncached_input_tokens, cache_write_tokens, cache_read_tokens, output_tokens,
@@ -564,6 +588,7 @@ mod budget_meter_tests {
             serialized_chars: 1,
             estimated_tokens: 10,
             context_window_tokens: 1_000,
+            context_tokens: 10,
         }
     }
 
@@ -627,5 +652,55 @@ mod budget_meter_tests {
                 "after {end} events"
             );
         }
+    }
+
+    #[test]
+    fn queued_tool_continuation_skips_provider_turn_and_calibration_without_tainting_usage_unknown() {
+        let kinds = vec![
+            snapshot(RequestKind::ProviderTurn),
+            breakdown(100, 0, 50, 20),
+            EventKind::Usage {
+                input_tokens: 150,
+                output_tokens: 20,
+            },
+            EventKind::RequestCompleted {
+                provider_latency_ms: 40,
+                cancelled: false,
+                failed: false,
+            },
+            snapshot(RequestKind::ProviderTurn),
+            EventKind::ToolQueueContinuation,
+            EventKind::RequestCompleted {
+                provider_latency_ms: 5,
+                cancelled: false,
+                failed: false,
+            },
+            snapshot(RequestKind::ProviderTurn),
+            breakdown(200, 0, 100, 30),
+            EventKind::Usage {
+                input_tokens: 300,
+                output_tokens: 30,
+            },
+            EventKind::RequestCompleted {
+                provider_latency_ms: 50,
+                cancelled: false,
+                failed: false,
+            },
+        ];
+        let events: Vec<SessionEvent> = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(seq, kind)| SessionEvent::new(seq as u64, kind))
+            .collect();
+        let totals = UsageTotals::from_events(&events, false);
+        assert_eq!(totals.provider_turns, 2);
+        assert!(!totals.usage_unknown);
+        assert_eq!(totals.requests.len(), 3);
+        assert!(totals.requests[0].usable_for_calibration());
+        assert!(totals.requests[1].queued_tool_continuation);
+        assert!(!totals.requests[1].usage_unknown);
+        assert_eq!(totals.requests[1].estimation_error_tokens, 0);
+        assert!(!totals.requests[1].usable_for_calibration());
+        assert!(totals.requests[2].usable_for_calibration());
     }
 }

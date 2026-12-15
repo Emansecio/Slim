@@ -4,8 +4,11 @@ use super::*;
 pub(super) struct SensitiveValues(pub(super) Vec<String>);
 
 pub(super) fn redact_task_value(value: &mut Value, sensitive_values: &[String]) {
+    if sensitive_values.is_empty() {
+        return;
+    }
     match value {
-        Value::String(text) => *text = redact_values(sensitive_values, text),
+        Value::String(text) => redact_in_place(sensitive_values, text),
         Value::Array(values) => values
             .iter_mut()
             .for_each(|value| redact_task_value(value, sensitive_values)),
@@ -16,7 +19,25 @@ pub(super) fn redact_task_value(value: &mut Value, sensitive_values: &[String]) 
     }
 }
 
+pub(crate) fn redact_in_place(sensitive_values: &[String], input: &mut String) {
+    if sensitive_values.is_empty() {
+        return;
+    }
+    let active = || sensitive_values.iter().filter(|value| !value.is_empty());
+    if !active().any(|value| input.contains(value.as_str())) {
+        return;
+    }
+    for value in active() {
+        if input.contains(value.as_str()) {
+            *input = input.replace(value, "[REDACTED]");
+        }
+    }
+}
+
 pub(crate) fn redact_values(sensitive_values: &[String], input: &str) -> String {
+    if sensitive_values.is_empty() {
+        return input.to_owned();
+    }
     // An empty value matches everywhere and would splice the marker between
     // every character.
     let active = || sensitive_values.iter().filter(|value| !value.is_empty());
@@ -64,11 +85,20 @@ impl Runtime {
         redact_values(&self.sensitive_values.0, input)
     }
 
+    /// Replaces registered sensitive values in `input` in place without
+    /// allocating when no sensitive values are registered or matched.
+    pub(crate) fn redact_sensitive_in_place(&self, input: &mut String) {
+        redact_in_place(&self.sensitive_values.0, input);
+    }
+
     /// The display diff quotes file lines, so it is redacted like output.
     pub(super) fn redacted_edit_diff(
         &self,
         diff: Option<&crate::ToolEditDiff>,
     ) -> Option<crate::ToolEditDiff> {
+        if self.sensitive_values.0.is_empty() {
+            return diff.cloned();
+        }
         let redact_lines = |lines: &[String]| {
             lines
                 .iter()
@@ -117,12 +147,9 @@ impl Runtime {
                 | crate::provider::ProviderContentBlock::Unsupported { kind: text } => {
                     *text = self.redact_sensitive(text);
                 }
-                crate::provider::ProviderContentBlock::Image { media_type, data }
-                | crate::provider::ProviderContentBlock::Audio { media_type, data }
-                | crate::provider::ProviderContentBlock::File { media_type, data } => {
-                    *media_type = self.redact_sensitive(media_type);
-                    *data = self.redact_sensitive(data);
-                }
+                crate::provider::ProviderContentBlock::Image { .. }
+                | crate::provider::ProviderContentBlock::Audio { .. }
+                | crate::provider::ProviderContentBlock::File { .. } => {}
             }
         }
         message
@@ -140,5 +167,30 @@ impl Runtime {
             .cloned()
             .map(|message| self.redact_message(message))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ProviderContentBlock;
+
+    #[test]
+    fn redact_message_preserves_image_base64_payloads() {
+        let mut runtime = Runtime::new();
+        runtime.register_sensitive_value("SECRET");
+        let msg = ProviderMessage::tool("read", "c1", "token=SECRET").with_content_blocks(vec![
+            ProviderContentBlock::Text("note SECRET".into()),
+            ProviderContentBlock::image("image/png", "AAASECRETBBB"),
+        ]);
+        let redacted = runtime.redact_message(msg);
+        assert_eq!(redacted.content, "token=[REDACTED]");
+        assert_eq!(
+            redacted.content_blocks,
+            vec![
+                ProviderContentBlock::Text("note [REDACTED]".into()),
+                ProviderContentBlock::image("image/png", "AAASECRETBBB"),
+            ]
+        );
     }
 }

@@ -968,6 +968,7 @@ fn cli_command(cwd: &Path, session: &Path, endpoint: &str, resume: bool) -> Comm
         .env("SLIM_CONFIG_FILE", cwd.join("empty.toml"))
         .env("SLIM_API_KEY", "continuation-fixture-secret")
         .env("SLIM_CONTEXT_WINDOW_TOKENS", "32768")
+        .env("SLIM_VERIFY_BEFORE_FINISH", "0")
         .args([
             "--headless",
             "--provider",

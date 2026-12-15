@@ -39,27 +39,82 @@ fn hide_legacy_fields(tools: &mut [Value]) {
 fn deduplicate_descriptions(tools: &mut [Value]) {
     for tool in tools {
         match tool["name"].as_str() {
+            Some("read") => {
+                tool["description"] = Value::String(
+                    "Read UTF-8 text (<=1000 lines/call; use returned offset to page) or PNG/JPEG/GIF/WebP image. Supports outline:true, symbols:[...], ranges:[[start,end]] (1-based), or raw:true for full text. Full read authorizes overwrite; prefer search+patch for local edits.".into(),
+                );
+                strip_property_descriptions(&mut tool["input_schema"]);
+            }
+            Some("list") => {
+                tool["description"] = Value::String(
+                    "List directory page (default workspace root); resume with cursor.".into(),
+                );
+                strip_property_descriptions(&mut tool["input_schema"]);
+            }
+            Some("search") => {
+                tool["description"] = Value::String(
+                    "Literal UTF-8 search (query or patterns, optional gitignore glob). `N: ` hits, `N- ` context; strip prefixes for patch.expected; never patch [truncated]. Repeat args with cursor.".into(),
+                );
+                strip_property_descriptions(&mut tool["input_schema"]);
+                if let Some(ctx) = tool
+                    .pointer_mut("/input_schema/properties/context_lines")
+                    .and_then(Value::as_object_mut)
+                {
+                    ctx.insert("description".into(), Value::String("Capped at 3.".into()));
+                }
+            }
+            Some("code_intel") => {
+                tool["description"] = Value::String(
+                    "Semantic Rust/JS/TS nav & diagnostics. definition/references/hover need path+line+column (1-based); symbol needs path (outline) or query; optional server/include_info/max_results/offset/revision. Use search for literal text.".into(),
+                );
+                strip_property_descriptions(&mut tool["input_schema"]);
+            }
             Some("patch") => {
-                // Keep raw-source/prefix guidance once, beside the other patch rules.
-                tool["description"] = Value::String(tool["description"].as_str().unwrap().replace(
-                    "Match unique raw text;",
-                    "Match unique raw text from read/search (strip `N: `/`N- ` prefixes);",
-                ));
-                tool["input_schema"]["properties"]["edits"]["items"]["properties"]["expected"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("description");
+                tool["description"] = Value::String(
+                    "Apply ordered edits to path (and optional atomic files:[{path,edits}]). Match unique raw text from read/search (strip `N: `/`N- ` prefixes; never line numbers, headers or [truncated]). Unique search hits need no complete read; LF matches CRLF. Partial batch keeps matched edits and returns rejected ones with recovery text (resend only those; then_run skipped). Success authorizes overwrite; no confirmation read. Independent paths may share a turn. Attach any check/test as then_run on the last edit instead of a separate shell call; it runs after success and reports both results (a failed check keeps the edit unless rollback_on_check_fail:true). Add then_run.final to finish immediately on exit 0.".into(),
+                );
+                strip_property_descriptions(&mut tool["input_schema"]);
             }
             Some("write") => {
-                // The expected property's description already specifies the requirements.
-                tool["description"] = Value::String(tool["description"].as_str().unwrap().replace(
-                    "See expected for overwrite requirements; stale content is rejected.",
-                    "Stale content is rejected.",
+                tool["description"] = Value::String(
+                    "Write full UTF-8 file (creates parents). Omit expected to create or after full read/write/patch; stale content rejected. Prefer patch for local edits. No confirmation read; independent paths may share a turn. Attach any check/test as then_run on the last edit instead of a separate shell call; it runs after success and reports both results (a failed check keeps the edit). Add then_run.final to finish immediately on exit 0.".into(),
+                );
+                strip_property_descriptions(&mut tool["input_schema"]);
+            }
+            Some("shell") => {
+                let is_windows = tool["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("PowerShell"));
+                let interp = if is_windows {
+                    "Run in workspace. No args: PowerShell script (save $LASTEXITCODE and exit it); with args: literal exec. Prefer command+args."
+                } else {
+                    "Run in workspace. No args: bash -c (use &&/set -e/pipefail); with args: literal exec. Prefer command+args."
+                };
+                tool["description"] = Value::String(format!(
+                    "{interp} Use file tools for edits. Past yield_ms (background=true: at once; last pending call awaits <=30s) it becomes a job whose completion arrives automatically; use shell_job to inspect/read/wait/cancel, never poll or detach child processes. stdin=true pipes stdin (feed via shell_job input, eof closes)."
                 ));
+                strip_property_descriptions(&mut tool["input_schema"]);
             }
             _ => {}
         }
         condense_job_and_check_guidance(tool);
+    }
+}
+
+fn strip_property_descriptions(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            map.remove("description");
+            for child in map.values_mut() {
+                strip_property_descriptions(child);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                strip_property_descriptions(child);
+            }
+        }
+        _ => {}
     }
 }
 

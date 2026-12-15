@@ -4,11 +4,13 @@ use crate::runtime::CancellationToken;
 use crate::tools::{
     PreparedToolInvocation, ToolExecutionOutcome, ToolExecutionReceipt, ToolRegistry, ToolResult,
 };
-use crate::CausalAnomalyKind::{RedundantValidation, RepeatedFailure, ReusableEvidence};
+use crate::CausalAnomalyKind::{
+    NoProgressCandidate, RedundantValidation, RepeatedFailure, ReusableEvidence, StagnantTurn,
+};
 use crate::CausalProgressKind::{
     DependencyChanged, DistinctFailure, NewEvidence, ValidationGreen, WorkspaceChanged,
 };
-use crate::CausalShadowAction::{WouldReuse, WouldStop, WouldWarn};
+use crate::CausalShadowAction::{Observe, WouldReuse, WouldStop, WouldWarn};
 use crate::{CausalAnomalyKind, CausalProgressKind, CausalShadowAction, OperatingMode};
 use std::fs;
 
@@ -228,11 +230,11 @@ fn receipts_drive_reuse_and_dependency_changes_without_governor_io() {
         WouldReuse
     ));
 
-    // A repeated read can request a stop before a later operation in the
-    // same batch observes a real dependency change.
+    // Repeated reads warn but never request a stop.
     for _ in 0..2 {
         rig.feed(&second, "repeat", &outcome.result, &outcome.receipt);
     }
+    assert!(!rig.governor.stop_requested());
 
     rig.put("sample.txt", "changed\n");
     let third = rig.prep("read", arguments);
@@ -243,6 +245,44 @@ fn receipts_drive_reuse_and_dependency_changes_without_governor_io() {
         !rig.governor.stop_requested(),
         "the batch made real progress"
     );
+}
+
+#[test]
+fn repeated_reads_and_stagnant_turns_only_warn() {
+    let mut rig = Rig::new("repeat-no-stop");
+    rig.put("sample.txt", "stable\n");
+    let arguments = r#"{"path":"sample.txt","max_lines":1}"#;
+    for turn in 1..=5u32 {
+        let prepared = rig.prep("read", arguments);
+        let (_, observed) = rig.run(&prepared, &format!("read-{turn}"));
+        if turn == 1 {
+            assert!(has_progress(&observed, NewEvidence));
+        } else {
+            let action = if turn == 2 { WouldReuse } else { WouldWarn };
+            assert!(
+                has_anomaly_with(&observed, ReusableEvidence, action),
+                "turn {turn}: {observed:?}"
+            );
+        }
+        let finished = rig.governor.finish_turn();
+        if turn == 1 {
+            assert!(finished.is_empty(), "turn {turn}: {finished:?}");
+        } else {
+            let (kind, action) = if turn == 2 {
+                (StagnantTurn, Observe)
+            } else {
+                (NoProgressCandidate, WouldWarn)
+            };
+            assert!(
+                has_anomaly_with(&finished, kind, action),
+                "turn {turn}: {finished:?}"
+            );
+        }
+        assert!(
+            !rig.governor.stop_requested(),
+            "turn {turn} must only warn, never request a stop"
+        );
+    }
 }
 
 #[test]

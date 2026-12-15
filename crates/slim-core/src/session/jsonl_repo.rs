@@ -249,7 +249,11 @@ impl JsonlRepo {
                 write_line(&mut file, &encoded)?;
                 length += encoded.len() as u64 + 1;
             }
-            file.sync_data()?;
+            if records.is_empty() {
+                barrier_sync(&file)?;
+            } else {
+                file.sync_data()?;
+            }
             before_publish(&temp_path)?;
             let temp_identity = file_identity(&file)?;
             publish_temp_file(&file, &temp_path, &path)?;
@@ -496,14 +500,27 @@ impl JsonlRepo {
     /// trailing line on crash is acceptable; torn-tail recovery bounds a
     /// partially flushed tail.
     pub(crate) fn append_unsynced(&mut self, record: DurableRecord) -> io::Result<()> {
-        self.append_records(vec![record], AppendSync::None)
+        self.append_unsynced_batch(vec![record])
     }
 
-    /// Appends a record and forces it to stable storage even where ordinary
-    /// appends only order it (see [`AppendSync`]). For records written before a
-    /// non-idempotent external effect.
-    pub(crate) fn append_full_sync(&mut self, record: DurableRecord) -> io::Result<()> {
-        self.append_records(vec![record], AppendSync::Full)
+    pub(crate) fn append_unsynced_batch(&mut self, records: Vec<DurableRecord>) -> io::Result<()> {
+        self.append_records(records, AppendSync::None)
+    }
+
+    /// Issues a single ordering barrier sync for previously appended unsynced
+    /// records (e.g., batching multiple CodeMode `store()` calls into 1 sync).
+    pub(crate) fn sync_barrier(&mut self) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other("durable session repository is poisoned"));
+        }
+        sync_append_data(&self.file, AppendSync::Barrier)
+    }
+
+    /// Appends records and forces them to stable storage even where ordinary
+    /// appends only order them (see [`AppendSync`]). For records written before
+    /// a non-idempotent external effect.
+    pub(crate) fn append_full_sync_batch(&mut self, records: Vec<DurableRecord>) -> io::Result<()> {
+        self.append_records(records, AppendSync::Full)
     }
 
     fn append_records(&mut self, records: Vec<DurableRecord>, sync: AppendSync) -> io::Result<()> {
@@ -567,15 +584,6 @@ pub(crate) struct ParsedJsonl {
 /// A record line decoded without an intermediate `Value`, or `None` when it
 /// is anything else (a header, malformed or unusual JSON).
 fn decode_record_line(line: &[u8]) -> Option<DurableRecord> {
-    #[derive(serde::Deserialize)]
-    struct TypeProbe<'a> {
-        #[serde(rename = "type", borrow)]
-        kind: std::borrow::Cow<'a, str>,
-    }
-    let probe = serde_json::from_slice::<TypeProbe<'_>>(line).ok()?;
-    if probe.kind == "session" {
-        return None;
-    }
     serde_json::from_slice::<DurableRecord>(line).ok()
 }
 
@@ -1132,7 +1140,8 @@ mod tests {
         assert_eq!(take_append_sync_calls(), 1);
         assert_eq!(take_append_full_sync_calls(), 0);
 
-        repo.append_full_sync(fact(2)).expect("full sync append");
+        repo.append_full_sync_batch(vec![fact(2)])
+            .expect("full sync append");
         assert_eq!(take_append_sync_calls(), 1);
         assert_eq!(take_append_full_sync_calls(), 1);
 

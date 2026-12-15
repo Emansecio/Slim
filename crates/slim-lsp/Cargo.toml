@@ -16,6 +16,9 @@ slim-core = { path = "../slim-core" }
 url = "2"
 tokio = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [[bin]]
 name = "slim-lsp-mock"
 path = "src/bin/mock_lsp.rs"

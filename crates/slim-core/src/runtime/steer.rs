@@ -60,8 +60,12 @@ impl SteerInbox {
     /// Resolves once a message is waiting (right away when one already is). The message stays
     /// in the inbox: the loop still delivers it at the next turn boundary.
     pub async fn arrived(&self) {
-        while self.is_empty() {
-            self.0.arrived.notified().await;
+        loop {
+            let notified = self.0.arrived.notified();
+            if !self.is_empty() {
+                return;
+            }
+            notified.await;
         }
     }
 }

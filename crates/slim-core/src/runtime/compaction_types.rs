@@ -77,6 +77,7 @@ impl CompactionSummary {
             }
             ProviderEvent::CacheWriteTtl { .. }
             | ProviderEvent::ResponseCacheHit
+            | ProviderEvent::ToolQueueContinuation
             | ProviderEvent::ResponseId(_) => {}
             ProviderEvent::Phase {
                 phase: ProviderPhase::FirstByte,
@@ -97,6 +98,7 @@ impl CompactionSummary {
             | ProviderEvent::ReasoningStarted
             | ProviderEvent::ReasoningEnded
             | ProviderEvent::Phase { .. }
+            | ProviderEvent::Heartbeat
             | ProviderEvent::ContentBlockStop { .. } => {}
         }
     }
@@ -129,7 +131,7 @@ impl CompactionSummary {
         })?;
         match stop {
             ProviderTurnStop::Normal => {}
-            ProviderTurnStop::Truncated => {
+            ProviderTurnStop::Truncated | ProviderTurnStop::ContextWindowExceeded => {
                 return Err(ProviderError::InvalidResponse {
                     message: SUMMARY_TRUNCATED.into(),
                 });

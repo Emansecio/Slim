@@ -261,6 +261,7 @@ impl PersistentQueue {
                         | UiEvent::UsageEstimateForRun { .. }
                         | UiEvent::ContextTelemetry { .. }
                         | UiEvent::CacheDriftDetected { .. }
+                        | UiEvent::SpeculativeCompactionReady { .. }
                 )
         ) {
             return Ok(reduce(state, action));

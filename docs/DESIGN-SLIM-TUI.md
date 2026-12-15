@@ -1,7 +1,7 @@
 # DESIGN-SLIM-TUI — especificação completa da interface terminal do Slim
 
 > **Status de implementação:** fundação M0–M2 executada conforme os slices do
-> tracker (`AUDIT-SLIM-TUI-TRACKER.md`). O binário tem reducer único normativo,
+> tracker histórico (`history/AUDIT-SLIM-TUI-TRACKER.md`). O binário tem reducer único normativo,
 > scrollback virtualizado e navegável, surfaces estratificadas da paleta §21.3,
 > lanes bounded com coalescer no caminho real, tool blocks tipados agregados,
 > rails operacionais, composer adaptativo, command palette, motion semântico,
@@ -14,7 +14,7 @@
 > busca, cópia, anexos, code/diff e picker responsivo estão integrados. O detalhamento factual está na
 > seção 1.1.
 
-> Navegação: [Índice](README.md) · [Decisões finais](DECISOES-GRILL-PRE-IMPLEMENTACAO.md) · [Paridade Rust](RUST-CLI.md) · [Pesquisa](INSIGHTS-MINI-SWE-AGENT-GROK-BUILD.md) · [Viabilidade](VALIDACAO-VIABILIDADE-RATATUI-GROK-BUILD.md)  
+> Navegação: [Índice](README.md) · [Decisões finais](DECISOES-GRILL-PRE-IMPLEMENTACAO.md) · [Paridade Rust (histórico)](history/RUST-CLI.md) · [Pesquisa](INSIGHTS-MINI-SWE-AGENT-GROK-BUILD.md) · [Viabilidade](VALIDACAO-VIABILIDADE-RATATUI-GROK-BUILD.md)  
 >
 > Status: **design funcional e visual aprovado; grill fechado em 2026-08-20**  
 > Data: 2026-08-20  
@@ -43,6 +43,8 @@ big-bang**. A ordem dos milestones é normativa.
 
 ### 1.1 Checkpoint de implementação atual
 
+> **Nota:** esta seção 1.1 é um log histórico de checkpoints. Para validar o estado visual vigente da TUI, gere e inspecione os PNGs de `cargo test -p slim-tui --test visual_snapshots -- --ignored --test-threads 1`.
+
 Edição e preferências (2026-09-22, prioridades A1–A4 da revisão Pi): o composer
 oferece desfazer/refazer limitado a 64 passos/8 MiB, agrupamento da digitação e
 colagens atômicas; envio/limpeza descartam o histórico. Ctrl+Z desfaz,
@@ -66,7 +68,7 @@ e bytes descartados de uma validação da tarefa. Atualizar essa prévia sem um
 novo handle mantém os detalhes de saída já registrados no inspector. Avisos
 de admissão permanecem no resultado mostrado ao modelo, inclusive após corte
 de contexto e reaproveitamento de evidência. Não há mudança de layout, timer
-ou política de frames. [Contrato e validação do checkout](../README.md#admissão-e-resultados-nativos).
+ou política de frames. [Contrato e validação do checkout](reference/CLI-AND-RUNTIME.md#admissão-e-resultados-nativos).
 
 Confiabilidade e recuperação do turno (2026-09-06), nove correções revistas,
 implementadas e verificadas sequencialmente:
@@ -248,7 +250,7 @@ com os modos/orçamentos atuais, raiz salva e novas guardas de leitura. O regist
 do turno independe da compactação ativa; checkpoints não podem separar chamadas
 e resultados. Interrupção ambígua permanece bloqueada sem replay automático.
 Validação com HTTP local, processos CLI separados e bridge TUI; sem provider
-real ou console físico. [Uso e limites](../README.md#continuação-de-sessões-com-ferramentas).
+real ou console físico. [Uso e limites](reference/CLI-AND-RUNTIME.md#contratos-implementados-no-headless).
 
 Leitura de 200 linhas, patch atômico/CRLF e shell com argumentos literais. Conclusões Responses mantêm index/call_id. Write anuncia path/content e exige leitura completa recente para arquivos existentes; guarda explícita continua aceita pela API. Processos filhos recebem stdio Python UTF-8 por padrão, preservando override. Prompt v1.7 orienta parsers/serializers para dados estruturados. A bateria anterior v1.7 aprovou 48/48 pares: Luna -3,53% e DeepSeek -7,68% tokens no agregado, com 14/24 vitórias em cada modelo. A economia ampla continua não demonstrada.
 
@@ -297,7 +299,7 @@ Tab alterna Normal/Fast antes de Enter aplicar à sessão; Esc cancela.
 Desde 2026-09-22, `/model --default` é a ação explícita de persistência.
 Fast envia `service_tier: "priority"` apenas ao Codex. Ultra não é exposto
 para Astra, pois este cliente não implementa a orquestração Codex correspondente.
-[Uso, contrato oficial e limites de validação](../README.md#openai-codex--gpt-6-astra).
+[Uso, contrato oficial e limites de validação](reference/CLI-AND-RUNTIME.md).
 
 Revisão de economia nativa (2026-09-04): `list` retorna paths relativos ao workspace,
 busca compartilha a legenda dos padrões na própria página somente quando menor e
@@ -4813,47 +4815,6 @@ Entregas:
 
 Gate: custom renderer não pode quebrar loop, terminal lifecycle ou outros
 blocos.
-
-## 31. Regras para o agente implementador
-
-Esta seção é normativa e deliberadamente explícita.
-
-1. Leia o milestone inteiro antes de editar.
-2. Não implemente item de milestone posterior.
-3. Não adicione crate sem justificar boundary e custo.
-4. Não coloque I/O no reducer ou render.
-5. Não crie singleton de AppState, terminal ou theme.
-6. Não marque cancelado antes do evento final do harness.
-7. Não descarte lifecycle event.
-8. Não use `sleep` em testes quando um evento determinístico puder sinalizar.
-9. Escreva primeiro o teste do contrato observável.
-10. Faça o menor slice vertical que produz frame verificável.
-11. Rode unit/golden do módulo tocado antes de PTY/full gate.
-12. Preserve Windows como gate permanente do produto atual.
-13. Se a biblioteca não suportar um requisito, escreva adapter; não vaze a
-    limitação para AppState.
-14. Se a especificação parecer contraditória, pare e reporte os dois trechos;
-    não escolha silenciosamente.
-15. Não declare performance sem benchmark do cenário correspondente.
-16. Não altere budgets para fazer teste passar.
-17. Não copie código do Grok Build sem auditoria de licença/notices.
-
-## 32. Checklist de revisão por PR
-
-- [ ] mudança pertence ao milestone atual;
-- [ ] boundary público é menor que a implementação;
-- [ ] reducer continua síncrono/puro de I/O;
-- [ ] render continua puro;
-- [ ] channels/caches continuam bounded;
-- [ ] erros são visíveis e não inventam estado;
-- [ ] lifecycle terminal permanece idempotente;
-- [ ] Windows foi exercitado quando aplicável;
-- [ ] golden novo cobre state visual, surface hierarchy e motion clock tocados;
-- [ ] PTY cobre interação/lifecycle novo;
-- [ ] benchmark cobre hot path alterado;
-- [ ] telemetry não captura conteúdo sensível;
-- [ ] docs e keymap foram atualizados;
-- [ ] nenhuma dependência entrou sem licença registrada.
 
 ## 33. Definição de pronto final
 

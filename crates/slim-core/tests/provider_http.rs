@@ -3579,3 +3579,103 @@ fn a_refused_compressed_body_is_resent_identity_and_the_origin_remembered() {
         .collect();
     assert_eq!(encodings, vec![true, false, true, false]);
 }
+
+#[test]
+fn sse_requests_send_identity_accept_encoding_and_event_stream_accept() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let (endpoint, server) = spawn_compression_server(vec![200, 200]);
+
+    let openai = HttpProviderClient::new(
+        OpenAiCompatibleAdapter::new(ProviderConfig::openai(
+            &endpoint,
+            "fixture-model",
+            "fixture-key",
+        ))
+        .expect("adapter"),
+        Duration::from_secs(5),
+    )
+    .expect("client");
+    runtime.block_on(openai.send("hi")).expect("openai ok");
+
+    let anthropic = HttpProviderClient::new(
+        AnthropicAdapter::new(ProviderConfig::anthropic(
+            &endpoint,
+            "claude-sonnet-4-6",
+            "fixture-key",
+        ))
+        .expect("adapter"),
+        Duration::from_secs(5),
+    )
+    .expect("client");
+    let _ = runtime.block_on(anthropic.send("hi"));
+
+    let requests = server.join().expect("server");
+    for (idx, (headers, _)) in requests.iter().enumerate() {
+        assert!(
+            headers.contains("accept-encoding: identity"),
+            "request #{idx} missing identity accept-encoding: {headers}"
+        );
+        assert!(
+            headers.contains("accept: text/event-stream"),
+            "request #{idx} missing event-stream accept: {headers}"
+        );
+    }
+}
+
+#[test]
+fn structured_400_on_compressed_request_skips_uncompressed_retry() {
+    use slim_core::provider::{RequestCompression, RequestCompressionPolicy};
+
+    fn spawn_json_400_server(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (String, thread::JoinHandle<Vec<RawRequest>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                requests.push(read_raw_request(&mut stream));
+                let (reason, content_type, body) = if status == 200 {
+                    ("OK", "text/event-stream", success_sse(false, true))
+                } else {
+                    ("Bad Request", "application/json", body.to_owned())
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .expect("response");
+                stream.flush().expect("flush");
+            }
+            requests
+        });
+        (format!("http://{address}"), server)
+    }
+
+    let prompt = large_prompt();
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+
+    // A semantic API 400 (context overflow) must fail fast without a second uncompressed POST.
+    let overflow = r#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"prompt exceeds maximum context length"}}"#;
+    let (endpoint, server) = spawn_json_400_server(vec![(400, overflow)]);
+    let client = compression_client(&endpoint, RequestCompressionPolicy::all(RequestCompression::Gzip));
+    let err = runtime.block_on(client.send(&prompt)).expect_err("must fail");
+    assert!(matches!(err, ProviderError::Api { .. }), "got {err:?}");
+    let requests = server.join().expect("server");
+    assert_eq!(requests.len(), 1, "must not resend uncompressed on context_length_exceeded");
+    assert!(requests[0].0.contains("content-encoding: gzip"));
+
+    // A JSON-parse 400 (gateway feeding raw gzip to a JSON parser) must still retry uncompressed.
+    let bad_json = r#"{"error":{"type":"invalid_request_error","message":"We could not parse the JSON body of your request."}}"#;
+    let (endpoint, server) = spawn_json_400_server(vec![(400, bad_json), (200, "")]);
+    let client = compression_client(&endpoint, RequestCompressionPolicy::all(RequestCompression::Gzip));
+    runtime
+        .block_on(client.send(&prompt))
+        .expect("uncompressed retry must succeed");
+    let requests = server.join().expect("server");
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].0.contains("content-encoding: gzip"));
+    assert!(!requests[1].0.contains("content-encoding"));
+}

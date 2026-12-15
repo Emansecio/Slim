@@ -76,8 +76,65 @@ impl Runtime {
         tools: &[Value],
         batch: &PresentationBatch<'_>,
     ) -> Vec<ToolPresentation> {
+        self.plan_tool_presentations_with_base_tokens(ctx, st, tools, batch, None)
+    }
+
+    pub(super) fn plan_tool_presentations_with_base_tokens<A: ProviderAdapter>(
+        &self,
+        ctx: &LoopCtx<'_, A>,
+        st: &LoopState<'_>,
+        tools: &[Value],
+        batch: &PresentationBatch<'_>,
+        cached_base_tokens: Option<u64>,
+    ) -> Vec<ToolPresentation> {
         let config = st.config;
-        let plan = self.presentation_plan(batch, st.messages, &config, ctx.cwd);
+        let base_tokens = if config.context_window_tokens > 0 {
+            Some(cached_base_tokens.unwrap_or_else(|| {
+                estimate_base_tokens_fast(st.messages, st.usage_anchor)
+            }))
+        } else {
+            None
+        };
+        let plan = self.presentation_plan_with_base_tokens(
+            batch,
+            st.messages,
+            &config,
+            ctx.cwd,
+            base_tokens,
+        );
+        // Fast path: when full-scale (1000) presentations easily fit inside the
+        // context window with generous headroom, skip cloning `st.messages` and
+        // running `largest_fitting_scale`.
+        if let Some(base_tokens) = base_tokens {
+            let full = self.present_batch(&plan, 1000);
+            let batch_chars: usize = full.iter().map(|p| p.text.len() + 64).sum();
+            let projected_tokens = base_tokens
+                .saturating_add((batch_chars as u64).div_ceil(3))
+                .saturating_add(4_096);
+            if projected_tokens.saturating_add(config.context_reserve_tokens)
+                <= config.context_window_tokens
+            {
+                return full;
+            }
+        }
+        // Compute base structural chars ONCE before binary search: avoids up to
+        // 12x full-history clones + O(N) message walks inside `request_fits`.
+        let base_structural_chars = ctx
+            .client
+            .adapter()
+            .request_envelope_upper_bound_chars()
+            .and_then(|_| {
+                let mut base = st.messages.to_vec();
+                let overlay = self.overlay_channel(&mut base, ctx.mode, &st.channel);
+                let chars = estimate_unprepared_request_chars(
+                    ctx.client.adapter(),
+                    overlay.view(),
+                    tools,
+                    None,
+                );
+                drop(overlay);
+                chars
+            });
         let fit = RequestFit {
             client: ctx.client,
             tools,
@@ -85,6 +142,7 @@ impl Runtime {
             reserve_tokens: config.context_reserve_tokens,
             window_tokens: config.context_window_tokens,
             channel: &st.channel,
+            base_structural_chars,
         };
         largest_fitting_scale(
             |scale| self.present_batch(&plan, scale),
@@ -93,12 +151,24 @@ impl Runtime {
     }
 
     /// The scale-independent facts of a batch, computed once.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn presentation_plan<'a>(
         &'a self,
         batch: &PresentationBatch<'a>,
         base_messages: &'a [ProviderMessage],
         config: &AgentLoopConfig,
         cwd: &Path,
+    ) -> PresentationPlan<'a> {
+        self.presentation_plan_with_base_tokens(batch, base_messages, config, cwd, None)
+    }
+
+    pub(super) fn presentation_plan_with_base_tokens<'a>(
+        &'a self,
+        batch: &PresentationBatch<'a>,
+        base_messages: &'a [ProviderMessage],
+        config: &AgentLoopConfig,
+        cwd: &Path,
+        base_tokens: Option<u64>,
     ) -> PresentationPlan<'a> {
         let count = batch.calls.len().min(batch.results.len());
         let calls = &batch.calls[..count];
@@ -110,11 +180,19 @@ impl Runtime {
                     .get(&(batch.id.to_owned(), call.id.clone()))
             })
             .collect::<Vec<_>>();
-        let (read_cap, result_cap, batch_cap) = effective_presentation_caps(
+        let (read_cap, result_cap, batch_cap) = effective_presentation_caps_with_tokens(
             config,
             self.read_presentation_bytes,
             base_messages,
+            base_tokens,
         );
+        let needs_prior_read_index = calls.iter().zip(results).any(|(_, result)| {
+            result.name == "read"
+                && result.success
+                && result.media.is_empty()
+                && result.output.len() >= 512
+        });
+        let prior_reads = needs_prior_read_index.then(|| PriorReadIndex::build(base_messages));
         let effective_outputs: Vec<Option<(String, bool)>> = calls
             .iter()
             .zip(results)
@@ -139,27 +217,64 @@ impl Runtime {
                         Some((body, tail)) => (body, Some(tail)),
                         None => (result.output.as_str(), None),
                     };
-                    let body_distilled = super::distill::distill_json_for_model(body);
+                    // Unwrap JSON-encoded multiline strings so the model receives
+                    // clean raw text without `\\n`/`\\"` escaping bloat (~20-40% fewer tokens).
+                    let unwrapped_string = if body.len() >= 16
+                        && body.starts_with('"')
+                        && body.ends_with('"')
+                        && (body.contains("\\n") || body.contains("\\\""))
+                    {
+                        serde_json::from_str::<String>(body).ok()
+                    } else {
+                        None
+                    };
+                    let (body_distilled, body_lossy) = if let Some(raw_text) = unwrapped_string {
+                        (Some(raw_text), false)
+                    } else {
+                        match super::distill::distill_json_for_model(body) {
+                            Some(d) => (Some(d.text), true),
+                            None => (None, false),
+                        }
+                    };
                     let console_distilled =
                         console_tail.and_then(super::distill::distill_generic_log);
                     if body_distilled.is_some() || console_distilled.is_some() {
-                        let out_body = body_distilled.as_ref().map_or(body, |d| d.text.as_str());
+                        let lossy = body_lossy || console_distilled.is_some();
+                        let out_body = body_distilled.as_deref().unwrap_or(body);
                         let text = match (console_distilled.as_deref(), console_tail) {
                             (Some(tail), _) | (None, Some(tail)) => {
                                 format!("{out_body}\nconsole:\n{tail}")
                             }
                             (None, None) => out_body.to_owned(),
                         };
-                        Some((text, true))
+                        Some((text, lossy))
                     } else {
                         None
+                    }
+                } else if (result.name == "mcp" || result.name.starts_with("mcp__"))
+                    && result.success
+                    && result.media.is_empty()
+                {
+                    // `bound_mcp_output_async` already distilled JSON and stored
+                    // the raw artifact; skip redundant re-distillation here.
+                    if result.output.starts_with("[distilled ") {
+                        None
+                    } else {
+                        super::distill::distill_json_for_model(&result.output)
+                            .map(|d| (d.text, true))
+                            .or_else(|| {
+                                super::distill::distill_generic_log(&result.output)
+                                    .map(|log| (log, true))
+                            })
                     }
                 } else if result.name == "read"
                     && result.success
                     && result.media.is_empty()
-                    && result.output.len() >= 1024
+                    && result.output.len() >= 512
                 {
-                    differential_read_output(base_messages, call, &result.output)
+                    prior_reads
+                        .as_ref()
+                        .and_then(|index| index.differential_read_output(call, &result.output))
                         .map(|diff| (diff, false))
                 } else {
                     None
@@ -192,6 +307,20 @@ impl Runtime {
             .map(|call| self.redact_sensitive(&call.name))
             .collect::<Vec<_>>();
         let duplicates: Vec<String> = names.iter().map(|name| duplicate_pointer(name)).collect();
+        let needs_duplicate_scan = results
+            .iter()
+            .zip(&duplicates)
+            .any(|(r, dup)| r.success && r.media.is_empty() && dup.len() < r.output.len());
+        let existing_tool_outputs: std::collections::HashSet<(&'a str, &'a str)> =
+            if needs_duplicate_scan {
+                base_messages
+                    .iter()
+                    .filter(|m| m.role == "tool" && m.content_blocks.is_empty())
+                    .filter_map(|m| m.name.as_deref().map(|n| (n, m.content.as_str())))
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
         // What each result needs of the batch cap: a result already in context
         // (or repeated inside the batch) collapses to its pointer in
         // `present_call`, so it needs no more than that.
@@ -201,16 +330,13 @@ impl Runtime {
                 let repeated = result.success
                     && result.media.is_empty()
                     && duplicates[index].len() < result.output.len()
-                    && (tool_output_already_in_context(
-                        base_messages,
-                        &names[index],
-                        &result.output,
-                    ) || results[..index].iter().zip(&names).any(|(earlier, name)| {
-                        earlier.success
-                            && earlier.media.is_empty()
-                            && *name == names[index]
-                            && earlier.output == result.output
-                    }));
+                    && (existing_tool_outputs.contains(&(names[index].as_str(), result.output.as_str()))
+                        || results[..index].iter().zip(&names).any(|(earlier, name)| {
+                            earlier.success
+                                && earlier.media.is_empty()
+                                && *name == names[index]
+                                && earlier.output == result.output
+                        }));
                 if repeated {
                     duplicates[index].len()
                 } else {
@@ -221,6 +347,7 @@ impl Runtime {
         PresentationPlan {
             batch_limits: batch_limits(&needs, batch_cap),
             base_messages,
+            existing_tool_outputs,
             calls,
             results,
             duplicates,
@@ -279,7 +406,7 @@ impl Runtime {
         let duplicate = &plan.duplicates[index];
         let already_in_context = |text: &str| {
             duplicate.len() < text.len()
-                && (tool_output_already_in_context(plan.base_messages, name, text)
+                && (plan.existing_tool_outputs.contains(&(name.as_str(), text))
                     || tool_output_already_in_context(batch_messages, name, text))
         };
         // A retained complete result needs only an identity
@@ -369,6 +496,36 @@ impl Runtime {
         presentations: &[ToolPresentation],
     ) -> bool {
         let client = fit.client;
+        // Fast O(batch_len) incremental path: add only this batch's tool
+        // messages to the precomputed base structural char count — zero history
+        // cloning across all binary-search iterations.
+        if let Some(base_chars) = fit.base_structural_chars {
+            let mut batch_chars = 0_u64;
+            for (((name, id), presentation), result) in plan
+                .names
+                .iter()
+                .zip(&plan.ids)
+                .zip(presentations)
+                .zip(plan.results)
+            {
+                let msg = ProviderMessage::tool(
+                    name.clone(),
+                    id.clone(),
+                    presentation.text.clone(),
+                )
+                .with_content_blocks(result.media.clone());
+                batch_chars = batch_chars.saturating_add(
+                    super::request_estimate::estimate_message_chars(client.adapter(), &msg),
+                );
+            }
+            let budget_estimated = self.token_estimator.estimate(
+                crate::provider::provider_kind_name(client.adapter().kind()),
+                client.adapter().model(),
+                base_chars.saturating_add(batch_chars),
+            );
+            return budget_estimated.saturating_add(fit.reserve_tokens) <= fit.window_tokens;
+        }
+
         let mut candidate = plan.base_messages.to_vec();
         for (((name, id), presentation), result) in plan
             .names
@@ -382,41 +539,18 @@ impl Runtime {
                     .with_content_blocks(result.media.clone()),
             );
         }
-        // The loop's preflight uses the conservative structural estimate
-        // before preparing the wire request, and that estimate never
-        // under-counts the serialized body. When the adapter bounds its
-        // request envelope the structural estimate alone is the decision
-        // input — the exact path the loop already takes — so transport
-        // metadata is only built for adapters without the bound.
-        let overlay = self.overlay_channel(&mut candidate, fit.mode, fit.channel);
-        let structural_chars =
-            estimate_unprepared_request_chars(client.adapter(), overlay.view(), fit.tools, None);
-        drop(overlay);
-        let budget_estimated = match structural_chars {
-            Some(chars) => self.token_estimator.estimate(
-                crate::provider::provider_kind_name(client.adapter().kind()),
-                client.adapter().model(),
-                chars,
-            ),
-            None => {
-                let Ok(request) = self.prepare_loop_request(
-                    client,
-                    &mut candidate,
-                    fit.tools,
-                    fit.mode,
-                    fit.channel,
-                ) else {
-                    return false;
-                };
-                self.token_estimator.estimate(
-                    crate::provider::provider_kind_name(client.adapter().kind()),
-                    client.adapter().model(),
-                    request
-                        .serialized_chars
-                        .saturating_sub(image_payload_discount_chars(&candidate)),
-                )
-            }
+        let Ok(request) =
+            self.prepare_loop_request(client, &mut candidate, fit.tools, fit.mode, fit.channel)
+        else {
+            return false;
         };
+        let budget_estimated = self.token_estimator.estimate(
+            crate::provider::provider_kind_name(client.adapter().kind()),
+            client.adapter().model(),
+            request
+                .serialized_chars
+                .saturating_sub(image_payload_discount_chars(&candidate)),
+        );
         budget_estimated.saturating_add(fit.reserve_tokens) <= fit.window_tokens
     }
 }
@@ -435,6 +569,7 @@ pub(super) struct PresentationPlan<'a> {
     /// within its shared budget (`usize::MAX`: no limit).
     batch_limits: Vec<usize>,
     base_messages: &'a [ProviderMessage],
+    existing_tool_outputs: std::collections::HashSet<(&'a str, &'a str)>,
     calls: &'a [ProviderToolCall],
     results: &'a [ToolResult],
     names: Vec<String>,
@@ -446,12 +581,43 @@ pub(super) struct PresentationPlan<'a> {
     effective_outputs: Vec<Option<(String, bool)>>,
 }
 
+/// Estimates base history tokens in O(1) when an anchored provider usage
+/// exists on an earlier assistant message, summing only trailing messages.
+pub(super) fn estimate_base_tokens_fast(
+    messages: &[ProviderMessage],
+    usage_anchor: Option<crate::context::UsageAnchor>,
+) -> u64 {
+    if let Some(anchor) = usage_anchor {
+        if messages
+            .get(anchor.message_index)
+            .is_some_and(|m| m.role == "assistant")
+        {
+            let trailing: u64 = messages[anchor.message_index + 1..]
+                .iter()
+                .map(crate::context::estimate_tokens)
+                .sum();
+            return anchor.context_tokens.saturating_add(trailing);
+        }
+    }
+    messages.iter().map(crate::context::estimate_tokens).sum()
+}
+
 /// Scales `(read_cap, result_cap, batch_cap)` proportionally to context window
 /// size and remaining headroom before compaction.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn effective_presentation_caps(
     config: &AgentLoopConfig,
     base_read_bytes: usize,
     base_messages: &[ProviderMessage],
+) -> (usize, usize, usize) {
+    effective_presentation_caps_with_tokens(config, base_read_bytes, base_messages, None)
+}
+
+fn effective_presentation_caps_with_tokens(
+    config: &AgentLoopConfig,
+    base_read_bytes: usize,
+    base_messages: &[ProviderMessage],
+    cached_used_tokens: Option<u64>,
 ) -> (usize, usize, usize) {
     let default_read = base_read_bytes;
     let default_result = config.max_result_bytes;
@@ -470,19 +636,20 @@ pub(super) fn effective_presentation_caps(
         result_cap = result_cap.min((window_bytes / 6).max(4 * 1024));
         batch_cap = batch_cap.min((window_bytes / 4).max(8 * 1024));
     }
-    let used_tokens: u64 = base_messages
-        .iter()
-        .map(crate::context::estimate_tokens)
-        .sum();
-    if used_tokens.saturating_mul(100) > window.saturating_mul(75) {
+    let used_tokens: u64 = cached_used_tokens.unwrap_or_else(|| {
+        base_messages
+            .iter()
+            .map(crate::context::estimate_tokens)
+            .sum()
+    });
+    if used_tokens.saturating_mul(100) > window.saturating_mul(70) {
         read_cap = (read_cap / 2).max(4 * 1024).min(default_read);
         result_cap = (result_cap / 2).max(4 * 1024).min(default_result);
         batch_cap = (batch_cap / 2).max(8 * 1024).min(default_batch);
-    } else if window >= 200_000 && used_tokens.saturating_mul(100) < window.saturating_mul(60) {
-        if base_read_bytes >= 64 * 1024 {
-            read_cap = read_cap.max(96 * 1024).min(window_bytes / 6);
-        }
-        batch_cap = batch_cap.max(128 * 1024).min(window_bytes / 4);
+    } else if used_tokens.saturating_mul(100) > window.saturating_mul(50) {
+        read_cap = (read_cap.saturating_mul(7) / 10).max(6 * 1024).min(default_read);
+        result_cap = (result_cap.saturating_mul(7) / 10).max(6 * 1024).min(default_result);
+        batch_cap = (batch_cap.saturating_mul(7) / 10).max(12 * 1024).min(default_batch);
     }
     (read_cap, result_cap, batch_cap)
 }
@@ -496,8 +663,7 @@ struct ReadCallKey {
     special_mode: bool,
 }
 
-fn parse_read_call_key(arguments: &str) -> Option<ReadCallKey> {
-    let value: Value = serde_json::from_str(arguments).ok()?;
+fn parse_read_call_key_value(value: &Value) -> Option<ReadCallKey> {
     let path = value
         .get("path")
         .and_then(Value::as_str)?
@@ -525,6 +691,11 @@ fn parse_read_call_key(arguments: &str) -> Option<ReadCallKey> {
     })
 }
 
+fn parse_read_call_key(arguments: &str) -> Option<ReadCallKey> {
+    let value: Value = serde_json::from_str(arguments).ok()?;
+    parse_read_call_key_value(&value)
+}
+
 fn is_raw_read_content(content: &str) -> bool {
     !content.is_empty()
         && !content.starts_with(super::history_elision::DUPLICATE_POINTER_PREFIX)
@@ -533,59 +704,79 @@ fn is_raw_read_content(content: &str) -> bool {
         && !content.starts_with("[superseded ")
 }
 
-fn differential_read_output(
-    base_messages: &[ProviderMessage],
-    call: &ProviderToolCall,
-    new_output: &str,
-) -> Option<String> {
-    let target = parse_read_call_key(&call.arguments)?;
-    if target.raw || target.special_mode {
-        return None;
-    }
-    let mut earlier_id: Option<&str> = None;
-    for msg in base_messages.iter().rev() {
-        if msg.role != "assistant" {
-            continue;
-        }
-        for prev in msg.tool_calls.iter().rev() {
-            if prev.name == "read" {
-                if let Some(prev_key) = parse_read_call_key(&prev.arguments) {
-                    if !prev_key.special_mode
-                        && prev_key.path == target.path
-                        && prev_key.offset == target.offset
-                        && prev_key.max_lines == target.max_lines
-                    {
-                        earlier_id = Some(prev.id.as_str());
-                        break;
+/// Single-pass index of historical `read` calls and their tool outputs built
+/// once per presentation batch so differential reads stay O(H + R) instead of
+/// O(H * R) JSON reparses.
+struct PriorReadIndex<'a> {
+    /// Prior non-special `read` calls grouped by normalized path, newest first.
+    by_path: std::collections::HashMap<String, Vec<(ReadCallKey, &'a str)>>,
+    /// Latest tool output per `tool_call_id` for `read` tool messages.
+    outputs: std::collections::HashMap<&'a str, &'a str>,
+}
+
+impl<'a> PriorReadIndex<'a> {
+    fn build(base_messages: &'a [ProviderMessage]) -> Self {
+        let mut by_path: std::collections::HashMap<String, Vec<(ReadCallKey, &'a str)>> =
+            std::collections::HashMap::new();
+        let mut outputs: std::collections::HashMap<&'a str, &'a str> =
+            std::collections::HashMap::new();
+        for msg in base_messages.iter().rev() {
+            if msg.role == "tool" && msg.name.as_deref() == Some("read") {
+                if let Some(id) = msg.tool_call_id.as_deref() {
+                    outputs.entry(id).or_insert(msg.content.as_str());
+                }
+            } else if msg.role == "assistant" {
+                for prev in msg.tool_calls.iter().rev() {
+                    if prev.name == "read" {
+                        if let Some(prev_key) = parse_read_call_key(&prev.arguments) {
+                            if !prev_key.special_mode {
+                                let path = prev_key.path.clone();
+                                by_path
+                                    .entry(path)
+                                    .or_default()
+                                    .push((prev_key, prev.id.as_str()));
+                            }
+                        }
                     }
                 }
             }
         }
-        if earlier_id.is_some() {
-            break;
+        Self { by_path, outputs }
+    }
+
+    fn differential_read_output(
+        &self,
+        call: &ProviderToolCall,
+        new_output: &str,
+    ) -> Option<String> {
+        let target = parse_read_call_key(&call.arguments)?;
+        if target.raw || target.special_mode {
+            return None;
         }
-    }
-    let earlier_id = earlier_id?;
-    let earlier_output = base_messages.iter().rev().find_map(|msg| {
-        (msg.role == "tool"
-            && msg.name.as_deref() == Some("read")
-            && msg.tool_call_id.as_deref() == Some(earlier_id))
-        .then_some(msg.content.as_str())
-    })?;
-    if !is_raw_read_content(earlier_output) || earlier_output == new_output {
-        return None;
-    }
-    let diff = compute_compact_diff(earlier_output, new_output)?;
-    let wrapped = format!(
-        "[diff vs earlier read of {} in context; pass raw:true for full text]\n{}",
-        target.path, diff
-    );
-    if wrapped.len() < new_output.len().saturating_mul(45) / 100
-        && new_output.len().saturating_sub(wrapped.len()) >= 512
-    {
-        Some(wrapped)
-    } else {
-        None
+        let candidates = self.by_path.get(&target.path)?;
+        let earlier_id = candidates.iter().find_map(|(prev_key, id)| {
+            (prev_key.offset == target.offset
+                && (prev_key.max_lines == target.max_lines
+                    || prev_key.max_lines.is_none()
+                    || target.max_lines.is_none()))
+            .then_some(*id)
+        })?;
+        let earlier_output = *self.outputs.get(earlier_id)?;
+        if !is_raw_read_content(earlier_output) || earlier_output == new_output {
+            return None;
+        }
+        let diff = compute_compact_diff(earlier_output, new_output)?;
+        let wrapped = format!(
+            "[diff vs earlier read of {}; raw:true for full]\n{}",
+            target.path, diff
+        );
+        if wrapped.len() < new_output.len().saturating_mul(75) / 100
+            && new_output.len().saturating_sub(wrapped.len()) >= 200
+        {
+            Some(wrapped)
+        } else {
+            None
+        }
     }
 }
 
@@ -764,6 +955,7 @@ struct RequestFit<'a, A: ProviderAdapter> {
     reserve_tokens: u64,
     window_tokens: u64,
     channel: &'a mode::ChannelFrame,
+    base_structural_chars: Option<u64>,
 }
 
 /// The value built at the largest scale (per mille, 0..=999) that still
@@ -900,9 +1092,20 @@ mod tests {
         assert!(res_small >= 4 * 1024);
 
         cfg.context_window_tokens = 200_000;
-        let (read_large, _, batch_large) = effective_presentation_caps(&cfg, 64 * 1024, &[]);
-        assert!(read_large >= 96 * 1024);
-        assert!(batch_large >= 128 * 1024);
+        let (read_large, _, batch_large) = effective_presentation_caps(&cfg, 32 * 1024, &[]);
+        assert_eq!(read_large, 32 * 1024);
+        assert_eq!(
+            batch_large,
+            AgentLoopConfig::DEFAULT_MAX_BATCH_RESULT_BYTES.max(read_large)
+        );
+
+        // Above 50% fullness, caps tighten proactively before compaction hits.
+        let half_full = vec![ProviderMessage::user("x".repeat(440_000))];
+        let (read_mid, res_mid, batch_mid) =
+            effective_presentation_caps(&cfg, 32 * 1024, &half_full);
+        assert!(read_mid < read_large);
+        assert!(res_mid < cfg.max_result_bytes);
+        assert!(batch_mid < batch_large);
     }
 
     #[test]
@@ -940,5 +1143,226 @@ mod tests {
         );
         assert!(!cut.complete);
         assert!(cut.text.contains("IMPORTANT_CONSOLE_MARKER"));
+    }
+
+    #[test]
+    fn mcp_json_output_is_distilled_and_marked_incomplete_for_artifact_preservation() {
+        let rows: Vec<Value> = (0..20)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i,
+                    "repo": "slim-desktop",
+                    "state": "open",
+                    "title": format!("Issue #{i} details")
+                })
+            })
+            .collect();
+        let raw = serde_json::to_string_pretty(&serde_json::json!({ "items": rows })).unwrap();
+        let runtime = Runtime::new();
+        let calls = vec![ProviderToolCall {
+            id: "m1".into(),
+            name: "mcp__gh__list_issues".into(),
+            arguments: r#"{"repo":"slim-desktop"}"#.into(),
+        }];
+        let results = vec![ToolResult::ok("mcp__gh__list_issues", raw.clone())];
+        let batch = PresentationBatch {
+            id: "b-mcp",
+            calls: &calls,
+            results: &results,
+        };
+        let config = AgentLoopConfig::default();
+        let plan = runtime.presentation_plan(&batch, &[], &config, Path::new("."));
+        let presented = runtime.present_batch(&plan, 1000);
+        assert!(
+            presented[0].text.len() * 100 < raw.len() * 50,
+            "expected >=50% reduction on MCP JSON, got {} -> {}",
+            raw.len(),
+            presented[0].text.len()
+        );
+        assert!(!presented[0].complete);
+    }
+
+    #[test]
+    fn codemode_multiline_string_return_is_unwrapped_verbatim_without_escaping() {
+        let raw_code = "fn a() {\n    println!(\"hi\");\n}\n".repeat(20);
+        let json_encoded = serde_json::to_string(&raw_code).unwrap();
+        let runtime = Runtime::new();
+        let calls = vec![ProviderToolCall {
+            id: "cm-str".into(),
+            name: "codemode".into(),
+            arguments: r#"{"code":"return s;"}"#.into(),
+        }];
+        let results = vec![ToolResult::ok("codemode", json_encoded)];
+        let batch = PresentationBatch {
+            id: "b-str",
+            calls: &calls,
+            results: &results,
+        };
+        let config = AgentLoopConfig::default();
+        let plan = runtime.presentation_plan(&batch, &[], &config, Path::new("."));
+        let presented = runtime.present_batch(&plan, 1000);
+        assert_eq!(presented[0].text, raw_code);
+        assert!(
+            presented[0].complete,
+            "lossless multiline string unwrap must stay complete to avoid spurious artifact write"
+        );
+    }
+
+    #[test]
+    fn codemode_lossless_unwrap_marks_incomplete_only_when_console_is_lossy_distilled() {
+        let raw_code = "fn a() {\n    println!(\"hi\");\n}\n".repeat(10);
+        let json_encoded = serde_json::to_string(&raw_code).unwrap();
+        let mut noisy_console = String::new();
+        for i in 0..60 {
+            let _ = writeln!(noisy_console, "[12:00:{:02}] tick worker {i} ok", i % 60);
+        }
+        let combined = format!("{json_encoded}\nconsole:\n{noisy_console}");
+        let runtime = Runtime::new();
+        let calls = vec![ProviderToolCall {
+            id: "cm-str-log".into(),
+            name: "codemode".into(),
+            arguments: r#"{"code":"return s;"}"#.into(),
+        }];
+        let results = vec![ToolResult::ok("codemode", combined)];
+        let batch = PresentationBatch {
+            id: "b-str-log",
+            calls: &calls,
+            results: &results,
+        };
+        let config = AgentLoopConfig::default();
+        let plan = runtime.presentation_plan(&batch, &[], &config, Path::new("."));
+        let presented = runtime.present_batch(&plan, 1000);
+        assert!(presented[0].text.starts_with(&raw_code));
+        assert!(
+            !presented[0].complete,
+            "lossy console log distillation must still mark presentation incomplete"
+        );
+    }
+
+    #[test]
+    fn estimate_base_tokens_fast_uses_valid_usage_anchor_without_rescanning_prefix() {
+        let messages = vec![
+            ProviderMessage::user("x".repeat(40_000)),
+            ProviderMessage::assistant("ok", Vec::new()),
+            ProviderMessage::tool("read", "c1", "short"),
+        ];
+        let anchor = crate::context::UsageAnchor {
+            message_index: 1,
+            context_tokens: 1_234,
+        };
+        let trailing = crate::context::estimate_tokens(&messages[2]);
+        assert_eq!(
+            estimate_base_tokens_fast(&messages, Some(anchor)),
+            1_234 + trailing
+        );
+        // Invalid anchor (non-assistant index) falls back to full sum.
+        let bad_anchor = crate::context::UsageAnchor {
+            message_index: 0,
+            context_tokens: 5,
+        };
+        let full_sum: u64 = messages.iter().map(crate::context::estimate_tokens).sum();
+        assert_eq!(estimate_base_tokens_fast(&messages, Some(bad_anchor)), full_sum);
+    }
+
+    #[test]
+    fn already_distilled_mcp_output_is_not_distilled_twice() {
+        let mut lines = String::from("[distilled json: 4000 -> 900 bytes (-77%); full JSON in artifact id=art-1]\n");
+        for i in 0..60 {
+            let _ = writeln!(lines, "[12:00:{:02}] entry {i} ok", i % 60);
+        }
+        let runtime = Runtime::new();
+        let calls = vec![ProviderToolCall {
+            id: "m-distilled".into(),
+            name: "mcp__gh__list_issues".into(),
+            arguments: r#"{"repo":"slim"}"#.into(),
+        }];
+        let results = vec![ToolResult::ok("mcp__gh__list_issues", lines.clone())];
+        let batch = PresentationBatch {
+            id: "b-mcp-pre",
+            calls: &calls,
+            results: &results,
+        };
+        let config = AgentLoopConfig::default();
+        let plan = runtime.presentation_plan(&batch, &[], &config, Path::new("."));
+        let presented = runtime.present_batch(&plan, 1000);
+        assert_eq!(presented[0].text, lines);
+        assert!(
+            presented[0].complete,
+            "already-distilled MCP output must not be re-distilled or marked incomplete"
+        );
+    }
+
+    #[test]
+    fn prior_read_index_handles_multiple_reads_and_respects_elided_latest_read() {
+        let lines_a: Vec<String> = (1..=60).map(|i| format!("file_a line {i:03} stable content")).collect();
+        let old_a = lines_a.join("\n");
+        let mut new_a_lines = lines_a.clone();
+        new_a_lines[20] = "file_a line 021 CHANGED".to_owned();
+        let new_a = new_a_lines.join("\n");
+
+        let lines_b: Vec<String> = (1..=60).map(|i| format!("file_b line {i:03} stable content")).collect();
+        let old_b = lines_b.join("\n");
+        let mut new_b_lines = lines_b.clone();
+        new_b_lines[30] = "file_b line 031 CHANGED".to_owned();
+        let new_b = new_b_lines.join("\n");
+
+        let base = vec![
+            ProviderMessage::assistant(
+                "",
+                vec![
+                    ProviderToolCall {
+                        id: "ra1".into(),
+                        name: "read".into(),
+                        arguments: r#"{"path":"src/a.rs"}"#.into(),
+                    },
+                    ProviderToolCall {
+                        id: "rb1".into(),
+                        name: "read".into(),
+                        arguments: r#"{"path":"src/b.rs"}"#.into(),
+                    },
+                ],
+            ),
+            ProviderMessage::tool("read", "ra1", old_a),
+            ProviderMessage::tool("read", "rb1", old_b),
+            // A newer read of b.rs whose output was already elided/diffed:
+            // differential_read_output must not fall back to the stale rb1.
+            ProviderMessage::assistant(
+                "",
+                vec![ProviderToolCall {
+                    id: "rb2".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"src/b.rs"}"#.into(),
+                }],
+            ),
+            ProviderMessage::tool("read", "rb2", "[superseded earlier read]"),
+        ];
+
+        let runtime = Runtime::new();
+        let calls = vec![
+            ProviderToolCall {
+                id: "ra2".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"./src/a.rs"}"#.into(),
+            },
+            ProviderToolCall {
+                id: "rb3".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"src/b.rs"}"#.into(),
+            },
+        ];
+        let results = vec![
+            ToolResult::ok("read", new_a),
+            ToolResult::ok("read", new_b.clone()),
+        ];
+        let batch = PresentationBatch {
+            id: "b-multi",
+            calls: &calls,
+            results: &results,
+        };
+        let config = AgentLoopConfig::default();
+        let plan = runtime.presentation_plan(&batch, &base, &config, Path::new("."));
+        let presented = runtime.present_batch(&plan, 1000);
+        assert!(presented[0].text.starts_with("[diff vs earlier read of src/a.rs"));
+        assert_eq!(presented[1].text, new_b);
     }
 }

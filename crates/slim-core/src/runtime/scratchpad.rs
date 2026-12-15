@@ -17,7 +17,7 @@ pub struct SessionScratchpad {
 }
 
 impl SessionScratchpad {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn pin_fact(&mut self, fact: impl Into<String>) {
         let fact = fact.into().trim().to_owned();
         if fact.is_empty() || self.pinned_facts.contains(&fact) {
@@ -29,7 +29,7 @@ impl SessionScratchpad {
         self.pinned_facts.push(fact);
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn unpin_fact(&mut self, index: usize) -> bool {
         if index < self.pinned_facts.len() {
             self.pinned_facts.remove(index);
@@ -39,7 +39,7 @@ impl SessionScratchpad {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn clear(&mut self) {
         self.touched_files.clear();
         self.verified_commands.clear();
@@ -68,29 +68,52 @@ impl SessionScratchpad {
                 if let Some(cmd) = val.get("command").and_then(|v| v.as_str()) {
                     let trimmed = cmd.trim();
                     if is_check_command(trimmed) {
-                        let compact = if trimmed.len() > 96 {
-                            format!("{}...", &trimmed[..93])
-                        } else {
-                            trimmed.to_owned()
-                        };
-                        push_unique_bounded(&mut self.verified_commands, compact, 12);
+                        push_unique_bounded(
+                            &mut self.verified_commands,
+                            compact_check_command(trimmed),
+                            12,
+                        );
                     }
                 }
             }
             "todo" if success => {
                 if let Some(todos) = val.get("todos").and_then(|v| v.as_array()) {
-                    self.open_todos.clear();
+                    let has_ids = todos.iter().any(|item| {
+                        item.get("id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty())
+                    });
+                    if !has_ids {
+                        self.open_todos.clear();
+                    }
                     for item in todos {
                         let status = item
                             .get("status")
                             .and_then(|v| v.as_str())
                             .unwrap_or("pending");
-                        if status == "completed" {
-                            continue;
-                        }
-                        if let Some(content) = item.get("content").and_then(|v| v.as_str()) {
-                            let line = format!("[{status}] {}", content.trim());
-                            push_unique_bounded(&mut self.open_todos, line, MAX_ITEMS);
+                        let label = item
+                            .get("title")
+                            .or_else(|| item.get("content"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let id = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(id) = id {
+                            let prefix = format!("#{id}:");
+                            self.open_todos.retain(|entry| !entry.starts_with(&prefix));
+                            if !matches!(status, "completed" | "cancelled") {
+                                let line = format!("#{id}: [{status}] {}", label.unwrap_or(id));
+                                push_unique_bounded(&mut self.open_todos, line, MAX_ITEMS);
+                            }
+                        } else if !matches!(status, "completed" | "cancelled") {
+                            if let Some(label) = label {
+                                let line = format!("[{status}] {label}");
+                                push_unique_bounded(&mut self.open_todos, line, MAX_ITEMS);
+                            }
                         }
                     }
                 }
@@ -117,12 +140,11 @@ impl SessionScratchpad {
             }
             "shell" => {
                 if let Some(cmd) = command.map(str::trim).filter(|c| is_check_command(c)) {
-                    let compact = if cmd.len() > 96 {
-                        format!("{}...", &cmd[..93])
-                    } else {
-                        cmd.to_owned()
-                    };
-                    push_unique_bounded(&mut self.verified_commands, compact, 12);
+                    push_unique_bounded(
+                        &mut self.verified_commands,
+                        compact_check_command(cmd),
+                        12,
+                    );
                 }
             }
             _ => {}
@@ -161,13 +183,25 @@ impl SessionScratchpad {
             }
         }
         if out.len() > max_bytes {
-            let mut end = max_bytes;
-            while end > 0 && !out.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.truncate(end);
+            out.truncate(floor_char_boundary(&out, max_bytes));
         }
         Some(out.trim_end().to_owned())
+    }
+}
+
+fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn compact_check_command(cmd: &str) -> String {
+    if cmd.len() > 96 {
+        format!("{}...", &cmd[..floor_char_boundary(cmd, 93)])
+    } else {
+        cmd.to_owned()
     }
 }
 
@@ -221,5 +255,40 @@ mod tests {
         assert!(!pad.unpin_fact(0));
         pad.clear();
         assert!(pad.render_compact(2048).is_none());
+    }
+
+    #[test]
+    fn multibyte_check_command_truncates_on_utf8_boundary() {
+        let mut pad = SessionScratchpad::default();
+        let long_cmd = format!("cargo test --filter {}", "á".repeat(60));
+        assert!(long_cmd.len() > 96);
+        pad.record_tool_outcome(
+            "shell",
+            &serde_json::json!({ "command": long_cmd }).to_string(),
+            true,
+            "ok",
+        );
+        assert_eq!(pad.verified_commands.len(), 1);
+        assert!(pad.verified_commands[0].ends_with("..."));
+    }
+
+    #[test]
+    fn todo_tracks_title_and_preserves_open_tasks_on_id_updates() {
+        let mut pad = SessionScratchpad::default();
+        pad.record_tool_outcome(
+            "todo",
+            r#"{"todos":[{"id":"1","title":"first step","status":"in_progress"},{"id":"2","title":"second step","status":"pending"}]}"#,
+            true,
+            "ok",
+        );
+        pad.record_tool_outcome(
+            "todo",
+            r#"{"todos":[{"id":"1","status":"completed"}]}"#,
+            true,
+            "ok",
+        );
+        let rendered = pad.render_compact(2048).expect("rendered");
+        assert!(rendered.contains("#2: [pending] second step"), "{rendered}");
+        assert!(!rendered.contains("first step"), "{rendered}");
     }
 }

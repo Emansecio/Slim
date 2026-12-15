@@ -1882,6 +1882,7 @@ dependencies = [
 name = "slim-core"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "async-trait",
  "bytes",
  "flate2",
@@ -1889,6 +1890,7 @@ dependencies = [
  "httpdate",
  "ignore",
  "libc",
+ "memchr",
  "portable-pty",
  "proptest",
  "reqwest",
@@ -1907,6 +1909,7 @@ name = "slim-lsp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "libc",
  "lsp-types",
  "portable-pty",
  "proptest",

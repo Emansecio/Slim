@@ -795,8 +795,8 @@ fn an_mcp_image_is_withheld_from_a_chat_model_and_the_text_says_so() {
     let content = tool["content"].as_str().unwrap();
     assert!(content.contains("page loaded"), "{content}");
     assert!(
-        content
-            .contains("1 image(s) not shown: this provider does not accept images in tool results"),
+        content.contains("this provider does not accept images in tool results")
+            && content.contains("omitted:"),
         "{content}"
     );
 }
@@ -909,4 +909,143 @@ fn binary_resource_blobs_become_artifacts_the_text_points_to() {
         &event.kind,
         slim_core::EventKind::ArtifactStored { id, .. } if id.starts_with("mcp-resource-")
     )));
+}
+
+#[test]
+fn chat_completions_forwards_parallel_tool_images_in_synthetic_user_message() {
+    let img_a = png_base64(2, 2);
+    let img_b = png_base64(3, 3);
+    let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
+        "https://example.invalid/v1/chat/completions",
+        "gpt-5",
+        "k",
+    ))
+    .unwrap();
+    assert!(!adapter.accepts_tool_result_images());
+
+    let mut vision_adapter = slim_core::provider::OpenDesignAdapter::new(
+        slim_core::provider::OPEN_DESIGN_BASE_URL,
+        "deepseek-v4.1-flash",
+        "k",
+        None,
+    )
+    .unwrap();
+    assert!(vision_adapter.accepts_tool_result_images());
+    vision_adapter = vision_adapter.with_accepts_images(false);
+    assert!(!vision_adapter.accepts_tool_result_images());
+
+    let devin_vision = slim_core::provider::DevinAdapter::new(
+        slim_core::provider::DEVIN_DEFAULT_BASE_URL,
+        "swe-2",
+        "k",
+        None,
+    )
+    .unwrap()
+    .with_catalog_entry(&slim_core::provider::DevinCatalogEntry {
+        id: "swe-2".into(),
+        accepts_images: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let devin_router = slim_core::provider::DevinAdapter::new(
+        slim_core::provider::DEVIN_DEFAULT_BASE_URL,
+        "adaptive",
+        "k",
+        None,
+    )
+    .unwrap()
+    .with_catalog_entry(&slim_core::provider::DevinCatalogEntry {
+        id: "adaptive".into(),
+        accepts_images: true,
+        model_router: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let devin_text = slim_core::provider::DevinAdapter::new(
+        slim_core::provider::DEVIN_DEFAULT_BASE_URL,
+        "swe-1-6",
+        "k",
+        None,
+    )
+    .unwrap();
+    assert!(devin_vision.accepts_tool_result_images());
+    assert!(!devin_router.accepts_tool_result_images());
+    assert!(!devin_text.accepts_tool_result_images());
+
+    let xai = slim_core::provider::XaiAdapter::new(
+        slim_core::provider::XAI_BASE_URL,
+        "grok-4.5",
+        "k",
+        None,
+    )
+    .unwrap();
+    assert!(xai.accepts_tool_result_images());
+
+    let cline_vision = slim_core::provider::ClinePassAdapter::new(
+        slim_core::provider::CLINEPASS_BASE_URL,
+        "cline-pass/glm-5.3",
+        "k",
+        None,
+    )
+    .unwrap();
+    let cline_text = slim_core::provider::ClinePassAdapter::new(
+        slim_core::provider::CLINEPASS_BASE_URL,
+        "cline-pass/deepseek-v4-pro",
+        "k",
+        None,
+    )
+    .unwrap();
+    assert!(cline_vision.accepts_tool_result_images());
+    assert!(!cline_text.accepts_tool_result_images());
+
+    let opencode_chat_vision = slim_core::provider::OpenCodeGoAdapter::new(
+        slim_core::provider::OPENCODE_GO_BASE_URL,
+        "deepseek-v4.1-flash",
+        "k",
+        None,
+    )
+    .unwrap();
+    assert!(opencode_chat_vision.accepts_tool_result_images());
+
+    let msgs = vec![
+        ProviderMessage::user("compare both"),
+        ProviderMessage::assistant(
+            "",
+            vec![
+                slim_core::provider::ProviderToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"a.png"}"#.into(),
+                },
+                slim_core::provider::ProviderToolCall {
+                    id: "c2".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"b.png"}"#.into(),
+                },
+            ],
+        ),
+        ProviderMessage::tool("read", "c1", "[image a.png]")
+            .with_content_blocks(vec![ProviderContentBlock::image("image/png", img_a.clone())]),
+        ProviderMessage::tool("read", "c2", "[image b.png]")
+            .with_content_blocks(vec![ProviderContentBlock::image("image/png", img_b.clone())]),
+    ];
+    let req = opencode_chat_vision
+        .build_messages_request_with_tools_checked(&msgs, &[])
+        .unwrap();
+    let body: Value = serde_json::from_str(&req.body).unwrap();
+    let wire_msgs = body["messages"].as_array().unwrap();
+    // system + user + assistant + 2 consecutive tool messages + 1 synthetic user message = 6
+    assert_eq!(wire_msgs.len(), 6, "{body}");
+    assert_eq!(wire_msgs[3]["role"], "tool");
+    assert_eq!(wire_msgs[3]["tool_call_id"], "c1");
+    assert!(wire_msgs[3]["content"].is_string());
+    assert_eq!(wire_msgs[4]["role"], "tool");
+    assert_eq!(wire_msgs[4]["tool_call_id"], "c2");
+    assert!(wire_msgs[4]["content"].is_string());
+    assert_eq!(wire_msgs[5]["role"], "user");
+    let parts = wire_msgs[5]["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(parts[1]["image_url"]["url"], format!("data:image/png;base64,{img_a}"));
+    assert_eq!(parts[2]["image_url"]["url"], format!("data:image/png;base64,{img_b}"));
 }

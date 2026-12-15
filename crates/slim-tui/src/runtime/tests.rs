@@ -3062,3 +3062,71 @@ fn tool_started_and_tool_source_in_same_wakeup_attaches_program_source() {
         )
     }));
 }
+
+#[test]
+fn boundary_stream_events_flush_immediately_without_waiting_for_coalescer_window() {
+    let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+    let (_ctrl_tx, ctrl_rx) = std::sync::mpsc::sync_channel(16);
+    let (_data_tx, data_rx) = std::sync::mpsc::sync_channel(16);
+    let channels = crate::api::UiChannels {
+        commands: cmd_tx,
+        events: ctrl_rx,
+        events_data: data_rx,
+        wake: crate::api::WakeSignal::new().unwrap(),
+        lane_space: crate::api::WakeSignal::new().unwrap(),
+    };
+    let (clipboard_tx, _clipboard_rx) = std::sync::mpsc::channel();
+    let mut state = AppState::new();
+    let mut queue = crate::prompt_queue::PersistentQueue::with_initial_prompt_and_bridge(
+        None,
+        crate::api::QueueJournalBridge::new(),
+    );
+    let mut coalescer =
+        crate::runtime::EventCoalescer::new(1024, std::time::Duration::from_secs(60));
+    let mut visible_stream_started = true;
+    let mut dirty = false;
+
+    // Pure deltas remain buffered inside the coalescing window.
+    super::reduce_stream_events(
+        &mut queue,
+        &channels,
+        &mut state,
+        &mut coalescer,
+        &mut visible_stream_started,
+        &mut dirty,
+        &clipboard_tx,
+        vec![UiEvent::AssistantDelta {
+            text: "hello ".into(),
+        }],
+        false,
+    )
+    .unwrap();
+    assert!(
+        !coalescer.is_empty(),
+        "pure delta must stay buffered until window elapses"
+    );
+
+    // A boundary event (RunCompleted) flushes the buffered delta and itself immediately in FIFO order.
+    super::reduce_stream_events(
+        &mut queue,
+        &channels,
+        &mut state,
+        &mut coalescer,
+        &mut visible_stream_started,
+        &mut dirty,
+        &clipboard_tx,
+        vec![
+            UiEvent::AssistantDelta {
+                text: "world".into(),
+            },
+            UiEvent::RunCompleted { run_id: 1 },
+        ],
+        false,
+    )
+    .unwrap();
+    assert!(
+        coalescer.is_empty(),
+        "boundary event must flush coalescer immediately"
+    );
+    assert!(dirty);
+}
