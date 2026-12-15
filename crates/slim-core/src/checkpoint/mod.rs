@@ -135,8 +135,10 @@ pub fn restore_turn_checkpoint(
 /// Best-effort cleanup of stale checkpoints beyond retention bounds.
 pub fn prune_old_checkpoints(cwd: &Path, keep_latest: usize, max_age_days: u64) {
     let canonical_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    if let Some(repo_root) = git_shadow::git_repo_root(&canonical_cwd) {
-        git_shadow::prune(&repo_root, keep_latest);
+    if let Some(repo_root) =
+        git_shadow::cached_repo_root(&canonical_cwd).filter(|root| *root == canonical_cwd)
+    {
+        git_shadow::prune(&repo_root, keep_latest, max_age_days);
     } else {
         file_backup::prune(&canonical_cwd, keep_latest, max_age_days);
     }
@@ -223,18 +225,93 @@ fn is_safe_workspace_rel_path(rel: &str) -> bool {
     })
 }
 
-fn remove_file_and_empty_parents(root: &Path, rel: &str) -> Result<(), String> {
+fn ensure_no_symlink_parent_components(canonical_root: &Path, rel: &str) -> Result<PathBuf, String> {
     if !is_safe_workspace_rel_path(rel) {
-        return Ok(());
+        return Err(format!("unsafe checkpoint relative path: {rel}"));
     }
-    let target = root.join(rel);
-    if target.is_file() || target.is_symlink() {
-        std::fs::remove_file(&target)
-            .map_err(|e| format!("failed to remove {rel}: {e}"))?;
+    let rel_path = Path::new(rel);
+    let mut cur = canonical_root.to_path_buf();
+    let comps: Vec<_> = rel_path.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        let Component::Normal(part) = comp else {
+            return Err(format!("unsafe checkpoint path component in {rel}"));
+        };
+        cur.push(part);
+        let is_last = idx + 1 == comps.len();
+        if !is_last {
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(format!(
+                            "refusing symlink or non-directory parent in checkpoint path: {rel}"
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("failed to inspect checkpoint parent for {rel}: {e}")),
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn ensure_safe_write_target(canonical_root: &Path, rel: &str) -> Result<PathBuf, String> {
+    if !is_safe_workspace_rel_path(rel) {
+        return Err(format!("unsafe checkpoint relative path: {rel}"));
+    }
+    let rel_path = Path::new(rel);
+    let mut cur = canonical_root.to_path_buf();
+    let comps: Vec<_> = rel_path.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        let Component::Normal(part) = comp else {
+            return Err(format!("unsafe checkpoint path component in {rel}"));
+        };
+        let is_last = idx + 1 == comps.len();
+        cur.push(part);
+        if is_last {
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                if meta.is_dir() {
+                    return Err(format!("refusing to overwrite directory at {rel}"));
+                }
+            }
+            let parent = cur.parent().unwrap_or(canonical_root);
+            let canon_parent = std::fs::canonicalize(parent)
+                .map_err(|e| format!("failed to canonicalize parent for {rel}: {e}"))?;
+            if !canon_parent.starts_with(canonical_root) {
+                return Err(format!("checkpoint write target escapes root: {rel}"));
+            }
+            return Ok(canon_parent.join(part));
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "refusing symlink or non-directory parent in checkpoint path: {rel}"
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)
+                    .map_err(|err| format!("failed to recreate parent dir for {rel}: {err}"))?;
+            }
+            Err(e) => return Err(format!("failed to inspect parent dir for {rel}: {e}")),
+        }
+    }
+    Err(format!("empty checkpoint relative path: {rel}"))
+}
+
+fn remove_file_and_empty_parents(root: &Path, rel: &str) -> Result<(), String> {
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let target = ensure_no_symlink_parent_components(&canonical_root, rel)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if !meta.is_dir() {
+            std::fs::remove_file(&target)
+                .map_err(|e| format!("failed to remove {rel}: {e}"))?;
+        }
     }
     let mut parent = target.parent();
     while let Some(dir) = parent {
-        if dir == root || !dir.starts_with(root) {
+        if dir == canonical_root || !dir.starts_with(&canonical_root) {
             break;
         }
         if std::fs::remove_dir(dir).is_err() {

@@ -201,25 +201,36 @@ struct InstanceState {
     progress_overflow: usize,
     documents: DocumentStore,
     diagnostics: DiagnosticsStore,
-    /// Woken after every stored publication so post-edit waiters do not poll.
-    diagnostics_changed: Arc<tokio::sync::Notify>,
+    /// Per-URI wakeups notified after a stored publication so post-edit and
+    /// explicit diagnostic waiters do not poll and unrelated files never reset
+    /// a target file's settle window.
+    diagnostics_waiters: std::collections::HashMap<url::Url, std::sync::Weak<tokio::sync::Notify>>,
     /// Monotonic counter incremented on every document open/change before the
     /// notification is written; lets versionless servers (tsserver) correlate
     /// fresh post-edit publications with the latest sync.
     sync_seq: u64,
     document_sync_seq: std::collections::HashMap<url::Url, u64>,
+    /// Monotonic timestamp recorded right before each document open/change so
+    /// versionless push publications (`received_at >= sync_started_at`) are
+    /// accepted after the brief settle window.
+    document_sync_started: std::collections::HashMap<url::Url, std::time::Instant>,
     /// Errors known before the first unreported edit of a file. `None` inside
     /// means nothing certified was known (no fresh publication, truncated
     /// store, or the edit itself opened the document).
     baselines: std::collections::HashMap<url::Url, Option<Vec<ErrorKey>>>,
+    baseline_order: std::collections::VecDeque<url::Url>,
 }
 
 /// Files whose pre-edit errors are remembered; bounded like the store itself.
 const MAX_EDIT_BASELINES: usize = crate::diagnostics::DEFAULT_MAX_DIAGNOSTIC_URIS;
 
 /// Quiet time after a fresh publication before the answer is taken, so a
-/// syntax pass followed by a semantic pass is read as one result.
-const EDIT_DIAGNOSTICS_SETTLE: Duration = Duration::from_millis(200);
+/// syntax pass followed by a semantic pass is read as one result without
+/// consuming the post-edit deadline.
+pub(crate) const EDIT_DIAGNOSTICS_SETTLE: Duration = Duration::from_millis(75);
+
+/// Maximum cached URI -> canonical path resolutions kept by `drain_task`.
+const MAX_DRAIN_URI_CACHE_ENTRIES: usize = 512;
 
 /// Distinct in-flight progress tokens tracked per server. WorkDone cycles
 /// number in the handful; the cap only bounds a misbehaving flood.
@@ -242,16 +253,75 @@ impl InstanceState {
                 crate::diagnostics::DEFAULT_MAX_DIAGNOSTICS_PER_URI,
                 crate::diagnostics::DEFAULT_MAX_DIAGNOSTIC_URIS,
             ),
-            diagnostics_changed: Arc::new(tokio::sync::Notify::new()),
+            diagnostics_waiters: std::collections::HashMap::new(),
             sync_seq: 0,
             document_sync_seq: std::collections::HashMap::new(),
+            document_sync_started: std::collections::HashMap::new(),
             baselines: std::collections::HashMap::new(),
+            baseline_order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn insert_baseline(&mut self, uri: url::Url, baseline: Option<Vec<ErrorKey>>) {
+        if self.baselines.contains_key(&uri) {
+            self.baseline_order.retain(|existing| existing != &uri);
+        } else {
+            while self.baselines.len() >= MAX_EDIT_BASELINES {
+                let Some(oldest) = self.baseline_order.pop_front() else {
+                    break;
+                };
+                self.baselines.remove(&oldest);
+            }
+        }
+        self.baseline_order.push_back(uri.clone());
+        self.baselines.insert(uri, baseline);
+    }
+
+    fn remove_baseline(&mut self, uri: &url::Url) {
+        if self.baselines.remove(uri).is_some() {
+            self.baseline_order.retain(|existing| existing != uri);
+        }
+    }
+
+    fn prune_evicted_documents(&mut self, evicted: &[crate::document::OpenDocument]) {
+        for doc in evicted {
+            self.remove_baseline(&doc.uri);
+            self.document_sync_seq.remove(&doc.uri);
+            self.document_sync_started.remove(&doc.uri);
+        }
+    }
+
+    fn diagnostics_notify_for(&mut self, uri: &url::Url) -> Arc<tokio::sync::Notify> {
+        self.diagnostics_waiters
+            .retain(|_, weak| weak.strong_count() > 0);
+        if let Some(notify) = self
+            .diagnostics_waiters
+            .get(uri)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return notify;
+        }
+        let notify = Arc::new(tokio::sync::Notify::new());
+        self.diagnostics_waiters
+            .insert(uri.clone(), Arc::downgrade(&notify));
+        notify
+    }
+
+    fn notify_diagnostics_uri(&mut self, uri: &url::Url) {
+        if let Some(notify) = self
+            .diagnostics_waiters
+            .get(uri)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            notify.notify_waiters();
         }
     }
 
     fn next_sync_seq(&mut self, uri: &url::Url) -> u64 {
         self.sync_seq = self.sync_seq.saturating_add(1);
         self.document_sync_seq.insert(uri.clone(), self.sync_seq);
+        self.document_sync_started
+            .insert(uri.clone(), std::time::Instant::now());
         self.sync_seq
     }
 
@@ -261,10 +331,10 @@ impl InstanceState {
         let Some(version) = previous_version else {
             // A fresh open certifies nothing about the file's earlier state, and
             // its own first publication becomes the reference for later edits.
-            self.baselines.remove(uri);
+            self.remove_baseline(uri);
             return;
         };
-        if self.baselines.contains_key(uri) || self.baselines.len() >= MAX_EDIT_BASELINES {
+        if self.baselines.contains_key(uri) {
             return;
         }
         let prev_sync_seq = self.document_sync_seq.get(uri).copied().unwrap_or(0);
@@ -279,7 +349,7 @@ impl InstanceState {
                             && stored.sync_seq == prev_sync_seq))
             })
             .and_then(StoredDiagnostics::error_keys);
-        self.baselines.insert(uri.clone(), known);
+        self.insert_baseline(uri.clone(), known);
     }
 
     fn indexing_active(&self) -> bool {
@@ -335,7 +405,7 @@ pub struct LspServerInstance {
     /// Instance-scoped workspace revision bumped under `workspace_refresh` on
     /// every disk change and on explicit file updates so coalesced waiters and
     /// multiple managers sharing one pool always observe the exact same revision.
-    workspace_revision: std::sync::atomic::AtomicU64,
+    workspace_revision: Arc<std::sync::atomic::AtomicU64>,
     /// Shared monotonic generation from the owning `LspProcessPool` (when pool-
     /// managed), bumped alongside `workspace_revision` so `CodeIntelLru` never
     /// serves stale pagination tokens.
@@ -444,9 +514,21 @@ impl LspServerInstance {
     ) -> Result<Self, TransportError> {
         let canonical_root = crate::path_policy::canonical_root(&config.root)
             .unwrap_or_else(|| config.root.clone());
-        let mut instance = Self {
+        let state = Arc::new(Mutex::new(InstanceState::new(config.max_open_documents)));
+        let workspace_revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // Start the real notification drain task before `initialize()` so
+        // early `$/progress` or `publishDiagnostics` frames are processed
+        // immediately without buffering or spawning a throwaway task.
+        let drain_task = Self::spawn_drain_task(
+            Arc::clone(&state),
+            canonical_root.clone(),
+            config.spec.id.clone(),
+            Arc::clone(&workspace_revision),
+            notifications,
+        );
+        let instance = Self {
             id: NEXT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            state: Arc::new(Mutex::new(InstanceState::new(config.max_open_documents))),
+            state,
             document_sync: std::sync::Mutex::new(std::collections::HashMap::new()),
             document_lifecycle: tokio::sync::RwLock::new(()),
             workspace_refresh: Mutex::new(WorkspaceRefreshState::default()),
@@ -455,16 +537,18 @@ impl LspServerInstance {
             fast_external_fs_epoch: std::sync::atomic::AtomicU64::new(0),
             refresh_start_seq: std::sync::atomic::AtomicU64::new(0),
             refresh_completed_start_seq: std::sync::atomic::AtomicU64::new(0),
-            workspace_revision: std::sync::atomic::AtomicU64::new(0),
+            workspace_revision,
             pool_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             transport,
             config,
             canonical_root,
             stderr_tail,
-            drain_task: tokio::spawn(async {}),
+            drain_task,
         };
-        instance.initialize().await?;
-        instance.drain_task = instance.spawn_drain(notifications);
+        if let Err(error) = instance.initialize().await {
+            instance.drain_task.abort();
+            return Err(error);
+        }
         Ok(instance)
     }
 
@@ -561,37 +645,103 @@ impl LspServerInstance {
         Ok(())
     }
 
-    fn spawn_drain(&self, mut notifications: NotificationReceiver) -> tokio::task::JoinHandle<()> {
-        let state = self.state.clone();
-        let root = self.canonical_root.clone();
-        let server_id = self.config.spec.id.clone();
+    fn spawn_drain_task(
+        state: Arc<Mutex<InstanceState>>,
+        root: PathBuf,
+        server_id: String,
+        workspace_revision: Arc<std::sync::atomic::AtomicU64>,
+        mut notifications: NotificationReceiver,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
+            let mut uri_cache: std::collections::HashMap<String, (PathBuf, url::Url)> =
+                std::collections::HashMap::new();
+            let mut last_daemon_id = 0u64;
+            let mut last_ext_epoch = 0u64;
+            let mut last_workspace_revision = 0u64;
             while let Some(notification) = notifications.recv().await {
-                Self::handle_notification(&state, &root, &server_id, notification).await;
+                if notification.method == "textDocument/publishDiagnostics" {
+                    let rev = workspace_revision.load(std::sync::atomic::Ordering::Acquire);
+                    if rev != last_workspace_revision {
+                        uri_cache.clear();
+                        last_workspace_revision = rev;
+                    }
+                    if let Some(daemon) = slim_core::project_index::existing_for_path(&root) {
+                        if daemon.watcher_active() {
+                            let daemon_id = daemon.instance_id();
+                            let ext_epoch = daemon.external_fs_epoch();
+                            if daemon_id != last_daemon_id || ext_epoch != last_ext_epoch {
+                                uri_cache.clear();
+                                last_daemon_id = daemon_id;
+                                last_ext_epoch = ext_epoch;
+                            }
+                        }
+                    }
+                }
+                Self::handle_notification_cached(
+                    &state,
+                    &root,
+                    &server_id,
+                    notification,
+                    Some(&mut uri_cache),
+                )
+                .await;
             }
         })
     }
 
+    #[cfg(test)]
     async fn handle_notification(
         state: &Arc<Mutex<InstanceState>>,
         root: &Path,
         server_id: &str,
         notification: ServerNotification,
     ) {
+        Self::handle_notification_cached(state, root, server_id, notification, None).await;
+    }
+
+    async fn handle_notification_cached(
+        state: &Arc<Mutex<InstanceState>>,
+        root: &Path,
+        server_id: &str,
+        notification: ServerNotification,
+        uri_cache: Option<&mut std::collections::HashMap<String, (PathBuf, url::Url)>>,
+    ) {
         match notification.method.as_str() {
             "textDocument/publishDiagnostics" => {
                 if let Ok(params) = serde_json::from_value::<lsp_types::PublishDiagnosticsParams>(
                     notification.params,
                 ) {
-                    let Some(uri) = uri_to_url(&params.uri) else {
+                    let resolved = if let Some(cache) = uri_cache {
+                        let raw_uri = params.uri.as_str();
+                        if let Some(cached) = cache.get(raw_uri) {
+                            Some(cached.clone())
+                        } else {
+                            let computed = uri_to_url(&params.uri).and_then(|uri| {
+                                let path = crate::path_policy::url_workspace_path_canonical_root(
+                                    root, &uri,
+                                )?;
+                                let canonical_uri = file_uri(&path).unwrap_or(uri);
+                                Some((path, canonical_uri))
+                            });
+                            if let Some(entry) = &computed {
+                                if cache.len() >= MAX_DRAIN_URI_CACHE_ENTRIES {
+                                    cache.clear();
+                                }
+                                cache.insert(raw_uri.to_owned(), entry.clone());
+                            }
+                            computed
+                        }
+                    } else {
+                        uri_to_url(&params.uri).and_then(|uri| {
+                            let path =
+                                crate::path_policy::url_workspace_path_canonical_root(root, &uri)?;
+                            let canonical_uri = file_uri(&path).unwrap_or(uri);
+                            Some((path, canonical_uri))
+                        })
+                    };
+                    let Some((path, canonical_uri)) = resolved else {
                         return;
                     };
-                    let Some(path) =
-                        crate::path_policy::url_workspace_path_canonical_root(root, &uri)
-                    else {
-                        return;
-                    };
-                    let canonical_uri = file_uri(&path).unwrap_or(uri);
                     let version = params.version.map(i64::from);
                     let mut guard = state.lock().await;
                     if version.is_some_and(|published| {
@@ -608,13 +758,13 @@ impl LspServerInstance {
                         .copied()
                         .unwrap_or(0);
                     guard.diagnostics.set_with_meta(
-                        canonical_uri,
+                        canonical_uri.clone(),
                         version,
                         None,
                         sync_seq,
                         params.diagnostics,
                     );
-                    guard.diagnostics_changed.notify_waiters();
+                    guard.notify_diagnostics_uri(&canonical_uri);
                 }
             }
             "$/progress" if server_id == "rust-analyzer" => {
@@ -661,11 +811,18 @@ impl LspServerInstance {
 
     /// First open sends the complete document. Later changes follow negotiation.
     pub async fn sync_document(&self, path: &Path, text: String) -> Option<i64> {
-        let path = crate::path_policy::existing_workspace_path_canonical_root(
-            &self.canonical_root,
-            path,
-        )?;
-        let content = DocumentContent::from_text(text, FileStamp::for_path(&path));
+        let canonical_root = self.canonical_root.clone();
+        let raw_path = path.to_path_buf();
+        let (path, content) = tokio::task::spawn_blocking(move || {
+            let path = crate::path_policy::existing_workspace_path_canonical_root(
+                &canonical_root,
+                &raw_path,
+            )?;
+            let content = DocumentContent::from_text_verified(&path, text);
+            Some((path, content))
+        })
+        .await
+        .ok()??;
         self.sync_document_content_canonical(&path, content).await
     }
 
@@ -705,13 +862,13 @@ impl LspServerInstance {
         // already-open document cannot trigger byte-cap eviction, so they can
         // run concurrently under a shared read guard; opens and growing
         // updates take the exclusive write guard.
-        #[allow(dead_code)]
+        #[expect(dead_code, reason = "RAII guards held solely for Drop ordering")]
         enum LifecycleGuard<'a> {
             Read(tokio::sync::RwLockReadGuard<'a, ()>),
             Write(tokio::sync::RwLockWriteGuard<'a, ()>),
         }
         let _lifecycle: LifecycleGuard<'_>;
-        let (previous, mode, save_text, encoding, language_id, uri, lsp_uri) = {
+        let (previous, mode, save_text, encoding, language_id, uri, lsp_uri, next_open_version) = {
             let read_guard = self.document_lifecycle.read().await;
             if self.transport.is_closed() {
                 return None;
@@ -719,7 +876,7 @@ impl LspServerInstance {
             let language_id = self.config.spec.language_id_for(&path)?;
             let uri = file_uri(&path)?;
             let lsp_uri = to_lsp_uri(&uri)?;
-            let (previous, mode, save_text, encoding, needs_write) = {
+            let (previous, mode, save_text, encoding, needs_write, next_open_version) = {
                 let state = self.state.lock().await;
                 let sync = state
                     .caps
@@ -727,11 +884,21 @@ impl LspServerInstance {
                     .and_then(|caps| caps.text_document_sync.as_ref());
                 let (mode, save_text) = sync_contract(sync);
                 let previous = state.documents.get(&path).cloned();
+                let next_open_version = state.documents.next_open_version(&path);
                 let needs_write = match &previous {
                     None => true,
-                    Some(prev) => content.text().len() > prev.content.text().len(),
+                    Some(_) => state
+                        .documents
+                        .would_exceed_byte_budget(&path, content.text().len()),
                 };
-                (previous, mode, save_text, state.encoding, needs_write)
+                (
+                    previous,
+                    mode,
+                    save_text,
+                    state.encoding,
+                    needs_write,
+                    next_open_version,
+                )
             };
             if needs_write {
                 drop(read_guard);
@@ -739,7 +906,7 @@ impl LspServerInstance {
                 if self.transport.is_closed() {
                     return None;
                 }
-                let (previous, mode, save_text, encoding) = {
+                let (previous, mode, save_text, encoding, next_open_version) = {
                     let state = self.state.lock().await;
                     let sync = state
                         .caps
@@ -747,13 +914,32 @@ impl LspServerInstance {
                         .and_then(|caps| caps.text_document_sync.as_ref());
                     let (mode, save_text) = sync_contract(sync);
                     let previous = state.documents.get(&path).cloned();
-                    (previous, mode, save_text, state.encoding)
+                    let next_open_version = state.documents.next_open_version(&path);
+                    (previous, mode, save_text, state.encoding, next_open_version)
                 };
                 _lifecycle = LifecycleGuard::Write(write_guard);
-                (previous, mode, save_text, encoding, language_id, uri, lsp_uri)
+                (
+                    previous,
+                    mode,
+                    save_text,
+                    encoding,
+                    language_id,
+                    uri,
+                    lsp_uri,
+                    next_open_version,
+                )
             } else {
                 _lifecycle = LifecycleGuard::Read(read_guard);
-                (previous, mode, save_text, encoding, language_id, uri, lsp_uri)
+                (
+                    previous,
+                    mode,
+                    save_text,
+                    encoding,
+                    language_id,
+                    uri,
+                    lsp_uri,
+                    next_open_version,
+                )
             }
         };
         if save && previous.is_none() {
@@ -781,7 +967,7 @@ impl LspServerInstance {
         }
         let version = previous
             .as_ref()
-            .map_or(Some(1), |doc| doc.version.checked_add(1))?;
+            .map_or(Some(next_open_version), |doc| doc.version.checked_add(1))?;
         if version > i32::MAX as i64 {
             self.transport.invalidate();
             return None;
@@ -799,12 +985,12 @@ impl LspServerInstance {
             state.diagnostics.invalidate(&uri);
         }
         if previous.is_none() {
-            let evicted = self
-                .state
-                .lock()
-                .await
-                .documents
-                .reserve_open(content.text().len());
+            let evicted = {
+                let mut state = self.state.lock().await;
+                let evicted = state.documents.reserve_open(content.text().len());
+                state.prune_evicted_documents(&evicted);
+                evicted
+            };
             Self::send_evicted_did_closes(&self.transport, &evicted)
                 .await
                 .ok()?;
@@ -853,7 +1039,7 @@ impl LspServerInstance {
                 self.send_save(&uri, &content, include_text).await.ok()?;
             }
         }
-        let update = {
+        let evicted = {
             let mut state = self.state.lock().await;
             if self.transport.is_closed() {
                 return None;
@@ -865,15 +1051,17 @@ impl LspServerInstance {
                 // replayed as a new open; rebuild on the next connection.
                 return None;
             }
-            state
+            let update = state
                 .documents
-                .upsert_content(path, uri, language_id, content)
-        };
-        let evicted = match update {
-            DocumentUpdate::Opened { evicted, .. } | DocumentUpdate::Changed { evicted, .. } => {
-                evicted
-            }
-            DocumentUpdate::Unchanged { .. } => Vec::new(),
+                .upsert_content(path, uri, language_id, content);
+            let evicted = match update {
+                DocumentUpdate::Opened { evicted, .. } | DocumentUpdate::Changed { evicted, .. } => {
+                    evicted
+                }
+                DocumentUpdate::Unchanged { .. } => Vec::new(),
+            };
+            state.prune_evicted_documents(&evicted);
+            evicted
         };
         Self::send_evicted_did_closes(&self.transport, &evicted)
             .await
@@ -892,9 +1080,10 @@ impl LspServerInstance {
             let removed = state.documents.remove(path);
             if let Some(doc) = &removed {
                 state.diagnostics.remove(&doc.uri);
-                state.baselines.remove(&doc.uri);
+                state.remove_baseline(&doc.uri);
                 state.document_sync_seq.remove(&doc.uri);
-                state.diagnostics_changed.notify_waiters();
+                state.document_sync_started.remove(&doc.uri);
+                state.notify_diagnostics_uri(&doc.uri);
             }
             removed
         };
@@ -1011,9 +1200,25 @@ impl LspServerInstance {
     /// 1. O(1) lock-free return when `(daemon_id, fs_epoch, external_fs_epoch)` is unchanged.
     /// 2. O(k) incremental stat when only `local_writes_since` advanced on the same daemon.
     /// 3. Linearizable singleflight coalescing for concurrent callers.
+    pub(crate) async fn notify_watched_file_changed(&self, canonical_path: &Path) {
+        if !canonical_path.starts_with(&self.canonical_root) || self.transport.is_closed() {
+            return;
+        }
+        let Some(uri) = file_uri(canonical_path) else {
+            return;
+        };
+        let _ = self
+            .transport
+            .notify(
+                "workspace/didChangeWatchedFiles",
+                json!({ "changes": [{ "uri": uri.as_str(), "type": 2 }] }),
+            )
+            .await;
+    }
+
     pub(crate) async fn refresh_workspace(&self) -> Result<bool, TransportError> {
         use std::sync::atomic::Ordering;
-        let daemon = slim_core::project_index::existing_for_workspace(&self.canonical_root);
+        let daemon = slim_core::project_index::existing_for_path(&self.canonical_root);
         let watcher_active = daemon
             .as_ref()
             .is_some_and(|d| d.watcher_active());
@@ -1327,20 +1532,41 @@ impl LspServerInstance {
             return Ok(true);
         }
         // Ordered write/patch synchronization already updated these mirrors;
-        // do not invalidate a fresh publication a second time.
-        let synchronized = {
+        // do not invalidate a fresh publication a second time. Snapshot open
+        // document handles under the async mutex and check file stamps after
+        // releasing it so disk metadata I/O never blocks concurrent lock users.
+        let open_candidates: Vec<(PathBuf, Arc<DocumentContent>)> = {
             let state = self.state.lock().await;
             changed
                 .iter()
-                .filter(|(path, _)| {
+                .filter_map(|(path, _)| {
                     state
                         .documents
                         .get(path)
-                        .is_some_and(|doc| doc.content.stamp_matches_path(path))
+                        .map(|doc| (path.clone(), Arc::clone(&doc.content)))
                 })
-                .map(|(path, _)| path.clone())
-                .collect::<std::collections::HashSet<_>>()
+                .collect()
         };
+        let synchronized: std::collections::HashSet<PathBuf> = if open_candidates.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            tokio::task::spawn_blocking(move || {
+                open_candidates
+                    .into_iter()
+                    .filter(|(path, content)| content.stamp_matches_path(path))
+                    .map(|(path, _)| path)
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        };
+        let non_sync_changed: Vec<&(PathBuf, u8)> = changed
+            .iter()
+            .filter(|(path, kind)| *kind == 3 || !synchronized.contains(path))
+            .collect();
+        if non_sync_changed.is_empty() {
+            return Ok(false);
+        }
         let mut transaction = SyncTransaction {
             transport: &self.transport,
             committed: false,
@@ -1348,37 +1574,88 @@ impl LspServerInstance {
         // Close deleted open documents BEFORE sending `didChangeWatchedFiles`
         // so servers that ignore watched-file deletions for open buffers drop
         // them cleanly without needing a full process restart.
-        for (path, kind) in changed {
+        for (path, kind) in &non_sync_changed {
             if *kind == 3 && !synchronized.contains(path) && self.document_is_open(path).await {
                 self.close_deleted_document(path).await?;
             }
         }
-        let events = changed
+        let events = non_sync_changed
             .iter()
             .filter_map(|(path, kind)| {
                 file_uri(path).map(|uri| json!({ "uri": uri.as_str(), "type": kind }))
             })
             .collect::<Vec<_>>();
+        let synchronized_uris: std::collections::HashSet<url::Url> =
+            synchronized.iter().filter_map(|path| file_uri(path)).collect();
+        // Resolve stored diagnostic URIs outside `self.state`: check known open
+        // document URIs in memory first, and offload any remaining canonicalize
+        // lookups onto `spawn_blocking`.
+        let (open_uri_paths, unresolved_diag_uris): (
+            std::collections::HashMap<url::Url, PathBuf>,
+            Vec<url::Url>,
+        ) = {
+            let state = self.state.lock().await;
+            let open_uri_paths: std::collections::HashMap<url::Url, PathBuf> = state
+                .documents
+                .open_documents()
+                .into_iter()
+                .map(|(path, doc)| (doc.uri.clone(), path.to_path_buf()))
+                .collect();
+            let unresolved = state
+                .diagnostics
+                .uris()
+                .filter(|uri| !synchronized_uris.contains(uri) && !open_uri_paths.contains_key(uri))
+                .cloned()
+                .collect();
+            (open_uri_paths, unresolved)
+        };
+        let resolved_diag_uris: Vec<(url::Url, Option<PathBuf>)> = if unresolved_diag_uris.is_empty()
+        {
+            open_uri_paths
+                .into_iter()
+                .map(|(uri, path)| (uri, Some(path)))
+                .collect()
+        } else {
+            let canonical_root = self.canonical_root.clone();
+            let mut resolved = tokio::task::spawn_blocking(move || {
+                unresolved_diag_uris
+                    .into_iter()
+                    .map(|uri| {
+                        let path = crate::path_policy::url_workspace_path_canonical_root(
+                            &canonical_root,
+                            &uri,
+                        );
+                        (uri, path)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            resolved.extend(
+                open_uri_paths
+                    .into_iter()
+                    .map(|(uri, path)| (uri, Some(path))),
+            );
+            resolved
+        };
         {
             let mut state = self.state.lock().await;
-            let mut removed_any = false;
-            for (path, kind) in changed {
+            for (path, kind) in &non_sync_changed {
                 if *kind == 3 {
                     if let Some(uri) = file_uri(path) {
                         state.diagnostics.remove(&uri);
-                        state.baselines.remove(&uri);
+                        state.remove_baseline(&uri);
                         state.document_sync_seq.remove(&uri);
-                        removed_any = true;
+                        state.document_sync_started.remove(&uri);
+                        state.notify_diagnostics_uri(&uri);
                     }
                 }
             }
-            let uris = state.diagnostics.uris().cloned().collect::<Vec<_>>();
-            for uri in uris {
-                let path =
-                    crate::path_policy::url_workspace_path_canonical_root(&self.canonical_root, &uri);
-                if path
-                    .as_ref()
-                    .is_some_and(|path| synchronized.contains(path))
+            for (uri, path) in resolved_diag_uris {
+                if synchronized_uris.contains(&uri)
+                    || path
+                        .as_ref()
+                        .is_some_and(|path| synchronized.contains(path))
                 {
                     continue;
                 }
@@ -1386,9 +1663,6 @@ impl LspServerInstance {
                     path.and_then(|path| state.documents.get(&path).map(|doc| doc.version));
                 state.capture_baseline(&uri, version);
                 state.diagnostics.invalidate(&uri);
-            }
-            if removed_any {
-                state.diagnostics_changed.notify_waiters();
             }
             // Note: do NOT reset `state.indexing_observed` here. Incremental
             // edits in rust-analyzer update Salsa without emitting a new
@@ -1404,16 +1678,32 @@ impl LspServerInstance {
                 )
                 .await?;
         }
-        for (path, kind) in changed {
+        let mut to_resync = Vec::new();
+        for (path, kind) in &non_sync_changed {
             if *kind != 3 && !synchronized.contains(path) && self.document_is_open(path).await {
-                let content =
-                    DocumentContent::read_capped(path, crate::manager::MAX_CONTEXT_READ_BYTES)
-                        .ok_or_else(|| {
-                            TransportError::Protocol(
-                                "changed document is unreadable or too large".into(),
-                            )
-                        })?;
-                self.sync_document_content_canonical(path, content)
+                to_resync.push((*path).clone());
+            }
+        }
+        if !to_resync.is_empty() {
+            let loaded = tokio::task::spawn_blocking(move || {
+                to_resync
+                    .into_iter()
+                    .map(|path| {
+                        let content = DocumentContent::read_capped(
+                            &path,
+                            crate::manager::MAX_CONTEXT_READ_BYTES,
+                        );
+                        (path, content)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|_| TransportError::Protocol("blocking read task cancelled".into()))?;
+            for (path, content) in loaded {
+                let content = content.ok_or_else(|| {
+                    TransportError::Protocol("changed document is unreadable or too large".into())
+                })?;
+                self.sync_document_content_canonical(&path, content)
                     .await
                     .ok_or_else(|| {
                         TransportError::Protocol(
@@ -1436,13 +1726,30 @@ impl LspServerInstance {
                 .map(|(p, doc)| (p.to_path_buf(), Arc::clone(&doc.content)))
                 .collect()
         };
+        let inspected = if open_paths.is_empty() {
+            Vec::new()
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let mut changes = Vec::new();
+                for (path, content) in open_paths {
+                    if content.stamp_matches_path(&path) {
+                        continue;
+                    }
+                    let is_file = path.is_file();
+                    let fresh = is_file.then(|| {
+                        DocumentContent::read_capped(&path, crate::manager::MAX_CONTEXT_READ_BYTES)
+                    }).flatten();
+                    changes.push((path, is_file, fresh));
+                }
+                changes
+            })
+            .await
+            .map_err(|_| TransportError::Protocol("blocking refresh task cancelled".into()))?
+        };
         let mut any_changed = false;
-        for (path, content) in open_paths {
-            if content.stamp_matches_path(&path) {
-                continue;
-            }
+        for (path, is_file, fresh) in inspected {
             any_changed = true;
-            if !path.is_file() {
+            if !is_file {
                 self.close_deleted_document(&path).await?;
                 if let Some(uri) = file_uri(&path) {
                     self.transport
@@ -1454,9 +1761,7 @@ impl LspServerInstance {
                 }
                 continue;
             }
-            if let Some(fresh) =
-                DocumentContent::read_capped(&path, crate::manager::MAX_CONTEXT_READ_BYTES)
-            {
+            if let Some(fresh) = fresh {
                 if self
                     .sync_document_content_canonical(&path, fresh)
                     .await
@@ -1647,13 +1952,13 @@ impl LspServerInstance {
                     let items: Vec<lsp_types::Diagnostic> =
                         serde_json::from_value(response.get("items")?.clone()).ok()?;
                     state.diagnostics.set_with_meta(
-                        uri,
+                        uri.clone(),
                         Some(doc_version),
                         result_id,
                         sync_seq,
                         items,
                     );
-                    state.diagnostics_changed.notify_waiters();
+                    state.notify_diagnostics_uri(&uri);
                     return Some(true);
                 }
                 "unchanged" => {
@@ -1664,7 +1969,7 @@ impl LspServerInstance {
                         result_id,
                         sync_seq,
                     ) {
-                        state.diagnostics_changed.notify_waiters();
+                        state.notify_diagnostics_uri(&uri);
                         return Some(true);
                     }
                     // Stored diagnostics were evicted or overwritten by a push
@@ -1682,6 +1987,44 @@ impl LspServerInstance {
         }
     }
 
+    /// Returns `true` when `canonical_path` already has fresh, settled
+    /// diagnostics in the store so unmodified reads can return in 0 ms without
+    /// waiting for another pull or settle window.
+    pub(crate) async fn has_fresh_settled_diagnostics(&self, canonical_path: &Path) -> bool {
+        let Some(uri) = file_uri(canonical_path) else {
+            return false;
+        };
+        let state = self.state.lock().await;
+        Self::fresh_diagnostic_received_at(&state, canonical_path, &uri, true)
+            .flatten()
+            .is_some_and(|received_at| received_at.elapsed() >= EDIT_DIAGNOSTICS_SETTLE)
+    }
+
+    fn fresh_diagnostic_received_at(
+        state: &InstanceState,
+        path: &Path,
+        uri: &url::Url,
+        accept_versionless_post_sync: bool,
+    ) -> Option<Option<std::time::Instant>> {
+        let document = state.documents.get(path)?;
+        let current_seq = state.document_sync_seq.get(uri).copied().unwrap_or(0);
+        let sync_started = state.document_sync_started.get(uri).copied();
+        let received_at = state
+            .diagnostics
+            .get(uri)
+            .filter(|stored| {
+                !stored.stale
+                    && (stored.version == Some(document.version)
+                        || (accept_versionless_post_sync
+                            && stored.version.is_none()
+                            && current_seq > 0
+                            && stored.sync_seq == current_seq
+                            && sync_started.is_some_and(|started| stored.received_at >= started)))
+            })
+            .map(|stored| stored.received_at);
+        Some(received_at)
+    }
+
     /// Waits for an exact-version (or post-sync versionless) publication and
     /// its short settling period. Does not consume the edit baseline. Silence
     /// returns false; a closed connection, missing document or cancellation
@@ -1696,7 +2039,7 @@ impl LspServerInstance {
             &self.canonical_root,
             path,
         )?;
-        self.wait_for_diagnostics_inner(&path, deadline, cancellation, false)
+        self.wait_for_diagnostics_inner(&path, deadline, cancellation, true)
             .await
     }
 
@@ -1708,7 +2051,7 @@ impl LspServerInstance {
         accept_versionless_post_sync: bool,
     ) -> Option<bool> {
         let uri = file_uri(path)?;
-        let changed = self.state.lock().await.diagnostics_changed.clone();
+        let changed = self.state.lock().await.diagnostics_notify_for(&uri);
         let cancelled = async {
             match cancellation {
                 Some(token) => token.cancelled().await,
@@ -1716,18 +2059,6 @@ impl LspServerInstance {
             }
         };
         tokio::pin!(cancelled);
-        let is_fresh = |state: &InstanceState| -> Option<bool> {
-            let document = state.documents.get(path)?;
-            let current_seq = state.document_sync_seq.get(&uri).copied().unwrap_or(0);
-            Some(state.diagnostics.get(&uri).is_some_and(|stored| {
-                !stored.stale
-                    && (stored.version == Some(document.version)
-                        || (accept_versionless_post_sync
-                            && stored.version.is_none()
-                            && current_seq > 0
-                            && stored.sync_seq == current_seq))
-            }))
-        };
         loop {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 return None;
@@ -1737,33 +2068,51 @@ impl LspServerInstance {
             let notified = changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let fresh = {
+            let fresh_at = {
                 let state = self.state.lock().await;
-                is_fresh(&state)?
+                Self::fresh_diagnostic_received_at(
+                    &state,
+                    path,
+                    &uri,
+                    accept_versionless_post_sync,
+                )?
             };
             if self.transport.is_closed() {
                 return None;
             }
             let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let wake_at = if fresh {
-                deadline.min(now + EDIT_DIAGNOSTICS_SETTLE)
+            if let Some(received_at) = fresh_at {
+                let elapsed = received_at.elapsed();
+                if elapsed >= EDIT_DIAGNOSTICS_SETTLE {
+                    return Some(true);
+                }
+                if now >= deadline {
+                    break;
+                }
+                let remaining_settle = EDIT_DIAGNOSTICS_SETTLE.saturating_sub(elapsed);
+                let wake_at = deadline.min(now + remaining_settle);
+                tokio::select! {
+                    () = &mut notified => {}
+                    () = tokio::time::sleep_until(wake_at) => break,
+                    () = &mut cancelled => return None,
+                }
             } else {
-                deadline
-            };
-            tokio::select! {
-                () = &mut notified => {}
-                () = tokio::time::sleep_until(wake_at) => break,
-                () = &mut cancelled => return None,
+                if now >= deadline {
+                    break;
+                }
+                tokio::select! {
+                    () = &mut notified => {}
+                    () = tokio::time::sleep_until(deadline) => break,
+                    () = &mut cancelled => return None,
+                }
             }
         }
         if self.transport.is_closed() || cancellation.is_some_and(CancellationToken::is_cancelled) {
             return None;
         }
         let state = self.state.lock().await;
-        is_fresh(&state)
+        Self::fresh_diagnostic_received_at(&state, path, &uri, accept_versionless_post_sync)
+            .map(|received_at| received_at.is_some())
     }
 
     /// Returns the errors introduced since the last report (all errors when
@@ -1776,10 +2125,13 @@ impl LspServerInstance {
         deadline: tokio::time::Instant,
         cancellation: Option<&CancellationToken>,
     ) -> Option<EditDiagnosticsOutcome> {
-        let canonical = crate::path_policy::existing_workspace_path_canonical_root(
-            &self.canonical_root,
-            path,
-        )?;
+        let canonical_root = self.canonical_root.clone();
+        let raw_path = path.to_path_buf();
+        let canonical = tokio::task::spawn_blocking(move || {
+            crate::path_policy::existing_workspace_path_canonical_root(&canonical_root, &raw_path)
+        })
+        .await
+        .ok()??;
         let uri = file_uri(&canonical)?;
         if self.supports_pull_diagnostics().await {
             if cancellation.is_some_and(CancellationToken::is_cancelled) || self.transport.is_closed()
@@ -1803,44 +2155,57 @@ impl LspServerInstance {
             self.wait_for_diagnostics_inner(&canonical, deadline, cancellation, true)
                 .await?;
         }
+        // Snapshot document content and check its disk/slab stamp BEFORE
+        // locking `self.state` to finalize diagnostics, keeping sync disk I/O
+        // off the async mutex.
+        let (snapshot_version, snapshot_content) = {
+            let state = self.state.lock().await;
+            let document = state.documents.get(&canonical)?;
+            (document.version, Arc::clone(&document.content))
+        };
+        let check_content = Arc::clone(&snapshot_content);
+        let check_path = canonical.clone();
+        let stamp_matches = tokio::task::spawn_blocking(move || check_content.stamp_matches_path(&check_path))
+            .await
+            .unwrap_or(false);
         let mut state = self.state.lock().await;
         let (version, content) = {
             let document = state.documents.get(&canonical)?;
             (document.version, Arc::clone(&document.content))
         };
         let current_seq = state.document_sync_seq.get(&uri).copied().unwrap_or(0);
+        let sync_started = state.document_sync_started.get(&uri).copied();
         let encoding = state.encoding;
-        let stored = state
-            .diagnostics
-            .get(&uri)
-            .filter(|stored| {
+        let version_unchanged = version == snapshot_version
+            && Arc::ptr_eq(&content, &snapshot_content)
+            && stamp_matches;
+        let (errors, current) = {
+            let Some(stored) = state.diagnostics.get(&uri).filter(|stored| {
                 let version_matches = stored.version == Some(version)
                     || (stored.version.is_none()
                         && current_seq > 0
-                        && stored.sync_seq == current_seq);
-                !stored.stale
-                    && version_matches
-                    && !stored.truncated
-                    && content.stamp_matches_path(&canonical)
-            })
-            .cloned();
-        let Some(stored) = stored else {
-            return Some(EditDiagnosticsOutcome {
-                fresh: false,
-                baseline_known: false,
-                errors: Vec::new(),
-                encoding,
-                content,
-            });
+                        && stored.sync_seq == current_seq
+                        && sync_started.is_some_and(|started| stored.received_at >= started));
+                !stored.stale && version_matches && !stored.truncated && version_unchanged
+            }) else {
+                return Some(EditDiagnosticsOutcome {
+                    fresh: false,
+                    baseline_known: false,
+                    errors: Vec::new(),
+                    encoding,
+                    content,
+                });
+            };
+            let errors = stored
+                .items
+                .iter()
+                .filter(|item| crate::diagnostics::is_error(item))
+                .cloned()
+                .collect::<Vec<_>>();
+            let current = stored.error_keys();
+            (errors, current)
         };
-        let errors = stored
-            .items
-            .iter()
-            .filter(|item| crate::diagnostics::is_error(item))
-            .cloned()
-            .collect::<Vec<_>>();
         let baseline = state.baselines.get(&uri).cloned().flatten();
-        let current = stored.error_keys();
         let baseline_known = baseline.is_some() && current.is_some();
         let new_errors = match baseline {
             Some(before) if baseline_known => {
@@ -1867,13 +2232,10 @@ impl LspServerInstance {
         // the agent chooses to keep is not reported again.
         match current {
             Some(keys) => {
-                if state.baselines.contains_key(&uri) || state.baselines.len() < MAX_EDIT_BASELINES
-                {
-                    state.baselines.insert(uri, Some(keys));
-                }
+                state.insert_baseline(uri, Some(keys));
             }
             None => {
-                state.baselines.remove(&uri);
+                state.remove_baseline(&uri);
             }
         }
         Some(EditDiagnosticsOutcome {
@@ -2069,9 +2431,18 @@ mod tests {
         state
             .documents
             .upsert(path.clone(), file_uri(&path).unwrap(), "rust", "old".into());
-        let mut instance = LspServerInstance {
+        let state = Arc::new(Mutex::new(state));
+        let workspace_revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let drain_task = LspServerInstance::spawn_drain_task(
+            Arc::clone(&state),
+            root.clone(),
+            "rust-analyzer".into(),
+            Arc::clone(&workspace_revision),
+            notifications,
+        );
+        let instance = LspServerInstance {
             id: NEXT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            state: Arc::new(Mutex::new(state)),
+            state,
             document_sync: std::sync::Mutex::new(std::collections::HashMap::new()),
             document_lifecycle: tokio::sync::RwLock::new(()),
             workspace_refresh: Mutex::new(WorkspaceRefreshState::default()),
@@ -2080,7 +2451,7 @@ mod tests {
             fast_external_fs_epoch: std::sync::atomic::AtomicU64::new(0),
             refresh_start_seq: std::sync::atomic::AtomicU64::new(0),
             refresh_completed_start_seq: std::sync::atomic::AtomicU64::new(0),
-            workspace_revision: std::sync::atomic::AtomicU64::new(0),
+            workspace_revision,
             pool_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             transport,
             config: rust_analyzer_config(
@@ -2089,9 +2460,8 @@ mod tests {
             ),
             canonical_root: root,
             stderr_tail: Arc::new(Mutex::new(String::new())),
-            drain_task: tokio::spawn(async {}),
+            drain_task,
         };
-        instance.drain_task = instance.spawn_drain(notifications);
         (instance, server, path)
     }
 
@@ -2852,5 +3222,456 @@ mod tests {
         let pulls = server_task.await.unwrap();
         assert!(pulls >= 3, "expected retry + subsequent pull, got {pulls}");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn nested_root_uses_enclosing_project_index_daemon_watcher() {
+        let parent = std::env::temp_dir().join(format!(
+            "slim-nested-watcher-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let nested = parent.join("app");
+        std::fs::create_dir_all(nested.join("src")).unwrap();
+        std::fs::write(
+            nested.join("Cargo.toml"),
+            "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .unwrap();
+        let nested_src = nested.join("src/main.rs");
+        std::fs::write(&nested_src, "fn main() {}\n").unwrap();
+        let sibling_src = parent.join("sibling.rs");
+        std::fs::write(&sibling_src, "fn sibling() {}\n").unwrap();
+
+        let canonical_parent = std::fs::canonicalize(&parent).unwrap();
+        let canonical_nested = std::fs::canonicalize(&nested).unwrap();
+        let canonical_nested_src = std::fs::canonicalize(&nested_src).unwrap();
+        let canonical_sibling_src = std::fs::canonicalize(&sibling_src).unwrap();
+        let daemon = slim_core::project_index::for_workspace(&canonical_parent).unwrap();
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+            let (read_half, mut write_half) = tokio::io::split(server);
+            let mut reader = BufReader::new(read_half);
+            loop {
+                let mut content_len = None;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                        content_len = rest.trim().parse::<usize>().ok();
+                    }
+                }
+                let Some(len) = content_len else {
+                    continue;
+                };
+                let mut body = vec![0u8; len];
+                if reader.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let msg: Value = serde_json::from_slice(&body).unwrap();
+                if msg.get("method").and_then(Value::as_str) == Some("initialize") {
+                    let reply = json!({ "jsonrpc": "2.0", "id": msg["id"], "result": { "capabilities": {} } });
+                    let bytes = serde_json::to_vec(&reply).unwrap();
+                    let header = format!("Content-Length: {}\r\n\r\n", bytes.len());
+                    let _ = write_half.write_all(header.as_bytes()).await;
+                    let _ = write_half.write_all(&bytes).await;
+                    let _ = write_half.flush().await;
+                }
+            }
+        });
+
+        let config = rust_analyzer_config(
+            canonical_nested.clone(),
+            crate::discovery::rust_analyzer_spec("unused".into()),
+        );
+        let instance = LspServerInstance::open(
+            Box::new(client),
+            Arc::new(Mutex::new(String::new())),
+            config,
+        )
+        .await
+        .unwrap();
+
+        // First refresh captures snapshot and binds to the enclosing parent daemon.
+        assert!(!instance.refresh_workspace().await.unwrap());
+        if daemon.watcher_active() {
+            assert_eq!(
+                instance
+                    .fast_daemon_id
+                    .load(std::sync::atomic::Ordering::Acquire),
+                daemon.instance_id(),
+                "nested root must bind to enclosing parent ProjectIndexDaemon"
+            );
+            // Local write to a sibling file outside `app/` must be filtered out in O(k).
+            std::fs::write(&canonical_sibling_src, "fn sibling_v2() {}\n").unwrap();
+            daemon.notify_local_write(&canonical_sibling_src, None);
+            assert!(!instance.refresh_workspace().await.unwrap());
+
+            // Local write inside `app/` must be detected incrementally.
+            std::fs::write(&canonical_nested_src, "fn main() { println!(\"hi\"); }\n").unwrap();
+            daemon.notify_local_write(&canonical_nested_src, None);
+            assert!(instance.refresh_workspace().await.unwrap());
+        }
+
+        drop(instance);
+        let _ = server_task.await;
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[tokio::test]
+    async fn wait_for_diagnostics_is_per_uri_accepts_post_sync_versionless_and_returns_immediately_when_settled()
+    {
+        let (instance, _server, path) = sync_fixture(16 * 1024);
+        let other = instance.canonical_root.join("other.rs");
+        std::fs::write(&other, "fn other() {}\n").unwrap();
+        let other = std::fs::canonicalize(&other).unwrap();
+        let uri = file_uri(&path).unwrap();
+        let other_uri = file_uri(&other).unwrap();
+
+        // Simulate a document sync so `sync_seq > 0` and `sync_started` is recorded.
+        {
+            let mut state = instance.state.lock().await;
+            state.next_sync_seq(&uri);
+        }
+
+        // Send a versionless push publication for `uri` (like typescript-language-server),
+        // while spamming unrelated `other_uri` every 20ms so a global Notify would
+        // keep resetting the settle window and hit the 500ms deadline.
+        let spam_state = Arc::clone(&instance.state);
+        let spam_root = instance.canonical_root.clone();
+        let spam_uri = other_uri.clone();
+        let spam_task = tokio::spawn(async move {
+            for idx in 0..15u32 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                LspServerInstance::handle_notification(
+                    &spam_state,
+                    &spam_root,
+                    "typescript-language-server",
+                    ServerNotification {
+                        method: "textDocument/publishDiagnostics".into(),
+                        params: json!({
+                            "uri": spam_uri.as_str(),
+                            "diagnostics": [{
+                                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
+                                "severity": 1,
+                                "message": format!("unrelated-{idx}")
+                            }]
+                        }),
+                    },
+                )
+                .await;
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let (fresh, ()) = tokio::join!(
+            instance.wait_for_diagnostics(
+                &path,
+                tokio::time::Instant::now() + Duration::from_millis(500),
+                None,
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                LspServerInstance::handle_notification(
+                    &instance.state,
+                    &instance.canonical_root,
+                    "typescript-language-server",
+                    ServerNotification {
+                        method: "textDocument/publishDiagnostics".into(),
+                        params: json!({ "uri": uri.as_str(), "diagnostics": [] }),
+                    },
+                )
+                .await;
+            }
+        );
+        let elapsed = started.elapsed();
+        spam_task.abort();
+        assert_eq!(
+            fresh,
+            Some(true),
+            "versionless post-sync publication must be accepted"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "unrelated URI spam must not reset settle window (took {elapsed:?})"
+        );
+
+        // Now that diagnostics are fresh and settled, subsequent wait returns in ~0 ms.
+        assert!(instance.has_fresh_settled_diagnostics(&path).await);
+        let immediate_start = std::time::Instant::now();
+        let immediate = instance
+            .wait_for_diagnostics(
+                &path,
+                tokio::time::Instant::now() + Duration::from_millis(400),
+                None,
+            )
+            .await;
+        assert_eq!(immediate, Some(true));
+        assert!(
+            immediate_start.elapsed() < Duration::from_millis(25),
+            "settled diagnostics must return immediately without sleeping"
+        );
+
+        let root = instance.config.root.clone();
+        drop(instance);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn drain_task_processes_notifications_sent_during_initialize() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let root = std::env::temp_dir().join(format!(
+            "slim-early-drain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let (read_half, mut write_half) = tokio::io::split(server);
+            let mut reader = BufReader::new(read_half);
+            let mut content_len = None;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap();
+                assert!(n > 0);
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                    content_len = rest.trim().parse::<usize>().ok();
+                }
+            }
+            let mut body = vec![0u8; content_len.unwrap()];
+            reader.read_exact(&mut body).await.unwrap();
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(req["method"], "initialize");
+
+            // Emit progress notifications BEFORE replying to `initialize`.
+            for kind in ["begin", "end"] {
+                let note = json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/progress",
+                    "params": {
+                        "token": "rustAnalyzer/Roots Scanned",
+                        "value": { "kind": kind, "title": "Roots" }
+                    }
+                });
+                let bytes = serde_json::to_vec(&note).unwrap();
+                let header = format!("Content-Length: {}\r\n\r\n", bytes.len());
+                write_half.write_all(header.as_bytes()).await.unwrap();
+                write_half.write_all(&bytes).await.unwrap();
+            }
+            write_half.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": { "capabilities": {} }
+            });
+            let bytes = serde_json::to_vec(&reply).unwrap();
+            let header = format!("Content-Length: {}\r\n\r\n", bytes.len());
+            write_half.write_all(header.as_bytes()).await.unwrap();
+            write_half.write_all(&bytes).await.unwrap();
+            write_half.flush().await.unwrap();
+            // Keep duplex open while client sends `initialized` + configuration.
+            let mut drain = [0u8; 256];
+            while reader.read(&mut drain).await.unwrap_or(0) > 0 {}
+        });
+
+        let config = rust_analyzer_config(
+            canonical_root.clone(),
+            crate::discovery::rust_analyzer_spec("unused".into()),
+        );
+        let instance = LspServerInstance::open(
+            Box::new(client),
+            Arc::new(Mutex::new(String::new())),
+            config,
+        )
+        .await
+        .unwrap();
+        let metrics = instance.metrics().await;
+        assert!(
+            metrics.indexing_observed && !metrics.indexing_active,
+            "drain_task started before initialize() must observe early $/progress: {metrics:?}"
+        );
+        drop(instance);
+        let _ = server_task.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn notify_watched_file_changed_emits_did_change_watched_files_for_unopened_file() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let (instance, server, _open_path) = sync_fixture(16 * 1024);
+        let unopened = instance.canonical_root.join("unopened.rs");
+        std::fs::write(&unopened, "fn unopened() {}\n").unwrap();
+        let canonical_unopened = std::fs::canonicalize(&unopened).unwrap();
+        let expected_uri = file_uri(&canonical_unopened).unwrap();
+
+        instance
+            .notify_watched_file_changed(&canonical_unopened)
+            .await;
+
+        let mut reader = BufReader::new(server);
+        let mut content_len = None;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                content_len = rest.trim().parse::<usize>().ok();
+            }
+        }
+        let mut body = vec![0u8; content_len.unwrap()];
+        reader.read_exact(&mut body).await.unwrap();
+        let msg: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(msg["method"], "workspace/didChangeWatchedFiles");
+        assert_eq!(msg["params"]["changes"][0]["uri"], expected_uri.as_str());
+        assert_eq!(msg["params"]["changes"][0]["type"], 2);
+
+        let root = instance.config.root.clone();
+        drop(instance);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn baselines_lru_evicts_oldest_past_capacity() {
+        let mut state = InstanceState::new(4);
+        let first = url::Url::parse("file:///demo/f0.rs").unwrap();
+        state.insert_baseline(first.clone(), Some(Vec::new()));
+        for index in 1..MAX_EDIT_BASELINES {
+            let uri = url::Url::parse(&format!("file:///demo/f{index}.rs")).unwrap();
+            state.insert_baseline(uri, Some(Vec::new()));
+        }
+        assert_eq!(state.baselines.len(), MAX_EDIT_BASELINES);
+        assert!(state.baselines.contains_key(&first));
+
+        // Adding another URI evicts the oldest baseline instead of saturating.
+        let extra = url::Url::parse("file:///demo/extra.rs").unwrap();
+        state.insert_baseline(extra.clone(), Some(Vec::new()));
+        assert_eq!(state.baselines.len(), MAX_EDIT_BASELINES);
+        assert!(!state.baselines.contains_key(&first));
+        assert!(state.baselines.contains_key(&extra));
+    }
+
+    #[tokio::test]
+    async fn drain_task_does_not_cache_none_uri_and_clears_on_revision_bump() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "slim-lsp-uri-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+        let file = canonical_dir.join("late.rs");
+        let uri = file_uri(&file).unwrap();
+        let lsp_uri = uri.as_str().to_owned();
+
+        let state = Arc::new(Mutex::new(InstanceState::new(4)));
+        let workspace_revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let (_transport, receiver) = LspTransport::new(
+            Box::new(client),
+            TransportOptions::default(),
+            server_request_handler(Value::Null, canonical_dir.clone()),
+        );
+        let drain_task = LspServerInstance::spawn_drain_task(
+            Arc::clone(&state),
+            canonical_dir.clone(),
+            "rust-analyzer".into(),
+            Arc::clone(&workspace_revision),
+            receiver,
+        );
+
+        async fn send_diag(server: &mut tokio::io::DuplexStream, lsp_uri: &str, msg: &str) {
+            let note = json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": {
+                    "uri": lsp_uri,
+                    "diagnostics": [{
+                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
+                        "message": msg
+                    }]
+                }
+            });
+            let bytes = serde_json::to_vec(&note).unwrap();
+            let header = format!("Content-Length: {}\r\n\r\n", bytes.len());
+            let mut frame = header.into_bytes();
+            frame.extend_from_slice(&bytes);
+            server.write_all(&frame).await.unwrap();
+            server.flush().await.unwrap();
+        }
+
+        // First publication arrives before the file exists on disk -> must NOT cache `None`.
+        send_diag(&mut server, &lsp_uri, "e1").await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(state.lock().await.diagnostics.get(&uri).is_none());
+
+        // Create file on disk and resend without bumping revision -> resolves immediately.
+        std::fs::write(&file, "fn late() {}\n").unwrap();
+        let canonical_file = std::fs::canonicalize(&file).unwrap();
+        let canonical_uri = file_uri(&canonical_file).unwrap();
+        send_diag(&mut server, &lsp_uri, "e2").await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .diagnostics
+                .get(&canonical_uri)
+                .map(|d| d.total),
+            Some(1)
+        );
+
+        // Remove file + bump revision -> cached positive URI is invalidated.
+        std::fs::remove_file(&file).unwrap();
+        workspace_revision.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        send_diag(&mut server, &lsp_uri, "e3").await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        // Diagnostic stays e2 rather than overwriting with e3 after file removal.
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .diagnostics
+                .get(&canonical_uri)
+                .map(|d| d.items[0].message.as_str()),
+            Some("e2")
+        );
+
+        drain_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

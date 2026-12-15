@@ -98,6 +98,7 @@ pub struct IndexedFileTree {
     /// Immediate children per canonical directory (populated lazily or on scan).
     dirs: HashMap<PathBuf, Arc<[DirChild]>>,
     built_at: Option<Instant>,
+    built_epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -297,6 +298,7 @@ pub struct ProjectIndexDaemon {
     fs_epoch: AtomicU64,
     external_fs_epoch: AtomicU64,
     same_tick_write_epoch: AtomicU64,
+    raw_dir_epoch: AtomicU64,
     /// Paths written locally through the tool layer, so path-keyed caches
     /// (Code Mode's session read cache) can drop just those entries.
     local_writes: Mutex<LocalWriteLog>,
@@ -306,6 +308,7 @@ pub struct ProjectIndexDaemon {
     trigram_warming: AtomicBool,
     trigram_warm_requested: AtomicBool,
     tree: RwLock<Arc<IndexedFileTree>>,
+    lazy_dirs_cache: Mutex<HashMap<PathBuf, Arc<[DirChild]>>>,
     raw_dir_cache: Mutex<HashMap<PathBuf, Arc<RawDirListing>>>,
     slab: Mutex<slab::FileSlab>,
     trigrams: RwLock<trigram::TrigramIndex>,
@@ -365,21 +368,26 @@ pub fn for_workspace(root: &Path) -> io::Result<Arc<ProjectIndexDaemon>> {
     }
 
     let daemon = ProjectIndexDaemon::create(canonical.clone());
-    let mut map = lock_or_recover(registry());
-    if let Some(existing) = map.get(&canonical) {
-        return Ok(Arc::clone(existing));
-    }
-    if map.len() >= MAX_DAEMONS_PER_PROCESS {
-        // Evict one entry whose Arc is only referenced by the registry, if any.
-        let evict_key = map
-            .iter()
-            .find(|(_, v)| Arc::strong_count(v) == 1)
-            .map(|(k, _)| k.clone());
-        if let Some(key) = evict_key {
-            map.remove(&key);
+    let evicted = {
+        let mut map = lock_or_recover(registry());
+        if let Some(existing) = map.get(&canonical) {
+            return Ok(Arc::clone(existing));
         }
-    }
-    map.insert(canonical, Arc::clone(&daemon));
+        let evicted = if map.len() >= MAX_DAEMONS_PER_PROCESS {
+            // Evict one entry whose Arc is only referenced by the registry, if any.
+            let evict_key = map
+                .iter()
+                .find(|(_, v)| Arc::strong_count(v) == 1)
+                .map(|(k, _)| k.clone());
+            evict_key.and_then(|key| map.remove(&key))
+        } else {
+            None
+        };
+        map.insert(canonical, Arc::clone(&daemon));
+        evicted
+    };
+    // Drop any evicted daemon (and join its watcher) outside `REGISTRY` (`PI-2`).
+    drop(evicted);
     Ok(daemon)
 }
 
@@ -416,9 +424,12 @@ pub fn read_cached_for_path(abs_path: &Path) -> Option<Arc<CachedFile>> {
 
 /// Aggregated statistics across all active project daemons (for X-Ray UI).
 pub fn aggregate_stats() -> ProjectIndexStats {
-    let map = lock_or_recover(registry());
+    let daemons: Vec<Arc<ProjectIndexDaemon>> = {
+        let map = lock_or_recover(registry());
+        map.values().cloned().collect()
+    };
     let mut total = ProjectIndexStats::default();
-    for daemon in map.values() {
+    for daemon in daemons {
         let s = daemon.stats();
         total.indexed_files = total.indexed_files.saturating_add(s.indexed_files);
         total.trigram_docs = total.trigram_docs.saturating_add(s.trigram_docs);
@@ -447,6 +458,7 @@ impl ProjectIndexDaemon {
             fs_epoch: AtomicU64::new(1),
             external_fs_epoch: AtomicU64::new(1),
             same_tick_write_epoch: AtomicU64::new(0),
+            raw_dir_epoch: AtomicU64::new(1),
             local_writes: Mutex::new(LocalWriteLog::default()),
             git_dirty_epoch: AtomicU64::new(1),
             tree_dirty: AtomicBool::new(true),
@@ -454,6 +466,7 @@ impl ProjectIndexDaemon {
             trigram_warming: AtomicBool::new(false),
             trigram_warm_requested: AtomicBool::new(false),
             tree: RwLock::new(Arc::new(IndexedFileTree::default())),
+            lazy_dirs_cache: Mutex::new(HashMap::new()),
             raw_dir_cache: Mutex::new(HashMap::new()),
             slab: Mutex::new(slab::FileSlab::new(MAX_SLAB_BYTES)),
             trigrams: RwLock::new(trigram::TrigramIndex::default()),
@@ -566,9 +579,11 @@ impl ProjectIndexDaemon {
     }
 
     /// True when `abs_path` is already present in the FSEvents-validated RAM slab
-    /// (guaranteed canonical and inside `self.canonical_root`).
+    /// (verified against `unstat_gen` and enclosed by `self.canonical_root`).
     pub fn has_cached_canonical_file(&self, abs_path: &Path) -> bool {
-        self.watcher_active() && lock_or_recover(&self.slab).contains_key(abs_path)
+        self.watcher_active()
+            && abs_path.starts_with(&self.canonical_root)
+            && lock_or_recover(&self.slab).contains_verified(abs_path)
     }
 
     /// True when the watcher is active, the indexed tree is clean, and `abs_dir`
@@ -583,7 +598,7 @@ impl ProjectIndexDaemon {
     }
 
     pub fn stats(&self) -> ProjectIndexStats {
-        let tree = read_or_recover(&self.tree);
+        let indexed_files = read_or_recover(&self.tree).files.len();
         let (slab_files, slab_bytes, slab_hits, slab_misses) =
             lock_or_recover(&self.slab).stats();
         let (trigram_docs, trigram_ready) = {
@@ -599,7 +614,7 @@ impl ProjectIndexDaemon {
         ProjectIndexStats {
             fs_epoch: self.fs_epoch(),
             git_dirty_epoch: self.git_dirty_epoch(),
-            indexed_files: tree.files.len(),
+            indexed_files,
             trigram_docs,
             trigram_ready,
             graph_files,
@@ -665,18 +680,29 @@ impl ProjectIndexDaemon {
     pub fn list_dir(&self, abs_dir: &Path) -> io::Result<Arc<[DirChild]>> {
         let canonical_dir = fs::canonicalize(abs_dir).unwrap_or_else(|_| abs_dir.to_path_buf());
         let needs_refresh = self.tree_needs_refresh();
+        let watcher_active = self.watcher_active();
         if !needs_refresh {
             let tree = read_or_recover(&self.tree);
             if let Some(children) = tree.dirs.get(&canonical_dir) {
                 return Ok(Arc::clone(children));
             }
         }
+        if watcher_active && canonical_dir.starts_with(&self.canonical_root) {
+            if let Some(children) = lock_or_recover(&self.lazy_dirs_cache).get(&canonical_dir).cloned() {
+                return Ok(children);
+            }
+        }
+        let raw_epoch_before = self.raw_dir_epoch.load(Ordering::Acquire);
         let children = scan_single_dir(&canonical_dir)?;
         let arc: Arc<[DirChild]> = Arc::from(children);
-        {
-            let mut tree_guard = write_or_recover(&self.tree);
-            let current = Arc::make_mut(&mut *tree_guard);
-            current.dirs.insert(canonical_dir, Arc::clone(&arc));
+        if watcher_active && canonical_dir.starts_with(&self.canonical_root) {
+            let mut lazy = lock_or_recover(&self.lazy_dirs_cache);
+            if self.raw_dir_epoch.load(Ordering::Acquire) == raw_epoch_before {
+                if lazy.len() >= MAX_RAW_DIR_CACHE_ENTRIES {
+                    lazy.clear();
+                }
+                lazy.insert(canonical_dir, Arc::clone(&arc));
+            }
         }
         Ok(arc)
     }
@@ -711,17 +737,16 @@ impl ProjectIndexDaemon {
                 return Ok(hit);
             }
         }
-        let epoch_before = self.fs_epoch();
+        let raw_epoch_before = self.raw_dir_epoch.load(Ordering::Acquire);
         let listing = Arc::new(scan_raw_dir(&canonical_dir)?);
-        if watcher_active
-            && canonical_dir.starts_with(&self.canonical_root)
-            && self.fs_epoch() == epoch_before
-        {
+        if watcher_active && canonical_dir.starts_with(&self.canonical_root) {
             let mut cache = lock_or_recover(&self.raw_dir_cache);
-            if cache.len() >= MAX_RAW_DIR_CACHE_ENTRIES {
-                cache.clear();
+            if self.raw_dir_epoch.load(Ordering::Acquire) == raw_epoch_before {
+                if cache.len() >= MAX_RAW_DIR_CACHE_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(canonical_dir, Arc::clone(&listing));
             }
-            cache.insert(canonical_dir, Arc::clone(&listing));
         }
         Ok(listing)
     }
@@ -825,6 +850,7 @@ impl ProjectIndexDaemon {
         if !meta.is_file() || meta.len() as usize > MAX_SLAB_FILE_BYTES {
             return Ok(None);
         }
+        let epoch_before = self.fs_epoch();
         {
             let mut slab = lock_or_recover(&self.slab);
             if let Some(hit) = slab.get_matching_meta(abs_path, meta) {
@@ -835,7 +861,10 @@ impl ProjectIndexDaemon {
         let loaded = slab::load_utf8_for_slab(abs_path)?;
         if let Some(file) = loaded {
             let arc = Arc::new(file);
-            lock_or_recover(&self.slab).insert(Arc::clone(&arc));
+            let mut slab = lock_or_recover(&self.slab);
+            if self.fs_epoch() == epoch_before {
+                slab.insert(Arc::clone(&arc));
+            }
             return Ok(Some(arc));
         }
         Ok(None)
@@ -868,23 +897,44 @@ impl ProjectIndexDaemon {
     /// Reads a UTF-8 file from the shared RAM slab, populating on miss.
     /// Returns `Ok(None)` for binary files or files exceeding [`MAX_SLAB_FILE_BYTES`].
     pub fn read_file_cached(&self, abs_path: &Path) -> io::Result<Option<Arc<CachedFile>>> {
+        let epoch_before = self.fs_epoch();
         let trust = self.watcher_active();
-        {
+        let need_stat = {
             let mut slab = lock_or_recover(&self.slab);
-            if let Some(hit) = slab.get_if_valid(abs_path, trust) {
-                return Ok(Some(hit));
-            }
             if trust {
-                if let Some(hit) = slab.get_if_valid(abs_path, false) {
+                if let Some(hit) = slab.get_if_valid(abs_path, true) {
                     return Ok(Some(hit));
                 }
             }
-            slab.record_miss();
+            slab.contains_key(abs_path)
+        };
+        if need_stat {
+            match fs::metadata(abs_path) {
+                Ok(meta) => {
+                    let mut slab = lock_or_recover(&self.slab);
+                    if self.fs_epoch() == epoch_before {
+                        if let Some(hit) = slab.get_matching_meta(abs_path, &meta) {
+                            return Ok(Some(hit));
+                        }
+                    }
+                    slab.record_miss();
+                }
+                Err(_) => {
+                    let mut slab = lock_or_recover(&self.slab);
+                    slab.remove(abs_path);
+                    slab.record_miss();
+                }
+            }
+        } else {
+            lock_or_recover(&self.slab).record_miss();
         }
         let loaded = slab::load_utf8_for_slab(abs_path)?;
         if let Some(file) = loaded {
             let arc = Arc::new(file);
-            lock_or_recover(&self.slab).insert(Arc::clone(&arc));
+            let mut slab = lock_or_recover(&self.slab);
+            if self.fs_epoch() == epoch_before {
+                slab.insert(Arc::clone(&arc));
+            }
             return Ok(Some(arc));
         }
         Ok(None)
@@ -993,12 +1043,30 @@ impl ProjectIndexDaemon {
     }
 
     pub fn query_context_hint(&self, prompt: &str, max_bytes: usize) -> Option<String> {
-        // Always lock trigrams before graph to keep lock ordering consistent.
-        let tri = read_or_recover(&self.trigrams);
+        let terms = graph::extract_query_terms(prompt);
+        let tri_candidates: Vec<(String, Option<Vec<PathBuf>>)> = {
+            let tri = read_or_recover(&self.trigrams);
+            if !tri.is_ready() {
+                Vec::new()
+            } else {
+                // Collect trigram candidate lists first so `self.trigrams` is released
+                // before acquiring `self.graph` (`PI-B5`).
+                terms
+                    .iter()
+                    .filter(|t| t.len() >= 4)
+                    .map(|t| (t.clone(), tri.query_candidates(t)))
+                    .collect()
+            }
+        };
         let graph = read_or_recover(&self.graph);
         graph.query_context_hint(
             prompt,
-            |needle| tri.query_candidates(needle),
+            |needle| {
+                tri_candidates
+                    .iter()
+                    .find(|(k, _)| k == needle)
+                    .and_then(|(_, v)| v.clone())
+            },
             &self.canonical_root,
             max_bytes,
         )
@@ -1067,7 +1135,27 @@ impl ProjectIndexDaemon {
         self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
         self.invalidate_raw_dir_for_path(abs_path);
 
-        let full_meta = fs::metadata(abs_path).ok().filter(|meta| meta.is_file());
+        let mut full_meta = None;
+        let mut disk_bytes: Option<Vec<u8>> = None;
+        let max_read_bytes = MAX_SLAB_FILE_BYTES.max(trigram::MAX_INDEXED_FILE_BYTES);
+        if let Some(supplied) = new_bytes {
+            full_meta = fs::metadata(abs_path).ok().filter(|meta| meta.is_file());
+            if let Some(meta) = full_meta.as_ref() {
+                if supplied.len() as u64 != meta.len() {
+                    if let Some((opened_meta, opened_bytes)) =
+                        read_meta_and_bounded_bytes(abs_path, max_read_bytes)
+                    {
+                        full_meta = Some(opened_meta);
+                        disk_bytes = opened_bytes;
+                    }
+                }
+            }
+        } else if let Some((opened_meta, opened_bytes)) =
+            read_meta_and_bounded_bytes(abs_path, max_read_bytes)
+        {
+            full_meta = Some(opened_meta);
+            disk_bytes = opened_bytes;
+        }
         let meta = full_meta
             .as_ref()
             .filter(|meta| meta.len() <= trigram::MAX_INDEXED_FILE_BYTES as u64)
@@ -1097,18 +1185,14 @@ impl ProjectIndexDaemon {
                 self.same_tick_write_epoch.fetch_add(1, Ordering::AcqRel);
             }
         }
-        let disk_bytes: Option<Vec<u8>>;
         let mut trusted_precomputed_sha256 = None;
         let bytes: Option<&[u8]> = match (&meta, new_bytes) {
             (None, _) => None,
-            (Some(meta), Some(bytes)) if bytes.len() as u64 == meta.len() => {
+            (Some(meta), Some(bytes)) if bytes.len() as u64 == meta.len() && disk_bytes.is_none() => {
                 trusted_precomputed_sha256 = precomputed_sha256;
                 Some(bytes)
             }
-            (Some(_), _) => {
-                disk_bytes = fs::read(abs_path).ok();
-                disk_bytes.as_deref()
-            }
+            (Some(_), _) => disk_bytes.as_deref(),
         };
 
         // Update or evict the slab entry immediately.
@@ -1150,8 +1234,8 @@ impl ProjectIndexDaemon {
                 if tri.is_ready() {
                     if let Some((bytes, len, secs, nanos)) = indexed {
                         tri.upsert_bytes(rel_str.clone(), abs_path.to_path_buf(), len, secs, nanos, bytes);
-                    } else if full_meta.is_some() {
-                        tri.record_fallback_scan_path(abs_path.to_path_buf());
+                    } else if full_meta.is_some() && !trigram::is_binary_file_head(abs_path) {
+                        tri.record_fallback_scan_path(abs_path.to_path_buf(), rel_str.clone());
                     } else {
                         tri.remove_path(abs_path);
                     }
@@ -1231,6 +1315,15 @@ impl ProjectIndexDaemon {
     }
 
     fn invalidate_raw_dir_for_path(&self, abs_path: &Path) {
+        self.raw_dir_epoch.fetch_add(1, Ordering::AcqRel);
+        let mut lazy = lock_or_recover(&self.lazy_dirs_cache);
+        if !lazy.is_empty() {
+            lazy.remove(abs_path);
+            if let Some(parent) = abs_path.parent() {
+                lazy.remove(parent);
+            }
+        }
+        drop(lazy);
         let mut cache = lock_or_recover(&self.raw_dir_cache);
         if cache.is_empty() {
             return;
@@ -1246,8 +1339,10 @@ impl ProjectIndexDaemon {
         self.fs_epoch.fetch_add(1, Ordering::AcqRel);
         self.external_fs_epoch.fetch_add(1, Ordering::AcqRel);
         self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
+        self.raw_dir_epoch.fetch_add(1, Ordering::AcqRel);
         self.tree_dirty.store(true, Ordering::Release);
         *lock_or_recover(&self.tree_digest_cache) = None;
+        lock_or_recover(&self.lazy_dirs_cache).clear();
         lock_or_recover(&self.raw_dir_cache).clear();
         lock_or_recover(&self.slab).invalidate_unstat();
         self.invalidate_indexes_for_rescan();
@@ -1261,15 +1356,18 @@ impl ProjectIndexDaemon {
     ///
     /// Returns `None` if the workspace is truncated (`> TREE_WALK_MAX_FILES`).
     pub fn workspace_tree_digest(&self) -> Option<[u8; 32]> {
-        let write_epoch = self.same_tick_write_epoch.load(Ordering::Acquire);
-        if self.watcher_active() && !self.tree_dirty.load(Ordering::Acquire) {
+        if self.watcher_active() {
             let guard = lock_or_recover(&self.tree_digest_cache);
-            if let Some(inc) = guard.as_ref() {
-                return Some(inc.finalize_with_git(&self.canonical_root, write_epoch));
+            if !self.tree_dirty.load(Ordering::Acquire) {
+                if let Some(inc) = guard.as_ref() {
+                    let write_epoch = self.same_tick_write_epoch.load(Ordering::Acquire);
+                    return Some(inc.finalize_with_git(&self.canonical_root, write_epoch));
+                }
             }
         }
 
         let epoch = self.fs_epoch();
+        let write_epoch = self.same_tick_write_epoch.load(Ordering::Acquire);
         let tree = self.ensure_tree();
         if tree.truncated {
             return None;
@@ -1283,8 +1381,9 @@ impl ProjectIndexDaemon {
             inc.upsert_meta(rel.clone(), &meta, false);
         }
         let digest = inc.finalize_with_git(&self.canonical_root, write_epoch);
-        if self.fs_epoch() == epoch {
-            *lock_or_recover(&self.tree_digest_cache) = Some(inc);
+        let mut guard = lock_or_recover(&self.tree_digest_cache);
+        if self.fs_epoch() == epoch && !self.tree_dirty.load(Ordering::Acquire) {
+            *guard = Some(inc);
         }
         Some(digest)
     }
@@ -1308,9 +1407,15 @@ impl ProjectIndexDaemon {
             return Arc::clone(&read_or_recover(&self.tree));
         }
         let epoch_before = self.fs_epoch();
-        let rebuilt = Arc::new(build_indexed_tree(&self.canonical_root));
+        let mut raw_tree = build_indexed_tree(&self.canonical_root);
+        raw_tree.built_epoch = epoch_before;
+        let rebuilt = Arc::new(raw_tree);
         let mut guard = write_or_recover(&self.tree);
+        if guard.built_at.is_some() && guard.built_epoch > epoch_before {
+            return Arc::clone(&*guard);
+        }
         *guard = Arc::clone(&rebuilt);
+        lock_or_recover(&self.lazy_dirs_cache).clear();
         if self.fs_epoch() == epoch_before {
             self.tree_dirty.store(false, Ordering::Release);
         }
@@ -1321,6 +1426,8 @@ impl ProjectIndexDaemon {
         if rescan_needed {
             // Kernel/user event drop or root change: drop all cached file bytes
             // so we never serve stale RAM content, and mark tree/digests/indexes dirty.
+            self.raw_dir_epoch.fetch_add(1, Ordering::AcqRel);
+            lock_or_recover(&self.lazy_dirs_cache).clear();
             lock_or_recover(&self.raw_dir_cache).clear();
             lock_or_recover(&self.slab).clear();
             self.fs_epoch.fetch_add(1, Ordering::AcqRel);
@@ -1335,16 +1442,26 @@ impl ProjectIndexDaemon {
         // filters out `.git`, `.slim`, `SKIP_DIR_NAMES`, or macOS metadata files,
         // because `list_dir_raw_cached` preserves raw `read_dir` semantics.
         if !paths.is_empty() {
+            self.raw_dir_epoch.fetch_add(1, Ordering::AcqRel);
+            {
+                let mut lazy = lock_or_recover(&self.lazy_dirs_cache);
+                if !lazy.is_empty() {
+                    lazy.retain(|k, _| {
+                        !paths.iter().any(|raw| {
+                            raw.starts_with(&self.canonical_root)
+                                && (k == raw || k.starts_with(raw) || raw.parent() == Some(k.as_path()))
+                        })
+                    });
+                }
+            }
             let mut raw_dirs = lock_or_recover(&self.raw_dir_cache);
             if !raw_dirs.is_empty() {
-                for raw in paths {
-                    if raw.starts_with(&self.canonical_root) {
-                        raw_dirs.remove(raw);
-                        if let Some(parent) = raw.parent() {
-                            raw_dirs.remove(parent);
-                        }
-                    }
-                }
+                raw_dirs.retain(|k, _| {
+                    !paths.iter().any(|raw| {
+                        raw.starts_with(&self.canonical_root)
+                            && (k == raw || k.starts_with(raw) || raw.parent() == Some(k.as_path()))
+                    })
+                });
             }
         }
         let mut relevant_paths = Vec::new();
@@ -1357,30 +1474,75 @@ impl ProjectIndexDaemon {
             if is_ignored_fsevent_rel(rel, &mut git_touched) {
                 continue;
             }
-            relevant_paths.push(raw.clone());
+            relevant_paths.push((raw.clone(), rel.to_path_buf()));
         }
         if relevant_paths.is_empty() && !git_touched {
             return;
         }
         if !relevant_paths.is_empty() {
-            // Skip FSEvents echoes of our own `notify_local_write` whose on-disk
-            // metadata already matches the updated slab entry.
-            let mut external_paths = Vec::with_capacity(relevant_paths.len());
+            // Collect metadata outside all locks (`PI-B1`).
+            let path_metas: Vec<(PathBuf, PathBuf, Option<fs::Metadata>)> = relevant_paths
+                .into_iter()
+                .map(|(p, rel)| {
+                    let meta = fs::metadata(&p).ok();
+                    (p, rel, meta)
+                })
+                .collect();
+            let mut external_paths: Vec<(PathBuf, PathBuf, Option<fs::Metadata>)> =
+                Vec::with_capacity(path_metas.len());
+            let mut live_dir_candidates: Vec<PathBuf> = Vec::new();
+            let mut slab_removed_descendant = false;
             {
                 let mut slab = lock_or_recover(&self.slab);
-                for path in &relevant_paths {
-                    let meta = fs::metadata(path).ok();
+                for (path, rel, meta) in &path_metas {
                     let echoed_local = meta
                         .as_ref()
                         .is_some_and(|meta| slab.matches_local_write_meta(path, meta));
                     if !echoed_local {
-                        let still_fresh = meta
-                            .as_ref()
-                            .is_some_and(|meta| slab.get_matching_meta(path, meta).is_some());
-                        if !still_fresh {
-                            slab.remove(path);
+                        external_paths.push((path.clone(), rel.clone(), meta.clone()));
+                    }
+                }
+                if !external_paths.is_empty() {
+                    self.fs_epoch.fetch_add(1, Ordering::AcqRel);
+                    self.external_fs_epoch.fetch_add(1, Ordering::AcqRel);
+                    self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
+                    for (path, _, meta) in &external_paths {
+                        match meta {
+                            Some(m) if m.is_file() => {
+                                if slab.get_matching_meta(path, m).is_none() {
+                                    slab.remove(path);
+                                }
+                            }
+                            Some(m) if m.is_dir() => {
+                                live_dir_candidates.extend(slab.keys_with_prefix(path));
+                            }
+                            _ => {
+                                if slab.remove_path_or_prefix(path) {
+                                    slab_removed_descendant = true;
+                                }
+                            }
                         }
-                        external_paths.push(path.clone());
+                    }
+                }
+            }
+            if !live_dir_candidates.is_empty() {
+                live_dir_candidates.sort();
+                live_dir_candidates.dedup();
+                let dir_child_metas: Vec<(PathBuf, Option<fs::Metadata>)> = live_dir_candidates
+                    .into_iter()
+                    .map(|p| {
+                        let m = fs::metadata(&p).ok();
+                        (p, m)
+                    })
+                    .collect();
+                let mut slab = lock_or_recover(&self.slab);
+                for (child_path, child_meta) in dir_child_metas {
+                    let still_fresh = child_meta
+                        .as_ref()
+                        .is_some_and(|m| m.is_file() && slab.get_matching_meta(&child_path, m).is_some());
+                    if !still_fresh {
+                        slab.remove(&child_path);
+                        slab_removed_descendant = true;
                     }
                 }
             }
@@ -1391,72 +1553,114 @@ impl ProjectIndexDaemon {
                 }
                 return;
             }
-            let relevant_paths = external_paths;
-            self.fs_epoch.fetch_add(1, Ordering::AcqRel);
-            self.external_fs_epoch.fetch_add(1, Ordering::AcqRel);
-            self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
-            let mut tree_membership_changed = false;
+            // Snapshot tracked membership from `self.tree` briefly, then release `self.tree`
+            // BEFORE performing any disk reads, `.gitignore` checks, or parsing (`PI-B1`, `PI-7`).
+            let (tree_ready, membership_hits, dir_hits): (bool, Vec<bool>, bool) = {
+                let tree = read_or_recover(&self.tree);
+                let tree_ready = tree.built_at.is_some();
+                let hits = external_paths
+                    .iter()
+                    .map(|(_, rel, _)| {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        tree_ready && tree.file_set.contains(&rel_str)
+                    })
+                    .collect();
+                let known_dir_touched = external_paths.iter().any(|(path, _, meta)| {
+                    meta.as_ref().is_some_and(|m| m.is_dir()) || tree.dirs.contains_key(path)
+                });
+                (tree_ready, hits, known_dir_touched)
+            };
+
+            let mut tree_membership_changed = !tree_ready || dir_hits || slab_removed_descendant;
+            let mut dir_rescan_needed = dir_hits || slab_removed_descendant;
+
             struct FsFileSnapshot {
-                bytes: Vec<u8>,
                 len: u64,
                 secs: u64,
                 nanos: u32,
+                trigrams: Option<Option<Vec<[u8; 3]>>>,
+                is_binary: bool,
+                graph_node: Option<graph::FileGraphNode>,
             }
             struct FsEventPayload {
                 rel_str: String,
                 path: PathBuf,
                 live_meta: Option<fs::Metadata>,
+                oversized_text: bool,
                 snapshot: Option<FsFileSnapshot>,
             }
-            let mut fs_payloads: Vec<FsEventPayload> = Vec::with_capacity(relevant_paths.len());
+            let mut fs_payloads: Vec<FsEventPayload> = Vec::with_capacity(external_paths.len());
+            for ((path, rel, cached_meta), already_tracked) in
+                external_paths.into_iter().zip(membership_hits)
             {
-                let tree = read_or_recover(&self.tree);
-                let tree_ready = tree.built_at.is_some();
-                for path in &relevant_paths {
-                    let Ok(rel) = path.strip_prefix(&self.canonical_root) else {
-                        continue;
-                    };
-                    let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    let meta = fs::metadata(path).ok();
-                    let is_live_file = meta.as_ref().is_some_and(|m| m.is_file());
-                    if !tree_ready || !is_live_file || !tree.file_set.contains(&rel_str) {
-                        tree_membership_changed = true;
-                    }
-                    let live_meta = meta.as_ref().filter(|m| m.is_file()).cloned();
-                    let snapshot = meta.and_then(|meta| {
-                        if !meta.is_file() || meta.len() > trigram::MAX_INDEXED_FILE_BYTES as u64 {
-                            return None;
-                        }
-                        let bytes = fs::read(path).ok()?;
-                        let (secs, nanos) = trigram::extract_mtime_parts(&meta);
-                        Some(FsFileSnapshot {
-                            bytes,
-                            len: meta.len(),
-                            secs,
-                            nanos,
-                        })
-                    });
-                    fs_payloads.push(FsEventPayload {
-                        rel_str,
-                        path: path.clone(),
-                        live_meta,
-                        snapshot,
-                    });
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let is_dir = cached_meta.as_ref().is_some_and(|m| m.is_dir());
+                let is_live_file = cached_meta.as_ref().is_some_and(|m| m.is_file());
+                if !already_tracked && is_gitignored_rel(&self.canonical_root, &rel, is_dir) {
+                    continue;
                 }
+                if is_dir {
+                    dir_rescan_needed = true;
+                }
+                if !already_tracked || !is_live_file {
+                    tree_membership_changed = true;
+                }
+                let live_meta = cached_meta.filter(|m| m.is_file());
+                let mut oversized_text = false;
+                let snapshot = live_meta.as_ref().and_then(|meta| {
+                    if meta.len() > trigram::MAX_INDEXED_FILE_BYTES as u64 {
+                        oversized_text = !trigram::is_binary_file_head(&path);
+                        return None;
+                    }
+                    let (secs, nanos) = trigram::extract_mtime_parts(meta);
+                    let bytes = fs::read(&path).ok()?;
+                    let is_binary = trigram::is_binary_bytes(&bytes);
+                    let trigrams = if is_binary {
+                        Some(None)
+                    } else {
+                        Some(trigram::extract_unique_trigrams(&bytes))
+                    };
+                    let graph_node = graph::SemanticGraph::parse_bytes(
+                        &rel_str,
+                        meta.len(),
+                        secs,
+                        nanos,
+                        &bytes,
+                    );
+                    Some(FsFileSnapshot {
+                        len: meta.len(),
+                        secs,
+                        nanos,
+                        trigrams,
+                        is_binary,
+                        graph_node,
+                    })
+                });
+                fs_payloads.push(FsEventPayload {
+                    rel_str,
+                    path,
+                    live_meta,
+                    oversized_text,
+                    snapshot,
+                });
             }
             if tree_membership_changed {
                 self.tree_dirty.store(true, Ordering::Release);
                 *lock_or_recover(&self.tree_digest_cache) = None;
-            } else {
+            } else if !fs_payloads.is_empty() {
                 let mut guard = lock_or_recover(&self.tree_digest_cache);
                 if let Some(inc) = guard.as_mut() {
                     for item in &fs_payloads {
                         if let Some(m) = &item.live_meta {
-                            inc.upsert_meta(item.rel_str.clone(), m, false);
+                            if inc.upsert_meta(item.rel_str.clone(), m, true) {
+                                self.same_tick_write_epoch.fetch_add(1, Ordering::AcqRel);
+                            }
                         } else {
                             inc.remove(&item.rel_str);
                         }
                     }
+                } else {
+                    self.same_tick_write_epoch.fetch_add(1, Ordering::AcqRel);
                 }
             }
             let tri_snapshot_bytes = {
@@ -1464,18 +1668,36 @@ impl ProjectIndexDaemon {
                 if tri.is_ready() {
                     for item in &fs_payloads {
                         if let Some(snap) = &item.snapshot {
-                            tri.upsert_bytes(
-                                item.rel_str.clone(),
-                                item.path.clone(),
-                                snap.len,
-                                snap.secs,
-                                snap.nanos,
-                                &snap.bytes,
-                            );
+                            if snap.is_binary {
+                                tri.remove_path(&item.path);
+                            } else {
+                                match &snap.trigrams {
+                                    Some(Some(tris)) => tri.upsert_precomputed(
+                                        item.rel_str.clone(),
+                                        item.path.clone(),
+                                        snap.len,
+                                        snap.secs,
+                                        snap.nanos,
+                                        tris.clone(),
+                                    ),
+                                    Some(None) => tri.record_fallback_scan_path(
+                                        item.path.clone(),
+                                        item.rel_str.clone(),
+                                    ),
+                                    None => tri.remove_path(&item.path),
+                                }
+                            }
                         } else if item.live_meta.is_some() {
-                            tri.record_fallback_scan_path(item.path.clone());
-                        } else {
-                            tri.remove_path(&item.path);
+                            if item.oversized_text {
+                                tri.record_fallback_scan_path(
+                                    item.path.clone(),
+                                    item.rel_str.clone(),
+                                );
+                            } else {
+                                tri.remove_path(&item.path);
+                            }
+                        } else if tri.remove_path_or_prefix(&item.path) {
+                            dir_rescan_needed = true;
                         }
                     }
                     (tri.dirty_count() >= 64).then(|| tri.encode_snapshot())
@@ -1483,37 +1705,36 @@ impl ProjectIndexDaemon {
                     None
                 }
             };
-            let graph_snapshot_bytes = {
+            let graph_snapshot_nodes = {
                 let mut g = write_or_recover(&self.graph);
                 if g.is_ready() {
                     for item in &fs_payloads {
                         if let Some(snap) = &item.snapshot {
-                            g.upsert_bytes(
+                            g.upsert_precomputed_node_deferred(
                                 &item.rel_str,
-                                snap.len,
-                                snap.secs,
-                                snap.nanos,
-                                &snap.bytes,
+                                snap.graph_node.clone(),
                             );
-                        } else {
-                            g.remove_rel(&item.rel_str);
+                        } else if g.remove_rel_or_prefix_deferred(&item.rel_str) {
+                            dir_rescan_needed = true;
                         }
                     }
-                    if g.dirty_count() >= 64 {
-                        g.encode_snapshot().ok()
-                    } else {
-                        None
-                    }
+                    g.finish_batch_if_ready();
+                    (g.dirty_count() >= 64).then(|| g.take_snapshot_nodes())
                 } else {
                     None
                 }
             };
-            // Disk snapshot writes run completely outside RwLock write guards.
+            if dir_rescan_needed && !rescan_needed {
+                self.invalidate_indexes_for_rescan();
+            }
+            // JSON serialization and disk snapshot writes run completely outside write guards (`PI-B1`).
             if let Some(buf) = tri_snapshot_bytes {
                 let _ = trigram::TrigramIndex::write_snapshot_bytes(&self.canonical_root, &buf);
             }
-            if let Some(buf) = graph_snapshot_bytes {
-                let _ = graph::SemanticGraph::write_snapshot_bytes(&self.canonical_root, &buf);
+            if let Some(nodes) = graph_snapshot_nodes {
+                if let Ok(buf) = graph::SemanticGraph::serialize_snapshot_nodes(nodes) {
+                    let _ = graph::SemanticGraph::write_snapshot_bytes(&self.canonical_root, &buf);
+                }
             }
         } else if git_touched {
             self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
@@ -1522,24 +1743,30 @@ impl ProjectIndexDaemon {
     }
 
     fn warm_trigram_index(&self) {
-        let epoch_before = self.fs_epoch();
         let mut idx = trigram::TrigramIndex::load_snapshot(&self.canonical_root)
             .unwrap_or_default();
         let mut sem_graph = graph::SemanticGraph::load_snapshot(&self.canonical_root)
             .unwrap_or_default();
+        let epoch_before = self.fs_epoch();
         let tree = self.ensure_tree();
+        if self.fs_epoch() != epoch_before || self.trigram_warm_requested.load(Ordering::Acquire) {
+            self.trigram_warm_requested.store(true, Ordering::Release);
+            return;
+        }
         let capped_len = tree.files.len().min(TRIGRAM_WARM_MAX_FILES);
         let mut live_set = HashSet::with_capacity(tree.files.len());
         let mut live_rels = HashSet::with_capacity(capped_len);
         let mut tri_changed = false;
         let mut graph_changed = false;
 
-        // Track any files past TRIGRAM_WARM_MAX_FILES as fallback scan paths so
+        // Track any non-binary files past TRIGRAM_WARM_MAX_FILES as fallback scan paths so
         // fast-path search never skips them.
         for rel in tree.files.iter().skip(TRIGRAM_WARM_MAX_FILES) {
             let abs = self.canonical_root.join(rel);
             live_set.insert(abs.clone());
-            idx.record_fallback_scan_path(abs);
+            if !trigram::is_binary_file_head(&abs) {
+                idx.record_fallback_scan_path(abs, rel.clone());
+            }
         }
 
         // Parallelize file stat + read + trigram extraction + semantic graph parsing,
@@ -1557,6 +1784,7 @@ impl ProjectIndexDaemon {
                 slab_seed: Option<Arc<CachedFile>>,
             },
             OversizedFallback {
+                rel: String,
                 abs: PathBuf,
             },
         }
@@ -1587,7 +1815,12 @@ impl ProjectIndexDaemon {
                 }
                 if meta.len() > trigram::MAX_INDEXED_FILE_BYTES as u64 {
                     local_live.push(abs.clone());
-                    items.push(WarmItem::OversizedFallback { abs });
+                    if !trigram::is_binary_file_head(&abs) {
+                        items.push(WarmItem::OversizedFallback {
+                            rel: rel.clone(),
+                            abs,
+                        });
+                    }
                     continue;
                 }
                 local_live.push(abs.clone());
@@ -1676,8 +1909,8 @@ impl ProjectIndexDaemon {
             live_rels.extend(local_rels);
             for item in items {
                 match item {
-                    WarmItem::OversizedFallback { abs } => {
-                        idx.record_fallback_scan_path(abs);
+                    WarmItem::OversizedFallback { rel, abs } => {
+                        idx.record_fallback_scan_path(abs, rel);
                     }
                     WarmItem::Indexed {
                         rel,
@@ -1706,7 +1939,7 @@ impl ProjectIndexDaemon {
                                     );
                                 }
                                 None if !is_binary => {
-                                    idx.record_fallback_scan_path(abs);
+                                    idx.record_fallback_scan_path(abs, rel.clone());
                                 }
                                 None => {
                                     idx.remove_path(&abs);
@@ -1731,41 +1964,41 @@ impl ProjectIndexDaemon {
             graph_changed = true;
         }
 
-        if self.trigram_warm_requested.load(Ordering::Acquire) {
+        if self.trigram_warm_requested.load(Ordering::Acquire)
+            || self.fs_epoch() != epoch_before
+        {
+            self.trigram_warm_requested.store(true, Ordering::Release);
             return;
         }
         if !slab_seeds.is_empty() {
-            let epoch_unchanged = self.fs_epoch() == epoch_before;
-            let validated_seeds: Vec<Arc<CachedFile>> = if epoch_unchanged {
-                slab_seeds
-            } else {
-                slab_seeds
-                    .into_iter()
-                    .filter(|file| {
-                        fs::metadata(&file.path)
-                            .ok()
-                            .is_some_and(|meta| CachedFileVersion::from_metadata(&meta) == file.version)
-                    })
-                    .collect()
-            };
-            if !validated_seeds.is_empty() {
-                let mut slab = lock_or_recover(&self.slab);
-                for file in validated_seeds {
+            let mut slab = lock_or_recover(&self.slab);
+            if self.fs_epoch() == epoch_before {
+                for file in slab_seeds {
                     slab.seed_if_absent(file);
                 }
             }
         }
         idx.mark_ready();
         sem_graph.mark_ready();
-        // Encode snapshots before publishing, then publish indexes to readers
-        // IMMEDIATELY before writing snapshot files to disk.
+        // Encode snapshots before publishing, then re-verify epoch inside write locks
+        // so concurrent mutations never leave stale `ready = true` indexes (`PI-6`).
         let tri_buf = (tri_changed && idx.doc_count() > 0).then(|| idx.encode_snapshot());
         let graph_buf = (graph_changed && sem_graph.file_count() > 0)
             .then(|| sem_graph.encode_snapshot().ok())
             .flatten();
         // Always lock trigrams before graph to keep lock ordering consistent.
-        *write_or_recover(&self.trigrams) = idx;
-        *write_or_recover(&self.graph) = sem_graph;
+        {
+            let mut tri_guard = write_or_recover(&self.trigrams);
+            let mut graph_guard = write_or_recover(&self.graph);
+            if self.fs_epoch() != epoch_before
+                || self.trigram_warm_requested.load(Ordering::Acquire)
+            {
+                self.trigram_warm_requested.store(true, Ordering::Release);
+                return;
+            }
+            *tri_guard = idx;
+            *graph_guard = sem_graph;
+        }
         if let Some(buf) = tri_buf {
             let _ = trigram::TrigramIndex::write_snapshot_bytes(&self.canonical_root, &buf);
         }
@@ -1775,23 +2008,82 @@ impl ProjectIndexDaemon {
     }
 }
 
-fn is_ignored_fsevent_rel(rel: &Path, git_touched: &mut bool) -> bool {
-    let mut comps = rel.components();
-    let Some(first) = comps.next().and_then(|c| c.as_os_str().to_str()) else {
-        return true;
-    };
-    if first == ".git" {
-        if let Some(second) = comps.next().and_then(|c| c.as_os_str().to_str()) {
-            if matches!(second, "HEAD" | "index" | "refs" | "packed-refs" | "MERGE_HEAD") {
-                *git_touched = true;
+fn read_meta_and_bounded_bytes(
+    abs_path: &Path,
+    max_bytes: usize,
+) -> Option<(fs::Metadata, Option<Vec<u8>>)> {
+    use std::io::Read;
+    let mut file = fs::File::open(abs_path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() > max_bytes as u64 {
+        return Some((meta, None));
+    }
+    let mut raw = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() > max_bytes {
+        return Some((meta, None));
+    }
+    let meta_after = file.metadata().ok()?;
+    if !meta_after.is_file()
+        || raw.len() as u64 != meta_after.len()
+        || CachedFileVersion::from_metadata(&meta) != CachedFileVersion::from_metadata(&meta_after)
+    {
+        return None;
+    }
+    Some((meta_after, Some(raw)))
+}
+
+fn is_gitignored_rel(canonical_root: &Path, rel: &Path, is_dir: bool) -> bool {
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(canonical_root);
+    let _ = builder.add(canonical_root.join(".gitignore"));
+    let _ = builder.add(canonical_root.join(".git/info/exclude"));
+    let mut cur = canonical_root.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            cur.push(comp);
+            let gi = cur.join(".gitignore");
+            if gi.is_file() {
+                let _ = builder.add(gi);
             }
         }
-        return true;
     }
-    if first == ".slim" {
-        return true;
+    let Ok(matcher) = builder.build() else {
+        return false;
+    };
+    matcher
+        .matched_path_or_any_parents(canonical_root.join(rel), is_dir)
+        .is_ignore()
+}
+
+fn is_ignored_fsevent_rel(rel: &Path, git_touched: &mut bool) -> bool {
+    let mut saw_normal = false;
+    let mut prev_was_git = false;
+    for comp in rel.components() {
+        let Some(name) = comp.as_os_str().to_str() else {
+            continue;
+        };
+        saw_normal = true;
+        if prev_was_git {
+            if matches!(name, "HEAD" | "index" | "refs" | "packed-refs" | "MERGE_HEAD") {
+                *git_touched = true;
+            }
+            return true;
+        }
+        if name == ".git" {
+            prev_was_git = true;
+            continue;
+        }
+        if name == ".slim" || SKIP_DIR_NAMES.contains(&name) {
+            return true;
+        }
     }
-    if SKIP_DIR_NAMES.contains(&first) {
+    if !saw_normal || prev_was_git {
         return true;
     }
     if rel
@@ -1934,6 +2226,7 @@ fn build_indexed_tree(canonical_root: &Path) -> IndexedFileTree {
         truncated,
         dirs,
         built_at: Some(Instant::now()),
+        built_epoch: 0,
     }
 }
 
@@ -2369,6 +2662,144 @@ mod tests {
 
         let st_missing = daemon.stat_file_cached(&canon, &canon.join("does_not_exist.rs"));
         assert!(!st_missing.exists && !st_missing.is_file && !st_missing.is_dir);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_rapid_start_and_drop_does_not_deadlock() {
+        let dir = make_temp_dir("watcher-drop");
+        let canon = fs::canonicalize(&dir).unwrap();
+        let cb: fsevents::FsChangeCallback = Arc::new(|_, _| {});
+        for _ in 0..8 {
+            let guard = fsevents::start_watcher(&canon, Arc::clone(&cb));
+            drop(guard);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_cached_canonical_file_checks_containment_and_unstat_gen() {
+        let dir = make_temp_dir("cached-canon-check");
+        let outside = make_temp_dir("cached-canon-outside");
+        let inside_file = dir.join("inside.rs");
+        let outside_file = outside.join("outside.rs");
+        fs::write(&inside_file, "fn inside() {}\n").unwrap();
+        fs::write(&outside_file, "fn outside() {}\n").unwrap();
+
+        let daemon = for_workspace(&dir).expect("daemon");
+        let canon_inside = fs::canonicalize(&inside_file).unwrap();
+        let canon_outside = fs::canonicalize(&outside_file).unwrap();
+        let _ = daemon.read_file_cached(&canon_inside).unwrap();
+        // Inject an external path directly to verify containment enforcement.
+        if let Ok(Some(file)) = slab::load_utf8_for_slab(&canon_outside) {
+            lock_or_recover(&daemon.slab).insert(Arc::new(file));
+        }
+        assert!(!daemon.has_cached_canonical_file(&canon_outside));
+        if daemon.watcher_active() {
+            assert!(daemon.has_cached_canonical_file(&canon_inside));
+            lock_or_recover(&daemon.slab).invalidate_unstat();
+            assert!(!daemon.has_cached_canonical_file(&canon_inside));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn query_candidates_multi_includes_fallback_and_rejects_corrupt_snapshot_len() {
+        let dir = make_temp_dir("tri-fallback-corrupt");
+        let canon = fs::canonicalize(&dir).unwrap();
+        let mut idx = trigram::TrigramIndex::default();
+        idx.record_fallback_scan_path(canon.join("docs/huge.txt"), "docs/huge.txt".into());
+        idx.mark_ready();
+        let cands = idx
+            .query_candidates_multi(&["needle_here"], Some("docs"))
+            .expect("ready");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].rel_path, "docs/huge.txt");
+
+        let corrupt = canon.join("bad.tri");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"SLIMTRI1");
+        raw.extend_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&corrupt, raw).unwrap();
+        let err = trigram::TrigramIndex::load_snapshot_from(&canon, &corrupt).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignored_fsevent_rel_checks_nested_components() {
+        let mut git_touched = false;
+        assert!(is_ignored_fsevent_rel(
+            Path::new("apps/web/node_modules/pkg/index.js"),
+            &mut git_touched
+        ));
+        assert!(is_ignored_fsevent_rel(
+            Path::new("crates/core/target/debug/out.o"),
+            &mut git_touched
+        ));
+        assert!(!is_ignored_fsevent_rel(
+            Path::new("crates/core/src/lib.rs"),
+            &mut git_touched
+        ));
+        assert!(!git_touched);
+    }
+
+    #[test]
+    fn list_dir_does_not_cache_outside_workspace() {
+        let dir = make_temp_dir("list-dir-ws");
+        let outside = make_temp_dir("list-dir-outside");
+        fs::write(outside.join("ext.txt"), "x").unwrap();
+        let daemon = for_workspace(&dir).expect("daemon");
+        let listing = daemon.list_dir(&outside).expect("outside dir readable");
+        assert_eq!(listing.len(), 1);
+        assert!(
+            !lock_or_recover(&daemon.lazy_dirs_cache)
+                .contains_key(&fs::canonicalize(&outside).unwrap())
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn handle_fs_events_dir_rename_evicts_descendants_and_reindexes_new_dir() {
+        let dir = make_temp_dir("dir-rename");
+        fs::create_dir_all(dir.join("old_pkg")).unwrap();
+        fs::write(dir.join("old_pkg/mod.rs"), "pub fn renamed_token_xyz() {}\n").unwrap();
+        let daemon = for_workspace(&dir).expect("daemon");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && (!daemon.stats().trigram_ready || !daemon.stats().graph_ready)
+        {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(daemon.stats().trigram_ready && daemon.stats().graph_ready);
+
+        let canon_old_dir = daemon.canonical_root().join("old_pkg");
+        let canon_old_file = canon_old_dir.join("mod.rs");
+        let _ = daemon.read_file_cached(&canon_old_file).unwrap();
+        assert!(lock_or_recover(&daemon.slab).contains_key(&canon_old_file));
+
+        let canon_new_dir = daemon.canonical_root().join("new_pkg");
+        fs::rename(&canon_old_dir, &canon_new_dir).unwrap();
+        daemon.handle_fs_events(&[canon_old_dir.clone(), canon_new_dir.clone()], false);
+
+        assert!(!lock_or_recover(&daemon.slab).contains_key(&canon_old_file));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let defs = daemon.graph_definitions("renamed_token_xyz", 4);
+            if defs.iter().any(|d| d.rel_path == "new_pkg/mod.rs")
+                && !defs.iter().any(|d| d.rel_path == "old_pkg/mod.rs")
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let defs = daemon.graph_definitions("renamed_token_xyz", 4);
+        assert!(defs.iter().any(|d| d.rel_path == "new_pkg/mod.rs"));
+        assert!(!defs.iter().any(|d| d.rel_path == "old_pkg/mod.rs"));
 
         let _ = fs::remove_dir_all(&dir);
     }

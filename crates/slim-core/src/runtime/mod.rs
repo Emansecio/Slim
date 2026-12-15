@@ -322,6 +322,7 @@ pub struct Runtime {
     /// CodeMode `write`/`patch`; drained lazily before `code_intel`, post-edit
     /// diagnostics, `rollback_atomic`, or run teardown.
     pending_lsp_syncs: tokio::task::JoinSet<()>,
+    pending_lsp_sync_tails: std::collections::HashMap<PathBuf, tokio::sync::oneshot::Receiver<()>>,
 }
 
 pub(super) use speculative::{
@@ -424,10 +425,12 @@ impl Runtime {
             accepts_tool_result_images: true,
             verify_command: None,
             pending_lsp_syncs: tokio::task::JoinSet::new(),
+            pending_lsp_sync_tails: std::collections::HashMap::new(),
         }
     }
 
     pub(super) async fn drain_pending_lsp_syncs(&mut self) {
+        self.pending_lsp_sync_tails.clear();
         while self.pending_lsp_syncs.join_next().await.is_some() {}
     }
 

@@ -44,7 +44,17 @@ pub const MAX_CONTEXT_LINE_CHARS: usize = 120;
 const FILE_NOT_SERVED: &str = "file is outside the workspace, too large, unreadable, or not served";
 const URI_CONVERSION_FAILED: &str = "failed to convert document path to URI";
 const MAX_REFERENCE_SCAN: usize = 65_536;
-const MAX_DISCOVERY_CACHE_ENTRIES: usize = 32;
+const MAX_DISCOVERY_CACHE_ENTRIES: usize = 64;
+const MAX_RESOLVED_SERVER_CACHE_ENTRIES: usize = 64;
+const MAX_TS_SOURCE_CACHE_ENTRIES: usize = 64;
+/// TTL for cached negative discovery entries (missing root or missing binary).
+const NEGATIVE_DISCOVERY_TTL: Duration = Duration::from_secs(30);
+/// Timeout for explicit `code_intel(action="diagnostics")` pull requests
+/// (`textDocument/diagnostic`), separate from the short post-edit deadline.
+const EXPLICIT_PULL_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(4);
+/// Timeout for explicit `code_intel(action="diagnostics")` push waits when a
+/// server does not support LSP 3.17 pull diagnostics.
+const EXPLICIT_PUSH_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_millis(400);
 /// Entries the catalog check walks looking for a JS/TS source file.
 const MAX_CATALOG_SOURCE_SCAN: usize = 4_096;
 /// Edited files validated per batch; the rest is left to `code_intel`.
@@ -84,11 +94,20 @@ impl Default for LspManagerConfig {
 
 static NEXT_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone)]
+struct CachedDiscovery {
+    result: crate::discovery::DiscoveryResult,
+    cached_at: Instant,
+    is_negative: bool,
+}
+
 pub struct LspCodeIntelligence {
     manager_id: u64,
     pool: Arc<LspProcessPool>,
     config: LspManagerConfig,
-    discovery_cache: Mutex<HashMap<DiscoveryCacheKey, crate::discovery::DiscoveryResult>>,
+    discovery_cache: Mutex<HashMap<DiscoveryCacheKey, CachedDiscovery>>,
+    resolved_server_cache: Mutex<HashMap<ResolvedServerCacheKey, ResolvedServer>>,
+    ts_source_cache: Mutex<HashMap<(PathBuf, u64, u64), bool>>,
     stopped: AtomicBool,
 }
 
@@ -100,7 +119,18 @@ struct DiscoveryCacheKey {
     configured_server: Option<PathBuf>,
     config_hash: u64,
     path_generation: u64,
+    fs_epoch: Option<(u64, u64)>,
     project_trusted: bool,
+    local_ts_pkg_stamp: Option<crate::document::FileStamp>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ResolvedServerCacheKey {
+    workspace: PathBuf,
+    server: String,
+    path_hint_dir: Option<PathBuf>,
+    path_generation: u64,
+    fs_epoch: Option<(u64, u64)>,
     local_ts_pkg_stamp: Option<crate::document::FileStamp>,
 }
 
@@ -142,6 +172,7 @@ struct SyncedDocument {
     version: i64,
     workspace_revision: u64,
     content: Arc<crate::document::DocumentContent>,
+    modified_or_opened: bool,
 }
 
 #[derive(Debug)]
@@ -217,6 +248,8 @@ impl LspCodeIntelligence {
             pool,
             config,
             discovery_cache: Mutex::new(HashMap::new()),
+            resolved_server_cache: Mutex::new(HashMap::new()),
+            ts_source_cache: Mutex::new(HashMap::new()),
             stopped: AtomicBool::new(false),
         })
     }
@@ -258,6 +291,70 @@ impl LspCodeIntelligence {
             .is_some_and(|options| options.enabled)
     }
 
+    fn active_fs_epoch(canonical_ws: &Path) -> Option<(u64, u64)> {
+        slim_core::project_index::existing_for_path(canonical_ws)
+            .filter(|daemon| daemon.watcher_active())
+            .map(|daemon| (daemon.instance_id(), daemon.fs_epoch()))
+    }
+
+    fn path_env_generation() -> u64 {
+        let mut path_hasher = std::collections::hash_map::DefaultHasher::new();
+        std::env::var_os("PATH").hash(&mut path_hasher);
+        path_hasher.finish()
+    }
+
+    fn local_ts_pkg_stamp(&self, canonical_ws: &Path, server: &str) -> Option<crate::document::FileStamp> {
+        if server == TYPESCRIPT_LANGUAGE_SERVER && self.config.project_trusted {
+            crate::document::FileStamp::for_path(
+                &canonical_ws
+                    .join("node_modules")
+                    .join(TYPESCRIPT_LANGUAGE_SERVER)
+                    .join("package.json"),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn has_ts_project_or_source(&self, canonical_ws: &Path, fs_epoch: Option<(u64, u64)>) -> bool {
+        if let Some((daemon_id, epoch)) = fs_epoch {
+            let key = (canonical_ws.to_path_buf(), daemon_id, epoch);
+            if let Some(&cached) = self
+                .ts_source_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&key)
+            {
+                return cached;
+            }
+            let found = ["package.json", "tsconfig.json", "jsconfig.json"]
+                .iter()
+                .any(|marker| canonical_ws.join(marker).is_file())
+                || crate::workspace::has_source(
+                    canonical_ws,
+                    TYPESCRIPT_LANGUAGE_SERVER,
+                    MAX_CATALOG_SOURCE_SCAN,
+                );
+            let mut cache = self
+                .ts_source_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if cache.len() >= MAX_TS_SOURCE_CACHE_ENTRIES {
+                cache.clear();
+            }
+            cache.insert(key, found);
+            return found;
+        }
+        ["package.json", "tsconfig.json", "jsconfig.json"]
+            .iter()
+            .any(|marker| canonical_ws.join(marker).is_file())
+            || crate::workspace::has_source(
+                canonical_ws,
+                TYPESCRIPT_LANGUAGE_SERVER,
+                MAX_CATALOG_SOURCE_SCAN,
+            )
+    }
+
     /// The server could answer here: Rust needs its Cargo root, JS/TS a
     /// project marker or a source file, and both a resolvable binary. The
     /// catalog asks once per prompt, so a project created mid-session gains
@@ -266,15 +363,14 @@ impl LspCodeIntelligence {
         if !self.enabled(server) {
             return false;
         }
+        let canonical_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.into());
+        let fs_epoch = Self::active_fs_epoch(&canonical_ws);
         if server == TYPESCRIPT_LANGUAGE_SERVER
-            && !["package.json", "tsconfig.json", "jsconfig.json"]
-                .iter()
-                .any(|marker| workspace.join(marker).is_file())
-            && !crate::workspace::has_source(workspace, server, MAX_CATALOG_SOURCE_SCAN)
+            && !self.has_ts_project_or_source(&canonical_ws, fs_epoch)
         {
             return false;
         }
-        let discovery = self.discover(workspace, server);
+        let discovery = self.discover_with_hint_canonical(&canonical_ws, None, server, fs_epoch);
         discovery.root.is_some() && discovery.spec.is_some() && !discovery.binary_missing
     }
 
@@ -321,23 +417,24 @@ impl LspCodeIntelligence {
             }
             return Ok(server.into());
         }
+        let fs_epoch = Self::active_fs_epoch(workspace);
         let mut applicable = Vec::new();
-        if self.enabled(RUST_ANALYZER)
-            && (crate::discovery::find_root_marker(workspace, &["Cargo.toml"]).is_some()
-                || crate::discovery::find_nested_root_marker(workspace, &["Cargo.toml"], 2)
-                    .is_some())
-        {
-            applicable.push(RUST_ANALYZER);
+        if self.enabled(RUST_ANALYZER) {
+            let rust_present = if fs_epoch.is_some() {
+                self.discover_with_hint_canonical(workspace, None, RUST_ANALYZER, fs_epoch)
+                    .root
+                    .is_some()
+            } else {
+                crate::discovery::find_root_marker(workspace, &["Cargo.toml"]).is_some()
+                    || crate::discovery::find_nested_root_marker(workspace, &["Cargo.toml"], 2)
+                        .is_some()
+            };
+            if rust_present {
+                applicable.push(RUST_ANALYZER);
+            }
         }
         if self.enabled(TYPESCRIPT_LANGUAGE_SERVER)
-            && (["package.json", "tsconfig.json", "jsconfig.json"]
-                .iter()
-                .any(|marker| workspace.join(marker).is_file())
-                || crate::workspace::has_source(
-                    workspace,
-                    TYPESCRIPT_LANGUAGE_SERVER,
-                    MAX_CATALOG_SOURCE_SCAN,
-                ))
+            && self.has_ts_project_or_source(workspace, fs_epoch)
         {
             applicable.push(TYPESCRIPT_LANGUAGE_SERVER);
         }
@@ -389,37 +486,37 @@ impl LspCodeIntelligence {
         path_hint: Option<&Path>,
         server: &str,
     ) -> crate::discovery::DiscoveryResult {
+        let canonical_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.into());
+        let fs_epoch = Self::active_fs_epoch(&canonical_ws);
+        self.discover_with_hint_canonical(&canonical_ws, path_hint, server, fs_epoch)
+    }
+
+    fn discover_with_hint_canonical(
+        &self,
+        canonical_ws: &Path,
+        path_hint: Option<&Path>,
+        server: &str,
+        fs_epoch: Option<(u64, u64)>,
+    ) -> crate::discovery::DiscoveryResult {
         let default_options = ServerOptions::default();
         let options = self.config.servers.get(server).unwrap_or(&default_options);
-        let canonical_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.into());
         let path_hint_dir = if server == RUST_ANALYZER {
             path_hint.and_then(|p| p.parent()).map(Path::to_path_buf)
         } else {
             None
         };
-        let local_ts_pkg_stamp = if server == TYPESCRIPT_LANGUAGE_SERVER && self.config.project_trusted
-        {
-            crate::document::FileStamp::for_path(
-                &canonical_ws
-                    .join("node_modules")
-                    .join(TYPESCRIPT_LANGUAGE_SERVER)
-                    .join("package.json"),
-            )
-        } else {
-            None
-        };
-        let mut path_hasher = std::collections::hash_map::DefaultHasher::new();
-        std::env::var_os("PATH").hash(&mut path_hasher);
+        let local_ts_pkg_stamp = self.local_ts_pkg_stamp(canonical_ws, server);
         let (initialization_options, settings) = self.settings(server);
         let key = DiscoveryCacheKey {
-            workspace: canonical_ws.clone(),
+            workspace: canonical_ws.to_path_buf(),
             server: server.to_owned(),
             path_hint_dir,
             configured_server: options.path.clone(),
             config_hash: crate::discovery::config_hash(
                 &json!({"args":options.args,"initialization_options":initialization_options,"settings":settings}),
             ),
-            path_generation: path_hasher.finish(),
+            path_generation: Self::path_env_generation(),
+            fs_epoch,
             project_trusted: self.config.project_trusted,
             local_ts_pkg_stamp,
         };
@@ -430,39 +527,63 @@ impl LspCodeIntelligence {
             .get(&key)
             .cloned();
         if let Some(cached) = cached {
-            let root_exists = cached.root.as_ref().is_some_and(|root| {
-                if server == crate::discovery::RUST_ANALYZER {
-                    crate::discovery::resolve_rust_root(&canonical_ws, path_hint).as_ref()
-                        == Some(root)
+            if cached.is_negative {
+                let ttl_valid = cached.cached_at.elapsed() < NEGATIVE_DISCOVERY_TTL;
+                // Without an active watcher, re-check if a configured binary
+                // or root Cargo.toml just appeared so unit tests that mutate a
+                // fresh temp dir observe the change immediately.
+                let watcher_free_invalidated = fs_epoch.is_none()
+                    && (options.path.as_ref().is_some_and(|p| p.is_file())
+                        || (cached.result.root.is_none()
+                            && server == RUST_ANALYZER
+                            && canonical_ws.join("Cargo.toml").is_file()));
+                if ttl_valid && !watcher_free_invalidated {
+                    return cached.result;
+                }
+            } else {
+                // When an active watcher backs `fs_epoch`, the workspace tree
+                // has not changed since this entry was cached — skip the
+                // `resolve_rust_root` walk on cache hit.
+                let root_exists = if fs_epoch.is_some() {
+                    cached.result.root.is_some()
                 } else {
-                    root == &key.workspace && root.is_dir()
-                }
-            });
-            let binary_exists = cached.spec.as_ref().is_some_and(|spec| {
-                if !Path::new(&spec.command).is_file() {
-                    return false;
-                }
-                if server == crate::discovery::TYPESCRIPT_LANGUAGE_SERVER {
-                    if let Some(entrypoint) = spec.args.first() {
-                        if !entrypoint.starts_with('-') && !Path::new(entrypoint).is_file() {
-                            return false;
+                    cached.result.root.as_ref().is_some_and(|root| {
+                        if server == crate::discovery::RUST_ANALYZER {
+                            crate::discovery::resolve_rust_root(canonical_ws, path_hint).as_ref()
+                                == Some(root)
+                        } else {
+                            root == &key.workspace && root.is_dir()
+                        }
+                    })
+                };
+                let binary_exists = cached.result.spec.as_ref().is_some_and(|spec| {
+                    if !Path::new(&spec.command).is_file() {
+                        return false;
+                    }
+                    if server == crate::discovery::TYPESCRIPT_LANGUAGE_SERVER {
+                        if let Some(entrypoint) = spec.args.first() {
+                            if !entrypoint.starts_with('-') && !Path::new(entrypoint).is_file() {
+                                return false;
+                            }
                         }
                     }
+                    true
+                });
+                if root_exists && binary_exists && !cached.result.binary_missing {
+                    return cached.result;
                 }
-                true
-            });
-            if root_exists && binary_exists && !cached.binary_missing {
-                return cached;
             }
         }
         let discovery = crate::discovery::discover_server_with_trust(
-            &canonical_ws,
+            canonical_ws,
             path_hint,
             server,
             options.path.as_deref(),
             options.args.as_deref(),
             self.config.project_trusted,
         );
+        let is_negative =
+            discovery.root.is_none() || discovery.spec.is_none() || discovery.binary_missing;
         let mut cache = self
             .discovery_cache
             .lock()
@@ -471,9 +592,14 @@ impl LspCodeIntelligence {
         if cache.len() >= MAX_DISCOVERY_CACHE_ENTRIES {
             cache.clear();
         }
-        if discovery.root.is_some() && !discovery.binary_missing {
-            cache.insert(key, discovery.clone());
-        }
+        cache.insert(
+            key,
+            CachedDiscovery {
+                result: discovery.clone(),
+                cached_at: Instant::now(),
+                is_negative,
+            },
+        );
         discovery
     }
 
@@ -523,18 +649,33 @@ impl LspCodeIntelligence {
         let canonical_ws = crate::path_policy::canonical_root(workspace)
             .ok_or_else(|| CodeIntelOutcome::unavailable(hint, "workspace is unavailable"))?;
         let server = self.select_server(&canonical_ws, path, filter)?;
+        self.resolve_selected(&canonical_ws, path, &server)
+    }
+
+    fn resolve_selected(
+        &self,
+        canonical_ws: &Path,
+        path: Option<&Path>,
+        server: &str,
+    ) -> Result<ResolvedServer, CodeIntelOutcome> {
+        if !self.enabled(server) {
+            return Err(CodeIntelOutcome::unavailable(
+                server,
+                "language server is disabled",
+            ));
+        }
         if self.stopped.load(Ordering::Acquire) {
             return Err(CodeIntelOutcome::unavailable(
-                &server,
+                server,
                 "language servers shut down",
             ));
         }
         let canonical_path = if let Some(path) = path {
             let Some(resolved_path) =
-                crate::path_policy::existing_workspace_path_canonical_root(&canonical_ws, path)
+                crate::path_policy::existing_workspace_path_canonical_root(canonical_ws, path)
             else {
                 return Err(CodeIntelOutcome::unavailable(
-                    &server,
+                    server,
                     "file is outside the workspace or unavailable",
                 ));
             };
@@ -542,8 +683,52 @@ impl LspCodeIntelligence {
         } else {
             None
         };
-        let discovery = self.discover_with_hint(&canonical_ws, canonical_path.as_deref(), &server);
-        self.resolve_discovery(&canonical_ws, &server, discovery)
+        let fs_epoch = Self::active_fs_epoch(canonical_ws);
+        let path_hint_dir = if server == RUST_ANALYZER {
+            canonical_path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+        } else {
+            None
+        };
+        let cache_key = fs_epoch.map(|_| ResolvedServerCacheKey {
+            workspace: canonical_ws.to_path_buf(),
+            server: server.to_owned(),
+            path_hint_dir,
+            path_generation: Self::path_env_generation(),
+            fs_epoch,
+            local_ts_pkg_stamp: self.local_ts_pkg_stamp(canonical_ws, server),
+        });
+        if let Some(key) = &cache_key {
+            if let Some(cached) = self
+                .resolved_server_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(key)
+                .cloned()
+            {
+                return Ok(cached);
+            }
+        }
+        let discovery = self.discover_with_hint_canonical(
+            canonical_ws,
+            canonical_path.as_deref(),
+            server,
+            fs_epoch,
+        );
+        let resolved = self.resolve_discovery(canonical_ws, server, discovery)?;
+        if let Some(key) = cache_key {
+            let mut cache = self
+                .resolved_server_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if cache.len() >= MAX_RESOLVED_SERVER_CACHE_ENTRIES {
+                cache.clear();
+            }
+            cache.insert(key, resolved.clone());
+        }
+        Ok(resolved)
     }
 
     async fn acquire_warm(&self, resolved: &ResolvedServer) -> Option<Lease> {
@@ -709,17 +894,20 @@ impl LspCodeIntelligence {
         path: &Path,
     ) -> Option<SyncedDocument> {
         let path = documents.resolve_path(path)?;
-        if let Some((version, content)) = instance.document_content_snapshot_canonical(&path).await {
+        let existing = instance.document_content_snapshot_canonical(&path).await;
+        if let Some((version, content)) = &existing {
             if content.stamp_matches_path(&path) {
-                documents.remember(path.clone(), Arc::clone(&content));
+                documents.remember(path.clone(), Arc::clone(content));
                 return Some(SyncedDocument {
                     path,
-                    version,
+                    version: *version,
                     workspace_revision: documents.workspace_revision,
-                    content,
+                    content: Arc::clone(content),
+                    modified_or_opened: false,
                 });
             }
         }
+        let previous_version = existing.map(|(version, _)| version);
         let (path, content) = documents.load(&path)?;
         let version = instance
             .sync_document_content_canonical(&path, Arc::clone(&content))
@@ -729,6 +917,7 @@ impl LspCodeIntelligence {
             version,
             workspace_revision: documents.workspace_revision,
             content,
+            modified_or_opened: previous_version != Some(version),
         })
     }
 
@@ -1430,7 +1619,7 @@ impl CodeIntelligence for LspCodeIntelligence {
                 "total_files": total_files.len(),
                 "shown": shown,
                 "offset": offset,
-                "has_more": next_offset < total || scan_truncated,
+                "has_more": next_offset < total,
                 "next_offset": next_offset,
                 "received": received,
                 "scanned": received.min(MAX_REFERENCE_SCAN),
@@ -1545,8 +1734,17 @@ impl CodeIntelligence for LspCodeIntelligence {
     }
 
     async fn symbols(&self, query: &CodeIntelSymbolQuery) -> CodeIntelOutcome {
+        let hint = query
+            .server
+            .as_deref()
+            .or_else(|| query.path.as_deref().and_then(Self::profile_for_path))
+            .unwrap_or("lsp");
+        let canonical_ws = match crate::path_policy::canonical_root(&query.workspace) {
+            Some(ws) => ws,
+            None => return CodeIntelOutcome::unavailable(hint, "workspace is unavailable"),
+        };
         let selected = match self.select_server(
-            &query.workspace,
+            &canonical_ws,
             query.path.as_deref(),
             query.server.as_deref(),
         ) {
@@ -1556,10 +1754,11 @@ impl CodeIntelligence for LspCodeIntelligence {
         self.timed_query(&selected, async {
         let started = Instant::now();
         let max_results = query.max_results.clamp(1, MAX_CODE_INTEL_RESULTS);
-        let resolved = match self.resolve(&query.workspace, query.path.as_deref(), Some(&selected)) {
-            Ok(resolved) => resolved,
-            Err(outcome) => return outcome,
-        };
+        let resolved =
+            match self.resolve_selected(&canonical_ws, query.path.as_deref(), &selected) {
+                Ok(resolved) => resolved,
+                Err(outcome) => return outcome,
+            };
         let allowed_workspace = resolved.workspace.clone();
         let instance = match self
             .acquire(resolved, query.cancellation.as_ref())
@@ -1570,7 +1769,6 @@ impl CodeIntelligence for LspCodeIntelligence {
         };
         let metrics = instance.metrics().await;
         let encoding = metrics.encoding;
-        let (state, completeness) = Self::indexing_state(&metrics);
         let mut documents =
             OperationDocuments::new(&allowed_workspace, instance.workspace_revision());
         let revision = Self::page_revision(documents.workspace_revision, instance.id());
@@ -1774,10 +1972,8 @@ impl CodeIntelligence for LspCodeIntelligence {
             };
         }
 
-        let completeness = if instance.spec().id == TYPESCRIPT_LANGUAGE_SERVER {
+        if instance.spec().id == TYPESCRIPT_LANGUAGE_SERVER {
             // tsserver has no loaded project until a source has been opened.
-            // One anchor initializes a project without promising coverage of
-            // every nested configuration in the authorized workspace.
             // An oversized, unreadable or non-UTF-8 shallowest source (e.g. a
             // generated bundle) must not block the query: try the next ones.
             let anchors = instance
@@ -1802,10 +1998,7 @@ impl CodeIntelligence for LspCodeIntelligence {
                     "workspace source could not be opened to load the TypeScript project",
                 );
             }
-            CodeIntelCompleteness::Unknown
-        } else {
-            completeness
-        };
+        }
         let params = WorkspaceSymbolParams {
             query: query.query.clone().unwrap_or_default(),
             ..Default::default()
@@ -1937,6 +2130,8 @@ impl CodeIntelligence for LspCodeIntelligence {
                 }
             }
         }
+        instance.mark_semantic_ready().await;
+        let (state, completeness) = Self::indexing_state(&instance.metrics().await);
         let shown = symbols.len();
         CodeIntelOutcome {
             meta: Self::base_meta(&instance.spec().id, state, completeness, None, false, started),
@@ -1957,8 +2152,17 @@ impl CodeIntelligence for LspCodeIntelligence {
     }
 
     async fn diagnostics(&self, query: &CodeIntelDiagnosticsQuery) -> CodeIntelOutcome {
+        let hint = query
+            .server
+            .as_deref()
+            .or_else(|| query.path.as_deref().and_then(Self::profile_for_path))
+            .unwrap_or("lsp");
+        let canonical_ws = match crate::path_policy::canonical_root(&query.workspace) {
+            Some(ws) => ws,
+            None => return CodeIntelOutcome::unavailable(hint, "workspace is unavailable"),
+        };
         let selected = match self.select_server(
-            &query.workspace,
+            &canonical_ws,
             query.path.as_deref(),
             query.server.as_deref(),
         ) {
@@ -1969,7 +2173,7 @@ impl CodeIntelligence for LspCodeIntelligence {
             let started = Instant::now();
             let max_results = query.max_results.clamp(1, MAX_CODE_INTEL_RESULTS);
             let resolved =
-                match self.resolve(&query.workspace, query.path.as_deref(), Some(&selected)) {
+                match self.resolve_selected(&canonical_ws, query.path.as_deref(), &selected) {
                     Ok(resolved) => resolved,
                     Err(outcome) => return outcome,
                 };
@@ -2023,32 +2227,41 @@ impl CodeIntelligence for LspCodeIntelligence {
                         )
                         .await;
                 }
-                let diag_deadline = tokio::time::Instant::now() + Duration::from_millis(400);
-                if instance.supports_pull_diagnostics().await {
-                    let pulled = instance
-                        .pull_diagnostics(
-                            &document.path,
-                            diag_deadline,
-                            query.cancellation.as_ref(),
-                        )
-                        .await;
-                    if pulled.is_none() && tokio::time::Instant::now() < diag_deadline {
+                let already_fresh = !document.modified_or_opened
+                    && instance.has_fresh_settled_diagnostics(&document.path).await;
+                if !already_fresh {
+                    if instance.supports_pull_diagnostics().await {
+                        let pull_deadline = tokio::time::Instant::now()
+                            + EXPLICIT_PULL_DIAGNOSTICS_TIMEOUT.min(self.config.request_timeout);
+                        let pulled = instance
+                            .pull_diagnostics(
+                                &document.path,
+                                pull_deadline,
+                                query.cancellation.as_ref(),
+                            )
+                            .await;
+                        if pulled.is_none() {
+                            let push_deadline = tokio::time::Instant::now()
+                                + EXPLICIT_PUSH_DIAGNOSTICS_TIMEOUT;
+                            instance
+                                .wait_for_diagnostics(
+                                    &document.path,
+                                    push_deadline,
+                                    query.cancellation.as_ref(),
+                                )
+                                .await;
+                        }
+                    } else {
+                        let push_deadline =
+                            tokio::time::Instant::now() + EXPLICIT_PUSH_DIAGNOSTICS_TIMEOUT;
                         instance
                             .wait_for_diagnostics(
                                 &document.path,
-                                diag_deadline,
+                                push_deadline,
                                 query.cancellation.as_ref(),
                             )
                             .await;
                     }
-                } else {
-                    instance
-                        .wait_for_diagnostics(
-                            &document.path,
-                            diag_deadline,
-                            query.cancellation.as_ref(),
-                        )
-                        .await;
                 }
                 if query
                     .cancellation
@@ -2248,18 +2461,36 @@ impl CodeIntelligence for LspCodeIntelligence {
         {
             return None;
         }
-        let deadline = tokio::time::Instant::now() + budget;
-        let root = crate::path_policy::canonical_root(workspace)
-            .unwrap_or_else(|| workspace.to_path_buf());
+        let deadline = tokio::time::Instant::now()
+            .checked_add(budget)
+            .unwrap_or_else(|| {
+                tokio::time::Instant::now() + std::time::Duration::from_secs(86_400 * 365)
+            });
+        let workspace_buf = workspace.to_path_buf();
+        let raw_paths = paths.to_vec();
+        let (root, resolved_inputs) = tokio::task::spawn_blocking(move || {
+            let root = crate::path_policy::canonical_root(&workspace_buf)
+                .unwrap_or(workspace_buf);
+            let resolved = raw_paths
+                .into_iter()
+                .map(|input| {
+                    let path =
+                        crate::path_policy::existing_workspace_path_canonical_root(&root, &input);
+                    (input, path)
+                })
+                .collect::<Vec<_>>();
+            (root, resolved)
+        })
+        .await
+        .ok()?;
         let mut seen = std::collections::HashSet::new();
         let mut inputs = Vec::new();
-        for input in paths {
-            let path = crate::path_policy::existing_workspace_path(&root, input);
+        for (input, path) in resolved_inputs {
             let identity = path.clone().unwrap_or_else(|| {
                 if input.is_absolute() {
                     input.clone()
                 } else {
-                    root.join(input)
+                    root.join(&input)
                 }
             });
             if !seen.insert(identity.clone()) {
@@ -2312,7 +2543,16 @@ impl CodeIntelligence for LspCodeIntelligence {
         }
         let mut leases: Vec<Option<Lease>> = Vec::with_capacity(groups.len());
         for (resolved, _) in &groups {
-            leases.push(self.warm_for_batch(Some(resolved), deadline).await);
+            if cancellation
+                .as_ref()
+                .is_some_and(slim_core::runtime::CancellationToken::is_cancelled)
+            {
+                return None;
+            }
+            leases.push(
+                self.warm_for_batch(Some(resolved), deadline, cancellation.as_ref())
+                    .await,
+            );
         }
         let mut attempted = 0;
         for (index, (path, profile, report)) in inputs.iter_mut().enumerate() {
@@ -2361,7 +2601,26 @@ impl CodeIntelligence for LspCodeIntelligence {
             });
         }
         let mut group_results = Vec::new();
-        while let Some(joined) = group_tasks.join_next().await {
+        loop {
+            let joined = if let Some(cancel) = cancellation.as_ref() {
+                if cancel.is_cancelled() {
+                    group_tasks.abort_all();
+                    return None;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        group_tasks.abort_all();
+                        return None;
+                    }
+                    joined = group_tasks.join_next() => joined,
+                }
+            } else {
+                group_tasks.join_next().await
+            };
+            let Some(joined) = joined else {
+                break;
+            };
             if let Ok(rows) = joined {
                 group_results.extend(rows);
             }
@@ -2406,12 +2665,26 @@ impl LspCodeIntelligence {
         &self,
         resolved: Option<&ResolvedServer>,
         deadline: tokio::time::Instant,
+        cancellation: Option<&slim_core::runtime::CancellationToken>,
     ) -> Option<Lease> {
         let resolved = resolved?;
-        tokio::time::timeout_at(deadline, self.acquire_warm(resolved))
-            .await
-            .ok()
-            .flatten()
+        if let Some(cancel) = cancellation {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                res = tokio::time::timeout_at(deadline, self.acquire_warm(resolved)) => {
+                    res.ok().flatten()
+                }
+            }
+        } else {
+            tokio::time::timeout_at(deadline, self.acquire_warm(resolved))
+                .await
+                .ok()
+                .flatten()
+        }
     }
 
     async fn check_edit_group(
@@ -2427,13 +2700,23 @@ impl LspCodeIntelligence {
         Vec<slim_core::codeintel::EditDiagnostic>,
     )> {
         use slim_core::codeintel::{EditDiagnostic, EditVerification};
-        if paths.is_empty() {
+        if paths.is_empty()
+            || cancellation.is_some_and(slim_core::runtime::CancellationToken::is_cancelled)
+        {
             return Vec::new();
         }
         let instance = lease.instance();
         // Each profile runs refresh and document checks independently. A slow
         // refresh must not consume the other profile's chance to certify files.
-        let refresh = tokio::time::timeout_at(deadline, instance.refresh_workspace()).await;
+        let refresh = if let Some(cancel) = cancellation {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Vec::new(),
+                res = tokio::time::timeout_at(deadline, instance.refresh_workspace()) => res,
+            }
+        } else {
+            tokio::time::timeout_at(deadline, instance.refresh_workspace()).await
+        };
         match refresh {
             Ok(Ok(_)) => {}
             _ => {
@@ -2456,6 +2739,10 @@ impl LspCodeIntelligence {
         let mut results = Vec::new();
         loop {
             while checks.len() < concurrency && tokio::time::Instant::now() < deadline {
+                if cancellation.is_some_and(slim_core::runtime::CancellationToken::is_cancelled) {
+                    checks.abort_all();
+                    return Vec::new();
+                }
                 let Some((index, path)) = pending.next() else {
                     break;
                 };
@@ -2468,12 +2755,26 @@ impl LspCodeIntelligence {
                 // documents cannot delay synchronization or checks of ready ones.
                 checks.spawn(async move {
                     let mut documents = OperationDocuments::new(&allowed_workspace, revision);
-                    let verification = match tokio::time::timeout_at(
-                        deadline,
-                        Self::ensure_document(&instance, &mut documents, &path),
-                    )
-                    .await
-                    {
+                    let ensured = if let Some(cancel) = cancellation.as_ref() {
+                        if cancel.is_cancelled() {
+                            return (index, EditVerification::Unverified, Vec::new());
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return (index, EditVerification::Unverified, Vec::new()),
+                            res = tokio::time::timeout_at(
+                                deadline,
+                                Self::ensure_document(&instance, &mut documents, &path),
+                            ) => res,
+                        }
+                    } else {
+                        tokio::time::timeout_at(
+                            deadline,
+                            Self::ensure_document(&instance, &mut documents, &path),
+                        )
+                        .await
+                    };
+                    let verification = match ensured {
                         Ok(Some(_)) => None,
                         Ok(None) => Some(EditVerification::FileUnavailable),
                         Err(_) => Some(EditVerification::Unverified),
@@ -2517,7 +2818,23 @@ impl LspCodeIntelligence {
                     )
                 });
             }
-            let Some(result) = checks.join_next().await else {
+            let next_result = if let Some(cancel) = cancellation {
+                if cancel.is_cancelled() {
+                    checks.abort_all();
+                    return Vec::new();
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        checks.abort_all();
+                        return Vec::new();
+                    }
+                    result = checks.join_next() => result,
+                }
+            } else {
+                checks.join_next().await
+            };
+            let Some(result) = next_result else {
                 break;
             };
             if let Ok(result) = result {
@@ -2537,8 +2854,15 @@ impl LspCodeIntelligence {
         let Ok(resolved) = self.resolve(workspace, Some(path), None) else {
             return;
         };
-        let Some(path) =
-            crate::path_policy::existing_workspace_path_canonical_root(&resolved.workspace, path)
+        let canonical_workspace = resolved.workspace.clone();
+        let raw_path = path.to_path_buf();
+        let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
+            crate::path_policy::existing_workspace_path_canonical_root(
+                &canonical_workspace,
+                &raw_path,
+            )
+        })
+        .await
         else {
             return;
         };
@@ -2548,20 +2872,22 @@ impl LspCodeIntelligence {
         };
         instance.instance().bump_workspace_revision();
         if !instance.instance().document_is_open(&path).await {
+            instance.instance().notify_watched_file_changed(&path).await;
             return;
         }
-        let content = if let Some(text) = text {
-            crate::document::DocumentContent::from_text(
-                text,
-                crate::document::FileStamp::for_path(&path),
-            )
-        } else {
-            let Some(content) =
-                crate::document::DocumentContent::read_capped(&path, MAX_CONTEXT_READ_BYTES)
-            else {
-                return;
-            };
-            content
+        let read_path = path.clone();
+        let Ok(Some(content)) = tokio::task::spawn_blocking(move || {
+            if let Some(text) = text {
+                Some(crate::document::DocumentContent::from_text_verified(
+                    &read_path, text,
+                ))
+            } else {
+                crate::document::DocumentContent::read_capped(&read_path, MAX_CONTEXT_READ_BYTES)
+            }
+        })
+        .await
+        else {
+            return;
         };
         instance
             .instance()
@@ -2725,5 +3051,441 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(second.text(), "fn first() {}\n");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn negative_discovery_and_resolved_server_caches_respect_fs_epoch() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-lsp-neg-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        let daemon = slim_core::project_index::for_workspace(&canonical).unwrap();
+        let fake_bin = std::env::current_exe().unwrap();
+        let mut config = LspManagerConfig::default();
+        config.servers.insert(
+            RUST_ANALYZER.into(),
+            ServerOptions {
+                path: Some(fake_bin),
+                ..Default::default()
+            },
+        );
+        let manager = LspCodeIntelligence::from_config(config);
+
+        // No Cargo.toml yet -> negative discovery entry must be cached.
+        let first = manager.discover(&canonical, RUST_ANALYZER);
+        assert!(first.root.is_none());
+        let first_cached_at = {
+            let cache = manager.discovery_cache.lock().unwrap();
+            assert_eq!(cache.len(), 1, "negative discovery must be stored in cache");
+            let entry = cache.values().next().unwrap();
+            assert!(entry.is_negative);
+            entry.cached_at
+        };
+
+        // Repeat query hits the same cached negative entry.
+        let second = manager.discover(&canonical, RUST_ANALYZER);
+        assert!(second.root.is_none());
+        {
+            let cache = manager.discovery_cache.lock().unwrap();
+            let entry = cache.values().next().unwrap();
+            assert_eq!(entry.cached_at, first_cached_at);
+        }
+
+        // Create Cargo.toml and bump fs_epoch -> negative cache invalidates immediately.
+        let manifest = canonical.join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname=\"demo\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .unwrap();
+        daemon.notify_local_write(&manifest, None);
+        let found = manager.discover(&canonical, RUST_ANALYZER);
+        assert_eq!(found.root.as_deref(), Some(canonical.as_path()));
+
+        // Positive `resolve_selected` populates `resolved_server_cache` when watcher is active.
+        let src = canonical.join("lib.rs");
+        std::fs::write(&src, "fn demo() {}\n").unwrap();
+        daemon.notify_local_write(&src, None);
+        let resolved_one = manager
+            .resolve_selected(&canonical, Some(&src), RUST_ANALYZER)
+            .expect("resolved");
+        let resolved_two = manager
+            .resolve_selected(&canonical, Some(&src), RUST_ANALYZER)
+            .expect("cached resolved");
+        assert_eq!(resolved_one.root, resolved_two.root);
+        if daemon.watcher_active() {
+            assert!(
+                !manager.resolved_server_cache.lock().unwrap().is_empty(),
+                "resolved_server_cache must cache (canonical_ws, path_hint_dir) -> ResolvedServer"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn explicit_diagnostics_uses_extended_pull_timeout_and_zero_ms_settled_fast_path() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct SlowPullFactory {
+            pulls: Arc<AtomicUsize>,
+        }
+
+        impl crate::pool::ProcessFactory for SlowPullFactory {
+            fn spawn(
+                &self,
+                _spec: &ServerSpec,
+                _root: &Path,
+            ) -> Result<crate::pool::SpawnedServer, String> {
+                let (client, server) = tokio::io::duplex(64 * 1024);
+                let pulls = Arc::clone(&self.pulls);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+                    let (read_half, mut write_half) = tokio::io::split(server);
+                    let mut reader = BufReader::new(read_half);
+                    loop {
+                        let mut content_len = None;
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            let n = reader.read_line(&mut line).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                break;
+                            }
+                            if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                                content_len = rest.trim().parse::<usize>().ok();
+                            }
+                        }
+                        let Some(len) = content_len else {
+                            continue;
+                        };
+                        let mut body = vec![0u8; len];
+                        if reader.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let msg: Value = match serde_json::from_slice(&body) {
+                            Ok(val) => val,
+                            Err(_) => return,
+                        };
+                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                        if let Some(id) = msg.get("id") {
+                            let result = match method {
+                                "initialize" => json!({
+                                    "capabilities": {
+                                        "textDocumentSync": 1,
+                                        "diagnosticProvider": {
+                                            "interFileDependencies": false,
+                                            "workspaceDiagnostics": false
+                                        }
+                                    }
+                                }),
+                                "textDocument/diagnostic" => {
+                                    pulls.fetch_add(1, Ordering::AcqRel);
+                                    // Exceeds the old 400 ms timeout; succeeds under
+                                    // EXPLICIT_PULL_DIAGNOSTICS_TIMEOUT (4 s).
+                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                    json!({
+                                        "kind": "full",
+                                        "resultId": "r1",
+                                        "items": [{
+                                            "range": {
+                                                "start": { "line": 0, "character": 0 },
+                                                "end": { "line": 0, "character": 2 }
+                                            },
+                                            "severity": 1,
+                                            "message": "slow pull error"
+                                        }]
+                                    })
+                                }
+                                _ => Value::Null,
+                            };
+                            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                            let bytes = serde_json::to_vec(&reply).unwrap();
+                            let header = format!("Content-Length: {}\r\n\r\n", bytes.len());
+                            if write_half.write_all(header.as_bytes()).await.is_err()
+                                || write_half.write_all(&bytes).await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                return;
+                            }
+                        } else if method == "exit" {
+                            return;
+                        }
+                    }
+                });
+                Ok(crate::pool::SpawnedServer::new(
+                    Box::new(client),
+                    Arc::new(tokio::sync::Mutex::new(String::new())),
+                    None,
+                ))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "slim-lsp-pull-timeout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname=\"demo\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .unwrap();
+        let src = dir.join("src/lib.rs");
+        std::fs::write(&src, "fn slow() {}\n").unwrap();
+
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let pool = LspProcessPool::new(PoolConfig {
+            idle_shutdown: None,
+            factory: Arc::new(SlowPullFactory {
+                pulls: Arc::clone(&pulls),
+            }),
+            ..PoolConfig::default()
+        });
+        let mut config = LspManagerConfig::default();
+        config.servers.insert(
+            RUST_ANALYZER.into(),
+            ServerOptions {
+                path: Some(std::env::current_exe().unwrap()),
+                ..Default::default()
+            },
+        );
+        let manager = LspCodeIntelligence::new(pool, config);
+        let query = CodeIntelDiagnosticsQuery {
+            workspace: dir.clone(),
+            path: Some(src.clone()),
+            max_results: 20,
+            ..Default::default()
+        };
+
+        let first = manager.diagnostics(&query).await;
+        assert_eq!(first.payload["files"][0]["received"], true, "{first:?}");
+        assert_eq!(first.payload["files"][0]["count"], 1, "{first:?}");
+        assert_eq!(pulls.load(Ordering::Acquire), 1);
+
+        // Wait past settle window, then re-query unmodified file -> 0 ms fast path, no second pull.
+        tokio::time::sleep(crate::instance::EDIT_DIAGNOSTICS_SETTLE + Duration::from_millis(15))
+            .await;
+        let fast_start = Instant::now();
+        let second = manager.diagnostics(&query).await;
+        assert!(
+            fast_start.elapsed() < Duration::from_millis(50),
+            "settled unmodified diagnostics must return immediately, took {:?}",
+            fast_start.elapsed()
+        );
+        assert_eq!(second.payload["files"][0]["count"], 1);
+        assert_eq!(
+            pulls.load(Ordering::Acquire),
+            1,
+            "settled unmodified diagnostics must not re-pull"
+        );
+
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_after_edits_handles_huge_budget_and_cancellation() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-lsp-after-edits-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let src = dir.join("src/lib.rs");
+        std::fs::write(&src, "fn ok() {}\n").unwrap();
+
+        let pool = LspProcessPool::new(PoolConfig {
+            idle_shutdown: None,
+            ..PoolConfig::default()
+        });
+        let manager = LspCodeIntelligence::new(pool, LspManagerConfig::default());
+
+        // Huge budget must saturate cleanly without panicking in Instant addition.
+        let cancel = slim_core::runtime::CancellationToken::new();
+        cancel.cancel();
+        let cancelled = CodeIntelligence::diagnostics_after_edits(
+            manager.as_ref(),
+            &dir,
+            std::slice::from_ref(&src),
+            Duration::MAX,
+            Some(cancel),
+        )
+        .await;
+        assert!(cancelled.is_none());
+
+        // Unsupported file or non-cancelled Duration::MAX also never panics.
+        let unknown = dir.join("notes.txt");
+        std::fs::write(&unknown, "plain").unwrap();
+        let report = CodeIntelligence::diagnostics_after_edits(
+            manager.as_ref(),
+            &dir,
+            &[unknown],
+            Duration::MAX,
+            None,
+        )
+        .await
+        .expect("report for unsupported file");
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(
+            report.files[0].verification,
+            slim_core::codeintel::EditVerification::Unsupported
+        );
+
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn references_pagination_has_more_false_at_end_even_when_scan_truncated() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        struct TruncatedRefsFactory;
+
+        impl crate::pool::ProcessFactory for TruncatedRefsFactory {
+            fn spawn(
+                &self,
+                _spec: &ServerSpec,
+                _root: &Path,
+            ) -> Result<crate::pool::SpawnedServer, String> {
+                let (client, server) = tokio::io::duplex(2 * 1024 * 1024);
+                tokio::spawn(async move {
+                    let (reader_half, mut write_half) = tokio::io::split(server);
+                    let mut reader = BufReader::new(reader_half);
+                    loop {
+                        let mut content_len = None;
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                break;
+                            }
+                            if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                                content_len = rest.trim().parse::<usize>().ok();
+                            }
+                        }
+                        let Some(len) = content_len else { continue };
+                        let mut body = vec![0u8; len];
+                        if reader.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let msg: Value = serde_json::from_slice(&body).unwrap();
+                        let Some(method) = msg.get("method").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        if let Some(id) = msg.get("id").cloned() {
+                            let result = match method {
+                                "initialize" => json!({ "capabilities": { "referencesProvider": true } }),
+                                "textDocument/references" => {
+                                    // Unresolvable path -> 0 resolved items, yet scan_truncated = true
+                                    // (`MAX_REFERENCE_SCAN + 1` raw entries). `has_more` must still be false
+                                    // when `next_offset >= total`!
+                                    let fake_uri = "file:///outside_workspace/nonexistent.rs";
+                                    let items = vec![
+                                        json!({
+                                            "uri": fake_uri,
+                                            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } }
+                                        });
+                                        MAX_REFERENCE_SCAN + 1
+                                    ];
+                                    Value::Array(items)
+                                }
+                                _ => Value::Null,
+                            };
+                            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                            let bytes = serde_json::to_vec(&reply).unwrap();
+                            let header = format!("Content-Length: {}\r\n\r\n", bytes.len());
+                            if write_half.write_all(header.as_bytes()).await.is_err()
+                                || write_half.write_all(&bytes).await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                return;
+                            }
+                        } else if method == "exit" {
+                            return;
+                        }
+                    }
+                });
+                Ok(crate::pool::SpawnedServer::new(
+                    Box::new(client),
+                    Arc::new(tokio::sync::Mutex::new(String::new())),
+                    None,
+                ))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "slim-lsp-refs-truncated-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname=\"demo\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .unwrap();
+        let src = dir.join("src/lib.rs");
+        std::fs::write(&src, "fn target() {}\n").unwrap();
+
+        let pool = LspProcessPool::new(PoolConfig {
+            idle_shutdown: None,
+            factory: Arc::new(TruncatedRefsFactory),
+            ..PoolConfig::default()
+        });
+        let mut config = LspManagerConfig::default();
+        config.servers.insert(
+            RUST_ANALYZER.into(),
+            ServerOptions {
+                path: Some(std::env::current_exe().unwrap()),
+                ..Default::default()
+            },
+        );
+        let manager = LspCodeIntelligence::new(pool, config);
+        let outcome = CodeIntelligence::references(
+            manager.as_ref(),
+            &CodeIntelPositionQuery {
+                workspace: dir.clone(),
+                path: src,
+                line: 1,
+                column: 4,
+                symbol: Some("target".into()),
+                max_results: 20,
+                offset: 0,
+                revision: None,
+                cancellation: None,
+            },
+        )
+        .await;
+        assert_eq!(outcome.payload["scan_truncated"], json!(true));
+        assert_eq!(outcome.payload["total"], json!(0));
+        assert_eq!(outcome.payload["has_more"], json!(false));
+
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

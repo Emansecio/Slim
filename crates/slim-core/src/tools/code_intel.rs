@@ -38,7 +38,7 @@ pub const CODE_INTEL_ACTIONS: &[&str] = &[
 pub fn code_intel_definition() -> Value {
     json!({
         "name": "code_intel",
-        "description": "Semantic Rust, JavaScript and TypeScript navigation and diagnostics; definition includes a bounded preview. Use search for literal text, not semantic references.",
+        "description": "Semantic Rust/JS/TS navigation and diagnostics (definition includes preview). Use search for literal text.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -46,16 +46,16 @@ pub fn code_intel_definition() -> Value {
                     "type": "string",
                     "enum": CODE_INTEL_ACTIONS
                 },
-                "path": {"type": "string", "description": "Workspace-relative; symbol with path selects document outline."},
-                "server": {"type": "string", "minLength": 1, "description": "Optional profile for symbol/diagnostics; inferred from path. Select a server when a mixed workspace is ambiguous."},
-                "line": {"type": "integer", "minimum": 1, "description": "1-based line"},
-                "column": {"type": "integer", "minimum": 1, "description": "1-based character column."},
+                "path": {"type": "string", "description": "Relative path; with symbol returns file outline."},
+                "server": {"type": "string", "minLength": 1, "description": "Optional profile for symbol/diagnostics in mixed workspaces."},
+                "line": {"type": "integer", "minimum": 1, "description": "1-based line."},
+                "column": {"type": "integer", "minimum": 1, "description": "1-based column."},
                 "symbol": {"type": "string", "description": "Symbol name for headers."},
-                "query": {"type": "string", "description": "Workspace symbol query; with path, ranks document matches first."},
-                "include_info": {"type": "boolean", "description": "Include info/hint diagnostics; default false."},
+                "query": {"type": "string", "description": "Workspace symbol query."},
+                "include_info": {"type": "boolean", "description": "Include info/hint diagnostics (default false)."},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": MAX_CODE_INTEL_RESULTS},
-                "offset": {"type": "integer", "minimum": 0, "description": "0-based references/symbol page offset."},
-                "revision": {"type": "integer", "minimum": 0, "description": "Previous page revision; rejected if workspace/server changed."}
+                "offset": {"type": "integer", "minimum": 0, "description": "0-based page offset."},
+                "revision": {"type": "integer", "minimum": 0, "description": "Prior page revision."}
             },
             "required": ["action"],
             "oneOf": [
@@ -113,12 +113,16 @@ fn optional_u32(args: &Value, name: &str) -> Result<u32, String> {
     }
 }
 
-fn max_results(args: &Value) -> usize {
-    args.get("max_results")
-        .and_then(Value::as_u64)
-        .map(|value| value as usize)
-        .unwrap_or(DEFAULT_CODE_INTEL_LIMIT)
-        .clamp(1, MAX_CODE_INTEL_RESULTS)
+fn public_max_results(args: &Value) -> Result<usize, String> {
+    match args.get("max_results") {
+        None => Ok(DEFAULT_CODE_INTEL_LIMIT),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .filter(|value| *value >= 1)
+            .map(|value| usize::try_from(value).unwrap_or(usize::MAX).clamp(1, MAX_CODE_INTEL_RESULTS))
+            .ok_or_else(|| "max_results must be a positive integer".to_owned()),
+        Some(_) => Err("max_results must be a positive integer".to_owned()),
+    }
 }
 
 fn prepared_max_results(args: &Value) -> Result<usize, String> {
@@ -131,13 +135,6 @@ fn prepared_max_results(args: &Value) -> Result<usize, String> {
         .clamp(1, MAX_CODE_INTEL_RESULTS))
 }
 
-fn offset(args: &Value) -> usize {
-    args.get("offset")
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .unwrap_or(0)
-}
-
 fn prepared_offset(args: &Value) -> Result<usize, String> {
     match args.get("offset") {
         None => Ok(0),
@@ -147,10 +144,6 @@ fn prepared_offset(args: &Value) -> Result<usize, String> {
             .ok_or_else(|| "offset must be a non-negative integer".to_owned()),
         Some(_) => Err("offset must be a non-negative integer".to_owned()),
     }
-}
-
-fn revision(args: &Value) -> Option<u64> {
-    args.get("revision").and_then(Value::as_u64)
 }
 
 fn prepared_revision(args: &Value) -> Result<Option<u64>, String> {
@@ -193,17 +186,28 @@ fn prepared_optional_path(
     }
 }
 
+fn public_optional_path(cwd: &Path, args: &Value) -> Result<Option<PathBuf>, String> {
+    match args.get("path") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(path)) if path.is_empty() => Ok(None),
+        Some(Value::String(path)) => safe_resolve_path(cwd, path).map(Some),
+        Some(_) => Err("path must be a string".to_owned()),
+    }
+}
+
 /// Parses the tool arguments into a typed request. Paths are resolved
 /// against cwd (the workspace root).
 pub fn parse_code_intel_request(cwd: &Path, args: &Value) -> Result<CodeIntelRequest, String> {
+    let path = public_optional_path(cwd, args)?;
     let action = required_str(args, "action")?;
     let server = server_filter(args, &action)?;
+    let max_results = public_max_results(args)?;
     match action.as_str() {
         "status" => Ok(CodeIntelRequest::Status {
             workspace: cwd.to_path_buf(),
         }),
         "definition" | "references" | "hover" => {
-            let path = safe_resolve_path(cwd, &required_str(args, "path")?)?;
+            let path = path.ok_or_else(|| "missing string argument: path".to_owned())?;
             let line = optional_u32(args, "line")?;
             if line == 0 {
                 return Err("line is required for this action".into());
@@ -217,13 +221,10 @@ pub fn parse_code_intel_request(cwd: &Path, args: &Value) -> Result<CodeIntelReq
                 path,
                 line,
                 column,
-                symbol: args
-                    .get("symbol")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                max_results: max_results(args),
-                offset: offset(args),
-                revision: revision(args),
+                symbol: optional_prepared_string(args, "symbol")?,
+                max_results,
+                offset: prepared_offset(args)?,
+                revision: prepared_revision(args)?,
                 cancellation: None,
             };
             match action.as_str() {
@@ -233,17 +234,8 @@ pub fn parse_code_intel_request(cwd: &Path, args: &Value) -> Result<CodeIntelReq
             }
         }
         "symbol" => {
-            let path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(|value| safe_resolve_path(cwd, value))
-                .transpose()?;
-            let query = args
-                .get("query")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .filter(|value| !value.trim().is_empty());
+            let query =
+                optional_prepared_string(args, "query")?.filter(|value| !value.trim().is_empty());
             if path.is_none() && query.is_none() {
                 return Err(
                     "symbol needs a path (document outline) or a query (workspace search)".into(),
@@ -254,29 +246,24 @@ pub fn parse_code_intel_request(cwd: &Path, args: &Value) -> Result<CodeIntelReq
                 path,
                 server,
                 query,
-                max_results: max_results(args),
-                offset: offset(args),
-                revision: revision(args),
+                max_results,
+                offset: prepared_offset(args)?,
+                revision: prepared_revision(args)?,
                 cancellation: None,
             }))
         }
         "diagnostics" => {
-            let path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(|value| safe_resolve_path(cwd, value))
-                .transpose()?;
-            let include_info = args
-                .get("include_info")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let include_info = match args.get("include_info") {
+                None => false,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => return Err("include_info must be a boolean".to_owned()),
+            };
             Ok(CodeIntelRequest::Diagnostics(CodeIntelDiagnosticsQuery {
                 workspace: cwd.to_path_buf(),
                 path,
                 server,
                 include_info,
-                max_results: max_results(args),
+                max_results,
                 cancellation: None,
             }))
         }
@@ -430,12 +417,11 @@ fn symbol_annotation_order(symbols: &[Value], query: Option<&str>) -> Vec<usize>
         return order;
     };
     let lower_query = query.to_lowercase();
-    order.sort_by_key(|index| {
-        (
-            symbol_match_rank(&symbols[*index], query, &lower_query),
-            *index,
-        )
-    });
+    let ranks: Vec<u8> = symbols
+        .iter()
+        .map(|symbol| symbol_match_rank(symbol, query, &lower_query))
+        .collect();
+    order.sort_by_key(|&index| (ranks[index], index));
     order
 }
 
@@ -748,8 +734,8 @@ fn references_presentation(outcome: &CodeIntelOutcome, meta: String) -> CodeInte
         .payload
         .get("files")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let file_count = outcome
         .payload
         .get("total_files")
@@ -810,20 +796,20 @@ fn symbols_presentation(outcome: &CodeIntelOutcome, meta: String) -> CodeIntelPr
         .payload
         .get("symbols")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let query = outcome.payload.get("query").and_then(Value::as_str);
     let total = outcome.payload.get("total").and_then(Value::as_u64);
     // Basic rows stay in server/flattened order. Only annotation ownership is
     // ranked, so a strong textual match cannot lose its detail to earlier
     // irrelevant rows. Annotation bytes include labels and UTF-8 safely.
     let (mut annotations, mut annotations_truncated, remaining_budget) =
-        symbol_annotations(&symbols, query, SYMBOL_ANNOTATION_BUDGET_BYTES);
+        symbol_annotations(symbols, query, SYMBOL_ANNOTATION_BUDGET_BYTES);
     // Count truncation notice inside same aggregate budget. Reserve it only
     // when needed, so complete small responses keep all available bytes.
     if annotations_truncated && remaining_budget < SYMBOL_ANNOTATION_TRUNCATION_NOTICE.len() {
         (annotations, annotations_truncated, _) = symbol_annotations(
-            &symbols,
+            symbols,
             query,
             SYMBOL_ANNOTATION_BUDGET_BYTES - SYMBOL_ANNOTATION_TRUNCATION_NOTICE.len(),
         );
@@ -879,11 +865,11 @@ fn diagnostics_presentation(outcome: &CodeIntelOutcome, meta: String) -> CodeInt
         .payload
         .get("files")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let mut notes = Vec::new();
     let mut records = Vec::new();
-    for file in &files {
+    for file in files {
         let file_name = file.get("file").and_then(Value::as_str).unwrap_or("");
         if file.get("received").and_then(Value::as_bool) == Some(false) {
             notes.push(format!("{file_name}: awaiting diagnostics publication"));
@@ -1743,5 +1729,68 @@ mod tests {
         assert!(text.contains("completeness: unknown"));
         outcome.payload = json!({ "scope": "published", "files": [] });
         assert!(render_code_intel("diagnostics", &outcome).contains("published cache"));
+    }
+
+    #[test]
+    fn public_parser_rejects_invalid_paths_and_scalars() {
+        let workspace = Path::new("workspace");
+        for bad_path in [json!(7), json!(true), json!(["a.rs"])] {
+            assert_eq!(
+                parse_code_intel_request(
+                    workspace,
+                    &json!({ "action": "symbol", "path": bad_path, "query": "foo" })
+                )
+                .unwrap_err(),
+                "path must be a string"
+            );
+            assert_eq!(
+                parse_code_intel_request(
+                    workspace,
+                    &json!({ "action": "diagnostics", "path": bad_path })
+                )
+                .unwrap_err(),
+                "path must be a string"
+            );
+        }
+        assert_eq!(
+            parse_code_intel_request(
+                workspace,
+                &json!({ "action": "diagnostics", "include_info": "yes" })
+            )
+            .unwrap_err(),
+            "include_info must be a boolean"
+        );
+        assert_eq!(
+            parse_code_intel_request(
+                workspace,
+                &json!({ "action": "symbol", "query": "foo", "max_results": 0 })
+            )
+            .unwrap_err(),
+            "max_results must be a positive integer"
+        );
+        assert_eq!(
+            parse_code_intel_request(
+                workspace,
+                &json!({ "action": "symbol", "query": "foo", "offset": -1 })
+            )
+            .unwrap_err(),
+            "offset must be a non-negative integer"
+        );
+        assert_eq!(
+            parse_code_intel_request(
+                workspace,
+                &json!({ "action": "symbol", "query": "foo", "revision": "abc" })
+            )
+            .unwrap_err(),
+            "revision must be a non-negative integer"
+        );
+        assert_eq!(
+            parse_code_intel_request(
+                workspace,
+                &json!({ "action": "symbol", "query": 123 })
+            )
+            .unwrap_err(),
+            "query must be a string"
+        );
     }
 }

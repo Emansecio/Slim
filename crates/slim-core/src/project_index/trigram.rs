@@ -14,9 +14,28 @@ const MAGIC: &[u8; 8] = b"SLIMTRI1";
 pub(crate) const MAX_INDEXED_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_UNIQUE_TRIGRAMS_PER_FILE: usize = 65_536;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+const MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
+const MAX_SNAPSHOT_DOCS: usize = 2_000_000;
 
 pub(crate) fn is_binary_bytes(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0)
+}
+
+pub(crate) fn is_binary_file_head(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return true;
+    };
+    let mut buf = [0u8; BINARY_SNIFF_BYTES];
+    let mut read_len = 0usize;
+    let mut limited = file.take(BINARY_SNIFF_BYTES as u64);
+    while read_len < buf.len() {
+        match limited.read(&mut buf[read_len..]) {
+            Ok(0) => break,
+            Ok(n) => read_len += n,
+            Err(_) => return true,
+        }
+    }
+    buf[..read_len].contains(&0)
 }
 
 #[derive(Clone, Debug)]
@@ -29,12 +48,25 @@ struct DocMeta {
     alive: bool,
 }
 
+/// Candidate document returned by [`TrigramIndex::query_candidates_multi`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrigramCandidate {
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    /// Bitmask where bit `i` is set when `queries[i]` matched this document's trigrams.
+    pub query_mask: u64,
+}
+
 /// Inverted trigram index over UTF-8 workspace files.
 #[derive(Debug, Default)]
 pub(crate) struct TrigramIndex {
     docs: Vec<DocMeta>,
     path_to_id: HashMap<PathBuf, u32>,
     postings: HashMap<[u8; 3], Vec<u32>>,
+    /// Non-binary files that could not be trigram-indexed (e.g. >2 MiB,
+    /// minified >=65k unique trigrams, or past `TRIGRAM_WARM_MAX_FILES`) mapped
+    /// to their workspace-relative path so fast-path & multi-query searches scan them.
+    fallback_scan_paths: HashMap<PathBuf, String>,
     live_docs: usize,
     tombstones: usize,
     ready: bool,
@@ -48,6 +80,10 @@ impl TrigramIndex {
 
     pub(crate) fn mark_ready(&mut self) {
         self.ready = true;
+    }
+
+    pub(crate) fn mark_unready(&mut self) {
+        self.ready = false;
     }
 
     pub(crate) fn doc_count(&self) -> usize {
@@ -68,17 +104,38 @@ impl TrigramIndex {
         mtime_nanos: u32,
         bytes: &[u8],
     ) {
-        if bytes.len() > MAX_INDEXED_FILE_BYTES || is_binary_bytes(bytes) {
+        if bytes.len() > MAX_INDEXED_FILE_BYTES {
+            self.remove_path(&abs_path);
+            if !is_binary_bytes(bytes) {
+                self.fallback_scan_paths.insert(abs_path, rel_path);
+            }
+            return;
+        }
+        if is_binary_bytes(bytes) {
             self.remove_path(&abs_path);
             return;
         }
         let Some(trigrams) = extract_unique_trigrams(bytes) else {
             // File exceeds MAX_UNIQUE_TRIGRAMS_PER_FILE (e.g. minified JS/JSON):
             // do not keep a partial document in the index or searches would suffer
-            // silent false negatives; let disk fallback scan it instead.
+            // silent false negatives; track it in fallback_scan_paths so disk fallback scans it.
             self.remove_path(&abs_path);
+            self.fallback_scan_paths.insert(abs_path, rel_path);
             return;
         };
+        self.upsert_precomputed(rel_path, abs_path, len, mtime_secs, mtime_nanos, trigrams);
+    }
+
+    pub(crate) fn upsert_precomputed(
+        &mut self,
+        rel_path: String,
+        abs_path: PathBuf,
+        len: u64,
+        mtime_secs: u64,
+        mtime_nanos: u32,
+        trigrams: Vec<[u8; 3]>,
+    ) {
+        self.fallback_scan_paths.remove(&abs_path);
         if let Some(&old_id) = self.path_to_id.get(&abs_path) {
             if let Some(doc) = self.docs.get_mut(old_id as usize) {
                 if doc.alive {
@@ -116,7 +173,17 @@ impl TrigramIndex {
         }
     }
 
+    pub(crate) fn record_fallback_scan_path(&mut self, abs_path: PathBuf, rel_path: String) {
+        self.remove_path(&abs_path);
+        self.fallback_scan_paths.insert(abs_path, rel_path);
+    }
+
+    pub(crate) fn fallback_scan_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.fallback_scan_paths.keys()
+    }
+
     pub(crate) fn remove_path(&mut self, abs_path: &Path) {
+        self.fallback_scan_paths.remove(abs_path);
         if let Some(old_id) = self.path_to_id.remove(abs_path) {
             if let Some(doc) = self.docs.get_mut(old_id as usize) {
                 if doc.alive {
@@ -129,7 +196,32 @@ impl TrigramIndex {
         }
     }
 
+    /// Removes `abs_path` and any indexed or fallback descendants when a directory
+    /// is deleted or moved (`PI-3`). Returns `true` if any strict descendant was removed.
+    pub(crate) fn remove_path_or_prefix(&mut self, abs_path: &Path) -> bool {
+        let mut to_remove: Vec<PathBuf> = self
+            .path_to_id
+            .keys()
+            .filter(|p| *p == abs_path || p.starts_with(abs_path))
+            .cloned()
+            .collect();
+        for p in self.fallback_scan_paths.keys() {
+            if p == abs_path || p.starts_with(abs_path) {
+                to_remove.push(p.clone());
+            }
+        }
+        let mut removed_descendant = false;
+        for p in to_remove {
+            if p != abs_path {
+                removed_descendant = true;
+            }
+            self.remove_path(&p);
+        }
+        removed_descendant
+    }
+
     pub(crate) fn retain_live(&mut self, live: &HashSet<PathBuf>) -> bool {
+        self.fallback_scan_paths.retain(|p, _| live.contains(p));
         let stale: Vec<PathBuf> = self
             .path_to_id
             .keys()
@@ -155,15 +247,11 @@ impl TrigramIndex {
             })
     }
 
-    /// Returns candidate file paths that contain every trigram in `needle`.
-    /// Returns `None` if the index is not ready or `needle` has fewer than 3 bytes.
-    pub(crate) fn query_candidates(&self, needle: &str) -> Option<Vec<PathBuf>> {
+    fn query_doc_ids(&self, needle: &str) -> Option<Vec<u32>> {
         if !self.ready || needle.len() < 3 {
             return None;
         }
-        let Some(query_tris) = extract_unique_trigrams(needle.as_bytes()) else {
-            return None;
-        };
+        let query_tris = extract_unique_trigrams(needle.as_bytes())?;
         if query_tris.is_empty() {
             return None;
         }
@@ -187,13 +275,113 @@ impl TrigramIndex {
             }
             acc = intersect_sorted(&acc, list);
         }
+        Some(acc)
+    }
 
+    /// Returns candidate file paths that contain every trigram in `needle`.
+    /// Returns `None` if the index is not ready or `needle` has fewer than 3 bytes.
+    pub(crate) fn query_candidates(&self, needle: &str) -> Option<Vec<PathBuf>> {
+        let acc = self.query_doc_ids(needle)?;
         let mut paths: Vec<PathBuf> = acc
             .into_iter()
             .filter_map(|id| self.docs.get(id as usize).filter(|d| d.alive).map(|d| d.abs_path.clone()))
             .collect();
         paths.sort();
         Some(paths)
+    }
+
+    /// Multi-query candidate lookup under a single lock, deduplicated by `u32`
+    /// doc_id and filtered by optional workspace-relative `scope_prefix` before
+    /// returning (so callers can apply caps strictly to in-scope files).
+    /// Returns `None` if the index is not ready, `queries` is empty or exceeds 64,
+    /// or any query has fewer than 3 bytes.
+    pub(crate) fn query_candidates_multi(
+        &self,
+        queries: &[&str],
+        scope_prefix: Option<&str>,
+    ) -> Option<Vec<TrigramCandidate>> {
+        if !self.ready || queries.is_empty() || queries.len() > 64 {
+            return None;
+        }
+        let normalized_scope = scope_prefix
+            .map(|p| p.trim_start_matches("./").trim_end_matches('/'))
+            .filter(|p| !p.is_empty() && *p != ".");
+        let in_scope = |rel: &str| match normalized_scope {
+            None => true,
+            Some(prefix) => {
+                rel == prefix
+                    || (rel.len() > prefix.len()
+                        && rel.starts_with(prefix)
+                        && rel.as_bytes()[prefix.len()] == b'/')
+            }
+        };
+
+        let all_query_mask = if queries.len() == 64 {
+            u64::MAX
+        } else {
+            (1u64 << queries.len()) - 1
+        };
+
+        if queries.len() == 1 {
+            let ids = self.query_doc_ids(queries[0])?;
+            let mut out: Vec<TrigramCandidate> = ids
+                .into_iter()
+                .filter_map(|id| {
+                    let doc = self.docs.get(id as usize)?;
+                    (doc.alive && in_scope(&doc.rel_path)).then(|| TrigramCandidate {
+                        rel_path: doc.rel_path.clone(),
+                        abs_path: doc.abs_path.clone(),
+                        query_mask: 1u64,
+                    })
+                })
+                .collect();
+            for (abs_path, rel_path) in &self.fallback_scan_paths {
+                if in_scope(rel_path) {
+                    out.push(TrigramCandidate {
+                        rel_path: rel_path.clone(),
+                        abs_path: abs_path.clone(),
+                        query_mask: 1u64,
+                    });
+                }
+            }
+            out.sort_by(|a, b| a.abs_path.cmp(&b.abs_path));
+            return Some(out);
+        }
+
+        let mut masks: HashMap<u32, u64> = HashMap::new();
+        for (q_idx, &needle) in queries.iter().enumerate() {
+            let ids = self.query_doc_ids(needle)?;
+            let bit = 1u64 << q_idx;
+            for id in ids {
+                if let Some(doc) = self.docs.get(id as usize) {
+                    if doc.alive && in_scope(&doc.rel_path) {
+                        *masks.entry(id).or_insert(0) |= bit;
+                    }
+                }
+            }
+        }
+        let mut out: Vec<TrigramCandidate> = masks
+            .into_iter()
+            .filter_map(|(id, query_mask)| {
+                let doc = self.docs.get(id as usize)?;
+                doc.alive.then(|| TrigramCandidate {
+                    rel_path: doc.rel_path.clone(),
+                    abs_path: doc.abs_path.clone(),
+                    query_mask,
+                })
+            })
+            .collect();
+        for (abs_path, rel_path) in &self.fallback_scan_paths {
+            if in_scope(rel_path) {
+                out.push(TrigramCandidate {
+                    rel_path: rel_path.clone(),
+                    abs_path: abs_path.clone(),
+                    query_mask: all_query_mask,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.abs_path.cmp(&b.abs_path));
+        Some(out)
     }
 
     /// True when the trigram index is ready and currently tracks `abs_path` as
@@ -228,36 +416,26 @@ impl TrigramIndex {
         self.docs = new_docs;
         self.tombstones = 0;
         self.postings.retain(|_, list| {
-            let mut compacted = Vec::with_capacity(list.len());
-            for &old_id in list.iter() {
-                if let Some(Some(new_id)) = remap.get(old_id as usize) {
-                    if compacted.last().copied() != Some(*new_id) {
-                        compacted.push(*new_id);
+            let mut write = 0usize;
+            let mut last = None;
+            for idx in 0..list.len() {
+                if let Some(Some(new_id)) = remap.get(list[idx] as usize) {
+                    if last != Some(*new_id) {
+                        list[write] = *new_id;
+                        write += 1;
+                        last = Some(*new_id);
                     }
                 }
             }
-            *list = compacted;
+            list.truncate(write);
             !list.is_empty()
         });
     }
 
-    /// Persists a compact snapshot to `~/.slim/cache/trigrams/<root-sha256>.v1.idx`
-    /// without mutating the project workspace directory itself.
-    pub(crate) fn save_snapshot(&mut self, canonical_root: &Path) -> io::Result<()> {
-        let target = snapshot_path_for(canonical_root)?;
-        self.save_snapshot_to(&target)
-    }
-
-    pub(crate) fn save_snapshot_to(&mut self, target: &Path) -> io::Result<()> {
-        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// Encodes a compact snapshot in memory and resets `dirty_since_save` so
+    /// callers can perform disk I/O completely outside any index lock.
+    pub(crate) fn encode_snapshot(&mut self) -> Vec<u8> {
         self.compact();
-        let Some(cache_dir) = target.parent() else {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no snapshot parent"));
-        };
-        fs::create_dir_all(cache_dir)?;
-        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = target.with_extension(format!("idx.{}.{seq}.tmp", std::process::id()));
-
         let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
         buf.extend_from_slice(MAGIC);
         buf.extend_from_slice(&(self.docs.len() as u32).to_le_bytes());
@@ -280,14 +458,44 @@ impl TrigramIndex {
                 prev = doc_id;
             }
         }
+        self.dirty_since_save = 0;
+        buf
+    }
 
+    pub(crate) fn write_snapshot_bytes(canonical_root: &Path, buf: &[u8]) -> io::Result<()> {
+        let target = snapshot_path_for(canonical_root)?;
+        Self::write_snapshot_bytes_to(&target, buf)
+    }
+
+    pub(crate) fn write_snapshot_bytes_to(target: &Path, buf: &[u8]) -> io::Result<()> {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let Some(cache_dir) = target.parent() else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no snapshot parent"));
+        };
+        fs::create_dir_all(cache_dir)?;
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = target.with_extension(format!("idx.{}.{seq}.tmp", std::process::id()));
+        // Rebuildable cache file: atomic temp write + rename avoids partial reads
+        // without paying an APFS/ext4 `fsync` barrier.
         let mut file = fs::File::create(&tmp)?;
-        file.write_all(&buf)?;
-        file.sync_all()?;
+        file.write_all(buf)?;
         drop(file);
         fs::rename(&tmp, target)?;
-        self.dirty_since_save = 0;
         Ok(())
+    }
+
+    /// Persists a compact snapshot to `~/.slim/cache/trigrams/<root-sha256>.v1.idx`
+    /// without mutating the project workspace directory itself.
+    #[allow(dead_code)]
+    pub(crate) fn save_snapshot(&mut self, canonical_root: &Path) -> io::Result<()> {
+        let buf = self.encode_snapshot();
+        Self::write_snapshot_bytes(canonical_root, &buf)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn save_snapshot_to(&mut self, target: &Path) -> io::Result<()> {
+        let buf = self.encode_snapshot();
+        Self::write_snapshot_bytes_to(target, &buf)
     }
 
     /// Loads a previously saved snapshot if intact and matching `MAGIC`.
@@ -298,7 +506,15 @@ impl TrigramIndex {
 
     pub(crate) fn load_snapshot_from(canonical_root: &Path, path: &Path) -> io::Result<Self> {
         let mut raw = Vec::new();
-        fs::File::open(path)?.read_to_end(&mut raw)?;
+        fs::File::open(path)?
+            .take((MAX_SNAPSHOT_BYTES + 1) as u64)
+            .read_to_end(&mut raw)?;
+        if raw.len() > MAX_SNAPSHOT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trigram snapshot exceeds size cap",
+            ));
+        }
         let mut cur = raw.as_slice();
         if cur.len() < MAGIC.len() || &cur[..MAGIC.len()] != MAGIC {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid trigram magic"));
@@ -306,6 +522,12 @@ impl TrigramIndex {
         cur = &cur[MAGIC.len()..];
 
         let doc_count = read_u32(&mut cur)? as usize;
+        if doc_count > MAX_SNAPSHOT_DOCS || doc_count > cur.len() / 24 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt trigram doc_count",
+            ));
+        }
         let mut docs = Vec::with_capacity(doc_count);
         let mut path_to_id = HashMap::with_capacity(doc_count);
         for id in 0..doc_count {
@@ -333,6 +555,12 @@ impl TrigramIndex {
         }
 
         let posting_count = read_u32(&mut cur)? as usize;
+        if posting_count > cur.len() / 5 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt trigram posting_count",
+            ));
+        }
         let mut postings = HashMap::with_capacity(posting_count);
         for _ in 0..posting_count {
             if cur.len() < 3 {
@@ -341,6 +569,12 @@ impl TrigramIndex {
             let tri = [cur[0], cur[1], cur[2]];
             cur = &cur[3..];
             let count = read_varint(&mut cur)? as usize;
+            if count > cur.len() || count > docs.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt trigram posting list length",
+                ));
+            }
             let mut list = Vec::with_capacity(count);
             let mut acc = 0u32;
             for _ in 0..count {
@@ -360,6 +594,7 @@ impl TrigramIndex {
             docs,
             path_to_id,
             postings,
+            fallback_scan_paths: HashMap::new(),
             tombstones: 0,
             ready: false,
             dirty_since_save: 0,
@@ -407,23 +642,36 @@ pub(crate) fn extract_mtime_parts(meta: &fs::Metadata) -> (u64, u32) {
         .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
 }
 
-fn extract_unique_trigrams(bytes: &[u8]) -> Option<Vec<[u8; 3]>> {
+pub(crate) fn extract_unique_trigrams(bytes: &[u8]) -> Option<Vec<[u8; 3]>> {
     if bytes.len() < 3 {
         return Some(Vec::new());
     }
-    let mut set: HashSet<[u8; 3]> = HashSet::with_capacity((bytes.len() / 2).min(4096));
+    let windows_len = bytes.len() - 2;
+    let mut packed: Vec<u32> = Vec::with_capacity(windows_len.min(MAX_UNIQUE_TRIGRAMS_PER_FILE * 2));
     for win in bytes.windows(3) {
-        let tri = [
-            win[0].to_ascii_lowercase(),
-            win[1].to_ascii_lowercase(),
-            win[2].to_ascii_lowercase(),
-        ];
-        set.insert(tri);
-        if set.len() >= MAX_UNIQUE_TRIGRAMS_PER_FILE {
-            return None;
+        let tri = ((win[0].to_ascii_lowercase() as u32) << 16)
+            | ((win[1].to_ascii_lowercase() as u32) << 8)
+            | (win[2].to_ascii_lowercase() as u32);
+        packed.push(tri);
+        if packed.len() >= MAX_UNIQUE_TRIGRAMS_PER_FILE * 2 {
+            packed.sort_unstable();
+            packed.dedup();
+            if packed.len() >= MAX_UNIQUE_TRIGRAMS_PER_FILE {
+                return None;
+            }
         }
     }
-    Some(set.into_iter().collect())
+    packed.sort_unstable();
+    packed.dedup();
+    if packed.len() >= MAX_UNIQUE_TRIGRAMS_PER_FILE {
+        return None;
+    }
+    Some(
+        packed
+            .into_iter()
+            .map(|tri| [((tri >> 16) & 0xff) as u8, ((tri >> 8) & 0xff) as u8, (tri & 0xff) as u8])
+            .collect(),
+    )
 }
 
 fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {

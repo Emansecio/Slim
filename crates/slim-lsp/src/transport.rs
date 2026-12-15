@@ -23,7 +23,7 @@ use slim_core::runtime::CancellationToken;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
 };
-use tokio::sync::{oneshot, Mutex, Notify};
+use tokio::sync::{oneshot, Mutex, Notify, Semaphore};
 
 /// Anything that can carry an LSP byte stream. Boxed so the process-backed
 /// and test-backed variants share one transport type.
@@ -156,13 +156,22 @@ impl NotificationSender {
     /// progress, and only then the oldest diagnostics. Terminal progress
     /// displaces the same lower-value classes but never diagnostics; interim
     /// progress and unclassified notifications displace nothing.
-    fn eviction_index(
+    fn eviction_index_excluding(
         state: &NotificationMailboxState,
         class: &NotificationClass,
+        exclude_index: Option<usize>,
     ) -> Option<usize> {
         if state.queue.is_empty() {
             return None;
         }
+        let pos = |pred: &dyn Fn(&QueuedNotification) -> bool| -> Option<usize> {
+            state
+                .queue
+                .iter()
+                .enumerate()
+                .find(|(idx, q)| Some(*idx) != exclude_index && pred(q))
+                .map(|(idx, _)| idx)
+        };
         let intermediate_progress = |queued: &QueuedNotification| {
             matches!(
                 queued.class,
@@ -177,13 +186,10 @@ impl NotificationSender {
             matches!(queued.class, NotificationClass::Progress { .. })
         };
         match class {
-            NotificationClass::Diagnostics(_) => state
-                .queue
-                .iter()
-                .position(intermediate_progress)
-                .or_else(|| state.queue.iter().position(other))
-                .or_else(|| state.queue.iter().position(any_progress))
-                .or(Some(0)),
+            NotificationClass::Diagnostics(_) => pos(&intermediate_progress)
+                .or_else(|| pos(&other))
+                .or_else(|| pos(&any_progress))
+                .or_else(|| (exclude_index != Some(0)).then_some(0).or_else(|| (state.queue.len() > 1).then_some(1))),
             NotificationClass::Progress {
                 intermediate: true, ..
             }
@@ -191,12 +197,42 @@ impl NotificationSender {
             NotificationClass::Progress {
                 intermediate: false,
                 ..
-            } => state
-                .queue
-                .iter()
-                .position(intermediate_progress)
-                .or_else(|| state.queue.iter().position(other))
-                .or_else(|| state.queue.iter().position(any_progress)),
+            } => pos(&intermediate_progress)
+                .or_else(|| pos(&other))
+                .or_else(|| pos(&any_progress)),
+        }
+    }
+
+    fn eviction_index(
+        state: &NotificationMailboxState,
+        class: &NotificationClass,
+    ) -> Option<usize> {
+        Self::eviction_index_excluding(state, class, None)
+    }
+
+    fn trim_after_coalesce(
+        &self,
+        state: &mut NotificationMailboxState,
+        class: &NotificationClass,
+        mut coalesced_idx: usize,
+    ) {
+        while state.queued_bytes > self.inner.max_bytes {
+            let Some(evict_idx) = Self::eviction_index_excluding(state, class, Some(coalesced_idx)) else {
+                // If the single coalesced entry itself exceeds `max_bytes`, drop it to preserve the cap.
+                if state.queue.get(coalesced_idx).is_some_and(|q| q.approx_bytes > self.inner.max_bytes) {
+                    if let Some(removed) = state.queue.remove(coalesced_idx) {
+                        state.queued_bytes = state.queued_bytes.saturating_sub(removed.approx_bytes);
+                        self.inner.record_drop(1);
+                    }
+                }
+                break;
+            };
+            let removed = state.queue.remove(evict_idx).expect("index from live queue");
+            state.queued_bytes = state.queued_bytes.saturating_sub(removed.approx_bytes);
+            if evict_idx < coalesced_idx {
+                coalesced_idx -= 1;
+            }
+            self.inner.record_drop(1);
         }
     }
 
@@ -214,11 +250,13 @@ impl NotificationSender {
                 if let Some(index) = state.queue.iter().position(|queued| {
                     matches!(&queued.class, NotificationClass::Diagnostics(existing) if existing == uri)
                 }) {
+                    let class = NotificationClass::Diagnostics(uri.clone());
                     state.queued_bytes = state
                         .queued_bytes
                         .saturating_sub(state.queue[index].approx_bytes)
                         .saturating_add(incoming.approx_bytes);
                     state.queue[index] = incoming;
+                    self.trim_after_coalesce(&mut state, &class, index);
                     drop(state);
                     self.inner.record_drop(1);
                     self.inner.notify.notify_one();
@@ -241,11 +279,16 @@ impl NotificationSender {
                             }
                         );
                     if !preserve_terminal {
+                        let class = NotificationClass::Progress {
+                            token: token.clone(),
+                            intermediate: *intermediate,
+                        };
                         state.queued_bytes = state
                             .queued_bytes
                             .saturating_sub(state.queue[index].approx_bytes)
                             .saturating_add(incoming.approx_bytes);
                         state.queue[index] = incoming;
+                        self.trim_after_coalesce(&mut state, &class, index);
                     }
                     drop(state);
                     self.inner.record_drop(1);
@@ -471,6 +514,7 @@ impl Drop for PendingRequestGuard<'_> {
                     let _ = write_bounded(
                         &writer,
                         &closed,
+                        &notifications,
                         inner.options.max_message_bytes,
                         tokio::time::Instant::now() + Duration::from_millis(100),
                         "$/cancelRequest",
@@ -494,6 +538,7 @@ impl Drop for PendingRequestGuard<'_> {
 
 struct IncompleteFrame<'a> {
     closed: &'a AtomicBool,
+    notifications: &'a NotificationSender,
     complete: bool,
 }
 
@@ -501,6 +546,7 @@ impl Drop for IncompleteFrame<'_> {
     fn drop(&mut self) {
         if !self.complete {
             self.closed.store(true, Ordering::Release);
+            self.notifications.close();
         }
     }
 }
@@ -550,11 +596,25 @@ async fn read_frame<R: AsyncBufRead + Unpin>(
         let mut line = Vec::new();
         let limit = (4097 - header.len()) as u64;
         let read = if header.is_empty() {
-            (&mut *reader)
-                .take(limit)
-                .read_until(b'\n', &mut line)
+            // An idle connection between frames waits without a deadline; once the
+            // first header byte arrives, finish reading the first header line within
+            // `progress_timeout` (`LSP-1`).
+            let buffered = reader
+                .fill_buf()
                 .await
-                .map_err(|e| TransportError::Io(e.to_string()))?
+                .map_err(|e| TransportError::Io(e.to_string()))?;
+            if buffered.is_empty() {
+                return Ok(None);
+            }
+            match tokio::time::timeout(
+                progress_timeout,
+                (&mut *reader).take(limit).read_until(b'\n', &mut line),
+            )
+            .await
+            {
+                Ok(result) => result.map_err(|e| TransportError::Io(e.to_string()))?,
+                Err(_) => return Err(TransportError::Stalled),
+            }
         } else {
             match tokio::time::timeout(
                 progress_timeout,
@@ -664,6 +724,7 @@ impl LspTransport {
             inner.options.notification_max_bytes,
         );
         let closed = Arc::new(AtomicBool::new(false));
+        let close_notify = Arc::new(Notify::new());
         let read_task = tokio::spawn(Self::read_loop(
             reader,
             writer.clone(),
@@ -671,6 +732,7 @@ impl LspTransport {
             notify_tx.clone(),
             server_request_handler,
             closed.clone(),
+            close_notify,
         ));
         let transport = Self {
             writer,
@@ -689,6 +751,7 @@ impl LspTransport {
         notify_tx: NotificationSender,
         server_request_handler: ServerRequestHandler,
         closed: Arc<std::sync::atomic::AtomicBool>,
+        close_notify: Arc<Notify>,
     ) {
         // Panic/abort-safe cleanup: the normal exits below deliver the
         // precise error first; this guard makes a dead read task always
@@ -698,17 +761,21 @@ impl LspTransport {
             notifications: notify_tx.clone(),
             inner: inner.clone(),
         };
+        let response_permits = Arc::new(Semaphore::new(16));
         // Buffered once for the connection lifetime: chunked header reads
         // must not consume body bytes past the blank line.
         let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, reader);
         loop {
-            let frame = match read_frame(
-                &mut reader,
-                inner.options.max_message_bytes,
-                inner.options.read_progress_timeout,
-            )
-            .await
-            {
+            let read_res = tokio::select! {
+                biased;
+                _ = close_notify.notified() => break,
+                res = read_frame(
+                    &mut reader,
+                    inner.options.max_message_bytes,
+                    inner.options.read_progress_timeout,
+                ) => res,
+            };
+            let frame = match read_res {
                 Ok(Some(message)) => Some(message),
                 Ok(None) => None,
                 Err(error) => {
@@ -722,15 +789,17 @@ impl LspTransport {
                 Self::fail_all_pending(&inner, TransportError::ServerClosed).await;
                 break;
             };
-            let is_response = message.get("id").is_some() && message.get("method").is_none();
-            if is_response {
-                let id = message.get("id").cloned().unwrap_or(Value::Null);
-                let outcome =
-                    if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
-                        Err(remote_error(error))
-                    } else {
-                        Ok(message.get("result").cloned().unwrap_or(Value::Null))
-                    };
+            let Value::Object(mut obj) = message else {
+                continue;
+            };
+            let has_id = obj.contains_key("id");
+            let has_method = obj.contains_key("method");
+            if has_id && !has_method {
+                let id = obj.remove("id").unwrap_or(Value::Null);
+                let outcome = match obj.remove("error").filter(|error| !error.is_null()) {
+                    Some(error) => Err(remote_error(&error)),
+                    None => Ok(obj.remove("result").unwrap_or(Value::Null)),
+                };
                 let pending = {
                     let mut map = inner.pending.lock().await;
                     map.remove(&id)
@@ -742,19 +811,28 @@ impl LspTransport {
                 }
                 continue;
             }
-            if let Some(_id) = message.get("id") {
-                // Server-initiated request. The handler runs inline (it must
-                // be fast and pure), but the response write is detached so a
-                // busy writer never stalls the read loop — response frames
-                // carry their own id, so write order between them is moot.
-                let method = message
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let params = message.get("params");
-                let id = message.get("id").cloned().unwrap_or(Value::Null);
-                let response = match server_request_handler(&method, params) {
+            if has_id {
+                // Server-initiated request. Move fields without cloning multi-MB params (`LSP-B2`)
+                // and cap concurrent response writers (`LSP-12`).
+                let Ok(permit) = response_permits.clone().try_acquire_owned() else {
+                    closed.store(true, Ordering::Release);
+                    Self::fail_all_pending(
+                        &inner,
+                        TransportError::Io("server request response backlog exceeded".into()),
+                    )
+                    .await;
+                    break;
+                };
+                let method = obj
+                    .remove("method")
+                    .and_then(|v| match v {
+                        Value::String(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let params = obj.remove("params");
+                let id = obj.remove("id").unwrap_or(Value::Null);
+                let response = match server_request_handler(&method, params.as_ref()) {
                     Ok(result) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -769,10 +847,14 @@ impl LspTransport {
                 let writer = writer.clone();
                 let inner = inner.clone();
                 let closed = closed.clone();
+                let close_notify = close_notify.clone();
+                let notify_tx = notify_tx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(error) = write_bounded(
                         &writer,
                         &closed,
+                        &notify_tx,
                         inner.options.max_message_bytes,
                         deadline_after(inner.options.request_timeout),
                         &method,
@@ -782,18 +864,22 @@ impl LspTransport {
                     .await
                     {
                         closed.store(true, Ordering::Release);
+                        notify_tx.close();
+                        close_notify.notify_waiters();
                         Self::fail_all_pending(&inner, error).await;
                     }
                 });
                 continue;
             }
-            // Plain notification.
-            let method = message
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            // Plain notification (moved out of parsed JSON object without cloning `params`).
+            let method = obj
+                .remove("method")
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let params = obj.remove("params").unwrap_or(Value::Null);
             notify_tx.send(ServerNotification { method, params }, wire_bytes);
         }
         notify_tx.close();
@@ -953,6 +1039,7 @@ impl LspTransport {
         let result = write_bounded(
             &self.writer,
             &self.closed,
+            &self.notifications,
             self.inner.options.max_message_bytes,
             deadline,
             method,
@@ -1038,15 +1125,89 @@ async fn await_bounded<T>(
     }
 }
 
+fn serialize_frame_body<T: serde::Serialize>(
+    max_bytes: usize,
+    payload: &T,
+) -> Result<Vec<u8>, TransportError> {
+    let body = serde_json::to_vec(payload).map_err(|e| TransportError::Protocol(e.to_string()))?;
+    if body.len() > max_bytes {
+        return Err(TransportError::MessageTooLarge {
+            bytes: body.len(),
+            limit: max_bytes,
+        });
+    }
+    Ok(body)
+}
+
+async fn write_header_and_body<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    body: &[u8],
+) -> Result<(), TransportError> {
+    use std::io::{IoSlice, Write as _};
+    // Stack-formatted header avoids allocating and copying a second 4 MiB
+    // contiguous frame buffer while still issuing a single vectored write.
+    let mut header_buf = [0u8; 64];
+    let header_len = {
+        let mut cursor = std::io::Cursor::new(&mut header_buf[..]);
+        let _ = write!(&mut cursor, "Content-Length: {}\r\n\r\n", body.len());
+        cursor.position() as usize
+    };
+    let header = &header_buf[..header_len];
+    let mut header_pos = 0usize;
+    let mut body_pos = 0usize;
+    while header_pos < header.len() || body_pos < body.len() {
+        let written = if header_pos < header.len() && body_pos == 0 {
+            let bufs = [IoSlice::new(&header[header_pos..]), IoSlice::new(body)];
+            writer
+                .write_vectored(&bufs)
+                .await
+                .map_err(|e| TransportError::Io(e.to_string()))?
+        } else if header_pos < header.len() {
+            writer
+                .write(&header[header_pos..])
+                .await
+                .map_err(|e| TransportError::Io(e.to_string()))?
+        } else {
+            writer
+                .write(&body[body_pos..])
+                .await
+                .map_err(|e| TransportError::Io(e.to_string()))?
+        };
+        if written == 0 {
+            return Err(TransportError::Io("write zero bytes to transport".into()));
+        }
+        let header_rem = header.len() - header_pos;
+        if written <= header_rem {
+            header_pos += written;
+        } else {
+            header_pos = header.len();
+            body_pos += written - header_rem;
+        }
+    }
+    writer
+        .flush()
+        .await
+        .map_err(|e| TransportError::Io(e.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn write_bounded<T: serde::Serialize>(
     writer: &Mutex<WriteBox>,
     closed: &AtomicBool,
+    notifications: &NotificationSender,
     max_bytes: usize,
     deadline: tokio::time::Instant,
     method: &str,
     payload: &T,
     cancellation: Option<&CancellationToken>,
 ) -> Result<(), TransportError> {
+    if closed.load(Ordering::Acquire) {
+        return Err(TransportError::ServerClosed);
+    }
+    // Serialize and enforce size cap BEFORE acquiring `writer.lock().await` so
+    // JSON serialization never stalls other writers and oversized frames fail
+    // without touching the write lock.
+    let body = serialize_frame_body(max_bytes, payload)?;
     let mut guard = await_bounded(method, deadline, cancellation, async {
         Ok(writer.lock().await)
     })
@@ -1056,21 +1217,22 @@ async fn write_bounded<T: serde::Serialize>(
     }
     let mut frame = IncompleteFrame {
         closed,
+        notifications,
         complete: false,
     };
     let result = await_bounded(
         method,
         deadline,
         cancellation,
-        write_message(&mut *guard, max_bytes, payload),
+        write_header_and_body(&mut *guard, &body),
     )
     .await;
-    frame.complete =
-        result.is_ok() || matches!(result, Err(TransportError::MessageTooLarge { .. }));
-    if result.is_err() && !matches!(result, Err(TransportError::MessageTooLarge { .. })) {
+    frame.complete = result.is_ok();
+    if result.is_err() {
         // Publish closure while still holding the writer: no other writer may
         // append a new frame after an interrupted header/body/flush.
         closed.store(true, Ordering::Release);
+        notifications.close();
     }
     result
 }
@@ -1136,31 +1298,16 @@ impl Drop for LspTransport {
     }
 }
 
-/// Writes one framed JSON-RPC message (header + body in one contiguous write).
+/// Writes one framed JSON-RPC message (header + body via vectored write,
+/// avoiding a second copy of large payloads).
+#[cfg(test)]
 pub(crate) async fn write_message<W: AsyncWrite + Unpin, T: serde::Serialize>(
     writer: &mut W,
     max_bytes: usize,
     message: &T,
 ) -> Result<(), TransportError> {
-    use std::io::Write as _;
-    let body = serde_json::to_vec(message).map_err(|e| TransportError::Protocol(e.to_string()))?;
-    if body.len() > max_bytes {
-        return Err(TransportError::MessageTooLarge {
-            bytes: body.len(),
-            limit: max_bytes,
-        });
-    }
-    let mut frame = Vec::with_capacity(32 + body.len());
-    let _ = write!(&mut frame, "Content-Length: {}\r\n\r\n", body.len());
-    frame.extend_from_slice(&body);
-    writer
-        .write_all(&frame)
-        .await
-        .map_err(|e| TransportError::Io(e.to_string()))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| TransportError::Io(e.to_string()))
+    let body = serialize_frame_body(max_bytes, message)?;
+    write_header_and_body(writer, &body).await
 }
 
 #[cfg(test)]
@@ -2034,5 +2181,140 @@ mod tests {
         let result = transport.request("example/split", json!({})).await.unwrap();
         assert_eq!(result, "split-ok");
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_write_fails_before_contending_on_writer_lock() {
+        let (transport, _notifications, _server) = test_transport(4);
+        // Hold the writer lock across the call: serialization and size-limit
+        // rejection happen BEFORE acquiring `writer.lock().await`, so this
+        // returns MessageTooLarge immediately without blocking or closing.
+        let _held = transport.writer.lock().await;
+        let huge = "x".repeat(TEST_MAX_MESSAGE_BYTES + 128);
+        let result = tokio::time::timeout(
+            Duration::from_millis(200),
+            transport.notify("example/huge", json!({ "data": huge })),
+        )
+        .await
+        .expect("size check must not wait on writer lock");
+        assert!(
+            matches!(result, Err(TransportError::MessageTooLarge { .. })),
+            "expected MessageTooLarge, got {result:?}"
+        );
+        assert!(!transport.is_closed());
+    }
+
+    #[tokio::test]
+    async fn vectored_write_roundtrips_large_payload_without_corruption() {
+        let (transport, _notifications, mut server) = test_transport(4);
+        let big = "a".repeat(256 * 1024);
+        let expected = big.clone();
+        let server_task = tokio::spawn(async move {
+            let request = read_required(&mut server).await;
+            assert_eq!(request["params"]["blob"].as_str(), Some(expected.as_str()));
+            send(
+                &mut server,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": { "len": expected.len() }
+                }),
+            )
+            .await;
+        });
+        let reply = transport
+            .request("example/large", json!({ "blob": big }))
+            .await
+            .unwrap();
+        assert_eq!(reply["len"], 256 * 1024);
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_response_write_failure_closes_notification_stream() {
+        let (client_in, mut server_out) = tokio::io::duplex(4096);
+        let (server_in, client_out) = tokio::io::duplex(4096);
+        // Drop the server's read half so writing the response to a server-
+        // initiated request hits BrokenPipe immediately.
+        drop(server_in);
+        let (transport, mut notifications) = LspTransport::from_split(
+            Box::new(client_in),
+            Box::new(client_out),
+            TransportOptions::default(),
+            Box::new(|_, _| Ok(json!({ "ok": true }))),
+        );
+        write_message(
+            &mut server_out,
+            65536,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "workspace/workspaceFolders",
+                "params": null
+            }),
+        )
+        .await
+        .unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(1), notifications.recv())
+            .await
+            .expect("notification stream must close instead of hanging on write failure");
+        assert!(next.is_none(), "expected closed notification stream");
+        assert!(transport.is_closed());
+        drop(server_out);
+    }
+
+    #[tokio::test]
+    async fn partial_first_header_line_times_out_as_stalled() {
+        let (client_in, mut server_out) = tokio::io::duplex(4096);
+        let (_server_in, client_out) = tokio::io::duplex(4096);
+        let options = TransportOptions {
+            read_progress_timeout: Duration::from_millis(60),
+            ..TransportOptions::default()
+        };
+        let (transport, mut notifications) = LspTransport::from_split(
+            Box::new(client_in),
+            Box::new(client_out),
+            options,
+            Box::new(|_, _| Err("unsupported".into())),
+        );
+        // Send partial first header line without trailing newline, then stall.
+        server_out.write_all(b"Content-Length: 42").await.unwrap();
+        let next = tokio::time::timeout(Duration::from_millis(500), notifications.recv())
+            .await
+            .expect("partial first header line must time out");
+        assert!(next.is_none());
+        assert!(transport.is_closed());
+    }
+
+    #[test]
+    fn coalescing_in_place_still_enforces_max_bytes_eviction() {
+        let (sender, _rx) = NotificationSender::channel(8, 150);
+        let uri_a = "file:///a.rs";
+        let uri_b = "file:///b.rs";
+        sender.send(
+            ServerNotification {
+                method: "textDocument/publishDiagnostics".into(),
+                params: json!({ "uri": uri_a }),
+            },
+            60,
+        );
+        sender.send(
+            ServerNotification {
+                method: "textDocument/publishDiagnostics".into(),
+                params: json!({ "uri": uri_b }),
+            },
+            10,
+        );
+        // Coalescing uri_b with 80 bytes exceeds max_bytes=150 unless uri_a is evicted.
+        sender.send(
+            ServerNotification {
+                method: "textDocument/publishDiagnostics".into(),
+                params: json!({ "uri": uri_b }),
+            },
+            80,
+        );
+        let state = sender.inner.lock();
+        assert!(state.queued_bytes <= 150);
+        assert_eq!(state.queue.len(), 1);
     }
 }

@@ -10,16 +10,18 @@
 //! holds the pool-state mutex while a process initializes.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 
-use crate::discovery::{config_hash, ServerSpec};
+use crate::discovery::ServerSpec;
 use crate::instance::{LspServerInstance, ServerInstanceConfig};
 use crate::transport::{IoBox, ReadBox, TransportError, WriteBox};
 
@@ -105,7 +107,14 @@ async fn terminate_process_tree(pid: Option<u32>) {
     let Some(pid) = pid.filter(|pid| *pid != 0) else {
         return;
     };
-    let _ = tokio::task::spawn_blocking(move || crate::process::kill_process_tree(pid)).await;
+    #[cfg(unix)]
+    {
+        crate::process::kill_process_tree(pid);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::task::spawn_blocking(move || crate::process::kill_process_tree(pid)).await;
+    }
 }
 
 pub(crate) enum SpawnedIo {
@@ -282,6 +291,69 @@ pub struct PoolKey {
     pub config_hash: u64,
 }
 
+static CANONICAL_COMMAND_CACHE: LazyLock<StdMutex<HashMap<String, String>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+fn cached_canonical_command(raw: &str) -> String {
+    if let Some(hit) = CANONICAL_COMMAND_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(raw)
+        .cloned()
+    {
+        return hit;
+    }
+    let resolved = Path::new(raw)
+        .canonicalize()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| raw.to_owned());
+    let mut cache = CANONICAL_COMMAND_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(raw.to_owned(), resolved.clone());
+    resolved
+}
+
+fn hash_pool_config(
+    command: &str,
+    args: &[String],
+    initialization_options: &Value,
+    settings: &Value,
+) -> u64 {
+    #[derive(Serialize)]
+    struct KeyPayload<'a> {
+        command: &'a str,
+        args: &'a [String],
+        initialization_options: &'a Value,
+        settings: &'a Value,
+    }
+    struct HashWriter<'a, H>(&'a mut H);
+    impl<H: Hasher> std::io::Write for HashWriter<'_, H> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let payload = KeyPayload {
+        command,
+        args,
+        initialization_options,
+        settings,
+    };
+    if serde_json::to_writer(HashWriter(&mut hasher), &payload).is_err() {
+        command.hash(&mut hasher);
+        args.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 impl PoolKey {
     /// One effective identity shared by normal and warm-only acquisition.
     pub fn new(
@@ -290,19 +362,11 @@ impl PoolKey {
         initialization_options: &Value,
         settings: &Value,
     ) -> Self {
-        let command = Path::new(&spec.command)
-            .canonicalize()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| spec.command.clone());
+        let command = cached_canonical_command(&spec.command);
         Self {
             root: root.to_path_buf(),
             server_id: spec.id.clone(),
-            config_hash: config_hash(&serde_json::json!({
-                "command": command,
-                "args": spec.args,
-                "initialization_options": initialization_options,
-                "settings": settings,
-            })),
+            config_hash: hash_pool_config(&command, &spec.args, initialization_options, settings),
         }
     }
 }
@@ -348,14 +412,80 @@ struct PoolEntry {
     process: Option<ServerProcess>,
     leases: Arc<AtomicUsize>,
     idle_task: Option<JoinHandle<()>>,
+    /// Monotonic recency counter updated on insert, acquire, warm-acquire, and
+    /// final-lease release so eviction always picks the true LRU idle server.
+    last_used: u64,
+}
+
+struct StartingEntry {
+    signal: Arc<Notify>,
+    abort: Option<tokio::task::AbortHandle>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct StartingCleanupGuard {
+    pool: Arc<LspProcessPool>,
+    key: PoolKey,
+    signal: Arc<Notify>,
+    armed: bool,
+}
+
+impl Drop for StartingCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Panic/abort safety: guarantee `state.starting` never leaks a dead key and
+        // waiters + `close_all` always wake (`LSP-6`).
+        if let Ok(mut state) = self.pool.state.try_lock() {
+            if state
+                .starting
+                .get(&self.key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.signal, &self.signal))
+            {
+                state.starting.remove(&self.key);
+            }
+            drop(state);
+            self.signal.notify_waiters();
+            self.pool.lifecycle.notify_waiters();
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pool = self.pool.clone();
+            let key = self.key.clone();
+            let signal = self.signal.clone();
+            handle.spawn(async move {
+                let mut state = pool.state.lock().await;
+                if state
+                    .starting
+                    .get(&key)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.signal, &signal))
+                {
+                    state.starting.remove(&key);
+                }
+                drop(state);
+                signal.notify_waiters();
+                pool.lifecycle.notify_waiters();
+            });
+        } else {
+            self.signal.notify_waiters();
+            self.pool.lifecycle.notify_waiters();
+        }
+    }
 }
 
 #[derive(Default)]
 struct PoolState {
     entries: HashMap<PoolKey, PoolEntry>,
-    starting: HashMap<PoolKey, Arc<Notify>>,
+    starting: HashMap<PoolKey, StartingEntry>,
+    access_seq: u64,
     shutdowns_in_flight: usize,
     closed: bool,
+}
+
+impl PoolState {
+    fn next_access_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.saturating_add(1);
+        self.access_seq
+    }
 }
 
 struct FailureRecord {
@@ -462,6 +592,7 @@ pub struct LspProcessPool {
     failures: Mutex<HashMap<PoolKey, FailureRecord>>,
     orphaned_releases: std::sync::Mutex<Vec<OrphanedRelease>>,
     leases_total: AtomicUsize,
+    max_servers: AtomicUsize,
     generation: Arc<AtomicU64>,
     lifecycle: Notify,
     config: PoolConfig,
@@ -469,15 +600,32 @@ pub struct LspProcessPool {
 
 impl LspProcessPool {
     pub fn new(config: PoolConfig) -> Arc<Self> {
+        let max_servers = config.max_servers.max(1);
         Arc::new(Self {
             state: Mutex::new(PoolState::default()),
             failures: Mutex::new(HashMap::new()),
             orphaned_releases: std::sync::Mutex::new(Vec::new()),
             leases_total: AtomicUsize::new(0),
+            max_servers: AtomicUsize::new(max_servers),
             generation: Arc::new(AtomicU64::new(1)),
             lifecycle: Notify::new(),
             config,
         })
+    }
+
+    pub fn max_servers(&self) -> usize {
+        self.max_servers.load(Ordering::Acquire)
+    }
+
+    pub fn idle_shutdown(&self) -> Option<Duration> {
+        self.config.idle_shutdown
+    }
+
+    /// Raises the pool's `max_servers` budget if a project `slim.toml`
+    /// requests more concurrent servers without shrinking below the host floor.
+    pub fn raise_max_servers(&self, min_servers: usize) {
+        self.max_servers
+            .fetch_max(min_servers.max(1), Ordering::AcqRel);
     }
 
     pub fn generation(&self) -> u64 {
@@ -544,7 +692,9 @@ impl LspProcessPool {
                     // their Arc and decrement normally on drop, while the
                     // missing entry makes release_if_zero a no-op.
                     let mut dead = state.entries.remove(&key).expect("entry checked above");
-                    drop(dead.idle_task.take());
+                    if let Some(task) = dead.idle_task.take() {
+                        task.abort();
+                    }
                     state.shutdowns_in_flight = state.shutdowns_in_flight.saturating_add(1);
                     self.bump_generation();
                     drop(state);
@@ -552,10 +702,13 @@ impl LspProcessPool {
                     tokio::spawn(async move { this.finish_shutdown(dead).await });
                     continue;
                 }
-                if let Some(entry) = state.entries.get_mut(&key) {
+                if state.entries.contains_key(&key) {
+                    let seq = state.next_access_seq();
+                    let entry = state.entries.get_mut(&key).expect("checked contains_key");
                     if let Some(task) = entry.idle_task.take() {
                         task.abort();
                     }
+                    entry.last_used = seq;
                     entry.leases.fetch_add(1, Ordering::AcqRel);
                     self.leases_total.fetch_add(1, Ordering::AcqRel);
                     return Ok(Lease {
@@ -566,23 +719,26 @@ impl LspProcessPool {
                     });
                 }
 
-                if let Some(signal) = state.starting.get(&key) {
-                    let mut waiter = Box::pin(signal.clone().notified_owned());
+                if let Some(entry) = state.starting.get(&key) {
+                    let mut waiter = Box::pin(entry.signal.clone().notified_owned());
                     waiter.as_mut().enable();
                     Some(waiter)
                 } else {
                     // A live process occupies a slot whether leased or not,
                     // but a zero-lease (idle or orphaned) entry is evicted
-                    // under pressure instead of failing the acquire.
+                    // least-recently-used first under pressure instead of
+                    // failing the acquire.
+                    let max_servers = self.max_servers();
                     let occupied = state.entries.len().saturating_add(state.starting.len());
-                    if occupied >= self.config.max_servers.max(1) {
-                        let idle_key = state.entries.iter().find_map(|(key, entry)| {
-                            (entry.leases.load(Ordering::Acquire) == 0).then(|| key.clone())
-                        });
+                    if occupied >= max_servers {
+                        let idle_key = state
+                            .entries
+                            .iter()
+                            .filter(|(_, entry)| entry.leases.load(Ordering::Acquire) == 0)
+                            .min_by_key(|(_, entry)| entry.last_used)
+                            .map(|(key, _)| key.clone());
                         let Some(idle_key) = idle_key else {
-                            return Err(PoolError::ServerLimit {
-                                limit: self.config.max_servers.max(1),
-                            });
+                            return Err(PoolError::ServerLimit { limit: max_servers });
                         };
                         let mut idle = state
                             .entries
@@ -599,8 +755,125 @@ impl LspProcessPool {
                         continue;
                     }
                     let signal = Arc::new(Notify::new());
-                    state.starting.insert(key.clone(), signal.clone());
-                    leader_signal = Some(signal);
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let this = self.clone();
+                    let key_spawn = key.clone();
+                    let spec_id = spec.id.clone();
+                    let signal_spawn = signal.clone();
+                    let cancelled_spawn = cancelled.clone();
+                    let root_spawn = root.clone();
+                    let spec_spawn = spec.clone();
+                    let init_spawn = initialization_options.clone();
+                    let settings_spawn = settings.clone();
+                    let opts_spawn = transport_options.clone();
+                    let join_handle = tokio::spawn(async move {
+                        let mut cleanup = StartingCleanupGuard {
+                            pool: this.clone(),
+                            key: key_spawn.clone(),
+                            signal: signal_spawn.clone(),
+                            armed: true,
+                        };
+                        let started = this
+                            .start_server(
+                                root_spawn,
+                                spec_spawn,
+                                &init_spawn,
+                                &settings_spawn,
+                                opts_spawn,
+                                max_open_documents,
+                            )
+                            .await;
+
+                        match started {
+                            Ok((instance, process)) => {
+                                let aborted = cancelled_spawn.load(Ordering::Acquire);
+                                this.failures.lock().await.remove(&key_spawn);
+                                let mut state = this.state.lock().await;
+                                let owns_flight = state
+                                    .starting
+                                    .get(&key_spawn)
+                                    .is_some_and(|current| Arc::ptr_eq(&current.signal, &signal_spawn));
+                                if !owns_flight || state.closed || aborted {
+                                    let reason = if state.closed || aborted {
+                                        "process pool closed during server startup"
+                                    } else {
+                                        "server startup was superseded"
+                                    };
+                                    drop(state);
+                                    stop_server(&instance, process).await;
+                                    if owns_flight {
+                                        let mut state = this.state.lock().await;
+                                        if state
+                                            .starting
+                                            .get(&key_spawn)
+                                            .is_some_and(|current| Arc::ptr_eq(&current.signal, &signal_spawn))
+                                        {
+                                            state.starting.remove(&key_spawn);
+                                        }
+                                    }
+                                    cleanup.armed = false;
+                                    signal_spawn.notify_waiters();
+                                    this.lifecycle.notify_waiters();
+                                    return Err(PoolError::Unavailable {
+                                        server: spec_id,
+                                        reason: reason.into(),
+                                    });
+                                }
+                                state.starting.remove(&key_spawn);
+                                cleanup.armed = false;
+                                let leases = Arc::new(AtomicUsize::new(1));
+                                let seq = state.next_access_seq();
+                                state.entries.insert(
+                                    key_spawn.clone(),
+                                    PoolEntry {
+                                        instance: instance.clone(),
+                                        process,
+                                        leases: leases.clone(),
+                                        idle_task: None,
+                                        last_used: seq,
+                                    },
+                                );
+                                this.leases_total.fetch_add(1, Ordering::AcqRel);
+                                this.bump_generation();
+                                drop(state);
+                                signal_spawn.notify_waiters();
+                                Ok(Lease {
+                                    pool: this.clone(),
+                                    key: key_spawn,
+                                    instance,
+                                    leases,
+                                })
+                            }
+                            Err(error) => {
+                                this.record_failure(&key_spawn).await;
+                                let mut state = this.state.lock().await;
+                                if state
+                                    .starting
+                                    .get(&key_spawn)
+                                    .is_some_and(|current| Arc::ptr_eq(&current.signal, &signal_spawn))
+                                {
+                                    state.starting.remove(&key_spawn);
+                                }
+                                cleanup.armed = false;
+                                drop(state);
+                                signal_spawn.notify_waiters();
+                                this.lifecycle.notify_waiters();
+                                Err(PoolError::Unavailable {
+                                    server: spec_id,
+                                    reason: error,
+                                })
+                            }
+                        }
+                    });
+                    state.starting.insert(
+                        key.clone(),
+                        StartingEntry {
+                            signal: signal.clone(),
+                            abort: Some(join_handle.abort_handle()),
+                            cancelled,
+                        },
+                    );
+                    leader_signal = Some(join_handle);
                     None
                 }
             };
@@ -610,105 +883,17 @@ impl LspProcessPool {
                 continue;
             }
 
-            let signal = leader_signal.expect("leader registers a singleflight signal");
-            // The pool owns initialization, not the first consumer. Dropping
-            // its JoinHandle detaches startup; its eventual Lease is dropped
-            // normally, while other consumers still observe the shared flight.
-            let this = self.clone();
-            let initialization_options = initialization_options.clone();
-            let settings = settings.clone();
-            return tokio::spawn(async move {
-                let started = this
-                    .start_server(
-                        root.clone(),
-                        spec.clone(),
-                        &initialization_options,
-                        &settings,
-                        transport_options.clone(),
-                        max_open_documents,
-                    )
-                    .await;
-
-                match started {
-                    Ok((instance, process)) => {
-                        this.failures.lock().await.remove(&key);
-                        let mut state = this.state.lock().await;
-                        let owns_flight = state
-                            .starting
-                            .get(&key)
-                            .is_some_and(|current| Arc::ptr_eq(current, &signal));
-                        if !owns_flight || state.closed {
-                            let reason = if state.closed {
-                                "process pool closed during server startup"
-                            } else {
-                                "server startup was superseded"
-                            };
-                            drop(state);
-                            stop_server(&instance, process).await;
-                            if owns_flight {
-                                let mut state = this.state.lock().await;
-                                if state
-                                    .starting
-                                    .get(&key)
-                                    .is_some_and(|current| Arc::ptr_eq(current, &signal))
-                                {
-                                    state.starting.remove(&key);
-                                }
-                            }
-                            signal.notify_waiters();
-                            this.lifecycle.notify_waiters();
-                            return Err(PoolError::Unavailable {
-                                server: spec.id.clone(),
-                                reason: reason.into(),
-                            });
-                        }
-                        state.starting.remove(&key);
-                        let leases = Arc::new(AtomicUsize::new(1));
-                        state.entries.insert(
-                            key.clone(),
-                            PoolEntry {
-                                instance: instance.clone(),
-                                process,
-                                leases: leases.clone(),
-                                idle_task: None,
-                            },
-                        );
-                        this.leases_total.fetch_add(1, Ordering::AcqRel);
-                        this.bump_generation();
-                        drop(state);
-                        signal.notify_waiters();
-                        Ok(Lease {
-                            pool: this.clone(),
-                            key,
-                            instance,
-                            leases,
-                        })
-                    }
-                    Err(error) => {
-                        this.record_failure(&key).await;
-                        let mut state = this.state.lock().await;
-                        if state
-                            .starting
-                            .get(&key)
-                            .is_some_and(|current| Arc::ptr_eq(current, &signal))
-                        {
-                            state.starting.remove(&key);
-                        }
-                        drop(state);
-                        signal.notify_waiters();
-                        this.lifecycle.notify_waiters();
-                        Err(PoolError::Unavailable {
-                            server: spec.id.clone(),
-                            reason: error,
-                        })
-                    }
-                }
-            })
-            .await
-            .map_err(|error| PoolError::Unavailable {
-                server: "language server".into(),
-                reason: format!("startup task failed: {error}"),
-            })?;
+            let join_handle = leader_signal.expect("leader registers a singleflight handle");
+            return join_handle
+                .await
+                .map_err(|error| PoolError::Unavailable {
+                    server: spec.id.clone(),
+                    reason: if error.is_cancelled() {
+                        "process pool closed during server startup".into()
+                    } else {
+                        format!("startup task failed: {error}")
+                    },
+                })?;
         }
     }
 
@@ -825,7 +1010,9 @@ impl LspProcessPool {
             // Warm-only callers never start a replacement; evict the dead
             // entry so the next full acquire starts fresh.
             let mut dead = state.entries.remove(&key).expect("entry checked above");
-            drop(dead.idle_task.take());
+            if let Some(task) = dead.idle_task.take() {
+                task.abort();
+            }
             state.shutdowns_in_flight = state.shutdowns_in_flight.saturating_add(1);
             self.bump_generation();
             drop(state);
@@ -833,10 +1020,15 @@ impl LspProcessPool {
             tokio::spawn(async move { this.finish_shutdown(dead).await });
             return None;
         }
+        if !state.entries.contains_key(&key) {
+            return None;
+        }
+        let seq = state.next_access_seq();
         let entry = state.entries.get_mut(&key)?;
         if let Some(task) = entry.idle_task.take() {
             task.abort();
         }
+        entry.last_used = seq;
         entry.leases.fetch_add(1, Ordering::AcqRel);
         self.leases_total.fetch_add(1, Ordering::AcqRel);
         Some(Lease {
@@ -854,15 +1046,17 @@ impl LspProcessPool {
         leases: &Arc<AtomicUsize>,
     ) {
         let mut state = self.state.lock().await;
-        let Some(entry) = state.entries.get_mut(key) else {
-            return;
-        };
-        if !Arc::ptr_eq(&entry.instance, expected)
-            || !Arc::ptr_eq(&entry.leases, leases)
-            || entry.leases.load(Ordering::Acquire) != 0
-        {
+        let matches = state.entries.get(key).is_some_and(|entry| {
+            Arc::ptr_eq(&entry.instance, expected)
+                && Arc::ptr_eq(&entry.leases, leases)
+                && entry.leases.load(Ordering::Acquire) == 0
+        });
+        if !matches {
             return;
         }
+        let seq = state.next_access_seq();
+        let entry = state.entries.get_mut(key).expect("checked above");
+        entry.last_used = seq;
         if entry.instance.is_closed() {
             // A retired generation (e.g. a project input changed) serves no
             // caller; stop its process now instead of at idle or next acquire.
@@ -929,6 +1123,13 @@ impl LspProcessPool {
         let entries = {
             let mut state = self.state.lock().await;
             state.closed = true;
+            for entry in state.starting.values() {
+                entry.cancelled.store(true, Ordering::Release);
+                if let Some(abort) = &entry.abort {
+                    abort.abort();
+                }
+                entry.signal.notify_waiters();
+            }
             let entries: Vec<PoolEntry> = state.entries.drain().map(|(_, entry)| entry).collect();
             self.bump_generation();
             entries
@@ -1050,5 +1251,199 @@ mod tests {
         assert_ne!(key, PoolKey::new(root, &changed, &init, &settings));
         assert_ne!(key, PoolKey::new(root, &spec, &json!({}), &settings));
         assert_ne!(key, PoolKey::new(root, &spec, &init, &json!({})));
+    }
+
+    struct InMemoryLspFactory;
+
+    impl ProcessFactory for InMemoryLspFactory {
+        fn spawn(&self, _spec: &ServerSpec, _root: &Path) -> Result<SpawnedServer, String> {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+                let (read_half, mut write_half) = tokio::io::split(server);
+                let mut reader = BufReader::new(read_half);
+                loop {
+                    let mut content_len = None;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let n = reader.read_line(&mut line).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                            content_len = rest.trim().parse::<usize>().ok();
+                        }
+                    }
+                    let Some(len) = content_len else {
+                        continue;
+                    };
+                    let mut body = vec![0u8; len];
+                    if reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let msg: Value = match serde_json::from_slice(&body) {
+                        Ok(val) => val,
+                        Err(_) => return,
+                    };
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    if let Some(id) = msg.get("id") {
+                        let result = match method {
+                            "initialize" => json!({ "capabilities": {} }),
+                            _ => Value::Null,
+                        };
+                        let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                        let bytes = serde_json::to_vec(&reply).unwrap();
+                        let header = format!("Content-Length: {}\r\n\r\n", bytes.len());
+                        if write_half.write_all(header.as_bytes()).await.is_err()
+                            || write_half.write_all(&bytes).await.is_err()
+                            || write_half.flush().await.is_err()
+                        {
+                            return;
+                        }
+                    } else if method == "exit" {
+                        return;
+                    }
+                }
+            });
+            Ok(SpawnedServer::new(
+                Box::new(client),
+                Arc::new(Mutex::new(String::new())),
+                None,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn evicts_least_recently_used_idle_server_when_at_capacity() {
+        let base = std::env::temp_dir().join(format!(
+            "slim-lsp-pool-lru-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root_a = base.join("a");
+        let root_b = base.join("b");
+        let root_c = base.join("c");
+        for dir in [&root_a, &root_b, &root_c] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let root_a = std::fs::canonicalize(&root_a).unwrap();
+        let root_b = std::fs::canonicalize(&root_b).unwrap();
+        let root_c = std::fs::canonicalize(&root_c).unwrap();
+        let spec = crate::discovery::rust_analyzer_spec("mock-ra".into());
+        let pool = LspProcessPool::new(PoolConfig {
+            idle_shutdown: None,
+            max_servers: 2,
+            factory: Arc::new(InMemoryLspFactory),
+            ..PoolConfig::default()
+        });
+        let opts = crate::transport::TransportOptions::default();
+
+        // Acquire A then B and release both.
+        let lease_a = pool
+            .acquire(root_a.clone(), spec.clone(), &json!({}), &json!({}), opts.clone(), 4)
+            .await
+            .unwrap();
+        drop(lease_a);
+        let lease_b = pool
+            .acquire(root_b.clone(), spec.clone(), &json!({}), &json!({}), opts.clone(), 4)
+            .await
+            .unwrap();
+        drop(lease_b);
+        // Re-acquire A so B becomes the least-recently-used idle entry.
+        let lease_a2 = pool
+            .acquire(root_a.clone(), spec.clone(), &json!({}), &json!({}), opts.clone(), 4)
+            .await
+            .unwrap();
+        drop(lease_a2);
+        // Wait briefly for drop-spawned release_if_zero tasks to update last_used.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Acquiring C at capacity 2 must evict B (oldest last_used), keeping A warm.
+        let lease_c = pool
+            .acquire(root_c.clone(), spec.clone(), &json!({}), &json!({}), opts, 4)
+            .await
+            .unwrap();
+        assert!(
+            pool.acquire_warm(&root_a, &spec, &json!({}), &json!({}))
+                .await
+                .is_some(),
+            "recently used server A must survive LRU eviction"
+        );
+        assert!(
+            pool.acquire_warm(&root_b, &spec, &json!({}), &json!({}))
+                .await
+                .is_none(),
+            "least recently used server B must be evicted"
+        );
+        drop(lease_c);
+
+        // Raising max_servers never shrinks below current budget.
+        assert_eq!(pool.max_servers(), 2);
+        pool.raise_max_servers(1);
+        assert_eq!(pool.max_servers(), 2);
+        pool.raise_max_servers(5);
+        assert_eq!(pool.max_servers(), 5);
+
+        pool.close_all().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn close_all_aborts_stuck_startup_promptly() {
+        struct HangingFactory;
+        impl ProcessFactory for HangingFactory {
+            fn spawn(&self, _spec: &ServerSpec, _root: &Path) -> Result<SpawnedServer, String> {
+                let (client_in, _server_out) = tokio::io::duplex(256);
+                let (_server_in, client_out) = tokio::io::duplex(256);
+                Ok(SpawnedServer::from_split(
+                    Box::new(client_in),
+                    Box::new(client_out),
+                    Arc::new(Mutex::new(String::new())),
+                    None,
+                ))
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "slim-lsp-close-hang-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = LspProcessPool::new(PoolConfig {
+            idle_shutdown: None,
+            max_servers: 2,
+            factory: Arc::new(HangingFactory),
+            ..PoolConfig::default()
+        });
+        let spec = crate::discovery::rust_analyzer_spec("mock-hang".into());
+        let opts = crate::transport::TransportOptions {
+            request_timeout: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let pool_acq = pool.clone();
+        let dir_acq = dir.clone();
+        let acq = tokio::spawn(async move {
+            pool_acq
+                .acquire(dir_acq, spec, &serde_json::json!({}), &serde_json::json!({}), opts, 4)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::timeout(Duration::from_millis(500), pool.close_all())
+            .await
+            .expect("close_all must abort stuck starting tasks promptly");
+        assert!(acq.await.unwrap().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

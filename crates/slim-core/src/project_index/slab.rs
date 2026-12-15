@@ -1,9 +1,9 @@
 //! Shared UTF-8 file slab with line-start offsets, SHA-256 digests, and
 //! lazy-cached structural [`OutlineSymbol`] extraction.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, Metadata};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
@@ -18,11 +18,12 @@ pub const MAX_SLAB_BYTES: usize = 48 * 1024 * 1024;
 pub const MAX_SLAB_FILE_BYTES: usize = 2 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
-/// Lightweight file version stamp (length + mtime + platform file identity).
+/// Lightweight file version stamp (length + mtime + ctime + platform file identity).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CachedFileVersion {
     pub len: u64,
     pub modified: Option<SystemTime>,
+    pub ctime: Option<(i64, i64)>,
     pub dev_id: Option<u64>,
     pub file_id: Option<u64>,
 }
@@ -30,15 +31,20 @@ pub struct CachedFileVersion {
 impl CachedFileVersion {
     pub fn from_metadata(meta: &Metadata) -> Self {
         #[cfg(unix)]
-        let (dev_id, file_id) = {
+        let (dev_id, file_id, ctime) = {
             use std::os::unix::fs::MetadataExt;
-            (Some(meta.dev()), Some(meta.ino()))
+            (
+                Some(meta.dev()),
+                Some(meta.ino()),
+                Some((meta.ctime(), meta.ctime_nsec())),
+            )
         };
         #[cfg(not(unix))]
-        let (dev_id, file_id) = (None, None);
+        let (dev_id, file_id, ctime) = (None, None, None);
         Self {
             len: meta.len(),
             modified: meta.modified().ok(),
+            ctime,
             dev_id,
             file_id,
         }
@@ -177,6 +183,7 @@ struct SlabSlot {
 #[derive(Debug)]
 pub(crate) struct FileSlab {
     entries: HashMap<PathBuf, SlabSlot>,
+    lru: BTreeSet<(u64, PathBuf)>,
     total_bytes: usize,
     max_bytes: usize,
     clock: u64,
@@ -189,6 +196,7 @@ impl FileSlab {
     pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            lru: BTreeSet::new(),
             total_bytes: 0,
             max_bytes,
             clock: 0,
@@ -204,6 +212,19 @@ impl FileSlab {
 
     pub(crate) fn contains_key(&self, path: &Path) -> bool {
         self.entries.contains_key(path)
+    }
+
+    pub(crate) fn contains_verified(&self, path: &Path) -> bool {
+        self.entries
+            .get(path)
+            .is_some_and(|slot| slot.verified_gen == self.unstat_gen)
+    }
+
+    fn touch_lru(&mut self, path: &Path, old_ts: u64, new_ts: u64) {
+        if old_ts != new_ts {
+            self.lru.remove(&(old_ts, path.to_path_buf()));
+            self.lru.insert((new_ts, path.to_path_buf()));
+        }
     }
 
     pub(crate) fn stats(&self) -> (usize, usize, u64, u64) {
@@ -225,6 +246,9 @@ impl FileSlab {
                 return None;
             }
         } else {
+            if !self.entries.contains_key(path) {
+                return None;
+            }
             let meta = fs::metadata(path).ok()?;
             let current = CachedFileVersion::from_metadata(&meta);
             let matches = self
@@ -239,15 +263,22 @@ impl FileSlab {
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
         let unstat_gen = self.unstat_gen;
-        if let Some(slot) = self.entries.get_mut(path) {
+        let mut touch_prev = None;
+        let out = if let Some(slot) = self.entries.get_mut(path) {
+            touch_prev = Some(slot.last_used);
             slot.last_used = clock;
             if !trust_watcher {
                 slot.verified_gen = unstat_gen;
             }
             self.hits = self.hits.saturating_add(1);
-            return Some(Arc::clone(&slot.file));
+            Some(Arc::clone(&slot.file))
+        } else {
+            None
+        };
+        if let Some(prev) = touch_prev {
+            self.touch_lru(path, prev, clock);
         }
-        None
+        out
     }
 
     /// Looks up `path` verifying against already-obtained `meta`.
@@ -268,27 +299,47 @@ impl FileSlab {
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
         let unstat_gen = self.unstat_gen;
-        if let Some(slot) = self.entries.get_mut(path) {
+        let mut touch_prev = None;
+        let out = if let Some(slot) = self.entries.get_mut(path) {
+            touch_prev = Some(slot.last_used);
             slot.last_used = clock;
             slot.verified_gen = unstat_gen;
             self.hits = self.hits.saturating_add(1);
-            return Some(Arc::clone(&slot.file));
+            Some(Arc::clone(&slot.file))
+        } else {
+            None
+        };
+        if let Some(prev) = touch_prev {
+            self.touch_lru(path, prev, clock);
         }
-        None
+        out
     }
 
     /// True when `path` was synchronously populated by `notify_local_write`
     /// and its cached version still matches on-disk `meta` (FSEvents echo).
+    /// Consumes the single-use `from_local_write` flag once matched (`PI-15`).
     pub(crate) fn matches_local_write_meta(&mut self, path: &Path, meta: &Metadata) -> bool {
         let current = CachedFileVersion::from_metadata(meta);
-        if let Some(slot) = self.entries.get_mut(path) {
+        self.clock = self.clock.saturating_add(1);
+        let clock = self.clock;
+        let mut touch_prev = None;
+        let matched = if let Some(slot) = self.entries.get_mut(path) {
             if slot.from_local_write && slot.file.version == current {
-                self.clock = self.clock.saturating_add(1);
-                slot.last_used = self.clock;
-                return true;
+                slot.from_local_write = false;
+                touch_prev = Some(slot.last_used);
+                slot.last_used = clock;
+                true
+            } else {
+                slot.from_local_write = false;
+                false
             }
+        } else {
+            false
+        };
+        if let Some(prev) = touch_prev {
+            self.touch_lru(path, prev, clock);
         }
-        false
+        matched
     }
 
     pub(crate) fn record_miss(&mut self) {
@@ -310,15 +361,11 @@ impl FileSlab {
             return;
         }
         if let Some(prev) = self.entries.remove(&file.path) {
+            self.lru.remove(&(prev.last_used, file.path.clone()));
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
         }
-        while self.total_bytes.saturating_add(bytes) > self.max_bytes && !self.entries.is_empty() {
-            let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, slot)| slot.last_used)
-                .map(|(k, _)| k.clone())
-            else {
+        while self.total_bytes.saturating_add(bytes) > self.max_bytes && !self.lru.is_empty() {
+            let Some((_, oldest_key)) = self.lru.pop_first() else {
                 break;
             };
             if let Some(removed) = self.entries.remove(&oldest_key) {
@@ -327,6 +374,7 @@ impl FileSlab {
         }
         self.clock = self.clock.saturating_add(1);
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.lru.insert((self.clock, file.path.clone()));
         self.entries.insert(
             file.path.clone(),
             SlabSlot {
@@ -350,6 +398,7 @@ impl FileSlab {
             return false;
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.lru.insert((0, file.path.clone()));
         self.entries.insert(
             file.path.clone(),
             SlabSlot {
@@ -366,23 +415,70 @@ impl FileSlab {
 
     pub(crate) fn remove(&mut self, path: &Path) {
         if let Some(removed) = self.entries.remove(path) {
+            self.lru.remove(&(removed.last_used, path.to_path_buf()));
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
         }
     }
 
+    pub(crate) fn keys_with_prefix(&self, prefix: &Path) -> Vec<PathBuf> {
+        self.entries
+            .keys()
+            .filter(|k| *k == prefix || k.starts_with(prefix))
+            .cloned()
+            .collect()
+    }
+
+    /// Removes `path` and any cached descendant under `path` (directory rename/delete).
+    /// Returns `true` if any strict descendant under `path` was removed.
+    pub(crate) fn remove_path_or_prefix(&mut self, path: &Path) -> bool {
+        let matches: Vec<PathBuf> = self
+            .entries
+            .keys()
+            .filter(|k| *k == path || k.starts_with(path))
+            .cloned()
+            .collect();
+        let mut removed_descendant = false;
+        for key in matches {
+            if key != path {
+                removed_descendant = true;
+            }
+            self.remove(&key);
+        }
+        removed_descendant
+    }
+
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.lru.clear();
         self.total_bytes = 0;
     }
 }
 
 /// Reads a UTF-8 file from disk if it fits [`MAX_SLAB_FILE_BYTES`] and is not binary.
+/// Uses one opened FD and re-checks metadata after reading to eliminate path/in-place TOCTOU (`PI-14`).
 pub(crate) fn load_utf8_for_slab(path: &Path) -> io::Result<Option<CachedFile>> {
-    let meta = fs::metadata(path)?;
-    if !meta.is_file() || meta.len() as usize > MAX_SLAB_FILE_BYTES {
+    let mut file = fs::File::open(path)?;
+    let meta_before = file.metadata()?;
+    if !meta_before.is_file() || meta_before.len() as usize > MAX_SLAB_FILE_BYTES {
         return Ok(None);
     }
-    let raw = fs::read(path)?;
+    let cap = (meta_before.len() as usize).min(MAX_SLAB_FILE_BYTES);
+    let mut raw = Vec::with_capacity(cap);
+    file.by_ref()
+        .take((MAX_SLAB_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_SLAB_FILE_BYTES {
+        return Ok(None);
+    }
+    let meta_after = file.metadata()?;
+    if !meta_after.is_file() || raw.len() as u64 != meta_after.len() {
+        return Ok(None);
+    }
+    let version_before = CachedFileVersion::from_metadata(&meta_before);
+    let version = CachedFileVersion::from_metadata(&meta_after);
+    if version_before != version {
+        return Ok(None);
+    }
     let sniff = &raw[..raw.len().min(BINARY_SNIFF_BYTES)];
     if sniff.contains(&0) {
         return Ok(None);
@@ -390,6 +486,102 @@ pub(crate) fn load_utf8_for_slab(path: &Path) -> io::Result<Option<CachedFile>> 
     let Ok(text) = String::from_utf8(raw) else {
         return Ok(None);
     };
-    let version = CachedFileVersion::from_metadata(&meta);
     Ok(Some(CachedFile::from_utf8(path.to_path_buf(), version, text)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_version(len: u64, ino: u64) -> CachedFileVersion {
+        CachedFileVersion {
+            len,
+            modified: Some(SystemTime::UNIX_EPOCH),
+            ctime: Some((1, 0)),
+            dev_id: Some(1),
+            file_id: Some(ino),
+        }
+    }
+
+    #[test]
+    fn contains_verified_respects_invalidate_unstat_and_prefix_removal_clears_children() {
+        let mut slab = FileSlab::new(4096);
+        let a = Arc::new(CachedFile::from_utf8(
+            PathBuf::from("/ws/dir/a.rs"),
+            synthetic_version(1, 1),
+            "a".into(),
+        ));
+        let b = Arc::new(CachedFile::from_utf8(
+            PathBuf::from("/ws/dir_other/b.rs"),
+            synthetic_version(1, 2),
+            "b".into(),
+        ));
+        slab.insert(a);
+        slab.insert(b);
+        assert!(slab.contains_verified(Path::new("/ws/dir/a.rs")));
+
+        slab.invalidate_unstat();
+        assert!(slab.contains_key(Path::new("/ws/dir/a.rs")));
+        assert!(!slab.contains_verified(Path::new("/ws/dir/a.rs")));
+
+        assert!(slab.remove_path_or_prefix(Path::new("/ws/dir")));
+        assert!(!slab.contains_key(Path::new("/ws/dir/a.rs")));
+        assert!(slab.contains_key(Path::new("/ws/dir_other/b.rs")));
+    }
+
+    #[test]
+    fn matches_local_write_meta_consumes_echo_flag_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-slab-echo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("f.txt");
+        fs::write(&file, "hello").unwrap();
+        let meta = fs::metadata(&file).unwrap();
+
+        let mut slab = FileSlab::new(4096);
+        let cached = Arc::new(CachedFile::from_utf8(
+            file.clone(),
+            CachedFileVersion::from_metadata(&meta),
+            "hello".into(),
+        ));
+        slab.insert_local_write(cached);
+        assert!(slab.matches_local_write_meta(&file, &meta));
+        assert!(!slab.matches_local_write_meta(&file, &meta));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn btree_lru_evicts_oldest_and_preserves_hot_entries() {
+        let mut slab = FileSlab::new(10);
+        let f1 = Arc::new(CachedFile::from_utf8(
+            PathBuf::from("/ws/1.txt"),
+            synthetic_version(5, 1),
+            "12345".into(),
+        ));
+        let f2 = Arc::new(CachedFile::from_utf8(
+            PathBuf::from("/ws/2.txt"),
+            synthetic_version(5, 2),
+            "67890".into(),
+        ));
+        let f3 = Arc::new(CachedFile::from_utf8(
+            PathBuf::from("/ws/3.txt"),
+            synthetic_version(5, 3),
+            "abcde".into(),
+        ));
+        slab.insert(f1);
+        slab.insert(f2);
+        // Touch f1 so f2 becomes the LRU victim.
+        assert!(slab.get_if_valid(Path::new("/ws/1.txt"), true).is_some());
+        slab.insert(f3);
+        assert!(slab.contains_key(Path::new("/ws/1.txt")));
+        assert!(!slab.contains_key(Path::new("/ws/2.txt")));
+        assert!(slab.contains_key(Path::new("/ws/3.txt")));
+    }
 }

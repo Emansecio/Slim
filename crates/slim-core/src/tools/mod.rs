@@ -2425,6 +2425,12 @@ impl ToolRegistry {
             self.services.read.invalidate(&path);
         }
         let display = workspace_display(&path, &prepared.canonical_workspace);
+        let synced_text = written.written_content.as_ref().map(|text| {
+            crate::codeintel::CodeIntelFileUpdate {
+                text: text.clone(),
+                patch: None,
+            }
+        });
         let written_files = vec![(path.clone(), written.written_content, written.written_digest)];
         Ok(ExecutedTool {
             success: true,
@@ -2457,7 +2463,7 @@ impl ToolRegistry {
                 after: written.after,
             }],
             bytes_read: written.bytes_read,
-            synced_text: None,
+            synced_text,
             edit_diff: None,
             process: None,
             presentation: None,

@@ -77,6 +77,9 @@ pub struct SemanticGraph {
     by_stem: HashMap<String, Vec<String>>,
     by_index_dir: HashMap<String, Vec<String>>,
     callers_index: HashMap<String, Vec<(String, usize)>>,
+    test_files: HashSet<String>,
+    node_search_meta: HashMap<String, (String, String)>,
+    total_symbols: usize,
     ready: bool,
     dirty_since_save: usize,
     importers_dirty: bool,
@@ -94,12 +97,16 @@ impl SemanticGraph {
         }
     }
 
+    pub fn mark_unready(&mut self) {
+        self.ready = false;
+    }
+
     pub fn file_count(&self) -> usize {
         self.nodes.len()
     }
 
     pub fn symbol_count(&self) -> usize {
-        self.nodes.values().map(|n| n.symbols.len()).sum()
+        self.total_symbols
     }
 
     pub fn dirty_count(&self) -> usize {
@@ -110,6 +117,64 @@ impl SemanticGraph {
         self.nodes.get(rel_path).is_some_and(|n| {
             n.len == len && n.mtime_secs == mtime_secs && n.mtime_nanos == mtime_nanos
         })
+    }
+
+    pub(crate) fn parse_bytes(
+        rel_path: &str,
+        len: u64,
+        mtime_secs: u64,
+        mtime_nanos: u32,
+        bytes: &[u8],
+    ) -> Option<FileGraphNode> {
+        if bytes.len() > MAX_INDEXED_FILE_BYTES || is_binary_bytes(bytes) {
+            return None;
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        parse_file_node(rel_path, len, mtime_secs, mtime_nanos, text)
+    }
+
+    pub(crate) fn upsert_precomputed_node(&mut self, rel_path: &str, node: Option<FileGraphNode>) {
+        self.upsert_precomputed_node_inner(rel_path, node, true);
+    }
+
+    pub(crate) fn upsert_precomputed_node_deferred(
+        &mut self,
+        rel_path: &str,
+        node: Option<FileGraphNode>,
+    ) {
+        self.upsert_precomputed_node_inner(rel_path, node, false);
+    }
+
+    fn upsert_precomputed_node_inner(
+        &mut self,
+        rel_path: &str,
+        node: Option<FileGraphNode>,
+        rebuild_now: bool,
+    ) {
+        let Some(node) = node else {
+            self.remove_rel_inner(rel_path, rebuild_now);
+            return;
+        };
+        if !self.nodes.contains_key(rel_path) && self.nodes.len() >= MAX_GRAPH_NODES {
+            return;
+        }
+        let existed = self.nodes.contains_key(rel_path);
+        self.remove_from_indexes(rel_path);
+        if let Some(prev) = self.nodes.remove(rel_path) {
+            self.total_symbols = self.total_symbols.saturating_sub(prev.symbols.len());
+        }
+        self.add_to_indexes(&node);
+        self.total_symbols = self.total_symbols.saturating_add(node.symbols.len());
+        self.nodes.insert(rel_path.to_owned(), node);
+        self.dirty_since_save = self.dirty_since_save.saturating_add(1);
+        if self.ready && existed && !self.importers_dirty {
+            self.update_importers_for_existing_node(rel_path);
+        } else {
+            self.importers_dirty = true;
+            if rebuild_now && self.ready {
+                self.rebuild_importers_index();
+            }
+        }
     }
 
     pub fn upsert_bytes(
@@ -127,40 +192,60 @@ impl SemanticGraph {
         if !self.nodes.contains_key(rel_path) && self.nodes.len() >= MAX_GRAPH_NODES {
             return;
         }
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            self.remove_rel(rel_path);
-            return;
-        };
-        let Some(node) = parse_file_node(rel_path, len, mtime_secs, mtime_nanos, text) else {
-            self.remove_rel(rel_path);
-            return;
-        };
-        let existed = self.nodes.contains_key(rel_path);
-        self.remove_from_indexes(rel_path);
-        self.add_to_indexes(&node);
-        self.nodes.insert(rel_path.to_owned(), node);
-        self.dirty_since_save = self.dirty_since_save.saturating_add(1);
-        if self.ready && existed && !self.importers_dirty {
-            self.update_importers_for_existing_node(rel_path);
-        } else {
-            self.importers_dirty = true;
-            if self.ready {
-                self.rebuild_importers_index();
-            }
-        }
+        let node = Self::parse_bytes(rel_path, len, mtime_secs, mtime_nanos, bytes);
+        self.upsert_precomputed_node(rel_path, node);
     }
 
     pub fn remove_rel(&mut self, rel_path: &str) -> bool {
-        if self.nodes.remove(rel_path).is_some() {
-            self.remove_from_indexes(rel_path);
+        self.remove_rel_inner(rel_path, true)
+    }
+
+    fn remove_rel_inner(&mut self, rel_path: &str, rebuild_now: bool) -> bool {
+        self.remove_from_indexes(rel_path);
+        if let Some(removed) = self.nodes.remove(rel_path) {
+            self.total_symbols = self.total_symbols.saturating_sub(removed.symbols.len());
             self.dirty_since_save = self.dirty_since_save.saturating_add(1);
             self.importers_dirty = true;
-            if self.ready {
+            if rebuild_now && self.ready {
                 self.rebuild_importers_index();
             }
             true
         } else {
             false
+        }
+    }
+
+    /// Removes `rel_path` or all descendants `rel_path/...` deferring importer
+    /// index rebuild until [`Self::finish_batch_if_ready`]. Returns `true` if any
+    /// strict descendant was removed (`PI-3`, `PI-B2`).
+    pub(crate) fn remove_rel_or_prefix_deferred(&mut self, rel_path: &str) -> bool {
+        if rel_path.is_empty() {
+            return false;
+        }
+        let matches: Vec<String> = self
+            .nodes
+            .keys()
+            .filter(|r| {
+                *r == rel_path
+                    || (r.len() > rel_path.len()
+                        && r.starts_with(rel_path)
+                        && r.as_bytes()[rel_path.len()] == b'/')
+            })
+            .cloned()
+            .collect();
+        let mut removed_descendant = false;
+        for rel in matches {
+            if rel != rel_path {
+                removed_descendant = true;
+            }
+            self.remove_rel_inner(&rel, false);
+        }
+        removed_descendant
+    }
+
+    pub(crate) fn finish_batch_if_ready(&mut self) {
+        if self.ready && self.importers_dirty {
+            self.rebuild_importers_index();
         }
     }
 
@@ -175,9 +260,11 @@ impl SemanticGraph {
             return false;
         }
         for rel in stale {
-            self.nodes.remove(&rel);
             self.remove_from_indexes(&rel);
-            self.dirty_since_save = self.dirty_since_save.saturating_add(1);
+            if let Some(removed) = self.nodes.remove(&rel) {
+                self.total_symbols = self.total_symbols.saturating_sub(removed.symbols.len());
+                self.dirty_since_save = self.dirty_since_save.saturating_add(1);
+            }
         }
         self.importers_dirty = true;
         true
@@ -377,13 +464,8 @@ impl SemanticGraph {
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
             if !stem.is_empty() {
-                for (cand_rel, cand_node) in &self.nodes {
-                    if cand_node.is_test_file
-                        && (cand_rel.contains(&format!("{stem}_test"))
-                            || cand_rel.contains(&format!("{stem}.test"))
-                            || cand_rel.contains(&format!("{stem}.spec"))
-                            || cand_rel.contains(&format!("test_{stem}")))
-                    {
+                for cand_rel in &self.test_files {
+                    if matches_test_stem(cand_rel, stem) {
                         tests.insert(cand_rel.clone());
                     }
                 }
@@ -532,13 +614,20 @@ impl SemanticGraph {
             || prompt_lower.contains("spec");
 
         let mut scores: HashMap<&str, f64> = HashMap::new();
-        let mut matched_terms_per_file: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut matched_terms_per_file: HashMap<&str, Vec<&String>> = HashMap::new();
 
-        for term in &terms {
-            let lower = term.to_ascii_lowercase();
+        let prepared_terms: Vec<(&String, String, String)> = terms
+            .iter()
+            .map(|term| {
+                let lower = term.to_ascii_lowercase();
+                let slash_lower = format!("/{lower}");
+                (term, lower, slash_lower)
+            })
+            .collect();
 
+        for (term, lower, slash_lower) in &prepared_terms {
             // 1) Exact / lowercase symbol hits (+10 exact)
-            if let Some(defs) = self.symbol_lower_index.get(&lower) {
+            if let Some(defs) = self.symbol_lower_index.get(lower.as_str()) {
                 for (rel, sym_idx) in defs {
                     let is_test = self
                         .nodes
@@ -550,32 +639,28 @@ impl SemanticGraph {
                     matched_terms_per_file
                         .entry(rel.as_str())
                         .or_default()
-                        .push(term.clone());
+                        .push(*term);
                 }
             }
 
             // 2) Path stem / substring match (+8 exact filename stem, +4 substring)
-            for (rel, node) in &self.nodes {
-                let rel_lower = rel.to_ascii_lowercase();
-                let stem = Path::new(rel)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if stem == lower || rel_lower == lower || rel_lower.ends_with(&format!("/{lower}"))
+            for (rel, (rel_lower, stem_lower)) in &self.node_search_meta {
+                if stem_lower == lower
+                    || rel_lower == lower
+                    || rel_lower.ends_with(slash_lower.as_str())
                 {
                     *scores.entry(rel.as_str()).or_insert(0.0) += 8.0;
                     matched_terms_per_file
                         .entry(rel.as_str())
                         .or_default()
-                        .push(term.clone());
-                } else if lower.len() >= 5 && rel_lower.contains(&lower) {
+                        .push(*term);
+                } else if lower.len() >= 5 && rel_lower.contains(lower.as_str()) {
                     *scores.entry(rel.as_str()).or_insert(0.0) += 4.0;
-                    if node.symbols.len() <= 200 {
+                    if self.nodes.get(rel.as_str()).is_some_and(|n| n.symbols.len() <= 200) {
                         matched_terms_per_file
                             .entry(rel.as_str())
                             .or_default()
-                            .push(term.clone());
+                            .push(*term);
                     }
                 }
             }
@@ -701,10 +786,33 @@ impl SemanticGraph {
         (!out.is_empty()).then_some(out)
     }
 
-    pub fn save_snapshot(&mut self, canonical_root: &Path) -> io::Result<()> {
+    pub(crate) fn take_snapshot_nodes(&mut self) -> Vec<FileGraphNode> {
         if self.importers_dirty {
             self.rebuild_importers_index();
         }
+        let mut nodes: Vec<FileGraphNode> = self.nodes.values().cloned().collect();
+        nodes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        self.dirty_since_save = 0;
+        nodes
+    }
+
+    pub(crate) fn serialize_snapshot_nodes(nodes: Vec<FileGraphNode>) -> io::Result<Vec<u8>> {
+        let payload = serde_json::to_vec(&GraphSnapshotDisk { nodes })
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        let mut buf = Vec::with_capacity(GRAPH_MAGIC.len() + payload.len());
+        buf.extend_from_slice(GRAPH_MAGIC);
+        buf.extend_from_slice(&payload);
+        Ok(buf)
+    }
+
+    pub(crate) fn encode_snapshot(&mut self) -> io::Result<Vec<u8>> {
+        let nodes = self.take_snapshot_nodes();
+        Self::serialize_snapshot_nodes(nodes)
+    }
+
+    pub(crate) fn write_snapshot_bytes(canonical_root: &Path, buf: &[u8]) -> io::Result<()> {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let target = graph_snapshot_path_for(canonical_root)?;
         let Some(cache_dir) = target.parent() else {
             return Err(io::Error::new(
@@ -713,30 +821,35 @@ impl SemanticGraph {
             ));
         };
         fs::create_dir_all(cache_dir)?;
-        let tmp = target.with_extension(format!("bin.{}.tmp", std::process::id()));
-
-        let mut nodes: Vec<FileGraphNode> = self.nodes.values().cloned().collect();
-        nodes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-        let payload = serde_json::to_vec(&GraphSnapshotDisk { nodes })
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-        let mut buf = Vec::with_capacity(GRAPH_MAGIC.len() + payload.len());
-        buf.extend_from_slice(GRAPH_MAGIC);
-        buf.extend_from_slice(&payload);
-
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = target.with_extension(format!("bin.{}.{seq}.tmp", std::process::id()));
+        // Rebuildable cache file: atomic temp write + rename avoids partial reads
+        // without blocking on `fsync`.
         let mut file = fs::File::create(&tmp)?;
-        file.write_all(&buf)?;
-        file.sync_all()?;
+        file.write_all(buf)?;
         drop(file);
         fs::rename(&tmp, &target)?;
-        self.dirty_since_save = 0;
         Ok(())
     }
 
+    pub fn save_snapshot(&mut self, canonical_root: &Path) -> io::Result<()> {
+        let buf = self.encode_snapshot()?;
+        Self::write_snapshot_bytes(canonical_root, &buf)
+    }
+
     pub fn load_snapshot(canonical_root: &Path) -> io::Result<Self> {
+        const MAX_GRAPH_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
         let path = graph_snapshot_path_for(canonical_root)?;
         let mut raw = Vec::new();
-        fs::File::open(&path)?.read_to_end(&mut raw)?;
+        fs::File::open(&path)?
+            .take((MAX_GRAPH_SNAPSHOT_BYTES + 1) as u64)
+            .read_to_end(&mut raw)?;
+        if raw.len() > MAX_GRAPH_SNAPSHOT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "graph snapshot exceeds size cap",
+            ));
+        }
         if raw.len() < GRAPH_MAGIC.len() || &raw[..GRAPH_MAGIC.len()] != GRAPH_MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -749,6 +862,7 @@ impl SemanticGraph {
         let mut graph = Self::default();
         for node in disk.nodes {
             graph.add_to_indexes(&node);
+            graph.total_symbols = graph.total_symbols.saturating_add(node.symbols.len());
             graph.nodes.insert(node.rel_path.clone(), node);
         }
         graph.importers_dirty = true;
@@ -775,6 +889,18 @@ impl SemanticGraph {
 
     fn add_to_indexes(&mut self, node: &FileGraphNode) {
         let rel = &node.rel_path;
+        let stem_lower = Path::new(rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        self.node_search_meta
+            .insert(rel.clone(), (rel.to_ascii_lowercase(), stem_lower));
+        if node.is_test_file {
+            self.test_files.insert(rel.clone());
+        } else {
+            self.test_files.remove(rel.as_str());
+        }
         for (idx, sym) in node.symbols.iter().enumerate() {
             if sym.kind == "impl" {
                 continue;
@@ -809,6 +935,8 @@ impl SemanticGraph {
     }
 
     fn remove_from_indexes(&mut self, rel_path: &str) {
+        self.test_files.remove(rel_path);
+        self.node_search_meta.remove(rel_path);
         let Some(old) = self.nodes.get(rel_path) else {
             return;
         };
@@ -1001,6 +1129,23 @@ fn prune_rel_entries(map: &mut HashMap<String, Vec<(String, usize)>>, key: &str,
 
 fn graph_snapshot_path_for(canonical_root: &Path) -> io::Result<PathBuf> {
     cache_subdir_path("graphs", "slim-graph-root-v1\n", canonical_root, "v1.bin")
+}
+
+fn matches_test_stem(cand_rel: &str, stem: &str) -> bool {
+    for suffix in ["_test", ".test", ".spec"] {
+        if let Some(pos) = cand_rel.find(suffix) {
+            if pos >= stem.len() && &cand_rel[pos - stem.len()..pos] == stem {
+                return true;
+            }
+        }
+    }
+    if let Some(pos) = cand_rel.find("test_") {
+        let rest = &cand_rel[pos + "test_".len()..];
+        if rest.starts_with(stem) {
+            return true;
+        }
+    }
+    false
 }
 
 fn normalize_rel_join(base: &Path, rel: &str) -> String {
@@ -1506,7 +1651,7 @@ fn is_stopword(lower: &str) -> bool {
     )
 }
 
-fn extract_query_terms(prompt: &str) -> Vec<String> {
+pub(crate) fn extract_query_terms(prompt: &str) -> Vec<String> {
     let mut terms = Vec::new();
     let mut seen = HashSet::new();
 
@@ -1700,5 +1845,22 @@ fn integration_builds_plan() {
         assert_eq!(reloaded.definitions("refresh_cycle", 4).len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_rel_cleans_symbol_and_caller_indexes() {
+        let mut graph = SemanticGraph::default();
+        let src = "pub fn orphan_fn() {}\npub fn caller_fn() { orphan_fn(); }\n";
+        graph.upsert_bytes("src/mod_a.rs", src.len() as u64, 1, 0, src.as_bytes());
+        graph.mark_ready();
+        assert_eq!(graph.symbol_count(), 2);
+        assert_eq!(graph.definitions("orphan_fn", 4).len(), 1);
+        assert_eq!(graph.callers("orphan_fn", 4).len(), 1);
+
+        assert!(graph.remove_rel("src/mod_a.rs"));
+        assert_eq!(graph.symbol_count(), 0);
+        assert!(graph.definitions("orphan_fn", 4).is_empty());
+        assert!(graph.definitions("ORPHAN_FN", 4).is_empty());
+        assert!(graph.callers("orphan_fn", 4).is_empty());
     }
 }

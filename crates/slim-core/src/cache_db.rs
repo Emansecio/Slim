@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, Mutex, OnceLock,
+    Arc, LazyLock, Mutex,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS provider_responses (
     size_bytes INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
     last_hit_at INTEGER NOT NULL,
-    ttl_secs INTEGER NOT NULL
+    ttl_secs INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_provider_responses_hit ON provider_responses(last_hit_at);
 CREATE INDEX IF NOT EXISTS idx_provider_responses_created ON provider_responses(created_at);
@@ -47,7 +48,9 @@ CREATE TABLE IF NOT EXISTS validation_receipts (
     stderr TEXT NOT NULL,
     duration_ms INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
-    ttl_secs INTEGER NOT NULL
+    ttl_secs INTEGER NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_validation_receipts_created ON validation_receipts(created_at);
 
@@ -59,10 +62,15 @@ CREATE TABLE IF NOT EXISTS http_catalogs (
     fetched_at INTEGER NOT NULL,
     PRIMARY KEY (url, scope_key)
 );
+CREATE INDEX IF NOT EXISTS idx_http_catalogs_fetched ON http_catalogs(fetched_at);
 "#;
 
 const MAX_PROVIDER_CACHE_BYTES: i64 = 64 * 1024 * 1024;
 const MAX_VALIDATION_CACHE_BYTES: i64 = 32 * 1024 * 1024;
+const MAX_HTTP_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_CATALOG_ROWS: usize = 128;
+const HTTP_CATALOG_MAX_AGE_SECS: i64 = 30 * 86_400;
+const LAST_HIT_REFRESH_SECS: i64 = 3600;
 pub const DEFAULT_PROVIDER_TTL_SECS: u64 = 24 * 3600;
 pub const DEFAULT_VALIDATION_TTL_SECS: u64 = 600;
 
@@ -143,7 +151,8 @@ impl std::fmt::Debug for CacheDb {
     }
 }
 
-static DEFAULT_DB: OnceLock<Option<Arc<CacheDb>>> = OnceLock::new();
+static DEFAULT_DB: LazyLock<Mutex<Option<(PathBuf, Arc<CacheDb>)>>> =
+    LazyLock::new(|| Mutex::new(None));
 
 fn env_disabled() -> bool {
     std::env::var("SLIM_L4_CACHE")
@@ -178,23 +187,47 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
+fn clamp_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn is_corruption_error_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("malformed")
+        || lower.contains("not a database")
+        || lower.contains("corrupt")
+        || lower.contains("file is encrypted")
+}
+
+fn quarantine_corrupt_db(path: &Path) {
+    let ts = now_unix_secs();
+    let quarantine = PathBuf::from(format!("{}.corrupt.{}.{ts}", path.display(), std::process::id()));
+    let _ = fs::rename(path, &quarantine);
+    let _ = fs::remove_file(PathBuf::from(format!("{}-wal", path.display())));
+    let _ = fs::remove_file(PathBuf::from(format!("{}-shm", path.display())));
+}
+
 impl CacheDb {
     /// Returns the shared process-wide L4 database, or `None` when disabled by
-    /// `SLIM_L4_CACHE=0` or when disk initialization fails (fail-open).
+    /// `SLIM_L4_CACHE=0` or when disk initialization fails (retryable on later calls, `CP-7`).
     pub fn default_shared() -> Option<Arc<Self>> {
         if env_disabled() {
             return None;
         }
-        DEFAULT_DB
-            .get_or_init(|| {
-                let path = default_cache_db_path()?;
-                Self::open(&path).ok().map(Arc::new)
-            })
-            .clone()
+        let path = default_cache_db_path()?;
+        let mut guard = DEFAULT_DB.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_path, db)) = guard.as_ref() {
+            if cached_path == &path {
+                return Some(Arc::clone(db));
+            }
+        }
+        let db = Arc::new(Self::open(&path).ok()?);
+        *guard = Some((path, Arc::clone(&db)));
+        Some(db)
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| format!("create cache dir: {e}"))?;
             #[cfg(unix)]
             {
@@ -202,6 +235,17 @@ impl CacheDb {
                 let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
             }
         }
+        match Self::open_once(path) {
+            Ok(db) => Ok(db),
+            Err(err) if is_corruption_error_msg(&err) => {
+                quarantine_corrupt_db(path);
+                Self::open_once(path)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_once(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| format!("open cache db: {e}"))?;
         #[cfg(unix)]
         {
@@ -250,22 +294,22 @@ impl CacheDb {
     // ---- 1. Provider responses -------------------------------------------
 
     pub fn get_provider_response(&self, cache_key: &str) -> Option<String> {
-        let now = now_unix_secs() as i64;
+        let now = clamp_i64(now_unix_secs());
         let conn = self.lock_conn();
-        let row: Option<(String, i64, i64, i64)> = conn
+        let row: Option<(String, i64, i64)> = conn
             .query_row(
-                "SELECT payload_json, created_at, ttl_secs, last_hit_at FROM provider_responses WHERE cache_key = ?1",
+                "SELECT payload_json, expires_at, last_hit_at FROM provider_responses WHERE cache_key = ?1",
                 params![cache_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .ok()
             .flatten();
-        let Some((payload, created_at, ttl_secs, last_hit_at)) = row else {
+        let Some((payload, expires_at, last_hit_at)) = row else {
             PROVIDER_L4_MISSES.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        if now.saturating_sub(created_at) > ttl_secs {
+        if now > expires_at {
             let _ = conn.execute(
                 "DELETE FROM provider_responses WHERE cache_key = ?1",
                 params![cache_key],
@@ -273,7 +317,7 @@ impl CacheDb {
             PROVIDER_L4_MISSES.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        if now.saturating_sub(last_hit_at) >= 60 {
+        if now.saturating_sub(last_hit_at) >= LAST_HIT_REFRESH_SECS {
             let _ = conn.execute(
                 "UPDATE provider_responses SET last_hit_at = ?1 WHERE cache_key = ?2",
                 params![now, cache_key],
@@ -291,22 +335,27 @@ impl CacheDb {
         payload_json: &str,
         ttl_secs: u64,
     ) {
-        let size = payload_json.len() as i64;
+        let Ok(size) = i64::try_from(payload_json.len()) else {
+            return;
+        };
         if size <= 0 || size > 2 * 1024 * 1024 {
             return;
         }
-        let now = now_unix_secs() as i64;
+        let now = clamp_i64(now_unix_secs());
+        let ttl_clamped = clamp_i64(ttl_secs);
+        let expires_at = now.saturating_add(ttl_clamped);
         let conn = self.lock_conn();
         let _ = conn.execute(
-            "INSERT INTO provider_responses(cache_key, provider, model, payload_json, size_bytes, created_at, last_hit_at, ttl_secs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
+            "INSERT INTO provider_responses(cache_key, provider, model, payload_json, size_bytes, created_at, last_hit_at, ttl_secs, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)
              ON CONFLICT(cache_key) DO UPDATE SET
                payload_json = excluded.payload_json,
                size_bytes = excluded.size_bytes,
                created_at = excluded.created_at,
                last_hit_at = excluded.last_hit_at,
-               ttl_secs = excluded.ttl_secs",
-            params![cache_key, provider, model, payload_json, size, now, ttl_secs as i64],
+               ttl_secs = excluded.ttl_secs,
+               expires_at = excluded.expires_at",
+            params![cache_key, provider, model, payload_json, size, now, ttl_clamped, expires_at],
         );
         if self.provider_prune_due(size as u64) {
             prune_provider_table(&conn, now);
@@ -334,11 +383,11 @@ impl CacheDb {
         tree_digest: &[u8; 32],
         env_digest: &[u8; 32],
     ) -> Option<StoredValidationReceipt> {
-        let now = now_unix_secs() as i64;
+        let now = clamp_i64(now_unix_secs());
         let conn = self.lock_conn();
         let row: Option<(Vec<u8>, Vec<u8>, i32, String, String, i64, i64, i64)> = conn
             .query_row(
-                "SELECT tree_digest, env_digest, exit_code, stdout, stderr, duration_ms, created_at, ttl_secs
+                "SELECT tree_digest, env_digest, exit_code, stdout, stderr, duration_ms, created_at, expires_at
                  FROM validation_receipts WHERE receipt_key = ?1",
                 params![receipt_key],
                 |r| {
@@ -357,10 +406,10 @@ impl CacheDb {
             .optional()
             .ok()
             .flatten();
-        let (td, ed, exit_code, stdout, stderr, duration_ms, created_at, ttl_secs) = row?;
+        let (td, ed, exit_code, stdout, stderr, duration_ms, created_at, expires_at) = row?;
         if td.as_slice() != tree_digest
             || ed.as_slice() != env_digest
-            || now.saturating_sub(created_at) > ttl_secs
+            || now > expires_at
         {
             return None;
         }
@@ -387,14 +436,19 @@ impl CacheDb {
         duration_ms: u64,
         ttl_secs: u64,
     ) {
-        if stdout.len() + stderr.len() > 512 * 1024 {
+        let total_bytes = stdout.len().saturating_add(stderr.len());
+        if total_bytes > 512 * 1024 {
             return;
         }
-        let now = now_unix_secs() as i64;
+        let now = clamp_i64(now_unix_secs());
+        let ttl_clamped = clamp_i64(ttl_secs);
+        let expires_at = now.saturating_add(ttl_clamped);
+        let size_bytes = clamp_i64(total_bytes as u64);
+        let duration_clamped = clamp_i64(duration_ms);
         let conn = self.lock_conn();
         let _ = conn.execute(
-            "INSERT INTO validation_receipts(receipt_key, canonical_cwd, command_norm, tree_digest, env_digest, exit_code, stdout, stderr, duration_ms, created_at, ttl_secs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO validation_receipts(receipt_key, canonical_cwd, command_norm, tree_digest, env_digest, exit_code, stdout, stderr, duration_ms, created_at, ttl_secs, size_bytes, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(receipt_key) DO UPDATE SET
                tree_digest = excluded.tree_digest,
                env_digest = excluded.env_digest,
@@ -403,7 +457,9 @@ impl CacheDb {
                stderr = excluded.stderr,
                duration_ms = excluded.duration_ms,
                created_at = excluded.created_at,
-               ttl_secs = excluded.ttl_secs",
+               ttl_secs = excluded.ttl_secs,
+               size_bytes = excluded.size_bytes,
+               expires_at = excluded.expires_at",
             params![
                 receipt_key,
                 canonical_cwd,
@@ -413,9 +469,11 @@ impl CacheDb {
                 exit_code,
                 stdout,
                 stderr,
-                duration_ms as i64,
+                duration_clamped,
                 now,
-                ttl_secs as i64,
+                ttl_clamped,
+                size_bytes,
+                expires_at,
             ],
         );
         if self.validation_puts.fetch_add(1, Ordering::Relaxed) % 16 == 0 {
@@ -444,7 +502,10 @@ impl CacheDb {
     }
 
     pub fn put_catalog(&self, url: &str, scope_key: &str, etag: Option<&str>, body: &[u8]) {
-        let now = now_unix_secs() as i64;
+        if body.len() > MAX_HTTP_CATALOG_BYTES {
+            return;
+        }
+        let now = clamp_i64(now_unix_secs());
         let conn = self.lock_conn();
         let _ = conn.execute(
             "INSERT INTO http_catalogs(url, scope_key, etag, body, fetched_at)
@@ -455,6 +516,7 @@ impl CacheDb {
                fetched_at = excluded.fetched_at",
             params![url, scope_key, etag, body, now],
         );
+        prune_http_catalogs(&conn, now);
     }
 
     pub fn touch_catalog(&self, url: &str, scope_key: &str, etag: Option<&str>) {
@@ -490,23 +552,78 @@ impl CacheDb {
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), String> {
+    // busy_timeout MUST be set before `journal_mode = WAL` (`CP-7`), and
+    // auto_vacuum = INCREMENTAL + journal_size_limit bound file growth (`CP-B3`).
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 1000;
+         PRAGMA auto_vacuum = INCREMENTAL;
+         PRAGMA journal_mode = WAL;
+         PRAGMA journal_size_limit = 8388608;
          PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 5000;
          PRAGMA temp_store = MEMORY;
-         PRAGMA mmap_size = 67108864;
-         PRAGMA cache_size = -16000;",
+         PRAGMA mmap_size = 16777216;
+         PRAGMA cache_size = -4000;",
     )
     .map_err(|e| format!("configure cache pragmas: {e}"))?;
     conn.execute_batch(SCHEMA_SQL)
         .map_err(|e| format!("init cache schema: {e}"))?;
+    migrate_cache_schema(conn)?;
+    Ok(())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn
+        .prepare(&pragma)
+        .map_err(|e| format!("inspect schema {table}: {e}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("query schema {table}: {e}"))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| format!("iterate schema {table}: {e}"))?
+    {
+        let name: String = row.get(1).unwrap_or_default();
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_cache_schema(conn: &Connection) -> Result<(), String> {
+    if !table_has_column(conn, "provider_responses", "expires_at")? {
+        conn.execute_batch(
+            "ALTER TABLE provider_responses ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;
+             UPDATE provider_responses SET expires_at = created_at + ttl_secs WHERE expires_at = 0;",
+        )
+        .map_err(|e| format!("migrate provider_responses.expires_at: {e}"))?;
+    }
+    if !table_has_column(conn, "validation_receipts", "size_bytes")? {
+        conn.execute_batch(
+            "ALTER TABLE validation_receipts ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0;
+             UPDATE validation_receipts SET size_bytes = LENGTH(CAST(stdout AS BLOB)) + LENGTH(CAST(stderr AS BLOB));",
+        )
+        .map_err(|e| format!("migrate validation_receipts.size_bytes: {e}"))?;
+    }
+    if !table_has_column(conn, "validation_receipts", "expires_at")? {
+        conn.execute_batch(
+            "ALTER TABLE validation_receipts ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;
+             UPDATE validation_receipts SET expires_at = created_at + ttl_secs WHERE expires_at = 0;",
+        )
+        .map_err(|e| format!("migrate validation_receipts.expires_at: {e}"))?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_provider_responses_expires ON provider_responses(expires_at);
+         CREATE INDEX IF NOT EXISTS idx_validation_receipts_expires ON validation_receipts(expires_at);",
+    )
+    .map_err(|e| format!("create expiry indexes: {e}"))?;
     Ok(())
 }
 
 fn prune_provider_table(conn: &Connection, now: i64) {
     let _ = conn.execute(
-        "DELETE FROM provider_responses WHERE (?1 - created_at) > ttl_secs",
+        "DELETE FROM provider_responses WHERE expires_at < ?1",
         params![now],
     );
     // Prunes are amortized over several writes, so evict in rounds until the
@@ -534,26 +651,56 @@ fn prune_provider_table(conn: &Connection, now: i64) {
             break;
         }
     }
+    let _ = conn.execute_batch("PRAGMA incremental_vacuum(32);");
 }
 
 fn prune_validation_table(conn: &Connection, now: i64) {
     let _ = conn.execute(
-        "DELETE FROM validation_receipts WHERE (?1 - created_at) > ttl_secs",
+        "DELETE FROM validation_receipts WHERE expires_at < ?1",
         params![now],
     );
-    let total: i64 = conn
-        .query_row(
-            "SELECT COALESCE(SUM(LENGTH(stdout) + LENGTH(stderr)), 0) FROM validation_receipts",
-            [],
-            |r| r.get(0),
-        )
+    for _ in 0..16 {
+        let total: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM validation_receipts",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if total <= MAX_VALIDATION_CACHE_BYTES {
+            break;
+        }
+        let deleted = conn
+            .execute(
+                "DELETE FROM validation_receipts WHERE receipt_key IN (
+                    SELECT receipt_key FROM validation_receipts ORDER BY created_at ASC LIMIT 32
+                 )",
+                [],
+            )
+            .unwrap_or(0);
+        if deleted == 0 {
+            break;
+        }
+    }
+    let _ = conn.execute_batch("PRAGMA incremental_vacuum(32);");
+}
+
+fn prune_http_catalogs(conn: &Connection, now: i64) {
+    let cutoff = now.saturating_sub(HTTP_CATALOG_MAX_AGE_SECS);
+    let _ = conn.execute(
+        "DELETE FROM http_catalogs WHERE fetched_at < ?1",
+        params![cutoff],
+    );
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM http_catalogs", [], |r| r.get(0))
         .unwrap_or(0);
-    if total > MAX_VALIDATION_CACHE_BYTES {
+    if count as usize > MAX_HTTP_CATALOG_ROWS {
+        let excess = (count as usize).saturating_sub(MAX_HTTP_CATALOG_ROWS) as i64;
         let _ = conn.execute(
-            "DELETE FROM validation_receipts WHERE receipt_key IN (
-                SELECT receipt_key FROM validation_receipts ORDER BY created_at ASC LIMIT 32
+            "DELETE FROM http_catalogs WHERE rowid IN (
+                SELECT rowid FROM http_catalogs ORDER BY fetched_at ASC LIMIT ?1
              )",
-            [],
+            params![excess],
         );
     }
 }
@@ -620,9 +767,9 @@ mod tests {
         let conn = db.lock_conn();
         let past = now_unix_secs() as i64 - 1000;
         conn.execute(
-            "INSERT INTO provider_responses(cache_key, provider, model, payload_json, size_bytes, created_at, last_hit_at, ttl_secs)
-             VALUES (?1, 'p', 'm', '[]', 2, ?2, ?2, 1)",
-            params![key, past],
+            "INSERT INTO provider_responses(cache_key, provider, model, payload_json, size_bytes, created_at, last_hit_at, ttl_secs, expires_at)
+             VALUES (?1, 'p', 'm', '[]', 2, ?2, ?2, 1, ?3)",
+            params![key, past, past + 1],
         )
         .expect("insert expired row");
     }
@@ -665,5 +812,48 @@ mod tests {
         assert!(!db.provider_prune_due(PROVIDER_PRUNE_BYTES - 1));
         assert!(db.provider_prune_due(1), "accumulated bytes reach the budget");
         assert!(!db.provider_prune_due(1));
+    }
+
+    #[test]
+    fn corrupt_db_recovers_and_large_ttl_does_not_wrap() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "slim-cache-corrupt-{}-{nanos}.sqlite",
+            std::process::id()
+        ));
+        fs::write(&path, b"not a valid sqlite database payload").unwrap();
+
+        let db = CacheDb::open(&path).expect("corrupt db should quarantine and recover");
+        db.put_provider_response("max-ttl", "openai", "gpt", r#"["ok"]"#, u64::MAX);
+        assert_eq!(db.get_provider_response("max-ttl").as_deref(), Some(r#"["ok"]"#));
+
+        db.put_validation_receipt(
+            "vr-1",
+            "/repo",
+            "cargo test",
+            &[1u8; 32],
+            &[2u8; 32],
+            0,
+            "ação ok",
+            "",
+            10,
+            u64::MAX,
+        );
+        assert!(db.get_validation_receipt("vr-1", &[1u8; 32], &[2u8; 32]).is_some());
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+        if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+            let prefix = format!("slim-cache-corrupt-{}-{nanos}.sqlite.corrupt.", std::process::id());
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
     }
 }

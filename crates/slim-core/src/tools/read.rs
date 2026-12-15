@@ -1660,12 +1660,14 @@ mod tests {
         let v1 = crate::project_index::CachedFileVersion {
             len: 12,
             modified: Some(SystemTime::UNIX_EPOCH),
+            ctime: None,
             dev_id: Some(1),
             file_id: Some(101),
         };
         let v2 = crate::project_index::CachedFileVersion {
             len: 24,
             modified: Some(SystemTime::UNIX_EPOCH),
+            ctime: None,
             dev_id: Some(1),
             file_id: Some(102),
         };

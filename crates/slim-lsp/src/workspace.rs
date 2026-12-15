@@ -409,13 +409,7 @@ pub(crate) fn has_source(root: &Path, server_id: &str, limit: usize) -> bool {
             };
             let path = entry.path();
             if kind.is_dir() {
-                let name = entry.file_name();
-                if !kind.is_symlink()
-                    && !matches!(
-                        name.to_str(),
-                        Some(".git" | ".slim" | "node_modules" | "target")
-                    )
-                {
+                if !kind.is_symlink() && !is_ignored_dir(&path, server_id) {
                     directories.push(path);
                 }
             } else if kind.is_file() && source_file(&path, server_id) {
@@ -692,5 +686,24 @@ mod tests {
             &root.join("src/main.rs"),
             "rust-analyzer",
         ));
+    }
+
+    #[test]
+    fn has_source_skips_ignored_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "slim-ts-hassrc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join(".next")).unwrap();
+        std::fs::write(base.join(".next/generated.ts"), "export {};").unwrap();
+        assert!(!has_source(&base, "typescript-language-server", 1000));
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::write(base.join("src/app.ts"), "export const x = 1;").unwrap();
+        assert!(has_source(&base, "typescript-language-server", 1000));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -331,3 +331,119 @@ fn file_backup_reuses_unchanged_hashes_and_rehashes_changed_files() {
     std::env::remove_var("SLIM_HOME");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn file_backup_preserves_skipped_oversized_mode_and_collects_blobs_and_blocks_symlinks() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = std::env::temp_dir().join(format!("slim-cp-sec-{}", now_ms()));
+    let slim_home = root.join(".slim-home");
+    let work = root.join("workspace");
+    let outside = root.join("outside");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    // Oversized > 4 MiB file must survive restore even if truncated afterwards (`CP-1`).
+    std::fs::write(work.join("big.bin"), vec![b'x'; 5 * 1024 * 1024]).unwrap();
+    let script = work.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let target_secret = outside.join("secret.txt");
+    std::fs::write(&target_secret, "do-not-touch").unwrap();
+
+    let _guard = lock_slim_home(&slim_home);
+    let cp1 = capture_turn_checkpoint(&work, "sec", 1).expect("cp1");
+
+    // Mutate workspace: truncate `big.bin` below 4 MiB + chmod run.sh.
+    std::fs::write(work.join("big.bin"), b"shrunk").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(work.join("ephemeral.txt"), "gone").unwrap();
+    let cp2 = capture_turn_checkpoint(&work, "sec", 2).expect("cp2");
+
+    let summary = restore_turn_checkpoint(&work, "sec", &cp1).expect("restore cp1");
+    assert!(work.join("big.bin").is_file(), "skipped oversized file must not be deleted");
+    assert!(!summary.removed_files.iter().any(|p| p == "big.bin"));
+    let restored_mode = std::fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+    assert_eq!(restored_mode, 0o755, "POSIX executable mode must be restored");
+
+    // Prune down to 1 latest snapshot and confirm unreferenced blobs are collected (`CP-10`).
+    let proj_blobs = slim_home
+        .join("checkpoints")
+        .join(project_hash(&std::fs::canonicalize(&work).unwrap()))
+        .join("blobs");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(work.join("fresh.txt"), "only-latest").unwrap();
+    let _cp3 = capture_turn_checkpoint(&work, "sec", 3).expect("cp3");
+    let blobs_before = std::fs::read_dir(&proj_blobs).unwrap().count();
+    let _ = cp2;
+    prune_old_checkpoints(&work, 1, 30);
+    let blobs_after = std::fs::read_dir(&proj_blobs).unwrap().count();
+    assert!(blobs_after < blobs_before, "prune must GC orphaned blobs");
+
+    // Symlink parent traversal must be rejected (`CP-2`).
+    std::os::unix::fs::symlink(&outside, work.join("sub")).unwrap();
+    let err = remove_file_and_empty_parents(&work, "sub/secret.txt").unwrap_err();
+    assert!(err.contains("symlink"));
+    assert_eq!(std::fs::read_to_string(&target_secret).unwrap(), "do-not-touch");
+
+    std::env::remove_var("SLIM_HOME");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_shadow_commits_refs_preserves_force_tracked_ignored_and_prunes_by_time() {
+    let root = std::env::temp_dir().join(format!("slim-cp-gitsec-{}", now_ms()));
+    let slim_home = root.join(".slim-home");
+    let repo = root.join("repo");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&repo).unwrap();
+
+    run_git_ok(&repo, &["init"]);
+    run_git_ok(&repo, &["config", "user.name", "Slim Test"]);
+    run_git_ok(&repo, &["config", "user.email", "slim@example.com"]);
+    std::fs::write(repo.join(".gitignore"), "*.secret\n").unwrap();
+    std::fs::write(repo.join("tracked.secret"), "keep-me").unwrap();
+    std::fs::write(repo.join("app.rs"), "fn a() {}\n").unwrap();
+    run_git_ok(&repo, &["add", ".gitignore", "app.rs"]);
+    run_git_ok(&repo, &["add", "-f", "tracked.secret"]);
+    run_git_ok(&repo, &["commit", "-m", "init"]);
+
+    let _guard = lock_slim_home(&slim_home);
+    let cp1 = capture_turn_checkpoint(&repo, "gsec", 9).expect("cp9");
+    std::fs::write(repo.join("app.rs"), "fn b() {}\n").unwrap();
+    let cp2 = capture_turn_checkpoint(&repo, "gsec", 10).expect("cp10");
+
+    // Checkpoint ref must be a commit object (`CP-3`, `CP-8`) and keep force-tracked ignored file (`CP-12`).
+    let CheckpointPayload::GitShadow { ref_name, tree_sha, .. } = &cp2.payload else {
+        panic!("expected git shadow");
+    };
+    let obj_type = Command::new("git")
+        .args(["cat-file", "-t", ref_name])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&obj_type.stdout).trim(), "commit");
+    let listed = Command::new("git")
+        .args(["ls-tree", "-r", "--name-only", tree_sha])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("tracked.secret"));
+
+    // Prune keeping 1 latest: seq 10 must survive while seq 9 is pruned (lexicographic `"9" > "10"` bug fixed).
+    let _ = cp1;
+    prune_old_checkpoints(&repo, 1, 30);
+    let remaining = Command::new("git")
+        .args(["for-each-ref", "--format=%(refname)", "refs/slim/checkpoints"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let rem_str = String::from_utf8_lossy(&remaining.stdout).into_owned();
+    assert!(rem_str.contains("refs/slim/checkpoints/gsec/10"), "latest 10 lost: {rem_str}");
+    assert!(!rem_str.contains("refs/slim/checkpoints/gsec/9"), "older 9 kept: {rem_str}");
+
+    std::env::remove_var("SLIM_HOME");
+    let _ = std::fs::remove_dir_all(&root);
+}

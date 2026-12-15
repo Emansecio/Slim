@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use slim_core::session::{
-    fork_session_before_turn, list_turns, peek_session, preflight_session, DurableRecord,
-    DurableSessionHeader, TurnError, TurnInfo,
+    list_turns, peek_session, preflight_session, DurableRecord, DurableSessionHeader,
+    SessionPreflight, TurnError, TurnInfo,
 };
 use slim_tui::api::{SessionListItem, TurnListItem, UiCommand, UiEvent};
 
@@ -319,6 +319,7 @@ pub(super) fn list_finished_turns(path: &Path) -> Result<Vec<TurnListItem>, Stri
 /// A child session cut just before a turn.
 pub(super) struct RewoundSession {
     pub(super) child: PathBuf,
+    pub(super) preflight: SessionPreflight,
     /// Turns the child no longer has (the chosen one and every later one).
     pub(super) removed: usize,
     /// Full text of the chosen turn's prompt, to hand back to the composer.
@@ -328,10 +329,24 @@ pub(super) struct RewoundSession {
 }
 
 /// Forks the session at `current` before the finished turn whose user entry
-/// has sequence `first_seq`. The original file is left untouched.
-pub(super) fn fork_rewind_child(current: &Path, first_seq: u64) -> Result<RewoundSession, String> {
-    let turns =
-        list_turns(current).map_err(|error| format!("Não foi possível ler a sessão: {error}"))?;
+/// has sequence `first_seq`. The original file is left untouched. Reuses
+/// `cached_preflight` when already loaded so rewind parses the JSONL at most once.
+pub(super) fn fork_rewind_child(
+    current: &Path,
+    cached_preflight: Option<&SessionPreflight>,
+    first_seq: u64,
+) -> Result<RewoundSession, String> {
+    let owned_preflight;
+    let preflight = match cached_preflight {
+        Some(cached) if cached.path == current => cached,
+        _ => {
+            owned_preflight = preflight_session(current)
+                .map_err(|error| format!("Não foi possível ler a sessão: {error}"))?;
+            &owned_preflight
+        }
+    };
+    let turns = slim_core::session::list_turns_from_preflight(preflight)
+        .map_err(|error| format!("Não foi possível ler a sessão: {error}"))?;
     let turn = turns
         .iter()
         .find(|turn| turn.first_seq == first_seq)
@@ -339,25 +354,26 @@ pub(super) fn fork_rewind_child(current: &Path, first_seq: u64) -> Result<Rewoun
     if !turn.terminal {
         return Err("Este turno ainda não terminou".into());
     }
-    let draft = preflight_session(current)
-        .ok()
-        .and_then(|preflight| {
-            preflight
-                .records
-                .into_iter()
-                .find_map(|record| match record {
-                    DurableRecord::Entry { seq, entry } if seq == first_seq => Some(entry.content),
-                    _ => None,
-                })
+    let draft = preflight
+        .records
+        .iter()
+        .find_map(|record| match record {
+            DurableRecord::Entry { seq, entry } if *seq == first_seq => Some(entry.content.clone()),
+            _ => None,
         })
         .unwrap_or_else(|| turn.prompt.clone());
     let timestamp = system_time_nanos(SystemTime::now());
     for _ in 0..16 {
         let child_id = tui_session_id(timestamp);
-        match fork_session_before_turn(current, turn.index, &child_id) {
-            Ok(child) => {
+        match slim_core::session::fork_session_before_turn_from_preflight(
+            preflight,
+            turn.index,
+            &child_id,
+        ) {
+            Ok((child, child_preflight)) => {
                 return Ok(RewoundSession {
                     child,
+                    preflight: child_preflight,
                     removed: turns.len() - turn.index,
                     draft,
                     checkpoint: turn.checkpoint.clone(),
@@ -639,7 +655,7 @@ pub(super) async fn rewind_current_session(
         notify(sink, "Nenhuma conversa salva nesta sessão");
         return;
     };
-    let rewound = match fork_rewind_child(&current, first_seq) {
+    let rewound = match fork_rewind_child(&current, startup.resume_preflight.as_ref(), first_seq) {
         Ok(rewound) => rewound,
         Err(message) => {
             notify(sink, message);
@@ -653,10 +669,8 @@ pub(super) async fn rewind_current_session(
         }
     }
     // Unlike automatic selection, an empty child (rewound to the first turn) is valid.
-    let selected = match preflight_session(&rewound.child)
-        .map_err(|error| format!("{REFUSED}: {error}"))
-        .and_then(|preflight| selected_from_preflight(preflight, REFUSED))
-    {
+    // Reuse the child's preflight directly instead of re-reading the new JSONL from byte 0.
+    let selected = match selected_from_preflight(rewound.preflight, REFUSED) {
         Ok(selected) => selected,
         Err(message) => {
             notify(sink, message);
@@ -674,11 +688,27 @@ pub(super) async fn rewind_current_session(
                 .preflight
                 .session_id
                 .as_deref()
-                .unwrap_or("rewind");
-            match slim_core::checkpoint::restore_turn_checkpoint(workspace, session_id, cp) {
+                .unwrap_or("rewind")
+                .to_owned();
+            let workspace_owned = workspace.to_path_buf();
+            let cp_owned = cp.clone();
+            let restore_res = tokio::task::spawn_blocking(move || {
+                let res = slim_core::checkpoint::restore_turn_checkpoint(
+                    &workspace_owned,
+                    &session_id,
+                    &cp_owned,
+                );
+                if res.is_ok() {
+                    slim_core::checkpoint::prune_old_checkpoints(&workspace_owned, 40, 14);
+                }
+                res
+            })
+            .await
+            .map_err(|e| format!("checkpoint restore task failed: {e}"))
+            .and_then(|r| r);
+            match restore_res {
                 Ok(summary) => {
                     *last_undo_checkpoint = summary.undo_checkpoint.clone();
-                    slim_core::checkpoint::prune_old_checkpoints(workspace, 40, 14);
                     Some(summary)
                 }
                 Err(error) => {
@@ -716,7 +746,7 @@ pub(super) async fn rewind_current_session(
 
 /// `/rewind --undo`: reverts disk changes from the last disk rewind using its
 /// pre-rewind undo checkpoint.
-pub(super) fn undo_last_rewind(
+pub(super) async fn undo_last_rewind(
     startup: &TuiStartup,
     sink: &EventSink,
     last_undo_checkpoint: &mut Option<slim_core::checkpoint::TurnCheckpoint>,
@@ -735,8 +765,17 @@ pub(super) fn undo_last_rewind(
         .as_deref()
         .and_then(|path| path.file_stem())
         .and_then(|stem| stem.to_str())
-        .unwrap_or("undo");
-    match slim_core::checkpoint::restore_turn_checkpoint(workspace, session_id, &cp) {
+        .unwrap_or("undo")
+        .to_owned();
+    let workspace_owned = workspace.to_path_buf();
+    let cp_clone = cp.clone();
+    let restore_res = tokio::task::spawn_blocking(move || {
+        slim_core::checkpoint::restore_turn_checkpoint(&workspace_owned, &session_id, &cp_clone)
+    })
+    .await
+    .map_err(|e| format!("checkpoint undo task failed: {e}"))
+    .and_then(|r| r);
+    match restore_res {
         Ok(summary) => {
             *last_undo_checkpoint = summary.undo_checkpoint;
             notify(

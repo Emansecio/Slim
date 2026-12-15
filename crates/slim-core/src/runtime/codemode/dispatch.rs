@@ -2260,6 +2260,14 @@ pub(super) fn try_grep_index_inline_slab(
             }
         })
         .collect();
+    if prepared_queries
+        .iter()
+        .any(|pq| matches!(pq, PreparedGrepQuery::UnicodeCi { .. }))
+    {
+        // Trigrams only normalize ASCII case, so non-ASCII UnicodeCi queries must
+        // bypass trigram pruning to avoid silent false negatives (`PI-10`).
+        return None;
+    }
     let raw_queries: Vec<&str> = prepared_queries.iter().map(PreparedGrepQuery::raw).collect();
     let candidates = daemon.search_candidates_multi(&raw_queries, scope_prefix.as_deref())?;
     const MAX_INLINE_GREP_CANDIDATES: usize = 16;
@@ -2705,9 +2713,13 @@ fn run_grep_index_batch(
     let mut disk_cache: HashMap<PathBuf, Option<(Arc<str>, Vec<u32>)>> = HashMap::new();
     let mut fallback_mask = 0u64;
 
+    let has_unicode_ci = prepared_queries
+        .iter()
+        .any(|pq| matches!(pq, PreparedGrepQuery::UnicodeCi { .. }));
     let raw_queries: Vec<&str> = prepared_queries.iter().map(PreparedGrepQuery::raw).collect();
-    if let Some(candidates) = daemon
-        .and_then(|d| d.search_candidates_multi(&raw_queries, scope_prefix.as_deref()))
+    if let Some(candidates) = (!has_unicode_ci)
+        .then(|| daemon.and_then(|d| d.search_candidates_multi(&raw_queries, scope_prefix.as_deref())))
+        .flatten()
     {
         for cand in candidates {
             if cell.is_some_and(CancellationToken::is_cancelled) {
@@ -2740,6 +2752,10 @@ fn run_grep_index_batch(
         for (q_idx, pq) in prepared_queries.iter().enumerate() {
             if cell.is_some_and(CancellationToken::is_cancelled) {
                 return Err("grepIndex cancelled".into());
+            }
+            if matches!(pq, PreparedGrepQuery::UnicodeCi { .. }) {
+                fallback_mask |= 1u64 << q_idx;
+                continue;
             }
             let Some(paths) = daemon.and_then(|d| d.search_candidates(pq.raw())) else {
                 fallback_mask |= 1u64 << q_idx;

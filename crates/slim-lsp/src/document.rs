@@ -80,6 +80,38 @@ impl FileStamp {
     pub fn for_path(path: &Path) -> Option<Self> {
         Self::from_metadata(&std::fs::metadata(path).ok()?)
     }
+
+    /// Converts a RAM-slab `CachedFileVersion` into a `FileStamp` with zero
+    /// disk I/O when platform identity fields are available.
+    pub(crate) fn from_cached_version(
+        version: &slim_core::project_index::CachedFileVersion,
+    ) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            Some(Self {
+                len: version.len,
+                modified_nanos: version
+                    .modified
+                    .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_nanos()),
+                device: version.dev_id?,
+                inode: version.file_id?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = version;
+            None
+        }
+    }
+
+    /// Non-blocking RAM-slab lookup for a file's stamp when an enclosing
+    /// `ProjectIndexDaemon` has an active file watcher.
+    pub(crate) fn peek_cached(path: &Path) -> Option<Self> {
+        let daemon = slim_core::project_index::existing_for_path(path)?;
+        let cached = daemon.peek_file_cached(path)?;
+        Self::from_cached_version(&cached.version)
+    }
 }
 
 /// Immutable text shared by the operation cache and DocumentStore. Physical
@@ -95,7 +127,32 @@ pub struct DocumentContent {
 
 impl DocumentContent {
     pub fn from_text(text: String, stamp: Option<FileStamp>) -> Arc<Self> {
-        let text: Arc<str> = Arc::from(text);
+        Self::from_arc_str(Arc::from(text), stamp)
+    }
+
+    pub fn from_text_verified(path: &Path, text: String) -> Arc<Self> {
+        if let Some(daemon) = slim_core::project_index::existing_for_path(path) {
+            if let Some(cached) = daemon.peek_file_cached(path) {
+                return if cached.text.as_ref() == text {
+                    let stamp = FileStamp::from_cached_version(&cached.version);
+                    Self::from_arc_str(Arc::clone(&cached.text), stamp)
+                } else {
+                    Self::from_text(text, None)
+                };
+            }
+        }
+        let stamp = FileStamp::for_path(path).and_then(|before| {
+            if before.len != text.len() as u64 {
+                return None;
+            }
+            let disk = read_text_capped(std::fs::File::open(path).ok()?, text.len())?;
+            let after = FileStamp::for_path(path)?;
+            (before == after && disk == text).then_some(after)
+        });
+        Self::from_text(text, stamp)
+    }
+
+    pub(crate) fn from_arc_str(text: Arc<str>, stamp: Option<FileStamp>) -> Arc<Self> {
         let mut line_starts = vec![0];
         for (index, byte) in text.bytes().enumerate() {
             if byte == b'\n' {
@@ -112,6 +169,17 @@ impl DocumentContent {
     }
 
     pub fn read_capped(path: &Path, max_bytes: usize) -> Option<Arc<Self>> {
+        // Consult the shared RAM slab first when an enclosing ProjectIndexDaemon
+        // has an active file watcher, avoiding open/read/stat syscalls entirely.
+        if let Some(daemon) = slim_core::project_index::existing_for_path(path) {
+            if let Some(cached) = daemon.peek_file_cached(path) {
+                if cached.version.len <= max_bytes as u64 {
+                    if let Some(stamp) = FileStamp::from_cached_version(&cached.version) {
+                        return Some(Self::from_arc_str(Arc::clone(&cached.text), Some(stamp)));
+                    }
+                }
+            }
+        }
         let before = FileStamp::for_path(path)?;
         if before.len > max_bytes as u64 {
             return None;
@@ -143,9 +211,13 @@ impl DocumentContent {
     }
 
     pub fn stamp_matches_path(&self, path: &Path) -> bool {
-        self.stamp
-            .zip(FileStamp::for_path(path))
-            .is_some_and(|(stored, current)| stored == current)
+        let Some(stored) = self.stamp else {
+            return false;
+        };
+        if let Some(cached) = FileStamp::peek_cached(path) {
+            return stored == cached;
+        }
+        FileStamp::for_path(path).is_some_and(|current| stored == current)
     }
 }
 
@@ -187,11 +259,15 @@ pub enum DocumentUpdate {
     Unchanged { version: i64 },
 }
 
+const MAX_REMEMBERED_VERSIONS: usize = 4096;
+
 /// LRU of open documents keyed by the absolute filesystem path.
 #[derive(Debug, Default)]
 pub struct DocumentStore {
     documents: HashMap<PathBuf, OpenDocument>,
     order: VecDeque<PathBuf>,
+    last_versions: HashMap<PathBuf, i64>,
+    last_versions_order: VecDeque<PathBuf>,
     max_open: usize,
     max_bytes: usize,
     total_bytes: usize,
@@ -206,10 +282,47 @@ impl DocumentStore {
         Self {
             documents: HashMap::new(),
             order: VecDeque::new(),
+            last_versions: HashMap::new(),
+            last_versions_order: VecDeque::new(),
             max_open: max_open.max(1),
             max_bytes: max_bytes.max(1),
             total_bytes: 0,
         }
+    }
+
+    pub(crate) fn next_open_version(&self, path: &Path) -> i64 {
+        self.last_versions
+            .get(path)
+            .copied()
+            .map(|version| version.saturating_add(1))
+            .unwrap_or(1)
+    }
+
+    pub(crate) fn would_exceed_byte_budget(&self, path: &Path, incoming_len: usize) -> bool {
+        if self.order.len() <= 1 {
+            return false;
+        }
+        let current_len = self.documents.get(path).map_or(0, |doc| doc.text.len());
+        self.total_bytes
+            .saturating_sub(current_len)
+            .saturating_add(incoming_len)
+            > self.max_bytes
+    }
+
+    fn record_last_version(&mut self, path: &Path, version: i64) {
+        if let Some(entry) = self.last_versions.get_mut(path) {
+            *entry = (*entry).max(version);
+            return;
+        }
+        while self.last_versions.len() >= MAX_REMEMBERED_VERSIONS {
+            let Some(oldest) = self.last_versions_order.pop_front() else {
+                break;
+            };
+            self.last_versions.remove(&oldest);
+        }
+        let owned = path.to_path_buf();
+        self.last_versions.insert(owned.clone(), version);
+        self.last_versions_order.push_back(owned);
     }
 
     pub fn is_open(&self, path: &std::path::Path) -> bool {
@@ -308,15 +421,19 @@ impl DocumentStore {
                 return DocumentUpdate::Unchanged { version };
             }
             // Content changed: bump version.
-            let existing = self.documents.get_mut(&path).expect("contains_key above");
-            existing.version = existing.version.saturating_add(1);
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(existing.text.len())
-                .saturating_add(content.text.len());
-            existing.text = Arc::clone(&content.text);
-            existing.content_hash = new_hash;
-            existing.content = content;
+            let next_version = {
+                let existing = self.documents.get_mut(&path).expect("contains_key above");
+                existing.version = existing.version.saturating_add(1);
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(existing.text.len())
+                    .saturating_add(content.text.len());
+                existing.text = Arc::clone(&content.text);
+                existing.content_hash = new_hash;
+                existing.content = content;
+                existing.version
+            };
+            self.record_last_version(&path, next_version);
             self.touch(&path);
             let doc = self.documents.get(&path).expect("just stored").clone();
             let evicted = self.evict_bytes_only();
@@ -326,14 +443,16 @@ impl DocumentStore {
             };
         }
 
+        let version = self.next_open_version(&path);
         let doc = OpenDocument {
             uri,
             language_id: language_id.to_owned(),
-            version: 1,
+            version,
             text: Arc::clone(&content.text),
             content_hash: new_hash,
             content,
         };
+        self.record_last_version(&path, version);
         self.total_bytes = self.total_bytes.saturating_add(doc.text.len());
         self.documents.insert(path.clone(), doc.clone());
         self.order.push_back(path.clone());
@@ -349,6 +468,7 @@ impl DocumentStore {
         self.order.retain(|candidate| candidate != path);
         let removed = self.documents.remove(path);
         if let Some(document) = &removed {
+            self.record_last_version(path, document.version);
             self.total_bytes = self.total_bytes.saturating_sub(document.text.len());
         }
         removed
@@ -375,6 +495,7 @@ impl DocumentStore {
                 break;
             };
             if let Some(doc) = self.documents.remove(&evicted_path) {
+                self.record_last_version(&evicted_path, doc.version);
                 self.total_bytes = self.total_bytes.saturating_sub(doc.text.len());
                 evicted.push(doc);
             }
@@ -391,6 +512,7 @@ impl DocumentStore {
                 break;
             };
             if let Some(doc) = self.documents.remove(&evicted_path) {
+                self.record_last_version(&evicted_path, doc.version);
                 self.total_bytes = self.total_bytes.saturating_sub(doc.text.len());
                 evicted.push(doc);
             }
@@ -613,5 +735,98 @@ mod tests {
         assert!(removed.is_some());
         assert!(!store.is_open(p));
         assert!(store.remove(p).is_none());
+    }
+
+    #[test]
+    fn ram_slab_peek_serves_read_capped_and_stamp_matches_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-lsp-doc-slab-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+        let file = canonical_dir.join("lib.rs");
+        std::fs::write(&file, "pub fn slab_hit() {}\n").unwrap();
+
+        let daemon = slim_core::project_index::for_workspace(&canonical_dir).unwrap();
+        let _ = daemon.read_file_cached(&file).unwrap();
+
+        let content = DocumentContent::read_capped(&file, 1024).expect("read_capped from slab");
+        assert_eq!(content.text(), "pub fn slab_hit() {}\n");
+        assert!(content.stamp_matches_path(&file));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_after_eviction_or_close_increments_version_monotonically() {
+        let mut store = DocumentStore::new(1);
+        let p1 = PathBuf::from("D:/demo/a.rs");
+        let p2 = PathBuf::from("D:/demo/b.rs");
+
+        store.upsert(p1.clone(), uri_for(&p1), "rust", "v1".into());
+        store.upsert(p1.clone(), uri_for(&p1), "rust", "v2".into());
+        let up = store.upsert(p2.clone(), uri_for(&p2), "rust", "b".into());
+        match up {
+            DocumentUpdate::Opened { evicted, .. } => assert_eq!(evicted.len(), 1),
+            other => panic!("expected Opened, got {other:?}"),
+        }
+
+        // Reopen p1 after LRU eviction must continue at version 3 (not reset to 1).
+        assert_eq!(store.next_open_version(&p1), 3);
+        let reopen = store.upsert(p1.clone(), uri_for(&p1), "rust", "v3".into());
+        match reopen {
+            DocumentUpdate::Opened { document, .. } => assert_eq!(document.version, 3),
+            other => panic!("expected Opened, got {other:?}"),
+        }
+
+        // Explicitly closing and reopening p1 continues monotonically.
+        store.remove(&p1);
+        assert_eq!(store.next_open_version(&p1), 4);
+        let reopen2 = store.upsert(p1.clone(), uri_for(&p1), "rust", "v4".into());
+        match reopen2 {
+            DocumentUpdate::Opened { document, .. } => assert_eq!(document.version, 4),
+            other => panic!("expected Opened, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_text_verified_drops_stamp_when_disk_disagrees() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-lsp-doc-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+        let file = canonical_dir.join("main.rs");
+        std::fs::write(&file, "fn disk_a() {}\n").unwrap();
+
+        let matched = DocumentContent::from_text_verified(&file, "fn disk_a() {}\n".into());
+        assert!(matched.stamp_matches_path(&file));
+
+        // Same byte length as disk, different text -> must NOT stamp as matching disk.
+        let mismatched = DocumentContent::from_text_verified(&file, "fn disk_b() {}\n".into());
+        assert!(!mismatched.stamp_matches_path(&file));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn would_exceed_byte_budget_predicts_eviction() {
+        let mut store = DocumentStore::with_limits(8, 10);
+        let p1 = PathBuf::from("D:/demo/a.rs");
+        let p2 = PathBuf::from("D:/demo/b.rs");
+        store.upsert(p1.clone(), uri_for(&p1), "rust", "12345".into());
+        assert!(!store.would_exceed_byte_budget(&p1, 50));
+        store.upsert(p2.clone(), uri_for(&p2), "rust", "12345".into());
+        assert!(!store.would_exceed_byte_budget(&p1, 5));
+        assert!(store.would_exceed_byte_budget(&p1, 6));
     }
 }

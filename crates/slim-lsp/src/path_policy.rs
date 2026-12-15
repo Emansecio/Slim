@@ -15,6 +15,7 @@ pub(crate) fn canonical_root(root: &Path) -> Option<PathBuf> {
     root.is_dir().then_some(root)
 }
 
+#[cfg(test)]
 pub(crate) fn existing_workspace_path(root: &Path, candidate: &Path) -> Option<PathBuf> {
     let root = canonical_root(root)?;
     existing_workspace_path_canonical_root(&root, candidate)
@@ -24,7 +25,12 @@ pub(crate) fn existing_workspace_path_canonical_root(
     canonical_root: &Path,
     candidate: &Path,
 ) -> Option<PathBuf> {
-    let candidate = std::fs::canonicalize(candidate).ok()?;
+    let resolved = if candidate.is_relative() {
+        canonical_root.join(candidate)
+    } else {
+        candidate.to_path_buf()
+    };
+    let candidate = std::fs::canonicalize(resolved).ok()?;
     candidate.starts_with(canonical_root).then_some(candidate)
 }
 
@@ -93,5 +99,17 @@ mod tests {
         assert!(existing_workspace_path(&root.0, &file).is_none());
         let uri = Url::from_file_path(&file).expect("file URI");
         assert!(url_workspace_path(&root.0, &uri).is_none());
+    }
+
+    #[test]
+    fn accepts_relative_path_resolved_against_canonical_root() {
+        let root = TestDir::new("rel");
+        let nested = root.0.join("src");
+        std::fs::create_dir_all(&nested).expect("create nested");
+        let file = nested.join("lib.rs");
+        std::fs::write(&file, "pub fn ok() {}\n").expect("write file");
+        let resolved = existing_workspace_path(&root.0, Path::new("src/lib.rs"))
+            .expect("relative path inside workspace must resolve against canonical_root");
+        assert_eq!(resolved, std::fs::canonicalize(&file).unwrap());
     }
 }

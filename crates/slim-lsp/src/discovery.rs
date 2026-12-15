@@ -429,8 +429,23 @@ pub fn discover_server_with_trust(
     args: Option<&[String]>,
     project_trusted: bool,
 ) -> DiscoveryResult {
-    // A relative configured path follows the workspace, like MCP `cwd`, not
-    // the process directory (which differs when a session resumes elsewhere).
+    // A relative configured path cannot be trusted in an untrusted workspace (`LSP-13`);
+    // otherwise it resolves against the workspace directory (not process CWD).
+    if let Some(raw) = configured {
+        if !project_trusted && raw.is_relative() {
+            let root = workspace
+                .canonicalize()
+                .unwrap_or_else(|_| workspace.to_path_buf());
+            return DiscoveryResult {
+                root: Some(root),
+                spec: None,
+                binary_missing: true,
+                unavailable_reason: Some(format!(
+                    "refusing relative configured {server_id} path in untrusted workspace"
+                )),
+            };
+        }
+    }
     let configured = configured.map(|path| {
         if path.is_absolute() {
             path.to_path_buf()
@@ -705,8 +720,21 @@ fn node_spec(
 /// Stable config hash for pooling: same root + server + config share a process.
 pub fn config_hash(payload: &serde_json::Value) -> u64 {
     use std::hash::{Hash, Hasher};
+    use std::io::Write;
+    struct HashWriter<'a, H>(&'a mut H);
+    impl<H: Hasher> Write for HashWriter<'_, H> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    payload.to_string().hash(&mut hasher);
+    if serde_json::to_writer(HashWriter(&mut hasher), payload).is_err() {
+        payload.to_string().hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -1185,5 +1213,26 @@ mod tests {
             Some(canonical_api),
             "path_hint outside nested fixture crate must walk up to parent Cargo.toml, not jump into fixtures/sample"
         );
+    }
+
+    #[test]
+    fn untrusted_workspace_rejects_relative_configured_server_path() {
+        let dir = TestDirectory::new();
+        std::fs::write(dir.0.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        std::fs::write(dir.0.join("local-ra"), "#!/bin/sh\n").unwrap();
+        let res = discover_server_with_trust(
+            &dir.0,
+            None,
+            RUST_ANALYZER,
+            Some(Path::new("./local-ra")),
+            None,
+            false,
+        );
+        assert!(res.binary_missing);
+        assert!(res.spec.is_none());
+        assert!(res
+            .unavailable_reason
+            .unwrap()
+            .contains("untrusted workspace"));
     }
 }

@@ -40,43 +40,13 @@ pub(crate) fn project_trust_with_cached(
     session_trust: bool,
     cached_decision: &mut Option<Result<Option<TrustDecision>, String>>,
 ) -> LspProjectTrust {
-    if session_trust {
-        return LspProjectTrust {
-            trusted: true,
-            notice: None,
-        };
-    }
-    let overridden = config
-        .servers
-        .iter()
-        .filter(|(_, server)| server.has_project_overrides())
-        .map(|(id, _)| id.as_str())
-        .collect::<Vec<_>>();
-    // Always consult TrustStore even when `slim.toml` has no `[lsp]` overrides:
-    // `project_trusted` also gates executing repository-local binaries/JS such
-    // as `workspace/node_modules/typescript-language-server`.
-    let decision = cached_decision
-        .get_or_insert_with(|| TrustStore::default_store().and_then(|store| store.decision(workspace)));
-    let reason = match decision.as_ref() {
-        Ok(Some(TrustDecision::Trusted)) => {
-            return LspProjectTrust {
-                trusted: true,
-                notice: None,
-            }
-        }
-        Ok(Some(TrustDecision::Denied)) => "workspace trust denied".to_owned(),
-        Ok(None) => "workspace not trusted".to_owned(),
-        Err(error) => error.clone(),
-    };
-    LspProjectTrust {
-        trusted: false,
-        notice: (!overridden.is_empty()).then(|| {
-            format!(
-                "project LSP overrides ignored ({reason}): {}",
-                overridden.join(", ")
-            )
-        }),
-    }
+    project_trust_from(config, session_trust, || {
+        cached_decision
+            .get_or_insert_with(|| {
+                TrustStore::default_store().and_then(|store| store.decision(workspace))
+            })
+            .clone()
+    })
 }
 
 fn project_trust_with(
@@ -84,6 +54,16 @@ fn project_trust_with(
     workspace: &Path,
     session_trust: bool,
     store: impl FnOnce() -> Result<TrustStore, String>,
+) -> LspProjectTrust {
+    project_trust_from(config, session_trust, || {
+        store().and_then(|store| store.decision(workspace))
+    })
+}
+
+fn project_trust_from(
+    config: &LspConfig,
+    session_trust: bool,
+    decision: impl FnOnce() -> Result<Option<TrustDecision>, String>,
 ) -> LspProjectTrust {
     if session_trust {
         return LspProjectTrust {
@@ -100,25 +80,31 @@ fn project_trust_with(
     // Always consult TrustStore even when `slim.toml` has no `[lsp]` overrides:
     // `project_trusted` also gates executing repository-local binaries/JS such
     // as `workspace/node_modules/typescript-language-server`.
-    let reason = match store().and_then(|store| store.decision(workspace)) {
+    let (reason, store_error) = match decision() {
         Ok(Some(TrustDecision::Trusted)) => {
             return LspProjectTrust {
                 trusted: true,
                 notice: None,
             }
         }
-        Ok(Some(TrustDecision::Denied)) => "workspace trust denied".to_owned(),
-        Ok(None) => "workspace not trusted".to_owned(),
-        Err(error) => error,
+        Ok(Some(TrustDecision::Denied)) => ("workspace trust denied".to_owned(), false),
+        Ok(None) => ("workspace not trusted".to_owned(), false),
+        Err(error) => (error, true),
     };
     LspProjectTrust {
         trusted: false,
-        notice: (!overridden.is_empty()).then(|| {
-            format!(
+        notice: if !overridden.is_empty() {
+            Some(format!(
                 "project LSP overrides ignored ({reason}): {}",
                 overridden.join(", ")
-            )
-        }),
+            ))
+        } else if store_error {
+            Some(format!(
+                "project trust store unavailable ({reason}); repository-local LSP disabled"
+            ))
+        } else {
+            None
+        },
     }
 }
 
@@ -185,15 +171,21 @@ fn build_manager_config(config: &LspConfig, project_trusted: bool) -> Option<Lsp
 }
 
 /// Compatibility helper for callers that already own a Runtime. Prefer
-/// building once and passing the same manager to every runtime in an app.
-pub fn install_code_intel(runtime: &mut Runtime, cwd: &Path, config: &LspConfig) {
+/// building once and passing the same manager to every runtime in an app, and
+/// retaining the returned handle so callers can invoke `shutdown().await`.
+pub fn install_code_intel(
+    runtime: &mut Runtime,
+    cwd: &Path,
+    config: &LspConfig,
+) -> Option<Arc<LspCodeIntelligence>> {
     let trust = project_trust(config, cwd, false);
     if let Some(notice) = &trust.notice {
         eprintln!("warning: {notice}");
     }
-    if let Some(manager) = build_code_intelligence(config, trust.trusted) {
-        runtime.set_code_intelligence(manager);
-    }
+    let manager = build_code_intelligence(config, trust.trusted)?;
+    let handle: Arc<dyn slim_core::codeintel::CodeIntelligence> = manager.clone();
+    runtime.set_code_intelligence(handle);
+    Some(manager)
 }
 
 #[cfg(test)]
@@ -285,6 +277,17 @@ mod tests {
             .notice
             .unwrap()
             .contains("trust store unavailable"));
+
+        // Even with zero `[lsp]` overrides, TrustStore errors must surface.
+        let clean_config = LspConfig::default();
+        let clean_unreadable = project_trust_with(&clean_config, &workspace, false, || {
+            Err("trust store corrupt".to_owned())
+        });
+        assert!(!clean_unreadable.trusted);
+        assert!(clean_unreadable
+            .notice
+            .unwrap()
+            .contains("trust store corrupt"));
         std::fs::remove_dir_all(&workspace).unwrap();
     }
 
@@ -400,5 +403,40 @@ mod tests {
             Some(crate::headless::LspPoolHandle::new(2, 5)),
             std::time::Duration::from_secs(2),
         );
+    }
+
+    #[tokio::test]
+    async fn build_shared_lsp_pool_for_honors_project_slim_toml_and_raises_pool_limit() {
+        let workspace = std::env::temp_dir().join(format!(
+            "slim-lsp-project-pool-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            workspace.join("slim.toml"),
+            "[lsp]\nmax_servers = 7\nidle_shutdown_minutes = 42\n",
+        )
+        .unwrap();
+
+        let pool = crate::tui::build_shared_lsp_pool_for(Some(&workspace), 2);
+        assert_eq!(pool.pool().max_servers(), 7);
+        assert_eq!(
+            pool.pool().idle_shutdown(),
+            Some(std::time::Duration::from_secs(42 * 60))
+        );
+        pool.shutdown().await;
+
+        // Attaching a project with a higher `max_servers` raises an existing shared pool's cap.
+        let shared = crate::headless::LspPoolHandle::new(2, 15);
+        assert_eq!(shared.pool().max_servers(), 2);
+        let mgr = crate::tui::build_project_code_intelligence_with_pool(&workspace, true, &shared);
+        assert!(mgr.is_some());
+        assert_eq!(shared.pool().max_servers(), 7);
+        shared.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 }

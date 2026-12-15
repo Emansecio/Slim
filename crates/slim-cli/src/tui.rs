@@ -5324,7 +5324,7 @@ fn run_worker(
                     let _ = sink.send(UiEvent::SpeculativeCompactionReady { ready: false });
                 }
                 UiCommand::UndoLastRewind => {
-                    sessions::undo_last_rewind(&startup, &sink, &mut last_undo_checkpoint);
+                    sessions::undo_last_rewind(&startup, &sink, &mut last_undo_checkpoint).await;
                     reset_turn_routing(&mut startup);
                     let _ = sink.send(UiEvent::SpeculativeCompactionReady { ready: false });
                 }

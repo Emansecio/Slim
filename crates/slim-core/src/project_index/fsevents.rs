@@ -97,7 +97,11 @@ mod macos {
         ) -> CFArrayRef;
         fn CFRelease(cf: *const c_void);
         fn CFRunLoopGetCurrent() -> CFRunLoopRef;
-        fn CFRunLoopRun();
+        fn CFRunLoopRunInMode(
+            mode: CFStringRef,
+            seconds: CFTimeInterval,
+            return_after_source_handled: bool,
+        ) -> i32;
         fn CFRunLoopStop(rl: CFRunLoopRef);
         fn CFRetain(cf: *const c_void) -> *const c_void;
     }
@@ -116,8 +120,15 @@ mod macos {
         _event_ids: *const FSEventStreamEventId,
     ) {
         // CoreServices FSEventStreamEventFlags requiring cache invalidation / rescan:
-        // MustScanSubDirs (0x1), UserDropped (0x2), KernelDropped (0x4), RootChanged (0x20).
-        const RESCAN_FLAGS: FSEventStreamEventFlags = 0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0020;
+        // MustScanSubDirs (0x1), UserDropped (0x2), KernelDropped (0x4),
+        // EventIdsWrapped (0x8), RootChanged (0x20), Mount (0x40), Unmount (0x80).
+        const RESCAN_FLAGS: FSEventStreamEventFlags = 0x0000_0001
+            | 0x0000_0002
+            | 0x0000_0004
+            | 0x0000_0008
+            | 0x0000_0020
+            | 0x0000_0040
+            | 0x0000_0080;
 
         if client_info.is_null() || event_paths.is_null() || num_events == 0 {
             return;
@@ -242,7 +253,11 @@ mod macos {
                         }
 
                         let _ = ready_tx.send(Some(SendRunLoop(run_loop)));
-                        CFRunLoopRun();
+                        while !stopped_thread.load(Ordering::Acquire) {
+                            // Bounded poll avoids deadlock when Drop calls CFRunLoopStop
+                            // before this thread enters the run loop (`PI-1`).
+                            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
+                        }
 
                         FSEventStreamStop(stream);
                         FSEventStreamInvalidate(stream);
@@ -277,7 +292,11 @@ mod macos {
                 }
             }
             if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+                // Skip joining when the last Arc<ProjectIndexDaemon> drops inside
+                // an FSEvents callback executing on `slim-fsevents` (`PI-2`).
+                if handle.thread().id() != std::thread::current().id() {
+                    let _ = handle.join();
+                }
             }
         }
     }
