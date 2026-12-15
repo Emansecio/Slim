@@ -27,7 +27,8 @@ pub use credentials::{
     stage_agy_credentials, AgyAuthUrlParser, AgyCredential, AGY_OAUTH_CLIENT_ID,
 };
 pub use host::{
-    agy_model_value, prewarm_antigravity_host, probe_antigravity_models, quota_notice_error,
+    agy_model_value, prewarm_antigravity_host, prewarm_antigravity_host_with_tools,
+    probe_antigravity_models, quota_notice_error,
 };
 pub use mcp_bridge::McpToolDefinition;
 
@@ -118,8 +119,10 @@ struct PendingAcpPayload {
     model: String,
     effort: Option<String>,
     system_prompt: String,
-    messages: Vec<Value>,
+    messages: Vec<Arc<Value>>,
+    message_ids: Vec<u64>,
     tools: Arc<Vec<McpToolDefinition>>,
+    tools_key: String,
     ephemeral: bool,
 }
 
@@ -139,15 +142,26 @@ impl Drop for SessionLease {
     }
 }
 
+struct CachedAcpMessage {
+    fp: u64,
+    msg_id: u64,
+    value: Arc<Value>,
+    /// 0 = system/developer, 1 = tool, 2 = history (user/assistant).
+    bucket: u8,
+    estimated_bytes: u64,
+}
+
 pub struct AntigravityCliAdapter {
     config: ProviderConfig,
     credential: AgyCredential,
     cwd: PathBuf,
     session: SessionLease,
+    default_ephemeral: bool,
     /// Prepared payloads keyed by `connect_request_id`, so the turn and a
     /// compaction prepared side by side never take each other's.
     pending: Mutex<HashMap<u64, PendingAcpPayload>>,
-    tools_cache: Mutex<Option<(u64, Arc<Vec<McpToolDefinition>>)>>,
+    tools_cache: Mutex<Option<(u64, String, Arc<Vec<McpToolDefinition>>)>>,
+    wire_prefix_cache: Mutex<Vec<Arc<CachedAcpMessage>>>,
 }
 
 impl AntigravityCliAdapter {
@@ -163,9 +177,18 @@ impl AntigravityCliAdapter {
             credential,
             cwd,
             session,
+            default_ephemeral: false,
             pending: Mutex::new(HashMap::new()),
             tools_cache: Mutex::new(None),
+            wire_prefix_cache: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Marks requests on this adapter as ephemeral (throwaway ACP session,
+    /// never stealing a warm spare conversation).
+    pub fn with_ephemeral(mut self, ephemeral: bool) -> Self {
+        self.default_ephemeral = ephemeral;
+        self
     }
 
     fn system_prompt(&self) -> &str {
@@ -183,43 +206,90 @@ impl AntigravityCliAdapter {
         system_prompt: &str,
         ephemeral: bool,
     ) -> PreparedProviderRequest {
-        let serialized_messages = serialize_acp_messages(messages);
-        let is_tool_continuation = !ephemeral
-            && is_trailing_tool_turn(messages)
-            && host::has_active_parked_prompt(&self.session.account_key, &self.session.session_key);
-        let identity_value = if is_tool_continuation {
-            // Fast-path: `agy acp` already holds the live prompt and only needs
-            // the trailing tool results delivered to its parked calls.
-            let trailing: Vec<Value> = serialized_messages
-                .iter()
-                .rev()
-                .take_while(|m| {
-                    matches!(
-                        m.get("role").and_then(Value::as_str),
-                        Some("tool" | "developer")
-                    )
-                })
-                .cloned()
-                .collect();
-            json!({
-                "model": self.config.model,
-                "continuation_len": messages.len(),
-                "trailing": trailing,
-            })
-        } else {
-            json!({
-                "model": self.config.model,
-                "reasoning_effort": self.config.reasoning_effort,
-                "system": system_prompt,
-                "messages": serialized_messages,
-            })
+        self.prepare_with_effort(
+            messages,
+            tools,
+            system_prompt,
+            ephemeral,
+            self.config.reasoning_effort.as_deref(),
+        )
+    }
+
+    fn prepare_with_effort(
+        &self,
+        messages: &[ProviderMessage],
+        tools: &[Value],
+        system_prompt: &str,
+        ephemeral: bool,
+        effort: Option<&str>,
+    ) -> PreparedProviderRequest {
+        let mut components = super::ProviderRequestComponents {
+            system_bytes: system_prompt.len() as u64,
+            tool_schema_bytes: 0,
+            history_bytes: 0,
+            tool_result_bytes: 0,
         };
-        let serialized_chars: u64 = messages
-            .iter()
-            .map(|m| m.content.len() as u64)
-            .sum::<u64>()
-            .saturating_add(system_prompt.len() as u64);
+        let mut serialized_chars =
+            crate::context::estimate_system_and_tools_chars(system_prompt, tools);
+        let mut input_item_hashes = Vec::with_capacity(messages.len());
+        let (serialized_messages, precomputed_message_ids) = if ephemeral {
+            let mut out = Vec::with_capacity(messages.len());
+            let mut ids = Vec::with_capacity(messages.len());
+            for m in messages {
+                serialized_chars = serialized_chars
+                    .saturating_add(crate::context::estimate_message_request_chars(m));
+                let cached = build_cached_acp_message(m, acp_message_fingerprint(m));
+                input_item_hashes.push(cached.fp);
+                add_acp_component_bytes(&mut components, cached.bucket, cached.estimated_bytes);
+                ids.push(cached.msg_id);
+                out.push(cached.value);
+            }
+            (out, ids)
+        } else {
+            let fps: Vec<u64> = messages.iter().map(acp_message_fingerprint).collect();
+            let snapshot = super::sync_prefix_cache(
+                &self.wire_prefix_cache,
+                &fps,
+                |entry| entry.fp,
+                |idx, fp| build_cached_acp_message(&messages[idx], fp),
+            );
+            let mut out = Vec::with_capacity(snapshot.len());
+            let mut ids = Vec::with_capacity(snapshot.len());
+            for (m, entry) in messages.iter().zip(snapshot.iter()) {
+                serialized_chars = serialized_chars
+                    .saturating_add(crate::context::estimate_message_request_chars(m));
+                input_item_hashes.push(entry.fp);
+                add_acp_component_bytes(&mut components, entry.bucket, entry.estimated_bytes);
+                ids.push(entry.msg_id);
+                out.push(Arc::clone(&entry.value));
+            }
+            (out, ids)
+        };
+        let (tools_key, parsed_tools) = self.cached_tools_with_key(tools);
+        let stable_prefixes = super::ProviderRequestFingerprints {
+            system: super::fnv1a64(system_prompt.as_bytes()),
+            tools: if tools_key.is_empty() {
+                0
+            } else {
+                super::fnv1a64(tools_key.as_bytes())
+            },
+        };
         let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        let prepared = PreparedProviderRequest::from_parts_precomputed(
+            ANTIGRAVITY_DEFAULT_BASE_URL.into(),
+            Vec::new(),
+            unique_wire_body(request_id),
+            components,
+            stable_prefixes,
+            input_item_hashes,
+            serialized_chars,
+            None,
+            effort.is_some(),
+            None,
+            self,
+        )
+        .with_reasoning_effort(effort.map(str::to_owned))
+        .with_connect_request_id(request_id);
         if let Ok(mut pending) = self.pending.lock() {
             if pending.len() >= MAX_PENDING_REQUESTS {
                 if let Some(oldest) = pending.keys().min().copied() {
@@ -230,42 +300,69 @@ impl AntigravityCliAdapter {
                 request_id,
                 PendingAcpPayload {
                     model: self.config.model.clone(),
-                    effort: self.config.reasoning_effort.clone(),
+                    effort: effort.map(str::to_owned),
                     system_prompt: system_prompt.to_owned(),
                     messages: serialized_messages,
-                    tools: self.cached_tools(tools),
-                    ephemeral,
+                    message_ids: precomputed_message_ids,
+                    tools: parsed_tools,
+                    tools_key,
+                    ephemeral: ephemeral || self.default_ephemeral,
                 },
             );
         }
-        PreparedProviderRequest::from_parts_with_value(
-            ANTIGRAVITY_DEFAULT_BASE_URL.into(),
-            Vec::new(),
-            unique_wire_body(request_id),
-            &identity_value,
-            serialized_chars,
-            None,
-            self,
-        )
-        .with_connect_request_id(request_id)
+        prepared
     }
 
-    /// Memoizes parsed `McpToolDefinition`s by a fast structural hash so warm
-    /// turns reuse the same `Arc` without cloning every tool's JSON schema.
-    fn cached_tools(&self, tools: &[Value]) -> Arc<Vec<McpToolDefinition>> {
+    /// Process-global memo of parsed `McpToolDefinition`s and wire fingerprints
+    /// so fresh adapters created per turn reuse the same `Arc` without cloning
+    /// or re-serializing every tool's JSON schema.
+    fn cached_tools_with_key(&self, tools: &[Value]) -> (String, Arc<Vec<McpToolDefinition>>) {
+        type GlobalToolsEntry = (usize, String, Arc<Vec<McpToolDefinition>>);
+        static GLOBAL_TOOLS_CACHE: std::sync::OnceLock<Mutex<HashMap<u64, GlobalToolsEntry>>> =
+            std::sync::OnceLock::new();
         let fp = tools_value_fingerprint(tools);
         if let Ok(guard) = self.tools_cache.lock() {
-            if let Some((cached_fp, cached)) = guard.as_ref() {
+            if let Some((cached_fp, cached_key, cached)) = guard.as_ref() {
                 if *cached_fp == fp && cached.len() == tools.len() {
-                    return Arc::clone(cached);
+                    return (cached_key.clone(), Arc::clone(cached));
                 }
             }
         }
-        let parsed = Arc::new(parse_tool_definitions(tools));
-        if let Ok(mut guard) = self.tools_cache.lock() {
-            *guard = Some((fp, Arc::clone(&parsed)));
+        {
+            let global = GLOBAL_TOOLS_CACHE
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((len, cached_key, cached)) = global.get(&fp) {
+                if *len == tools.len() {
+                    if let Ok(mut local) = self.tools_cache.lock() {
+                        *local = Some((fp, cached_key.clone(), Arc::clone(cached)));
+                    }
+                    return (cached_key.clone(), Arc::clone(cached));
+                }
+            }
         }
-        parsed
+        let parsed = Arc::new(parse_antigravity_tool_definitions(tools));
+        let key = host::tools_fingerprint(&parsed);
+        {
+            let mut global = GLOBAL_TOOLS_CACHE
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if global.len() >= 16 {
+                global.clear();
+            }
+            global.insert(fp, (tools.len(), key.clone(), Arc::clone(&parsed)));
+        }
+        if let Ok(mut guard) = self.tools_cache.lock() {
+            *guard = Some((fp, key.clone(), Arc::clone(&parsed)));
+        }
+        (key, parsed)
+    }
+
+    #[cfg(test)]
+    fn cached_tools(&self, tools: &[Value]) -> Arc<Vec<McpToolDefinition>> {
+        self.cached_tools_with_key(tools).1
     }
 
     /// Binds this adapter to a persistent Slim session ID: later adapters of
@@ -299,7 +396,7 @@ impl AntigravityCliAdapter {
             Ok(AgyCredential {
                 access: trimmed.to_owned(),
                 refresh: String::new(),
-                expires_ms: u64::MAX / 2,
+                expires_ms: credentials::MAX_RFC3339_MS,
                 email: None,
                 account_id: None,
             })
@@ -323,7 +420,15 @@ impl ProviderAdapter for AntigravityCliAdapter {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
-        ProviderCapabilities::default()
+        ProviderCapabilities {
+            reports_cache_read_tokens: true,
+            reports_cache_write_tokens: true,
+            ..ProviderCapabilities::default()
+        }
+    }
+
+    fn accepts_tool_result_images(&self) -> bool {
+        true
     }
 
     fn model(&self) -> &str {
@@ -334,6 +439,70 @@ impl ProviderAdapter for AntigravityCliAdapter {
         Some(self.system_prompt())
     }
 
+    fn request_envelope_upper_bound_chars(&self) -> Option<u64> {
+        Some(2_048)
+    }
+
+    fn compaction_low_effort(&self) -> Option<&'static str> {
+        Some("low")
+    }
+
+    fn with_model_override(
+        &self,
+        request: PreparedProviderRequest,
+        model: &str,
+    ) -> PreparedProviderRequest {
+        let trimmed = model.trim();
+        if trimmed.is_empty() || trimmed == self.config.model {
+            return request;
+        }
+        if let Some(id) = request.connect_request_id {
+            if let Ok(mut pending) = self.pending.lock() {
+                if let Some(payload) = pending.get_mut(&id) {
+                    payload.model = trimmed.to_owned();
+                }
+            }
+        }
+        request
+    }
+
+    fn with_adaptive_reasoning_effort(
+        &self,
+        request: PreparedProviderRequest,
+        effort: &str,
+    ) -> PreparedProviderRequest {
+        // Changing thought_level mid-session on Claude-via-Antigravity invalidates
+        // Anthropic's prompt KV-cache just like on direct Anthropic wire.
+        if self.config.model.to_ascii_lowercase().contains("claude") {
+            return request;
+        }
+        let Some(target_rank) = acp_effort_rank(effort) else {
+            return request;
+        };
+        let Some(id) = request.connect_request_id else {
+            return request;
+        };
+        let mut lowered = false;
+        if let Ok(mut pending) = self.pending.lock() {
+            if let Some(payload) = pending.get_mut(&id) {
+                let current_rank = payload
+                    .effort
+                    .as_deref()
+                    .and_then(acp_effort_rank)
+                    .unwrap_or(2); // Antigravity sessions default to "high"
+                if target_rank < current_rank {
+                    payload.effort = Some(effort.to_owned());
+                    lowered = true;
+                }
+            }
+        }
+        if lowered {
+            request.with_reasoning_effort(Some(effort.to_owned()))
+        } else {
+            request
+        }
+    }
+
     /// A subagent runs in its own ACP session of the same `agy` process,
     /// instead of taking turns with the parent on one session.
     fn fork_conversation(&self) -> Option<Self> {
@@ -342,6 +511,14 @@ impl ProviderAdapter for AntigravityCliAdapter {
             self.credential.clone(),
             self.cwd.clone(),
         ))
+    }
+
+    fn fast_compaction_model(&self) -> Option<(&'static str, u64)> {
+        let lower = self.config.model.to_ascii_lowercase();
+        if lower.contains("flash") || lower.contains("haiku") || lower.contains("mini") {
+            return None;
+        }
+        Some(("gemini-3.8-flash", 1_000_000))
     }
 
     fn parse_event(&self, _value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
@@ -365,18 +542,19 @@ impl ProviderAdapter for AntigravityCliAdapter {
         Ok(self.prepare(messages, tools, self.system_prompt(), false))
     }
 
-    /// A summary runs in a throwaway session with no tools, so it neither
-    /// disturbs the live conversation nor inherits its tool set.
+    /// A summary runs in a throwaway session with no tools and low effort, so
+    /// it neither disturbs the live conversation nor wastes thinking budget.
     fn prepare_compaction_request_checked(
         &self,
         messages: &[ProviderMessage],
     ) -> Result<PreparedProviderRequest, ProviderError> {
         super::normalize_messages(messages)?;
-        Ok(self.prepare(
+        Ok(self.prepare_with_effort(
             messages,
             &[],
             crate::context::SUMMARIZATION_SYSTEM_PROMPT,
             true,
+            Some("low"),
         ))
     }
 
@@ -419,7 +597,9 @@ impl ProviderAdapter for AntigravityCliAdapter {
                 effort: payload.effort,
                 system_prompt: payload.system_prompt,
                 messages: payload.messages,
+                precomputed_message_ids: payload.message_ids,
                 tools: payload.tools,
+                tools_key: payload.tools_key,
                 credential: self.credential.clone(),
                 cwd: self.cwd.clone(),
                 session_key: self.session.session_key.clone(),
@@ -444,23 +624,40 @@ fn unique_wire_body(request_id: u64) -> Vec<u8> {
     format!("agy-{}-{run}-{request_id}", std::process::id()).into_bytes()
 }
 
+fn acp_effort_rank(effort: &str) -> Option<u8> {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "low" => Some(0),
+        "medium" => Some(1),
+        "high" => Some(2),
+        "xhigh" | "max" => Some(3),
+        _ => None,
+    }
+}
+
 fn parse_acp_body(body: &[u8], default_model: &str) -> Result<PendingAcpPayload, ProviderError> {
     let body: Value = serde_json::from_slice(body).map_err(|_| ProviderError::InvalidResponse {
         message: "Antigravity ACP request body is invalid JSON".into(),
     })?;
     let text = |field: &str| body.get(field).and_then(Value::as_str);
     let list = |field: &str| body.get(field).and_then(Value::as_array);
+    let parsed_tools = list("tools")
+        .map_or_else(Vec::new, |tools| parse_antigravity_tool_definitions(tools));
+    let tools_key = host::tools_fingerprint(&parsed_tools);
     Ok(PendingAcpPayload {
         model: text("model").unwrap_or(default_model).to_owned(),
         effort: text("reasoning_effort").map(str::to_owned),
         system_prompt: text("system").unwrap_or("").to_owned(),
-        messages: list("messages").cloned().unwrap_or_default(),
-        tools: Arc::new(list("tools").map_or_else(Vec::new, |tools| parse_tool_definitions(tools))),
+        messages: list("messages")
+            .map(|items| items.iter().cloned().map(Arc::new).collect())
+            .unwrap_or_default(),
+        message_ids: Vec::new(),
+        tools: Arc::new(parsed_tools),
+        tools_key,
         ephemeral: false,
     })
 }
 
-fn parse_tool_definitions(tools: &[Value]) -> Vec<McpToolDefinition> {
+pub fn parse_antigravity_tool_definitions(tools: &[Value]) -> Vec<McpToolDefinition> {
     tools
         .iter()
         .filter_map(|t| {
@@ -484,41 +681,157 @@ fn parse_tool_definitions(tools: &[Value]) -> Vec<McpToolDefinition> {
         .collect()
 }
 
-fn serialize_acp_messages(messages: &[ProviderMessage]) -> Vec<Value> {
-    messages
-        .iter()
-        .map(|m| {
-            let text = if m.content_blocks.is_empty() {
-                m.content.clone()
-            } else {
-                let mut buf = String::new();
-                for block in &m.content_blocks {
-                    if let super::ProviderContentBlock::Text(t) = block {
-                        buf.push_str(t);
-                    }
-                }
-                if buf.is_empty() {
-                    m.content.clone()
-                } else {
-                    buf
-                }
-            };
-            json!({
-                "role": m.role,
-                "content": text,
-                "name": m.name,
-                "tool_call_id": m.tool_call_id,
-            })
-        })
-        .collect()
+fn acp_message_fingerprint(m: &ProviderMessage) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    m.role.hash(&mut h);
+    m.content.hash(&mut h);
+    m.name.hash(&mut h);
+    m.tool_call_id.hash(&mut h);
+    m.content_blocks.len().hash(&mut h);
+    for block in &m.content_blocks {
+        match block {
+            super::ProviderContentBlock::Text(t) => {
+                1u8.hash(&mut h);
+                t.hash(&mut h);
+            }
+            super::ProviderContentBlock::Image { media_type, data } => {
+                2u8.hash(&mut h);
+                media_type.hash(&mut h);
+                data.hash(&mut h);
+            }
+            super::ProviderContentBlock::Audio { media_type, data } => {
+                3u8.hash(&mut h);
+                media_type.hash(&mut h);
+                data.hash(&mut h);
+            }
+            super::ProviderContentBlock::File { media_type, data } => {
+                4u8.hash(&mut h);
+                media_type.hash(&mut h);
+                data.hash(&mut h);
+            }
+            super::ProviderContentBlock::Unsupported { kind } => {
+                5u8.hash(&mut h);
+                kind.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
 }
 
-fn is_trailing_tool_turn(messages: &[ProviderMessage]) -> bool {
-    messages
-        .iter()
-        .rev()
-        .take_while(|m| matches!(m.role.as_str(), "tool" | "developer"))
-        .any(|m| m.role == "tool")
+fn add_acp_component_bytes(
+    components: &mut super::ProviderRequestComponents,
+    bucket: u8,
+    bytes: u64,
+) {
+    match bucket {
+        0 => components.system_bytes = components.system_bytes.saturating_add(bytes),
+        1 => components.tool_result_bytes = components.tool_result_bytes.saturating_add(bytes),
+        _ => components.history_bytes = components.history_bytes.saturating_add(bytes),
+    }
+}
+
+fn build_cached_acp_message(m: &ProviderMessage, fp: u64) -> CachedAcpMessage {
+    let bucket = match m.role.as_str() {
+        "system" | "developer" => 0,
+        "tool" => 1,
+        _ => 2,
+    };
+    let mut extra_bytes = m
+        .name
+        .as_ref()
+        .map_or(0, String::len)
+        .saturating_add(m.tool_call_id.as_ref().map_or(0, String::len))
+        .saturating_add(m.role.len())
+        .saturating_add(32);
+    for block in &m.content_blocks {
+        match block {
+            super::ProviderContentBlock::Text(t) => extra_bytes = extra_bytes.saturating_add(t.len()),
+            super::ProviderContentBlock::Image { data, .. }
+            | super::ProviderContentBlock::Audio { data, .. }
+            | super::ProviderContentBlock::File { data, .. } => {
+                extra_bytes = extra_bytes.saturating_add(data.len());
+            }
+            super::ProviderContentBlock::Unsupported { kind } => {
+                extra_bytes = extra_bytes.saturating_add(kind.len());
+            }
+        }
+    }
+    let estimated_bytes = (m.content.len().saturating_add(extra_bytes)) as u64;
+    let value = serialize_acp_message(m);
+    let msg_id = host::message_id_from_value(&value);
+    CachedAcpMessage {
+        fp,
+        msg_id,
+        value: Arc::new(value),
+        bucket,
+        estimated_bytes,
+    }
+}
+
+fn serialize_acp_message(m: &ProviderMessage) -> Value {
+    let mut images = Vec::new();
+    let text = if m.content_blocks.is_empty() {
+        m.content.clone()
+    } else {
+        let mut buf = String::new();
+        if !m.content.is_empty() {
+            buf.push_str(&m.content);
+        }
+        for block in super::normalized_blocks_for_request(&m.content_blocks) {
+            match block {
+                super::NormalizedContentBlock::Text(t) => {
+                    if !buf.is_empty() && !t.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&t);
+                }
+                super::NormalizedContentBlock::Image { media_type, data } => {
+                    images.push(json!({
+                        "media_type": media_type,
+                        "data": data,
+                    }));
+                }
+                super::NormalizedContentBlock::Audio { media_type, .. } => {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&format!("[audio {media_type} omitted]"));
+                }
+                super::NormalizedContentBlock::File { media_type, .. } => {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&format!("[file {media_type} omitted]"));
+                }
+                super::NormalizedContentBlock::Placeholder { kind } => {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&format!("[{kind} content unavailable offline]"));
+                }
+            }
+        }
+        if buf.is_empty() {
+            m.content.clone()
+        } else {
+            buf
+        }
+    };
+    let mut obj = json!({
+        "role": m.role,
+        "content": text,
+        "name": m.name,
+        "tool_call_id": m.tool_call_id,
+    });
+    if !images.is_empty() {
+        obj["images"] = Value::Array(images);
+    }
+    obj
+}
+
+fn serialize_acp_messages(messages: &[ProviderMessage]) -> Vec<Value> {
+    messages.iter().map(serialize_acp_message).collect()
 }
 
 fn hash_json_value(hasher: &mut impl std::hash::Hasher, value: &Value) {
@@ -877,6 +1190,55 @@ mod tests {
     }
 
     #[test]
+    fn serialized_chars_count_blocks_tool_calls_and_tool_schemas() {
+        let adapter = test_adapter();
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": "Read a file",
+                "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }
+        })];
+        let messages = vec![
+            ProviderMessage::user("olá"),
+            ProviderMessage::assistant(
+                "vou ler",
+                vec![crate::provider::ProviderToolCall {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    arguments: "{\"path\":\"a.rs\"}".into(),
+                }],
+            ),
+            ProviderMessage::tool("read", "call-1", "saída da ferramenta").with_content_blocks(
+                vec![crate::provider::ProviderContentBlock::Text(
+                    "bloco de texto".into(),
+                )],
+            ),
+        ];
+        let prepared = adapter
+            .prepare_messages_request_with_tools_checked(&messages, &tools)
+            .unwrap();
+        let expected = crate::context::estimate_system_and_tools_chars(
+            adapter.system_prompt(),
+            &tools,
+        ) + messages
+            .iter()
+            .map(crate::context::estimate_message_request_chars)
+            .sum::<u64>();
+        assert_eq!(prepared.serialized_chars(), expected);
+        let content_only = messages
+            .iter()
+            .map(|m| m.content.len() as u64)
+            .sum::<u64>()
+            + adapter.system_prompt().len() as u64;
+        assert!(
+            prepared.serialized_chars() > content_only,
+            "tool calls, blocks and schemas must count toward the request size"
+        );
+    }
+
+    #[test]
     fn prepared_requests_that_never_stream_are_evicted_oldest_first() {
         let adapter = test_adapter();
         let ids: Vec<u64> = (0..=MAX_PENDING_REQUESTS)
@@ -980,26 +1342,48 @@ mod tests {
     #[test]
     fn tool_coalesce_deadline_waits_for_announced_batch_and_snaps_when_complete() {
         let t0 = tokio::time::Instant::now();
-        // Single announced & received call snaps quickly (~8ms).
+        // Single announced & received call snaps quickly (1ms).
         let d_single = host::next_tool_debounce_deadline(t0, t0, 1, 1);
-        assert_eq!(d_single.saturating_duration_since(t0), std::time::Duration::from_millis(8));
+        assert_eq!(d_single.saturating_duration_since(t0), std::time::Duration::from_millis(1));
 
-        // 6 announced calls, only 1 arrived so far -> extends window (~450ms).
+        // 6 announced calls, only 1 arrived so far -> extends window (3ms).
         let d_pending = host::next_tool_debounce_deadline(t0, t0, 1, 6);
         assert_eq!(
             d_pending.saturating_duration_since(t0),
-            std::time::Duration::from_millis(450)
+            std::time::Duration::from_millis(3)
         );
 
-        // Once all 6 arrive, snaps immediately back to 8ms.
-        let t1 = t0 + std::time::Duration::from_millis(300);
+        // Once all 6 arrive, snaps immediately back to 1ms.
+        let t1 = t0 + std::time::Duration::from_millis(2);
         let d_done = host::next_tool_debounce_deadline(t1, t0, 6, 6);
-        assert_eq!(d_done.saturating_duration_since(t1), std::time::Duration::from_millis(8));
+        assert_eq!(d_done.saturating_duration_since(t1), std::time::Duration::from_millis(1));
 
-        // Hard cap (1500ms) is never exceeded even if some announced calls never arrive.
-        let t_late = t0 + std::time::Duration::from_millis(1400);
+        // Hard cap (15ms) is never exceeded even if some announced calls never arrive.
+        let t_late = t0 + std::time::Duration::from_millis(14);
         let d_cap = host::next_tool_debounce_deadline(t_late, t0, 2, 6);
-        assert_eq!(d_cap.saturating_duration_since(t0), std::time::Duration::from_millis(1500));
+        assert_eq!(d_cap.saturating_duration_since(t0), std::time::Duration::from_millis(15));
+    }
+
+    #[test]
+    fn compaction_model_override_updates_pending_acp_payload() {
+        let cred = AgyCredential {
+            access: "ya29.test".into(),
+            refresh: "1//ref".into(),
+            expires_ms: u64::MAX / 2,
+            email: None,
+            account_id: None,
+        };
+        let cfg = ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, "claude-opus-5-5", "");
+        let adapter = AntigravityCliAdapter::new(cfg, cred, PathBuf::from("."));
+        let prepared = adapter
+            .prepare_compaction_request_checked(&[ProviderMessage::user("summarize")])
+            .unwrap();
+        let overridden = adapter.with_model_override(prepared, "gemini-4-neon");
+        let id = overridden.connect_request_id.expect("acp request id");
+        let payload = adapter.pending.lock().unwrap().remove(&id).expect("pending payload");
+        assert_eq!(payload.model, "gemini-4-neon");
+        assert_eq!(payload.effort.as_deref(), Some("low"));
+        assert!(payload.ephemeral);
     }
 
     #[test]
@@ -1025,7 +1409,7 @@ mod tests {
             account_id: None,
         };
         let cfg = ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "");
-        let adapter = AntigravityCliAdapter::new(cfg, cred, PathBuf::from("."));
+        let adapter = AntigravityCliAdapter::new(cfg, cred.clone(), PathBuf::from("."));
         let tools = vec![json!({
             "name": "read",
             "description": "Read a file",
@@ -1045,5 +1429,152 @@ mod tests {
             .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &tools)
             .unwrap();
         assert!(!req.body().is_empty());
+
+        let tool_turn = [
+            ProviderMessage::user("hi"),
+            ProviderMessage::assistant("calling", Vec::new()),
+            ProviderMessage::tool("read", "tc-1", "ok"),
+        ];
+        let mut cfg_effort =
+            ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "")
+                .with_reasoning_effort("high");
+        cfg_effort.system_prompt_override = Some("sys".into());
+        let adapter_effort = AntigravityCliAdapter::new(cfg_effort, cred, PathBuf::from("."));
+        let tool_req = adapter_effort
+            .prepare_messages_request_with_tools_checked(&tool_turn, &tools)
+            .unwrap();
+        assert!(tool_req.components().system_bytes > 0);
+        assert!(tool_req.components().tool_result_bytes > 0);
+        assert_eq!(tool_req.input_item_hashes().len(), 3);
+    }
+
+    #[test]
+    fn antigravity_adapter_preserves_images_in_acp_and_tool_results() {
+        let cred = AgyCredential {
+            access: "ya29.test".into(),
+            refresh: "1//ref".into(),
+            expires_ms: u64::MAX / 2,
+            email: None,
+            account_id: None,
+        };
+        let cfg = ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "");
+        let adapter = AntigravityCliAdapter::new(cfg, cred, PathBuf::from("."));
+        assert!(adapter.accepts_tool_result_images());
+
+        let msgs = [
+            ProviderMessage::user("").with_content_blocks(vec![
+                super::super::ProviderContentBlock::image("image/png", "AQID"),
+            ]),
+            ProviderMessage::assistant("ok", Vec::new()),
+            ProviderMessage::tool("read", "tc-1", "[image shot.png]").with_content_blocks(vec![
+                super::super::ProviderContentBlock::image("image/png", "BAUG"),
+            ]),
+        ];
+        let serialized = serialize_acp_messages(&msgs);
+        assert_eq!(host::extract_message_images(&serialized[0]), vec![("image/png".into(), "AQID".into())]);
+        assert_eq!(host::extract_message_images(&serialized[2]), vec![("image/png".into(), "BAUG".into())]);
+        let transcript = host::format_transcript(&serialized[..1]);
+        assert!(transcript.contains("[image attached]"), "{transcript}");
+        let blocks = host::build_prompt_blocks_with_images(
+            None,
+            &transcript,
+            &host::extract_message_images(&serialized[0]),
+        );
+        assert_eq!(
+            blocks.last().unwrap(),
+            &json!({ "type": "image", "data": "AQID", "mimeType": "image/png" })
+        );
+    }
+
+    #[test]
+    fn adaptive_reasoning_lowers_antigravity_effort_and_ephemeral_flag_propagates() {
+        let cred = AgyCredential {
+            access: "ya29.test".into(),
+            refresh: "1//ref".into(),
+            expires_ms: u64::MAX / 2,
+            email: None,
+            account_id: None,
+        };
+        let cfg_high = ProviderConfig::openai(
+            ANTIGRAVITY_DEFAULT_BASE_URL,
+            ANTIGRAVITY_DEFAULT_MODEL,
+            "",
+        )
+        .with_reasoning_effort("high");
+        let adapter_high = AntigravityCliAdapter::new(cfg_high, cred.clone(), PathBuf::from("."));
+        assert_eq!(adapter_high.compaction_low_effort(), Some("low"));
+
+        let req = adapter_high
+            .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &[])
+            .unwrap();
+        let req_id = req.connect_request_id.unwrap();
+        let lowered = adapter_high.with_adaptive_reasoning_effort(req, "low");
+        assert_eq!(lowered.reasoning_effort.as_deref(), Some("low"));
+        let payload = adapter_high.pending.lock().unwrap().remove(&req_id).unwrap();
+        assert_eq!(payload.effort.as_deref(), Some("low"));
+        assert!(!payload.ephemeral);
+
+        // Compaction always uses low effort and ephemeral session.
+        let compact_req = adapter_high
+            .prepare_compaction_request_checked(&[ProviderMessage::user("old")])
+            .unwrap();
+        let compact_id = compact_req.connect_request_id.unwrap();
+        let compact_payload = adapter_high
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&compact_id)
+            .unwrap();
+        assert_eq!(compact_payload.effort.as_deref(), Some("low"));
+        assert!(compact_payload.ephemeral);
+
+        // Adaptive reasoning never raises low -> high.
+        let cfg_low = ProviderConfig::openai(
+            ANTIGRAVITY_DEFAULT_BASE_URL,
+            ANTIGRAVITY_DEFAULT_MODEL,
+            "",
+        )
+        .with_reasoning_effort("low");
+        let adapter_low = AntigravityCliAdapter::new(cfg_low, cred, PathBuf::from("."))
+            .with_ephemeral(true);
+        let req_low = adapter_low
+            .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &[])
+            .unwrap();
+        let low_id = req_low.connect_request_id.unwrap();
+        let kept = adapter_low.with_adaptive_reasoning_effort(req_low, "high");
+        assert_eq!(kept.reasoning_effort.as_deref(), Some("low"));
+        let low_payload = adapter_low.pending.lock().unwrap().remove(&low_id).unwrap();
+        assert_eq!(low_payload.effort.as_deref(), Some("low"));
+        assert!(low_payload.ephemeral);
+    }
+
+    #[test]
+    fn wire_prefix_cache_reuses_history_and_matches_cold_prepare() {
+        let adapter = test_adapter();
+        let cold = test_adapter();
+        let m1 = ProviderMessage::user("first turn");
+        let m2 = ProviderMessage::assistant("ok", vec![]);
+        let m3 = ProviderMessage::tool("read", "tc-1", "result");
+        let m4 = ProviderMessage::user("follow-up");
+
+        let _ = adapter
+            .prepare_messages_request_with_tools_checked(&[m1.clone(), m2.clone()], &[])
+            .unwrap();
+        let warm_req = adapter
+            .prepare_messages_request_with_tools_checked(
+                &[m1.clone(), m2.clone(), m3.clone(), m4.clone()],
+                &[],
+            )
+            .unwrap();
+        let cold_req = cold
+            .prepare_messages_request_with_tools_checked(&[m1, m2, m3, m4], &[])
+            .unwrap();
+        assert_eq!(warm_req.components(), cold_req.components());
+        assert_eq!(warm_req.input_item_hashes(), cold_req.input_item_hashes());
+        let warm_id = warm_req.connect_request_id.unwrap();
+        let cold_id = cold_req.connect_request_id.unwrap();
+        let warm_payload = adapter.pending.lock().unwrap().remove(&warm_id).unwrap();
+        let cold_payload = cold.pending.lock().unwrap().remove(&cold_id).unwrap();
+        assert_eq!(warm_payload.messages, cold_payload.messages);
     }
 }

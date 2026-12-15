@@ -13,13 +13,35 @@ use slim_core::provider::{
     refresh_agy_credentials, resolve_agy_binary, AgyAuthUrlParser, AgyCredential,
 };
 
-use super::browser::BrowserLauncher;
+use super::browser::{open_async, BrowserLauncher};
 use super::{OAuthCredential, OAuthError, OAuthProgress};
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(60);
 static LOGIN_NONCE: AtomicU64 = AtomicU64::new(1);
+
+struct LoginCleanup {
+    temp_dir: Option<PathBuf>,
+    readers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for LoginCleanup {
+    fn drop(&mut self) {
+        for reader in self.readers.drain(..) {
+            reader.abort();
+        }
+        if let Some(dir) = self.temp_dir.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(&dir);
+                });
+            } else {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
 
 pub async fn login(
     client: &reqwest::Client,
@@ -39,17 +61,45 @@ pub async fn login(
         _ = wait_cancelled(&mut cancel) => return Err(OAuthError::Cancelled),
     };
 
-    let logins_root = agy_gemini_dir().join("logins");
-    std::fs::create_dir_all(&logins_root)
-        .map_err(|e| OAuthError::Store(format!("Failed to create agy login dir: {e}")))?;
-    let nonce = LOGIN_NONCE.fetch_add(1, Ordering::Relaxed);
-    let temp_dir = logins_root.join(format!("login-{}-{nonce}", std::process::id()));
-    std::fs::create_dir_all(&temp_dir)
-        .map_err(|e| OAuthError::Store(format!("Failed to create temp agy login dir: {e}")))?;
+    let temp_dir = tokio::task::spawn_blocking(|| {
+        let logins_root = agy_gemini_dir().join("logins");
+        std::fs::create_dir_all(&logins_root)
+            .map_err(|e| OAuthError::Store(format!("Failed to create agy login dir: {e}")))?;
+        let nonce = LOGIN_NONCE.fetch_add(1, Ordering::Relaxed);
+        let temp_dir = logins_root.join(format!("login-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir)
+            .map_err(|e| OAuthError::Store(format!("Failed to create temp agy login dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&logins_root, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok::<_, OAuthError>(temp_dir)
+    })
+    .await
+    .map_err(|e| OAuthError::Store(format!("agy login dir task failed: {e}")))??;
 
-    let result = run_agy_login(&binary, &temp_dir, browser, progress, &mut cancel, manual_code_rx)
-        .await;
-    let _ = std::fs::remove_dir_all(&temp_dir);
+    let mut cleanup = LoginCleanup {
+        temp_dir: Some(temp_dir.clone()),
+        readers: Vec::new(),
+    };
+    let result = run_agy_login(
+        &binary,
+        &temp_dir,
+        browser,
+        progress,
+        &mut cancel,
+        manual_code_rx,
+        &mut cleanup.readers,
+    )
+    .await;
+    for reader in cleanup.readers.drain(..) {
+        reader.abort();
+    }
+    if let Some(dir) = cleanup.temp_dir.take() {
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir)).await;
+    }
     result
 }
 
@@ -60,6 +110,7 @@ async fn run_agy_login(
     progress: &mpsc::UnboundedSender<OAuthProgress>,
     cancel: &mut watch::Receiver<bool>,
     manual_code_rx: oneshot::Receiver<String>,
+    readers: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<OAuthCredential, OAuthError> {
     let mut cmd = Command::new(binary);
     cmd.args([
@@ -72,7 +123,8 @@ async fn run_agy_login(
     ])
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
     for (k, v) in agy_credential_env() {
         cmd.env(k, v);
     }
@@ -94,8 +146,8 @@ async fn run_agy_login(
 
     let (url_tx, url_rx) = oneshot::channel::<Result<String, String>>();
     let url_tx = Arc::new(tokio::sync::Mutex::new(Some(url_tx)));
-    spawn_url_reader(stdout, Arc::clone(&url_tx));
-    spawn_url_reader(stderr, Arc::clone(&url_tx));
+    readers.push(spawn_url_reader(stdout, Arc::clone(&url_tx)));
+    readers.push(spawn_url_reader(stderr, Arc::clone(&url_tx)));
 
     let url = tokio::select! {
         res = tokio::time::timeout(START_TIMEOUT, url_rx) => {
@@ -127,7 +179,7 @@ async fn run_agy_login(
         url: url.clone(),
         user_code: Some("__MANUAL_CODE__".into()),
     });
-    let _ = browser.open(&url);
+    let _ = open_async(browser, url.clone()).await;
 
     let raw_input = tokio::select! {
         res = tokio::time::timeout(LOGIN_TIMEOUT, manual_code_rx) => {
@@ -185,7 +237,11 @@ async fn run_agy_login(
         ));
     }
 
-    let exported = export_agy_credentials(temp_dir).map_err(OAuthError::InvalidResponse)?;
+    let export_dir = temp_dir.clone();
+    let exported = tokio::task::spawn_blocking(move || export_agy_credentials(&export_dir))
+        .await
+        .map_err(|e| OAuthError::InvalidResponse(format!("Antigravity credential export task failed: {e}")))?
+        .map_err(OAuthError::InvalidResponse)?;
     Ok(OAuthCredential {
         access: exported.access,
         refresh: exported.refresh,
@@ -197,7 +253,7 @@ async fn run_agy_login(
 fn spawn_url_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     tx: Arc<tokio::sync::Mutex<Option<oneshot::Sender<Result<String, String>>>>>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut parser = AgyAuthUrlParser::default();
         let mut buf = [0u8; 4096];
@@ -231,7 +287,7 @@ fn spawn_url_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
                 Err(_) => break,
             }
         }
-    });
+    })
 }
 
 async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {

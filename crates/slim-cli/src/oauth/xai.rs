@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
 
-use super::browser::BrowserLauncher;
+use super::browser::{open_async, validate_browser_url, BrowserLauncher};
 use super::{
     parse_json_response_bounded, OAuthCredential, OAuthEndpoints, OAuthError, OAuthProgress,
 };
@@ -43,8 +43,17 @@ pub async fn login(
             response.status().as_u16()
         )));
     }
+    if *cancel.borrow() {
+        return Err(OAuthError::Cancelled);
+    }
     let device: DeviceCode =
         parse_json_response_bounded(response, "xAI device response is invalid").await?;
+    validate_browser_url(&device.verification_uri)
+        .map_err(|_| OAuthError::InvalidResponse("xAI verification URI is invalid".into()))?;
+    if let Some(ref uri_complete) = device.verification_uri_complete {
+        validate_browser_url(uri_complete)
+            .map_err(|_| OAuthError::InvalidResponse("xAI verification URI is invalid".into()))?;
+    }
     let _ = progress.send(OAuthProgress::AuthUrl {
         url: device
             .verification_uri_complete
@@ -52,14 +61,14 @@ pub async fn login(
             .unwrap_or_else(|| device.verification_uri.clone()),
         user_code: Some(device.user_code.clone()),
     });
-    let _ = browser.open(&device.verification_uri);
-    let deadline = now_ms().saturating_add(device.expires_in.saturating_mul(1000));
-    let interval = device.poll_interval_secs();
+    let _ = open_async(browser, device.verification_uri.clone()).await;
+    let clamped_expires_secs = device.expires_in.clamp(1, 3600);
+    let deadline = now_ms().saturating_add(clamped_expires_secs.saturating_mul(1000));
+    let mut interval = device.poll_interval_secs();
     loop {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
-            changed = cancel.changed() => {
-                let _ = changed;
+            _ = wait_cancelled_xai(&mut cancel) => {
                 return Err(OAuthError::Cancelled);
             }
         }
@@ -84,7 +93,7 @@ pub async fn login(
         match value.get("error").and_then(|value| value.as_str()) {
             Some("authorization_pending") => continue,
             Some("slow_down") => {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                interval = interval.saturating_add(5).min(300);
                 continue;
             }
             Some("access_denied" | "authorization_denied") => {
@@ -146,6 +155,12 @@ async fn parse_token(
             "xAI access token is missing".into(),
         ));
     }
+    let expires_ms = token
+        .expires_in
+        .unwrap_or(3600)
+        .min(365 * 86_400)
+        .saturating_mul(1000);
+    let skew = EXPIRY_SKEW_MS.min(expires_ms / 10);
     Ok(OAuthCredential {
         access: token.access_token,
         refresh: token
@@ -153,11 +168,17 @@ async fn parse_token(
             .or_else(|| prior_refresh.map(str::to_owned))
             .filter(|value| !value.is_empty())
             .ok_or_else(|| OAuthError::InvalidResponse("xAI refresh token is missing".into()))?,
-        expires: now_ms()
-            .saturating_add(token.expires_in.unwrap_or(3600).saturating_mul(1000))
-            .saturating_sub(EXPIRY_SKEW_MS),
+        expires: now_ms().saturating_add(expires_ms).saturating_sub(skew),
         account_id: None,
     })
+}
+
+async fn wait_cancelled_xai(cancel: &mut watch::Receiver<bool>) {
+    while !*cancel.borrow() {
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 #[derive(Deserialize)]

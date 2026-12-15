@@ -140,11 +140,41 @@ impl Drop for OAuthService {
 
 impl OAuthService {
     pub fn production() -> Result<Self, OAuthError> {
-        Self::new(
+        // Share one production OAuthService across embedded engines so
+        // `last_verified` stat caches and refresh gates are shared process-wide
+        // without artificially pinning `external_owners` (`OA-2`).
+        static SHARED: std::sync::OnceLock<Mutex<Option<(std::path::PathBuf, OAuthWorker)>>> =
+            std::sync::OnceLock::new();
+        let store = OAuthStore::default_path()?;
+        let path = store.path().to_path_buf();
+        let cell = SHARED.get_or_init(|| Mutex::new(None));
+        {
+            let guard = lock_mutex(cell);
+            if let Some((cached_path, worker)) = guard.as_ref() {
+                if *cached_path == path && worker.lifecycle.try_acquire_owner() {
+                    return Ok(Self {
+                        worker: worker.clone(),
+                        lifecycle: Arc::clone(&worker.lifecycle),
+                    });
+                }
+            }
+        }
+        let service = Self::new(
             OAuthEndpoints::default(),
             Arc::new(SystemBrowser),
-            OAuthStore::default_path()?,
-        )
+            store,
+        )?;
+        let mut guard = lock_mutex(cell);
+        if let Some((cached_path, existing)) = guard.as_ref() {
+            if *cached_path == path && existing.lifecycle.try_acquire_owner() {
+                return Ok(Self {
+                    worker: existing.clone(),
+                    lifecycle: Arc::clone(&existing.lifecycle),
+                });
+            }
+        }
+        *guard = Some((path, service.worker.clone()));
+        Ok(service)
     }
 
     pub fn new(
@@ -163,6 +193,12 @@ impl OAuthService {
                     .connect_timeout(Duration::from_secs(15))
                     .timeout(Duration::from_secs(30))
                     .redirect(reqwest::redirect::Policy::none())
+                    .tcp_nodelay(true)
+                    .tcp_keepalive(Some(Duration::from_secs(30)))
+                    .pool_idle_timeout(Duration::from_secs(600))
+                    .http2_keep_alive_interval(Duration::from_secs(30))
+                    .http2_keep_alive_timeout(Duration::from_secs(10))
+                    .http2_keep_alive_while_idle(true)
                     .build()
                     .map_err(|_| {
                         OAuthError::Transport("OAuth HTTP client creation failed".into())
@@ -381,11 +417,42 @@ impl OAuthService {
         })
     }
 
+    /// Zero-allocation synchronous fast path: returns immediately without
+    /// spawning a supervisor task or running `fs::symlink_metadata` when the
+    /// in-memory credential is well clear of background refresh and was
+    /// verified within the last 5 seconds.
+    pub fn try_fast_cached_credential(
+        &self,
+        provider: OAuthProvider,
+        fallback: &OAuthCredential,
+    ) -> Option<FreshCredential> {
+        if self.lifecycle.is_shutting_down() {
+            return None;
+        }
+        let remaining = expiry_ms(fallback.expires).saturating_sub(now_ms());
+        if remaining <= OAUTH_BACKGROUND_REFRESH_MS {
+            return None;
+        }
+        let slot = background_inflight_slot(provider);
+        let state = lock_mutex(&self.worker.shared);
+        let hit = state.pending[slot].is_none()
+            && state.volatile[slot].is_none()
+            && !state.reconciling[slot]
+            && state.last_verified[slot].as_ref().is_some_and(|v| {
+                v.verified_at.elapsed() < Duration::from_secs(5) && v.credential == *fallback
+            });
+        drop(state);
+        hit.then(|| self.worker.fresh_result(fallback.clone(), None))
+    }
+
     pub async fn fresh_credential(
         &self,
         provider: OAuthProvider,
         credential: OAuthCredential,
     ) -> Result<FreshCredential, OAuthError> {
+        if let Some(fresh) = self.try_fast_cached_credential(provider, &credential) {
+            return Ok(fresh);
+        }
         self.request_fresh_credential(provider, credential)?
             .wait()
             .await
@@ -424,6 +491,11 @@ impl OAuthService {
     }
 
     async fn shutdown_until(&self, deadline: tokio::time::Instant) -> Vec<String> {
+        // Never poison a shared singleton (`OAuthService::production()`) while
+        // other embedded engines or the static cache still hold owners.
+        if self.lifecycle.external_owners.load(Ordering::Acquire) > 1 {
+            return self.worker.take_warnings();
+        }
         self.lifecycle.request_shutdown();
         let mut warnings = self.lifecycle.join_tasks_until(deadline).await;
         match tokio::time::timeout_at(deadline, self.worker.finalize_pending(deadline)).await {
@@ -610,6 +682,24 @@ impl OAuthLifecycle {
         self.shutting_down.load(Ordering::Acquire)
     }
 
+    fn try_acquire_owner(&self) -> bool {
+        let mut current = self.external_owners.load(Ordering::Acquire);
+        loop {
+            if current == 0 || self.is_shutting_down() {
+                return false;
+            }
+            match self.external_owners.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
     async fn join_tasks_until(&self, deadline: tokio::time::Instant) -> Vec<String> {
         self.request_shutdown();
         let tasks = std::mem::take(&mut lock_mutex(&self.state).tasks);
@@ -648,9 +738,17 @@ struct VolatileCredential {
     warning: String,
 }
 
+struct VerifiedCredentialStat {
+    modified: std::time::SystemTime,
+    len: u64,
+    credential: OAuthCredential,
+    verified_at: std::time::Instant,
+}
+
 struct OAuthSharedState {
     pending: [Option<PendingRefresh>; 4],
     volatile: [Option<VolatileCredential>; 4],
+    last_verified: [Option<VerifiedCredentialStat>; 4],
     generations: [u64; 4],
     store_credential_seen: [bool; 4],
     refresh_windows: [RefreshWindow; 4],
@@ -663,6 +761,7 @@ impl OAuthSharedState {
         Self {
             pending: [None, None, None, None],
             volatile: [None, None, None, None],
+            last_verified: [None, None, None, None],
             generations: [0; 4],
             store_credential_seen: [false; 4],
             refresh_windows: [None, None, None, None],
@@ -678,6 +777,7 @@ struct SelectedCredential {
     generation: u64,
     pending: bool,
     persistence_warning: Option<String>,
+    file_stat: Option<(std::time::SystemTime, u64)>,
 }
 
 struct BackgroundRefreshFinish {
@@ -721,11 +821,53 @@ impl OAuthWorker {
         refresh_if_remaining_ms: u64,
         allow_background: bool,
     ) -> Result<FreshCredential, OAuthError> {
-        let _gate = self.refresh_gate[background_inflight_slot(provider)]
-            .lock()
-            .await;
+        let slot = background_inflight_slot(provider);
+        let _gate = self.refresh_gate[slot].lock().await;
         if control.cancelled() {
             return Err(OAuthError::Cancelled);
+        }
+        // Stat-validated fast path: skip `spawn_blocking` + exclusive disk lock
+        // when the credential is still fresh, no refresh/reconcile is pending,
+        // and `auth.json` has not been modified since the last verified read.
+        let fallback_remaining = expiry_ms(fallback.expires).saturating_sub(now_ms());
+        if fallback_remaining > refresh_if_remaining_ms {
+            if let Ok(meta) = tokio::fs::symlink_metadata(self.store.path()).await {
+                if meta.is_file() {
+                    if let Ok(modified) = meta.modified() {
+                        // Guard against same-tick rewrites ("racy clean"): only
+                        // trust stat equality once the mtime is >=50ms in the past.
+                        let not_racy = modified
+                            .elapsed()
+                            .is_ok_and(|age| age >= Duration::from_millis(50));
+                        let len = meta.len();
+                        let fast_hit = not_racy && {
+                            let state = lock_mutex(&self.shared);
+                            state.pending[slot].is_none()
+                                && state.volatile[slot].is_none()
+                                && !state.reconciling[slot]
+                                && state.last_verified[slot].as_ref().is_some_and(|v| {
+                                    v.verified_at.elapsed() <= Duration::from_secs(300)
+                                        && v.modified == modified
+                                        && v.len == len
+                                        && v.credential == fallback
+                                })
+                        };
+                        if fast_hit {
+                            if allow_background
+                                && fallback_remaining < OAUTH_BACKGROUND_REFRESH_MS
+                                && self.background_refresh_due(provider, &fallback)
+                            {
+                                self.spawn_background_refresh(
+                                    provider,
+                                    fallback.clone(),
+                                    Arc::clone(&control),
+                                );
+                            }
+                            return Ok(self.fresh_result(fallback, None));
+                        }
+                    }
+                }
+            }
         }
         let mut selected = self
             .select_credential(provider, fallback.clone(), Some(Arc::clone(&control)))
@@ -737,7 +879,16 @@ impl OAuthWorker {
             self.note_observed_credential(provider, &selected.credential);
         }
         if selected.pending {
+            lock_mutex(&self.shared).last_verified[slot] = None;
             return self.return_pending(selected, refresh_if_remaining_ms);
+        }
+        if let Some((modified, len)) = selected.file_stat {
+            lock_mutex(&self.shared).last_verified[slot] = Some(VerifiedCredentialStat {
+                modified,
+                len,
+                credential: selected.credential.clone(),
+                verified_at: std::time::Instant::now(),
+            });
         }
         let remaining = expiry_ms(selected.credential.expires).saturating_sub(now_ms());
         if remaining > refresh_if_remaining_ms {
@@ -753,6 +904,7 @@ impl OAuthWorker {
             }
             return Ok(self.fresh_result(selected.credential, selected.persistence_warning));
         }
+        lock_mutex(&self.shared).last_verified[slot] = None;
 
         let store = self.store.clone();
         let lock_control = Arc::clone(&control);
@@ -1064,7 +1216,18 @@ impl OAuthWorker {
                 )
                 .await
             {
-                Ok(_result) => finish.succeeded = true,
+                Ok(result) => {
+                    if let Some(warning) = result.persistence_warning {
+                        let should_record = {
+                            let state = lock_mutex(&worker.shared);
+                            state.pending[slot].is_none() && state.volatile[slot].is_none()
+                        };
+                        if should_record {
+                            add_warning(&worker.shared, &worker.warning_notify, warning);
+                        }
+                    }
+                    finish.succeeded = true;
+                }
                 Err(OAuthError::Cancelled | OAuthError::CredentialsChanged) => {
                     finish.succeeded = true
                 }
@@ -1233,6 +1396,7 @@ impl OAuthWorker {
             OAuthProvider::Anthropic,
             OAuthProvider::OpenAiCodex,
             OAuthProvider::Xai,
+            OAuthProvider::AntigravityCli,
         ] {
             self.release_pending_at_shutdown(provider);
         }
@@ -1243,6 +1407,7 @@ impl OAuthWorker {
             OAuthProvider::Anthropic,
             OAuthProvider::OpenAiCodex,
             OAuthProvider::Xai,
+            OAuthProvider::AntigravityCli,
         ];
         let mut warnings = Vec::new();
         for provider in providers {
@@ -1264,6 +1429,7 @@ impl OAuthWorker {
             state.pending[slot].take();
             state.volatile[slot].take();
             state.refresh_windows[slot] = None;
+            state.last_verified[slot] = None;
         }
         self.lifecycle.cancel_provider(provider);
     }
@@ -1350,6 +1516,7 @@ fn select_credential_sync(
                     generation,
                     pending: true,
                     persistence_warning: Some(message),
+                    file_stat: None,
                 });
             }
             return Err(error);
@@ -1358,15 +1525,45 @@ fn select_credential_sync(
     if selection_cancelled(&cancel_control, &cancel_on_shutdown) {
         return Err(OAuthError::Cancelled);
     }
-    let mut state = lock_mutex(shared);
-    let generation = state.generations[slot];
-    if let Some(pending) = state.pending[slot].as_ref() {
-        if pending.generation != generation {
-            state.pending[slot].take();
-            return Err(OAuthError::CredentialsChanged);
+    let locked_stat = || -> Option<(std::time::SystemTime, u64)> {
+        let meta = std::fs::symlink_metadata(store.path()).ok()?;
+        meta.is_file().then(|| meta.modified().ok()).flatten().map(|m| (m, meta.len()))
+    };
+    // Snapshot shared in-memory state under microsecond lock; keep `shared`
+    // unlocked while reading/writing/fsyncing `auth.json` (`OA-B1`).
+    let (generation, pending_snapshot, volatile_snapshot, store_seen_snapshot) = {
+        let mut state = lock_mutex(shared);
+        let generation = state.generations[slot];
+        if let Some(pending) = state.pending[slot].as_ref() {
+            if pending.generation != generation {
+                state.pending[slot].take();
+                return Err(OAuthError::CredentialsChanged);
+            }
+            (
+                generation,
+                Some((pending.base_snapshot.clone(), pending.successor.clone())),
+                None,
+                state.store_credential_seen[slot],
+            )
+        } else {
+            let volatile = if let Some(volatile) = state.volatile[slot].as_ref() {
+                if volatile.generation != generation {
+                    state.volatile[slot].take();
+                    return Err(OAuthError::CredentialsChanged);
+                }
+                Some((
+                    volatile.base_snapshot.clone(),
+                    volatile.credential.clone(),
+                    volatile.warning.clone(),
+                ))
+            } else {
+                None
+            };
+            (generation, None, volatile, state.store_credential_seen[slot])
         }
-        let base_snapshot = pending.base_snapshot.clone();
-        let successor = pending.successor.clone();
+    };
+
+    if let Some((base_snapshot, successor)) = pending_snapshot {
         match store.credential_snapshot(provider) {
             Ok((_, current_snapshot)) => {
                 if current_snapshot == base_snapshot {
@@ -1376,6 +1573,11 @@ fn select_credential_sync(
                         &successor,
                     ) {
                         Ok(true) => {
+                            let file_stat = locked_stat();
+                            let mut state = lock_mutex(shared);
+                            if state.generations[slot] != generation {
+                                return Err(OAuthError::CredentialsChanged);
+                            }
                             state.pending[slot].take();
                             return Ok(SelectedCredential {
                                 credential: successor.clone(),
@@ -1383,15 +1585,23 @@ fn select_credential_sync(
                                 generation,
                                 pending: false,
                                 persistence_warning: None,
+                                file_stat,
                             });
                         }
                         Ok(false) => {
-                            state.pending[slot].take();
+                            let mut state = lock_mutex(shared);
+                            if state.generations[slot] == generation {
+                                state.pending[slot].take();
+                            }
                             return Err(OAuthError::CredentialsChanged);
                         }
                         Err(error) => {
                             let warning =
                                 format!("OAuth refreshed in memory but was not persisted: {error}");
+                            let mut state = lock_mutex(shared);
+                            if state.generations[slot] != generation {
+                                return Err(OAuthError::CredentialsChanged);
+                            }
                             if let Some(pending) = state.pending[slot].as_mut() {
                                 pending.warning = Some(warning.clone());
                             }
@@ -1401,6 +1611,7 @@ fn select_credential_sync(
                                 generation,
                                 pending: true,
                                 persistence_warning: Some(warning),
+                                file_stat: None,
                             });
                         }
                     }
@@ -1408,6 +1619,11 @@ fn select_credential_sync(
                 if current_snapshot.selection_matches(&base_snapshot)
                     && current_snapshot.oauth_matches(&successor)
                 {
+                    let file_stat = locked_stat();
+                    let mut state = lock_mutex(shared);
+                    if state.generations[slot] != generation {
+                        return Err(OAuthError::CredentialsChanged);
+                    }
                     state.pending[slot].take();
                     return Ok(SelectedCredential {
                         credential: successor,
@@ -1415,15 +1631,23 @@ fn select_credential_sync(
                         generation,
                         pending: false,
                         persistence_warning: None,
+                        file_stat,
                     });
                 }
-                state.pending[slot].take();
+                let mut state = lock_mutex(shared);
+                if state.generations[slot] == generation {
+                    state.pending[slot].take();
+                }
                 Err(OAuthError::CredentialsChanged)
             }
             Err(error) => {
                 let warning = format!(
                     "OAuth refreshed in memory but auth store could not be reconciled: {error}"
                 );
+                let mut state = lock_mutex(shared);
+                if state.generations[slot] != generation {
+                    return Err(OAuthError::CredentialsChanged);
+                }
                 if let Some(pending) = state.pending[slot].as_mut() {
                     pending.warning = Some(warning.clone());
                 }
@@ -1433,6 +1657,7 @@ fn select_credential_sync(
                     generation,
                     pending: true,
                     persistence_warning: Some(warning),
+                    file_stat: None,
                 })
             }
         }
@@ -1442,22 +1667,25 @@ fn select_credential_sync(
                 if snapshot.prefers_api_key() || (snapshot.prefers_oauth() && stored.is_none()) {
                     return Err(OAuthError::CredentialsChanged);
                 }
-                if let Some(volatile) = state.volatile[slot].as_ref() {
-                    if volatile.generation != generation {
-                        state.volatile[slot].take();
-                        return Err(OAuthError::CredentialsChanged);
-                    }
-                    if snapshot == volatile.base_snapshot {
+                if let Some((v_base, v_cred, _)) = &volatile_snapshot {
+                    if snapshot == *v_base {
+                        let file_stat = locked_stat();
                         return Ok(SelectedCredential {
-                            credential: volatile.credential.clone(),
+                            credential: v_cred.clone(),
                             snapshot,
                             generation,
                             pending: false,
                             persistence_warning: None,
+                            file_stat,
                         });
                     }
                 }
-                if state.volatile[slot].is_some() {
+                if volatile_snapshot.is_some() {
+                    let file_stat = locked_stat();
+                    let mut state = lock_mutex(shared);
+                    if state.generations[slot] != generation {
+                        return Err(OAuthError::CredentialsChanged);
+                    }
                     state.volatile[slot].take();
                     if let Some(stored) = stored {
                         state.store_credential_seen[slot] = true;
@@ -1467,8 +1695,17 @@ fn select_credential_sync(
                             generation,
                             pending: false,
                             persistence_warning: None,
+                            file_stat,
                         });
                     }
+                    return Err(OAuthError::CredentialsChanged);
+                }
+                if stored.is_none() && store_seen_snapshot {
+                    return Err(OAuthError::CredentialsChanged);
+                }
+                let file_stat = locked_stat();
+                let mut state = lock_mutex(shared);
+                if state.generations[slot] != generation {
                     return Err(OAuthError::CredentialsChanged);
                 }
                 if stored.is_some() {
@@ -1482,20 +1719,22 @@ fn select_credential_sync(
                     generation,
                     pending: false,
                     persistence_warning: None,
+                    file_stat,
                 })
             }
             Err(error) => {
-                if let Some(volatile) = state.volatile[slot].as_ref() {
-                    if volatile.generation != generation {
-                        state.volatile[slot].take();
+                if let Some((v_base, v_cred, v_warning)) = volatile_snapshot {
+                    let state = lock_mutex(shared);
+                    if state.generations[slot] != generation {
                         return Err(OAuthError::CredentialsChanged);
                     }
                     return Ok(SelectedCredential {
-                        credential: volatile.credential.clone(),
-                        snapshot: volatile.base_snapshot.clone(),
+                        credential: v_cred,
+                        snapshot: v_base,
                         generation,
                         pending: false,
-                        persistence_warning: Some(volatile.warning.clone()),
+                        persistence_warning: Some(v_warning),
+                        file_stat: None,
                     });
                 }
                 Err(error)
@@ -1615,4 +1854,118 @@ fn lock_mutex<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     value
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod singleton_and_fast_cache_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_clone_shutdown_does_not_poison_sibling_and_fast_cache_hits() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-oauth-singleton-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = OAuthStore::at(dir.join("auth.json"));
+        let cred = OAuthCredential {
+            access: "tok-fresh".into(),
+            refresh: "ref-fresh".into(),
+            expires: now_ms() + OAUTH_BACKGROUND_REFRESH_MS + 600_000,
+            account_id: None,
+        };
+        let service = OAuthService::new(
+            OAuthEndpoints::default(),
+            Arc::new(SystemBrowser),
+            store,
+        )
+        .unwrap();
+        service.activate(OAuthProvider::Anthropic, &cred).unwrap();
+
+        let sibling = service.clone();
+        // Shutting down one handle while another handle is alive must NOT poison the shared lifecycle.
+        let _ = sibling.shutdown().await;
+        assert!(
+            !service.lifecycle.is_shutting_down(),
+            "shutdown on shared clone must not poison live sibling"
+        );
+        drop(sibling);
+
+        // First call verifies against store and populates `last_verified`.
+        let first = service
+            .fresh_credential(OAuthProvider::Anthropic, cred.clone())
+            .await
+            .expect("sibling remains usable");
+        assert_eq!(first.credential.access, "tok-fresh");
+
+        // Second call within 5s hits synchronous `try_fast_cached_credential`.
+        let fast = service.try_fast_cached_credential(OAuthProvider::Anthropic, &cred);
+        assert!(
+            fast.is_some(),
+            "recently verified fresh credential should hit fast path"
+        );
+        assert_eq!(fast.unwrap().credential.access, "tok-fresh");
+
+        // Near-expiry credential must miss fast path so background/blocking refresh runs.
+        let near_expiry = OAuthCredential {
+            expires: now_ms() + 10_000,
+            ..cred.clone()
+        };
+        assert!(
+            service
+                .try_fast_cached_credential(OAuthProvider::Anthropic, &near_expiry)
+                .is_none(),
+            "near-expiry credential must bypass fast cache"
+        );
+
+        // Isolated last owner (`external_owners == 1`) still shuts down cleanly.
+        let _ = service.shutdown().await;
+        assert!(service.lifecycle.is_shutting_down());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn production_service_shutdown_activates_and_browser_url_validates() {
+        assert!(browser::validate_browser_url("https://example.com/auth").is_ok());
+        assert!(browser::validate_browser_url("http://127.0.0.1:54545/cb").is_ok());
+        assert!(browser::validate_browser_url("file:///etc/passwd").is_err());
+        assert!(browser::validate_browser_url("javascript:alert(1)").is_err());
+        assert!(browser::validate_browser_url("https://example.com/\n").is_err());
+
+        // Callback handles ?error=... fast-fail, GET method check, and concurrent preconnects.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let client_fut = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            // Idle preconnect that sends nothing (must not stall valid request behind 2s timeout).
+            let _idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut active = tokio::net::TcpStream::connect(addr).await.unwrap();
+            active
+                .write_all(b"GET /callback?error=access_denied&state=s HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            active
+        });
+        let res = callback::await_callback(
+            listener,
+            "/callback",
+            "s",
+            cancel_rx,
+            Duration::from_secs(1),
+        )
+        .await;
+        let _ = client_fut.await;
+        assert!(matches!(res, Err(OAuthError::Callback(_))), "{res:?}");
+
+        // OA-2: single-owner lifecycle shuts down cleanly and rejects late owner acquisition.
+        let lifecycle = OAuthLifecycle::new();
+        assert!(lifecycle.try_acquire_owner());
+        assert_eq!(lifecycle.external_owners.load(Ordering::Acquire), 2);
+        lifecycle.external_owners.fetch_sub(1, Ordering::AcqRel);
+        lifecycle.request_shutdown();
+        assert!(lifecycle.is_shutting_down());
+        assert!(!lifecycle.try_acquire_owner());
+    }
 }

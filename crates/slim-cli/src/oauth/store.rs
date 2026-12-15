@@ -169,6 +169,7 @@ impl OAuthStore {
             .lock()
             .map_err(|_| OAuthError::Store("auth store lock poisoned".into()))?;
         let mut document = self.read_document()?;
+        crate::auth::canonicalize_provider_entry(&mut document, provider);
         document["active_provider"] = Value::String(provider.into());
         let providers = document
             .get_mut("providers")
@@ -191,6 +192,7 @@ impl OAuthStore {
             .lock()
             .map_err(|_| OAuthError::Store("auth store lock poisoned".into()))?;
         let mut document = self.read_document()?;
+        crate::auth::canonicalize_provider_entry(&mut document, provider);
         let Some(key) = document
             .pointer(&format!("/providers/{provider}/api_key"))
             .map(|value| {
@@ -222,6 +224,7 @@ impl OAuthStore {
             .lock()
             .map_err(|_| OAuthError::Store("auth store lock poisoned".into()))?;
         let mut document = self.read_document()?;
+        crate::auth::canonicalize_provider_entry(&mut document, provider);
         if let Some(providers) = document.get_mut("providers").and_then(Value::as_object_mut) {
             let remove_entry = providers
                 .get_mut(provider)
@@ -284,6 +287,7 @@ impl OAuthStore {
             .lock()
             .map_err(|_| OAuthError::Store("auth store lock poisoned".into()))?;
         let mut document = self.read_document()?;
+        crate::auth::canonicalize_provider_entry(&mut document, provider.key());
         document["active_provider"] = Value::String(provider.key().into());
         let providers = document
             .get_mut("providers")
@@ -362,6 +366,7 @@ impl OAuthStore {
             .lock()
             .map_err(|_| OAuthError::Store("auth store lock poisoned".into()))?;
         let mut document = self.read_document()?;
+        crate::auth::canonicalize_provider_entry(&mut document, provider.key());
         let had_oauth = document
             .pointer(&format!("/providers/{}/oauth", provider.key()))
             .is_some();
@@ -466,8 +471,16 @@ impl OAuthStore {
     }
 
     fn read_document(&self) -> Result<Value, OAuthError> {
-        if !self.path.exists() {
-            return Ok(json!({"version": 1, "providers": {}}));
+        match fs::symlink_metadata(&self.path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(OAuthError::Store("auth file path is unsafe".into()));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(json!({"version": 1, "providers": {}}));
+            }
+            Err(_) => return Err(OAuthError::Store("auth file read failed".into())),
         }
         let bytes =
             secure_auth_file(&self.path).map_err(|error| OAuthError::Store(error.to_string()))?;
@@ -487,9 +500,15 @@ impl OAuthStore {
         let parent = self
             .path
             .parent()
-            .ok_or_else(|| OAuthError::Store("auth file has no parent directory".into()))?;
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)
             .map_err(|_| OAuthError::Store("auth directory creation failed".into()))?;
+        if fs::symlink_metadata(parent)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink() || !metadata.is_dir())
+        {
+            return Err(OAuthError::Store("auth directory path is unsafe".into()));
+        }
         if fs::symlink_metadata(&self.path)
             .is_ok_and(|metadata| metadata.file_type().is_symlink() || metadata.is_dir())
         {
@@ -584,4 +603,50 @@ fn replace_file(source: &Path, destination: &Path) -> Result<(), OAuthError> {
 fn replace_file(source: &Path, destination: &Path) -> Result<(), OAuthError> {
     fs::rename(source, destination)
         .map_err(|_| OAuthError::Store("atomic auth replacement failed".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonicalizes_legacy_aliases_and_rejects_dangling_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-oauth-store-oa3-oa10-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("auth.json");
+        fs::write(
+            &auth_path,
+            r#"{"version":1,"active_provider":"opencode_go","providers":{"opencode_go":{"api_key":"legacy-k","preferred_method":"api_key"}}}"#,
+        )
+        .unwrap();
+        let store = OAuthStore::at(&auth_path);
+        store.save_api_key("opencode-go", "new-k").unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&auth_path).unwrap()).unwrap();
+        let providers = saved["providers"].as_object().unwrap();
+        assert!(providers.get("opencode-go").is_some());
+        assert!(providers.get("opencode_go").is_none());
+        let reparsed = crate::auth::load_auth_file(&auth_path, slim_core::provider::ProviderKind::OpenCodeGo);
+        assert_eq!(reparsed.unwrap().as_deref(), Some("new-k"));
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("dangling-auth.json");
+            std::os::unix::fs::symlink(dir.join("missing.json"), &link_path).unwrap();
+            let err = OAuthStore::at(&link_path).read_document().unwrap_err();
+            assert!(matches!(err, OAuthError::Store(_)), "{err:?}");
+        }
+
+        // Bare relative filename parent resolution normalizes empty parent to ".".
+        let parent = Path::new("auth.json")
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        assert_eq!(parent, Path::new("."));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

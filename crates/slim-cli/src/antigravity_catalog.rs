@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use slim_core::provider::{
@@ -14,6 +16,15 @@ pub use crate::command_code_catalog::CatalogSource;
 const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct CachedAntigravityCatalogDisk {
+    modified: Option<SystemTime>,
+    len: u64,
+    snapshot: AntigravityCatalogSnapshot,
+}
+
+static ANTIGRAVITY_CATALOG_MEMORY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedAntigravityCatalogDisk>>> =
+    OnceLock::new();
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AntigravityCatalogSnapshot {
@@ -45,9 +56,22 @@ fn failure(message: &str) -> slim_core::ProviderError {
     }
 }
 
+fn shared_catalog_client() -> Result<reqwest::Client, slim_core::ProviderError> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client =
+        slim_core::provider::shared_http_client(slim_core::provider::PRODUCTION_CONNECT_TIMEOUT)
+            .map_err(|_| failure("HTTP client failed"))?;
+    Ok(CLIENT.get_or_init(|| client).clone())
+}
+
 impl AntigravityCatalog {
     pub fn production() -> Result<Self, slim_core::ProviderError> {
-        let cache_path = if let Some(path) = std::env::var_os("SLIM_ANTIGRAVITY_MODELS_FILE") {
+        let cache_path = if let Some(path) = std::env::var_os("SLIM_ANTIGRAVITY_MODELS_FILE")
+            .filter(|path| !path.is_empty())
+        {
             PathBuf::from(path)
         } else {
             let home =
@@ -56,8 +80,7 @@ impl AntigravityCatalog {
                 .join(".slim")
                 .join("antigravity-models.json")
         };
-        let client = slim_core::provider::shared_http_client(Duration::from_secs(30))
-            .map_err(|_| failure("HTTP client failed"))?;
+        let client = shared_catalog_client()?;
         Ok(Self { cache_path, client })
     }
 
@@ -78,20 +101,54 @@ impl AntigravityCatalog {
     }
 
     pub fn load_cache(&self) -> Result<AntigravityCatalogSnapshot, slim_core::ProviderError> {
-        let meta = fs::metadata(&self.cache_path).map_err(|_| failure("cache missing"))?;
+        let meta = fs::symlink_metadata(&self.cache_path).map_err(|_| failure("cache missing"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(failure("cache path is unsafe"));
+        }
         if meta.len() as usize > MAX_CATALOG_BYTES {
             return Err(failure("cache exceeds size limit"));
+        }
+        let modified = meta.modified().ok();
+        let len = meta.len();
+        if let Some(cached) = ANTIGRAVITY_CATALOG_MEMORY_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.cache_path)
+            .filter(|entry| entry.modified == modified && entry.len == len)
+            .map(|entry| entry.snapshot.clone())
+        {
+            return Ok(cached);
         }
         let raw = fs::read(&self.cache_path).map_err(|_| failure("cache unreadable"))?;
         let doc: CacheDocument =
             serde_json::from_slice(&raw).map_err(|_| failure("cache is invalid JSON"))?;
+        if doc.version != 1 {
+            return Err(failure("cache version is unsupported"));
+        }
         if doc.models.is_empty() {
             return Err(failure("cache is empty"));
         }
-        Ok(AntigravityCatalogSnapshot {
+        let snapshot = AntigravityCatalogSnapshot {
             models: doc.models,
             source: CatalogSource::Cache,
-        })
+        };
+        let mut cache = ANTIGRAVITY_CATALOG_MEMORY_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 8 {
+            cache.clear();
+        }
+        cache.insert(
+            self.cache_path.clone(),
+            CachedAntigravityCatalogDisk {
+                modified,
+                len,
+                snapshot: snapshot.clone(),
+            },
+        );
+        Ok(snapshot)
     }
 
     pub async fn refresh(
@@ -108,7 +165,9 @@ impl AntigravityCatalog {
         if models.is_empty() {
             return Ok(self.load_or_fallback());
         }
-        let _ = self.write_cache(&models);
+        let this = self.clone();
+        let to_write = models.clone();
+        let _ = tokio::task::spawn_blocking(move || this.write_cache(&to_write)).await;
         Ok(AntigravityCatalogSnapshot {
             models,
             source: CatalogSource::Live,
@@ -116,6 +175,14 @@ impl AntigravityCatalog {
     }
 
     fn write_cache(&self, models: &[AntigravityCatalogEntry]) -> Result<(), std::io::Error> {
+        if fs::symlink_metadata(&self.cache_path)
+            .is_ok_and(|meta| meta.file_type().is_symlink() || meta.is_dir())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsafe cache path",
+            ));
+        }
         if let Some(parent) = self.cache_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -124,15 +191,54 @@ impl AntigravityCatalog {
             models: models.to_vec(),
         };
         let bytes = serde_json::to_vec_pretty(&doc)?;
+        if bytes.len() > MAX_CATALOG_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cache exceeds size limit",
+            ));
+        }
         let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
         let tmp = self.cache_path.with_file_name(format!(
             ".antigravity-models-{}-{nonce}.tmp",
             std::process::id()
         ));
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        fs::rename(&tmp, &self.cache_path)?;
-        Ok(())
+        let result = (|| {
+            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, &self.cache_path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_cache_rejects_unsupported_version() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-agy-catalog-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join("antigravity-models.json");
+        fs::write(
+            &cache_path,
+            r#"{"version":2,"models":[{"id":"gemini-2.5-pro","display_name":"Gemini","context_window":1000,"max_output_tokens":100,"reasoning_levels":[]}]}"#,
+        )
+        .unwrap();
+        let catalog = AntigravityCatalog {
+            cache_path,
+            client: shared_catalog_client().unwrap(),
+        };
+        assert!(catalog.load_cache().is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

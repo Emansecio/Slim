@@ -1,18 +1,89 @@
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
 use super::{
-    endpoint_sensitive_values, harden_compaction_body, materialize_native_prompt_cache_key,
-    normalize_messages, HttpRequest, PreparedProviderRequest, ProviderAdapter, ProviderAuth,
-    ProviderCapabilities, ProviderConfig, ProviderContentBlock, ProviderError, ProviderEvent,
-    ProviderKind, ProviderMessage, ProviderRequestFingerprints, ResponsesReasoning, UsageBreakdown,
+    canonical_json_hash, endpoint_sensitive_values, harden_compaction_body,
+    materialize_native_prompt_cache_key, normalize_messages, sync_prefix_cache, Fnv1a64,
+    HttpRequest, PreparedProviderRequest, ProviderAdapter, ProviderAuth, ProviderCapabilities,
+    ProviderConfig, ProviderContentBlock, ProviderError, ProviderEvent, ProviderKind,
+    ProviderMessage, ProviderRequestFingerprints, ResponsesReasoning, UsageBreakdown,
 };
+
+struct CachedCodexInput {
+    fp: u64,
+    items: Vec<Value>,
+}
+
+fn codex_input_fingerprint(
+    adapter: &OpenAiCodexAdapter,
+    is_first: bool,
+    message: &ProviderMessage,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    u8::from(is_first).hash(&mut h);
+    message.role.hash(&mut h);
+    message.content.hash(&mut h);
+    message.tool_call_id.hash(&mut h);
+    message.content_blocks.len().hash(&mut h);
+    for block in &message.content_blocks {
+        match block {
+            ProviderContentBlock::Text(t) => {
+                1u8.hash(&mut h);
+                t.hash(&mut h);
+            }
+            ProviderContentBlock::Image { media_type, data } => {
+                2u8.hash(&mut h);
+                media_type.hash(&mut h);
+                data.hash(&mut h);
+            }
+            ProviderContentBlock::Audio { media_type, data } => {
+                3u8.hash(&mut h);
+                media_type.hash(&mut h);
+                data.hash(&mut h);
+            }
+            ProviderContentBlock::File { media_type, data } => {
+                4u8.hash(&mut h);
+                media_type.hash(&mut h);
+                data.hash(&mut h);
+            }
+            ProviderContentBlock::Unsupported { kind } => {
+                5u8.hash(&mut h);
+                kind.hash(&mut h);
+            }
+        }
+    }
+    message.tool_calls.len().hash(&mut h);
+    for call in &message.tool_calls {
+        call.id.hash(&mut h);
+        call.name.hash(&mut h);
+        call.arguments.hash(&mut h);
+    }
+    if message.role == "assistant" {
+        let mut count = 0u64;
+        for state in message
+            .responses_reasoning
+            .iter()
+            .filter(|state| state.binding.is_none() && state.belongs_to(adapter))
+        {
+            count += 1;
+            let mut jh = Fnv1a64::new();
+            canonical_json_hash(&state.item, &mut jh);
+            jh.finish().hash(&mut h);
+        }
+        count.hash(&mut h);
+    }
+    h.finish()
+}
 
 pub struct OpenAiCodexAdapter {
     config: ProviderConfig,
     fast_mode: bool,
     session_id: Option<String>,
+    tools_cache: Mutex<Option<(u64, Vec<Value>)>>,
+    wire_prefix_cache: Mutex<Vec<Arc<CachedCodexInput>>>,
 }
 
 impl OpenAiCodexAdapter {
@@ -44,6 +115,8 @@ impl OpenAiCodexAdapter {
                 config,
                 fast_mode: false,
                 session_id: None,
+                tools_cache: Mutex::new(None),
+                wire_prefix_cache: Mutex::new(Vec::new()),
             }),
             _ => Err(ProviderError::InvalidResponse {
                 message: "Codex OAuth requires a ChatGPT account id".into(),
@@ -58,6 +131,10 @@ impl OpenAiCodexAdapter {
 
     pub fn set_response_cache_scope_id(&mut self, id: u64) {
         self.config.response_cache_scope_id = id;
+        self.wire_prefix_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Codex Fast uses the priority service tier; Normal leaves backend defaults intact.
@@ -74,6 +151,11 @@ impl OpenAiCodexAdapter {
             self.session_id = Some(trimmed.to_owned());
         }
         self
+    }
+
+    /// Clears the per-session ID so an outer `ResponsesWire` wrapper controls scoping alone.
+    pub(super) fn clear_session_id(&mut self) {
+        self.session_id = None;
     }
 
     fn scope_prompt_cache_key(&self, body: &mut Value) {
@@ -134,72 +216,103 @@ impl OpenAiCodexAdapter {
         self.request_body_with_prefixes(messages, tools).0
     }
 
+    fn build_cached_input(&self, is_first: bool, message: &ProviderMessage, fp: u64) -> CachedCodexInput {
+        let mut items = Vec::with_capacity(1 + message.tool_calls.len() + message.responses_reasoning.len());
+        items.extend(
+            message
+                .responses_reasoning
+                .iter()
+                .filter(|state| {
+                    message.role == "assistant"
+                        && state.binding.is_none()
+                        && state.belongs_to(self)
+                })
+                .map(|state| state.item.clone()),
+        );
+        if message.role == "tool" {
+            items.push(json!({
+                "type": "function_call_output",
+                "call_id": message
+                    .tool_call_id
+                    .as_deref()
+                    .map(super::openai_responses_tool_call_id),
+                "output": if message.content_blocks.is_empty() {
+                    Value::String(message.content.clone())
+                } else {
+                    Value::Array(codex_content(message, false))
+                },
+            }));
+            return CachedCodexInput { fp, items };
+        }
+        let omit_empty_assistant = message.role == "assistant"
+            && !message.tool_calls.is_empty()
+            && message.content.is_empty()
+            && message.content_blocks.is_empty();
+        if !omit_empty_assistant {
+            items.push(json!({
+                "role": message.role,
+                "content": codex_content(message, is_first),
+            }));
+        }
+        for call in &message.tool_calls {
+            items.push(json!({
+                "type": "function_call",
+                "call_id": super::openai_responses_tool_call_id(&call.id),
+                "name": call.name,
+                "arguments": call.arguments,
+            }));
+        }
+        CachedCodexInput { fp, items }
+    }
+
     pub(super) fn request_body_with_prefixes(
         &self,
         messages: &[ProviderMessage],
         tools: &[Value],
     ) -> (Value, Option<ProviderRequestFingerprints>) {
-        let mut input = Vec::new();
-        for message in messages {
-            input.extend(
-                message
-                    .responses_reasoning
-                    .iter()
-                    .filter(|state| {
-                        message.role == "assistant"
-                            && state.binding.is_none()
-                            && state.belongs_to(self)
-                    })
-                    .map(|state| state.item.clone()),
+        self.request_body_with_prefixes_inner(messages, tools, true)
+    }
+
+    pub(super) fn request_body_with_prefixes_uncached(
+        &self,
+        messages: &[ProviderMessage],
+        tools: &[Value],
+    ) -> (Value, Option<ProviderRequestFingerprints>) {
+        self.request_body_with_prefixes_inner(messages, tools, false)
+    }
+
+    fn request_body_with_prefixes_inner(
+        &self,
+        messages: &[ProviderMessage],
+        tools: &[Value],
+        use_prefix_cache: bool,
+    ) -> (Value, Option<ProviderRequestFingerprints>) {
+        let input = if !use_prefix_cache {
+            let mut items = Vec::with_capacity(messages.len());
+            for (index, message) in messages.iter().enumerate() {
+                items.extend(self.build_cached_input(index == 0, message, 0).items);
+            }
+            items
+        } else {
+            let fps: Vec<u64> = messages
+                .iter()
+                .enumerate()
+                .map(|(index, message)| codex_input_fingerprint(self, index == 0, message))
+                .collect();
+            let snapshot = sync_prefix_cache(
+                &self.wire_prefix_cache,
+                &fps,
+                |entry| entry.fp,
+                |idx, fp| self.build_cached_input(idx == 0, &messages[idx], fp),
             );
-            if message.role == "tool" {
-                input.push(json!({
-                    "type": "function_call_output",
-                    "call_id": message
-                        .tool_call_id
-                        .as_deref()
-                        .map(super::openai_responses_tool_call_id),
-                    "output": if message.content_blocks.is_empty() {
-                        Value::String(message.content.clone())
-                    } else {
-                        Value::Array(codex_content(message))
-                    },
-                }));
-                continue;
+            let total: usize = snapshot.iter().map(|entry| entry.items.len()).sum();
+            let mut items = Vec::with_capacity(total);
+            for entry in &snapshot {
+                items.extend(entry.items.iter().cloned());
             }
-            let omit_empty_assistant = message.role == "assistant"
-                && !message.tool_calls.is_empty()
-                && message.content.is_empty()
-                && message.content_blocks.is_empty();
-            if !omit_empty_assistant {
-                input.push(json!({
-                    "role": message.role,
-                    "content": codex_content(message),
-                }));
-            }
-            for call in &message.tool_calls {
-                input.push(json!({
-                    "type": "function_call",
-                    "call_id": super::openai_responses_tool_call_id(&call.id),
-                    "name": call.name,
-                    "arguments": call.arguments,
-                }));
-            }
-        }
-        let tools = tools
-            .iter()
-            .map(|tool| {
-                json!({
-                    "type": "function",
-                    "name": tool.get("name").cloned().unwrap_or(Value::Null),
-                    "description": tool.get("description").cloned().unwrap_or(Value::Null),
-                    "parameters": tool.get("input_schema").cloned().unwrap_or_else(|| json!({"type":"object"})),
-                    // Keep native optional arguments optional. Responses may
-                    // otherwise normalize them into required schema fields.
-                    "strict": false,
-                })
-            })
-            .collect::<Vec<_>>();
+            items
+        };
+        let tools = self.cached_tool_definitions(tools);
         let mut body = json!({
             "model": self.config.model,
             "store": false,
@@ -216,7 +329,12 @@ impl OpenAiCodexAdapter {
             reasoning["effort"] = json!(effort);
         }
         body["reasoning"] = reasoning;
-        if codex_model(&self.config.model).is_some() {
+        let lower_model = self.config.model.to_ascii_lowercase();
+        if codex_model(&self.config.model).is_some()
+            || self.config.endpoint.contains("chatgpt.com")
+            || lower_model.starts_with("gpt-5")
+            || lower_model.starts_with("gpt-6")
+        {
             body["text"] = json!({"verbosity": "low"});
         }
         if super::is_official_openai_endpoint(&self.config.endpoint) {
@@ -229,9 +347,40 @@ impl OpenAiCodexAdapter {
         self.scope_prompt_cache_key(&mut body);
         (body, stable_prefixes)
     }
+
+    fn cached_tool_definitions(&self, tools: &[Value]) -> Vec<Value> {
+        if tools.is_empty() {
+            return Vec::new();
+        }
+        let fp = super::anthropic_tools_fingerprint(tools, false);
+        {
+            let guard = self.tools_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_fp, cached_defs)) = guard.as_ref() {
+                if *cached_fp == fp && cached_defs.len() == tools.len() {
+                    return cached_defs.clone();
+                }
+            }
+        }
+        let defs = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "name": tool.get("name").cloned().unwrap_or(Value::Null),
+                    "description": tool.get("description").cloned().unwrap_or(Value::Null),
+                    "parameters": tool.get("input_schema").cloned().unwrap_or_else(|| json!({"type":"object"})),
+                    // Keep native optional arguments optional. Responses may
+                    // otherwise normalize them into required schema fields.
+                    "strict": false,
+                })
+            })
+            .collect::<Vec<_>>();
+        *self.tools_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((fp, defs.clone()));
+        defs
+    }
 }
 
-fn codex_content(message: &ProviderMessage) -> Vec<Value> {
+fn codex_content(message: &ProviderMessage, split_snapshot: bool) -> Vec<Value> {
     let text_type = if message.role == "assistant" {
         "output_text"
     } else {
@@ -239,7 +388,18 @@ fn codex_content(message: &ProviderMessage) -> Vec<Value> {
     };
     let mut content = Vec::new();
     if !message.content.is_empty() {
-        content.push(json!({"type": text_type, "text": message.content}));
+        if split_snapshot && message.role == "user" {
+            if let Some((snapshot, user_and_dynamic)) =
+                super::split_shared_workspace_snapshot(&message.content)
+            {
+                content.push(json!({"type": text_type, "text": snapshot}));
+                content.push(json!({"type": text_type, "text": user_and_dynamic}));
+            } else {
+                content.push(json!({"type": text_type, "text": message.content}));
+            }
+        } else {
+            content.push(json!({"type": text_type, "text": message.content}));
+        }
     }
     for block in &message.content_blocks {
         match block {
@@ -276,19 +436,16 @@ fn codex_content(message: &ProviderMessage) -> Vec<Value> {
     content
 }
 
-fn responses_output_text_delta_tag<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<(), D::Error> {
-    super::hot_expect_tag(deserializer, "response.output_text.delta")
-}
-
-/// Responses `response.output_text.delta`, the bulk of a visible answer.
+/// Hot streaming deltas on the Responses wire: visible text, reasoning summary
+/// text, and function call argument deltas (the vast majority of SSE frames).
 #[derive(serde::Deserialize)]
-struct ResponsesHotTextDelta {
-    #[serde(rename = "type", deserialize_with = "responses_output_text_delta_tag")]
-    _kind: (),
+struct ResponsesHotEvent {
+    #[serde(rename = "type")]
+    kind: String,
     #[serde(default)]
     delta: Option<String>,
+    #[serde(default)]
+    output_index: Option<u32>,
 }
 
 impl ProviderAdapter for OpenAiCodexAdapter {
@@ -355,6 +512,16 @@ impl ProviderAdapter for OpenAiCodexAdapter {
         Some("x-codex-turn-state")
     }
 
+    fn fork_conversation(&self) -> Option<Self> {
+        Some(Self {
+            config: self.config.clone(),
+            fast_mode: self.fast_mode,
+            session_id: Some(super::opencode::new_conversation_id()),
+            tools_cache: Mutex::new(None),
+            wire_prefix_cache: Mutex::new(Vec::new()),
+        })
+    }
+
     fn response_cache_scope_id(&self) -> Option<u64> {
         Some(self.config.response_cache_scope_id())
     }
@@ -417,7 +584,7 @@ impl ProviderAdapter for OpenAiCodexAdapter {
         messages: &[ProviderMessage],
     ) -> Result<PreparedProviderRequest, ProviderError> {
         normalize_messages(messages)?;
-        let (mut body, _) = self.request_body_with_prefixes(messages, &[]);
+        let (mut body, _) = self.request_body_with_prefixes_uncached(messages, &[]);
         harden_compaction_body(&mut body, false)?;
         let stable_prefixes = materialize_native_prompt_cache_key(self, &mut body);
         self.scope_prompt_cache_key(&mut body);
@@ -432,8 +599,29 @@ impl ProviderAdapter for OpenAiCodexAdapter {
 
     fn parse_hot_event(&self, payload: &str) -> Option<Vec<ProviderEvent>> {
         let super::HotObject(hot) =
-            serde_json::from_str::<super::HotObject<ResponsesHotTextDelta>>(payload).ok()?;
-        Some(hot.delta.map(ProviderEvent::TextDelta).into_iter().collect())
+            serde_json::from_str::<super::HotObject<ResponsesHotEvent>>(payload).ok()?;
+        match hot.kind.as_str() {
+            "response.output_text.delta" => {
+                Some(hot.delta.map(ProviderEvent::TextDelta).into_iter().collect())
+            }
+            "response.reasoning_summary_text.delta" => Some(
+                hot.delta
+                    .map(ProviderEvent::ReasoningDelta)
+                    .into_iter()
+                    .collect(),
+            ),
+            "response.function_call_arguments.delta" => {
+                let index = hot.output_index?;
+                let arguments = hot.delta?;
+                Some(vec![ProviderEvent::ToolCallDelta {
+                    index: Some(index),
+                    id: None,
+                    name: None,
+                    arguments,
+                }])
+            }
+            _ => None,
+        }
     }
 
     fn parse_event(&self, value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
@@ -786,14 +974,20 @@ pub fn codex_model(id: &str) -> Option<&'static CodexModel> {
 }
 
 pub fn resolve_codex_context_window(model: &str, live: Option<&[CodexCatalogEntry]>) -> u64 {
-    let Some(slug) = normalize_codex_model_id(model) else {
-        return 32_000;
-    };
+    let trimmed = model.trim();
+    let normalized = normalize_codex_model_id(trimmed);
     if let Some(live) = live {
-        if let Some(entry) = live.iter().find(|entry| entry.slug == slug) {
+        if let Some(entry) = live.iter().find(|entry| {
+            entry.slug == trimmed
+                || entry.slug.eq_ignore_ascii_case(trimmed)
+                || normalized.is_some_and(|slug| entry.slug == slug)
+        }) {
             return entry.context_window;
         }
     }
+    let Some(slug) = normalized else {
+        return 32_000;
+    };
     codex_model(slug)
         .map(|model| model.context_window)
         .unwrap_or(32_000)
@@ -809,6 +1003,12 @@ pub fn parse_codex_catalog(bytes: &[u8]) -> Result<Vec<CodexCatalogEntry>, Codex
         .get("models")
         .and_then(Value::as_array)
         .ok_or(CodexCatalogError::InvalidSchema)?;
+    parse_codex_catalog_entries(models)
+}
+
+pub fn parse_codex_catalog_entries(
+    models: &[Value],
+) -> Result<Vec<CodexCatalogEntry>, CodexCatalogError> {
     if models.len() > MAX_CATALOG_ENTRIES {
         return Err(CodexCatalogError::Oversized);
     }

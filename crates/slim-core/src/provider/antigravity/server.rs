@@ -3,10 +3,10 @@
 //! `session/update` notifications by session id, and bridge tool calls by the
 //! session `agy` stamps on each `tools/call`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use super::credentials::agy_credential_env;
-use super::mcp_bridge::{McpBridge, McpToolDefinition, ParkedToolCall};
+use super::mcp_bridge::{McpBridge, McpToolDefinition, McpToolOutput, ParkedToolCall};
 
 pub(super) const AGENT_NAME: &str = "bridge";
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
@@ -25,18 +25,40 @@ const EXITED: &str = "Antigravity CLI subprocess exited unexpectedly";
 /// A JSON-RPC result, or the error message `agy` answered with.
 pub(super) type RpcResult = Result<Value, String>;
 
+/// Routed `session/update` payload: hot streaming text/thought chunks bypass
+/// full `serde_json::Value` DOM construction in `read_loop`.
+#[derive(Debug, PartialEq)]
+pub(super) enum SessionUpdateEvent {
+    AgentMessageChunk(String),
+    AgentThoughtChunk(String),
+    Other(Value),
+}
+
+impl From<Value> for SessionUpdateEvent {
+    fn from(value: Value) -> Self {
+        Self::Other(value)
+    }
+}
+
 /// Receiving ends of one session's traffic.
 pub(super) struct SessionStreams {
     /// `update` payloads of the session's `session/update` notifications.
-    pub updates: mpsc::UnboundedReceiver<Value>,
+    pub updates: mpsc::UnboundedReceiver<SessionUpdateEvent>,
     pub calls: mpsc::UnboundedReceiver<ParkedToolCall>,
 }
 
 struct SessionRoute {
-    updates: mpsc::UnboundedSender<Value>,
+    updates: mpsc::UnboundedSender<SessionUpdateEvent>,
     calls: mpsc::UnboundedSender<ParkedToolCall>,
     /// A prompted session depends on the tool set the process advertises.
     prompted: bool,
+    /// Ephemeral or `forbid_tools` no-tool sessions share an existing warm
+    /// process without ever executing tools on it.
+    tools_disabled: bool,
+    /// When a session shares a server advertising a superset of its tools
+    /// (e.g. a subagent reusing its parent's warm `agy` process), reject any
+    /// tool call outside this allowlist.
+    allowed_tools: Option<HashSet<String>>,
 }
 
 #[derive(Default)]
@@ -46,18 +68,82 @@ struct Routes {
     exited: bool,
 }
 
+fn tool_schema_digest(tool: &McpToolDefinition) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tool.name.hash(&mut h);
+    tool.description.hash(&mut h);
+    let mut jh = crate::provider::Fnv1a64::new();
+    crate::provider::canonical_json_hash(&tool.input_schema, &mut jh);
+    jh.finish().hash(&mut h);
+    h.finish()
+}
+
+fn tool_schema_map(tools: &[McpToolDefinition]) -> HashMap<String, u64> {
+    tools
+        .iter()
+        .map(|t| (t.name.clone(), tool_schema_digest(t)))
+        .collect()
+}
+
+pub(super) struct AttachPendingGuard {
+    server: Arc<AgyServer>,
+}
+
+impl Drop for AttachPendingGuard {
+    fn drop(&mut self) {
+        self.server.pending_attaches.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(super) struct ToolSwapGuard {
+    server: Arc<AgyServer>,
+}
+
+impl Drop for ToolSwapGuard {
+    fn drop(&mut self) {
+        self.server.tools_swapping.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct ResponseCleanupGuard {
+    routes: Arc<Mutex<Routes>>,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for ResponseCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            lock(&self.routes).responses.remove(&self.id);
+        }
+    }
+}
+
 pub(super) struct AgyServer {
     pub account_key: String,
     /// Version of the credential staged when the process started.
     pub credential_version: String,
     tools_key: Mutex<String>,
+    advertised_tools: Mutex<HashMap<String, u64>>,
+    advertised_models: Mutex<Option<Vec<String>>>,
     bridge: McpBridge,
     /// Lines for the subprocess' stdin. A dedicated task writes them, so a
     /// caller dropped mid-turn can never leave half a message on the pipe.
     outbox: mpsc::UnboundedSender<String>,
     routes: Arc<Mutex<Routes>>,
     next_id: AtomicU64,
-    /// Last time a session was opened or closed here.
+    /// Active sessions attaching/opening on this server; blocks concurrent
+    /// `set_tools` swaps without holding the global `ATTACHING` mutex across
+    /// `session/new`.
+    pending_attaches: AtomicUsize,
+    /// Active `set_tools` transitions; blocks lock-free `attach` fast paths from
+    /// reusing this server mid-swap (`AG-1`).
+    tools_swapping: AtomicUsize,
+    /// Set once this `agy` process is observed dispatching announced MCP calls
+    /// strictly serially, letting subsequent batches skip coalesce waits.
+    serial_mcp_dispatch: AtomicBool,
+    /// Last time a session was opened, closed, or prompted here.
     last_session_change: Mutex<Instant>,
     _child: Child,
 }
@@ -79,6 +165,7 @@ impl AgyServer {
                     .into(),
             );
         }
+        let advertised_tools = tool_schema_map(&tools);
         let (call_tx, call_rx) = mpsc::unbounded_channel();
         let bridge = McpBridge::start(tools, call_tx).await?;
         let mut cmd = Command::new(binary);
@@ -93,12 +180,14 @@ impl AgyServer {
             "--dangerously-skip-permissions",
             "--disable-telemetry",
             "--include-default-customizations=false",
-        ])
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        ]);
+        #[cfg(unix)]
+        cmd.args(["--log-file", "/dev/null"]);
+        cmd.current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         for (k, v) in agy_credential_env() {
             cmd.env(k, v);
         }
@@ -124,10 +213,15 @@ impl AgyServer {
             account_key,
             credential_version,
             tools_key: Mutex::new(tools_key),
+            advertised_tools: Mutex::new(advertised_tools),
+            advertised_models: Mutex::new(None),
             bridge,
             outbox,
             routes,
             next_id: AtomicU64::new(1),
+            pending_attaches: AtomicUsize::new(0),
+            tools_swapping: AtomicUsize::new(0),
+            serial_mcp_dispatch: AtomicBool::new(false),
             last_session_change: Mutex::new(Instant::now()),
             _child: child,
         });
@@ -152,11 +246,75 @@ impl AgyServer {
         lock(&self.tools_key).clone()
     }
 
-    /// Swaps the advertised tools in place; `agy` re-lists them on the
-    /// `list_changed` notice, before it builds the next model request.
+    pub fn advertised_models(&self) -> Option<Vec<String>> {
+        lock(&self.advertised_models).clone()
+    }
+
+    pub fn set_advertised_models(&self, models: Vec<String>) {
+        if !models.is_empty() {
+            *lock(&self.advertised_models) = Some(models);
+        }
+    }
+
+    /// Swaps the advertised tools in place and briefly awaits `agy`'s `tools/list`
+    /// re-fetch so the next `session/prompt` sees the updated tool schemas.
     pub async fn set_tools(&self, tools: Vec<McpToolDefinition>, tools_key: String) {
-        self.bridge.update_tools(tools).await;
+        let map = tool_schema_map(&tools);
+        self.bridge
+            .update_tools_and_sync(tools, Duration::from_millis(150))
+            .await;
+        *lock(&self.advertised_tools) = map;
         *lock(&self.tools_key) = tools_key;
+    }
+
+    /// Whether every tool in `requested` is already advertised by this process
+    /// with an identical input schema (e.g. a subagent reusing its parent's
+    /// warm `agy` process without cold-spawning a second subprocess).
+    pub fn advertises_superset(&self, requested: &[McpToolDefinition]) -> bool {
+        if requested.is_empty() {
+            return true;
+        }
+        let requested_digests: Vec<(&str, u64)> = requested
+            .iter()
+            .map(|t| (t.name.as_str(), tool_schema_digest(t)))
+            .collect();
+        let advertised = lock(&self.advertised_tools);
+        if advertised.len() < requested_digests.len() {
+            return false;
+        }
+        requested_digests
+            .iter()
+            .all(|(name, digest)| advertised.get(*name) == Some(digest))
+    }
+
+    pub fn begin_attach(self: &Arc<Self>) -> AttachPendingGuard {
+        self.pending_attaches.fetch_add(1, Ordering::SeqCst);
+        AttachPendingGuard {
+            server: Arc::clone(self),
+        }
+    }
+
+    pub fn is_swapping_tools(&self) -> bool {
+        self.tools_swapping.load(Ordering::SeqCst) > 0
+    }
+
+    pub fn try_begin_tool_swap(
+        self: &Arc<Self>,
+        own_session: Option<&str>,
+    ) -> Option<ToolSwapGuard> {
+        self.tools_swapping.fetch_add(1, Ordering::SeqCst);
+        let guard = ToolSwapGuard {
+            server: Arc::clone(self),
+        };
+        if self.serves_only(own_session) {
+            Some(guard)
+        } else {
+            None
+        }
+    }
+
+    pub fn serial_dispatch_flag(&self) -> &AtomicBool {
+        &self.serial_mcp_dispatch
     }
 
     /// Sends a request and returns the channel its response arrives on.
@@ -165,6 +323,14 @@ impl AgyServer {
         method: &str,
         params: Value,
     ) -> Result<oneshot::Receiver<RpcResult>, String> {
+        self.request_with_id(method, params).map(|(_, rx)| rx)
+    }
+
+    fn request_with_id(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(u64, oneshot::Receiver<RpcResult>), String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -184,19 +350,28 @@ impl AgyServer {
             lock(&self.routes).responses.remove(&id);
             return Err(error);
         }
-        Ok(rx)
+        Ok((id, rx))
     }
 
-    /// Sends a request and waits for its response.
+    /// Sends a request and waits for its response, removing any timed-out or
+    /// cancelled entry from `routes.responses`.
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
-        let response = self.request(method, params)?;
-        match tokio::time::timeout(RPC_TIMEOUT, response).await {
+        let (id, response) = self.request_with_id(method, params)?;
+        let mut cleanup = ResponseCleanupGuard {
+            routes: Arc::clone(&self.routes),
+            id,
+            armed: true,
+        };
+        let outcome = match tokio::time::timeout(RPC_TIMEOUT, response).await {
             Ok(Ok(result)) => {
                 result.map_err(|message| format!("agy acp `{method}` failed: {message}"))
             }
             Ok(Err(_)) => Err(format!("agy acp exited during `{method}`")),
             Err(_) => Err(format!("agy acp `{method}` timed out")),
-        }
+        };
+        cleanup.armed = false;
+        lock(&self.routes).responses.remove(&id);
+        outcome
     }
 
     pub fn notify(&self, method: &str, params: Value) {
@@ -211,6 +386,23 @@ impl AgyServer {
 
     /// Starts routing the session's updates and tool calls to the returned streams.
     pub fn open_session(&self, session_id: &str) -> SessionStreams {
+        self.open_session_with_options(session_id, false)
+    }
+
+    pub fn open_session_with_options(
+        &self,
+        session_id: &str,
+        tools_disabled: bool,
+    ) -> SessionStreams {
+        self.open_session_with_policy(session_id, tools_disabled, None)
+    }
+
+    pub fn open_session_with_policy(
+        &self,
+        session_id: &str,
+        tools_disabled: bool,
+        allowed_tools: Option<HashSet<String>>,
+    ) -> SessionStreams {
         let (updates_tx, updates) = mpsc::unbounded_channel();
         let (calls_tx, calls) = mpsc::unbounded_channel();
         lock(&self.routes).sessions.insert(
@@ -219,10 +411,24 @@ impl AgyServer {
                 updates: updates_tx,
                 calls: calls_tx,
                 prompted: false,
+                tools_disabled,
+                allowed_tools,
             },
         );
         *lock(&self.last_session_change) = Instant::now();
         SessionStreams { updates, calls }
+    }
+
+    pub fn set_session_tool_policy(
+        &self,
+        session_id: &str,
+        tools_disabled: bool,
+        allowed_tools: Option<HashSet<String>>,
+    ) {
+        if let Some(route) = lock(&self.routes).sessions.get_mut(session_id) {
+            route.tools_disabled = tools_disabled;
+            route.allowed_tools = allowed_tools;
+        }
     }
 
     /// Stops routing the session and closes it in `agy`. Idempotent.
@@ -231,28 +437,39 @@ impl AgyServer {
             return;
         }
         *lock(&self.last_session_change) = Instant::now();
-        // Best effort: nobody waits for the response.
-        let _ = self.request("session/close", json!({ "sessionId": session_id }));
+        // Best effort: fire-and-forget request without inserting an unawaited
+        // oneshot into `routes.responses`.
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let _ = self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/close",
+            "params": { "sessionId": session_id },
+        }));
     }
 
     pub fn mark_prompted(&self, session_id: &str) {
         if let Some(route) = lock(&self.routes).sessions.get_mut(session_id) {
             route.prompted = true;
         }
+        *lock(&self.last_session_change) = Instant::now();
     }
 
     /// Whether no prompted session other than `session_id` depends on the
     /// advertised tools, so they can be swapped in place.
     pub fn serves_only(&self, session_id: Option<&str>) -> bool {
-        lock(&self.routes)
-            .sessions
-            .iter()
-            .all(|(id, route)| !route.prompted || Some(id.as_str()) == session_id)
+        if self.pending_attaches.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        lock(&self.routes).sessions.iter().all(|(id, route)| {
+            !route.prompted || route.tools_disabled || Some(id.as_str()) == session_id
+        })
     }
 
     /// Whether the process has hosted no session for at least `idle`.
     pub fn unused_for(&self, idle: Duration) -> bool {
-        lock(&self.routes).sessions.is_empty()
+        self.pending_attaches.load(Ordering::SeqCst) == 0
+            && lock(&self.routes).sessions.is_empty()
             && lock(&self.last_session_change).elapsed() >= idle
     }
 }
@@ -269,6 +486,70 @@ async fn write_loop(mut stdin: ChildStdin, mut outbox: mpsc::UnboundedReceiver<S
     }
 }
 
+#[derive(serde::Deserialize)]
+struct HotSessionUpdateNotification<'a> {
+    #[serde(default)]
+    method: Option<&'a str>,
+    #[serde(default)]
+    id: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    params: Option<HotUpdateParams<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct HotUpdateParams<'a> {
+    #[serde(rename = "sessionId")]
+    session_id: &'a str,
+    update: HotUpdatePayload<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct HotUpdatePayload<'a> {
+    #[serde(rename = "sessionUpdate")]
+    session_update: &'a str,
+    #[serde(default)]
+    content: Option<HotTextContent>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct HotTextContent {
+    #[serde(default)]
+    text: Option<String>,
+}
+
+/// Typed borrowed fast path for `session/update` `agent_message_chunk` and
+/// `agent_thought_chunk` notifications, avoiding full `serde_json::Value` DOM
+/// allocation on every streamed token. Returns `false` to fall back to DOM.
+fn try_route_hot_update(routes: &Mutex<Routes>, line: &str) -> bool {
+    let Ok(notif) = serde_json::from_str::<HotSessionUpdateNotification<'_>>(line) else {
+        return false;
+    };
+    if notif.method != Some("session/update") || notif.id.is_some() {
+        return false;
+    }
+    let Some(params) = notif.params else {
+        return false;
+    };
+    let text = params
+        .update
+        .content
+        .and_then(|c| c.text)
+        .or(params.update.text)
+        .unwrap_or_default();
+    let event = match params.update.session_update {
+        "agent_message_chunk" => SessionUpdateEvent::AgentMessageChunk(text),
+        "agent_thought_chunk" => SessionUpdateEvent::AgentThoughtChunk(text),
+        _ => return false,
+    };
+    let routes = lock(routes);
+    if let Some(route) = routes.sessions.get(params.session_id) {
+        let _ = route.updates.send(event);
+    }
+    true
+}
+
 async fn read_loop(
     stdout: ChildStdout,
     routes: Arc<Mutex<Routes>>,
@@ -276,6 +557,11 @@ async fn read_loop(
 ) {
     let mut lines = BufReader::with_capacity(64 * 1024, stdout).lines();
     while let Ok(Some(line)) = lines.next_line().await {
+        if (line.contains("agent_message_chunk") || line.contains("agent_thought_chunk"))
+            && try_route_hot_update(&routes, &line)
+        {
+            continue;
+        }
         let Ok(mut message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -337,7 +623,7 @@ fn route_update(routes: &Mutex<Routes>, message: &mut Value) {
         Some(update) => update.take(),
         None => params.take(),
     };
-    let _ = route.updates.send(update);
+    let _ = route.updates.send(SessionUpdateEvent::Other(update));
 }
 
 /// `agy` never needs the host's permission (`--dangerously-skip-permissions`),
@@ -369,7 +655,23 @@ async fn route_tool_calls(
         let routes = lock(&routes);
         // A call with no route is dropped: the bridge answers it as cancelled.
         if let Some(route) = session_route(&routes.sessions, call.session_id.as_deref()) {
-            let _ = route.calls.send(call);
+            if route.tools_disabled {
+                let _ = call.reply.send(McpToolOutput::text(
+                    "Tools are disabled for this request.",
+                    true,
+                ));
+            } else if route
+                .allowed_tools
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&call.name))
+            {
+                let _ = call.reply.send(McpToolOutput::text(
+                    "Tool is not enabled for this session.",
+                    true,
+                ));
+            } else {
+                let _ = route.calls.send(call);
+            }
         }
     }
 }
@@ -398,6 +700,36 @@ fn has_nc_on_path() -> bool {
 }
 
 #[cfg(test)]
+pub(super) async fn test_dummy_server() -> (Arc<AgyServer>, mpsc::UnboundedReceiver<String>) {
+    let routes = Arc::new(Mutex::new(Routes::default()));
+    let (outbox, outbox_rx) = mpsc::unbounded_channel();
+    let bridge = McpBridge::start(Vec::new(), mpsc::unbounded_channel().0)
+        .await
+        .unwrap();
+    let child = tokio::process::Command::new("sh")
+        .args(["-c", "sleep 5"])
+        .spawn()
+        .unwrap();
+    let server = Arc::new(AgyServer {
+        account_key: "acct".into(),
+        credential_version: "v1".into(),
+        tools_key: Mutex::new("k".into()),
+        advertised_tools: Mutex::new(HashMap::new()),
+        advertised_models: Mutex::new(None),
+        bridge,
+        outbox,
+        routes,
+        next_id: AtomicU64::new(1),
+        pending_attaches: AtomicUsize::new(0),
+        tools_swapping: AtomicUsize::new(0),
+        serial_mcp_dispatch: AtomicBool::new(false),
+        last_session_change: Mutex::new(Instant::now()),
+        _child: child,
+    });
+    (server, outbox_rx)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -409,6 +741,8 @@ mod tests {
                 updates,
                 calls,
                 prompted: false,
+                tools_disabled: false,
+                allowed_tools: None,
             },
             calls_rx,
         )
@@ -475,6 +809,8 @@ mod tests {
                 updates,
                 calls,
                 prompted: false,
+                tools_disabled: false,
+                allowed_tools: None,
             },
         );
         let mut other = json!({ "params": { "sessionId": "b", "update": { "sessionUpdate": "x" } } });
@@ -482,6 +818,148 @@ mod tests {
         assert!(updates_rx.try_recv().is_err());
         let mut own = json!({ "params": { "sessionId": "a", "update": { "sessionUpdate": "y" } } });
         route_update(&routes, &mut own);
-        assert_eq!(updates_rx.try_recv().ok(), Some(json!({ "sessionUpdate": "y" })));
+        assert_eq!(
+            updates_rx.try_recv().ok(),
+            Some(SessionUpdateEvent::Other(json!({ "sessionUpdate": "y" })))
+        );
+    }
+
+    #[test]
+    fn hot_update_fast_path_routes_message_and_thought_chunks_and_falls_back_otherwise() {
+        let (updates, mut updates_rx) = mpsc::unbounded_channel();
+        let (calls, _) = mpsc::unbounded_channel();
+        let routes = Mutex::new(Routes::default());
+        lock(&routes).sessions.insert(
+            "sess-1".into(),
+            SessionRoute {
+                updates,
+                calls,
+                prompted: false,
+                tools_disabled: false,
+                allowed_tools: None,
+            },
+        );
+        let msg_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello\n\"world\""}}}}"#;
+        assert!(try_route_hot_update(&routes, msg_line));
+        assert_eq!(
+            updates_rx.try_recv().ok(),
+            Some(SessionUpdateEvent::AgentMessageChunk("hello\n\"world\"".into()))
+        );
+
+        let thought_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_thought_chunk","text":"thinking..."}}}"#;
+        assert!(try_route_hot_update(&routes, thought_line));
+        assert_eq!(
+            updates_rx.try_recv().ok(),
+            Some(SessionUpdateEvent::AgentThoughtChunk("thinking...".into()))
+        );
+
+        // Server request with an `id` or non-chunk update must fall back to DOM path.
+        let with_id = r#"{"jsonrpc":"2.0","id":7,"method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","text":"x"}}}"#;
+        assert!(!try_route_hot_update(&routes, with_id));
+        let usage_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"usage_update","used":10}}}"#;
+        assert!(!try_route_hot_update(&routes, usage_line));
+        assert!(updates_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tools_disabled_session_rejects_calls_immediately() {
+        let (updates, _) = mpsc::unbounded_channel();
+        let (calls, mut calls_rx) = mpsc::unbounded_channel();
+        let routes = Arc::new(Mutex::new(Routes::default()));
+        lock(&routes).sessions.insert(
+            "ephemeral-title".into(),
+            SessionRoute {
+                updates,
+                calls,
+                prompted: true,
+                tools_disabled: true,
+                allowed_tools: None,
+            },
+        );
+        let (call_tx, call_rx) = mpsc::unbounded_channel();
+        let router = tokio::spawn(route_tool_calls(call_rx, Arc::clone(&routes)));
+        let (reply_tx, reply_rx) = oneshot::channel();
+        call_tx
+            .send(ParkedToolCall {
+                session_id: Some("ephemeral-title".into()),
+                call_id: "c1".into(),
+                name: "read".into(),
+                arguments: json!({}),
+                reply: reply_tx,
+            })
+            .unwrap();
+        let out = reply_rx.await.unwrap();
+        assert!(out.is_error);
+        assert!(calls_rx.try_recv().is_err());
+        drop(call_tx);
+        let _ = router.await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn allowed_tools_policy_rejects_disallowed_tool_while_forwarding_allowed() {
+        let (updates, _) = mpsc::unbounded_channel();
+        let (calls, mut calls_rx) = mpsc::unbounded_channel();
+        let routes = Arc::new(Mutex::new(Routes::default()));
+        lock(&routes).sessions.insert(
+            "subagent-1".into(),
+            SessionRoute {
+                updates,
+                calls,
+                prompted: true,
+                tools_disabled: false,
+                allowed_tools: Some(HashSet::from(["read".to_owned()])),
+            },
+        );
+        let (call_tx, call_rx) = mpsc::unbounded_channel();
+        let router = tokio::spawn(route_tool_calls(call_rx, Arc::clone(&routes)));
+
+        // Disallowed `subagent` call is rejected immediately without reaching the session stream.
+        let (deny_tx, deny_rx) = oneshot::channel();
+        call_tx
+            .send(ParkedToolCall {
+                session_id: Some("subagent-1".into()),
+                call_id: "c-deny".into(),
+                name: "subagent".into(),
+                arguments: json!({}),
+                reply: deny_tx,
+            })
+            .unwrap();
+        let out = deny_rx.await.unwrap();
+        assert!(out.is_error);
+        assert!(calls_rx.try_recv().is_err());
+
+        // Allowed `read` call is forwarded to the session stream.
+        let (allow_tx, _allow_rx) = oneshot::channel();
+        call_tx
+            .send(ParkedToolCall {
+                session_id: Some("subagent-1".into()),
+                call_id: "c-allow".into(),
+                name: "read".into(),
+                arguments: json!({ "path": "a.rs" }),
+                reply: allow_tx,
+            })
+            .unwrap();
+        let forwarded = calls_rx.recv().await.expect("allowed call forwarded");
+        assert_eq!(forwarded.call_id, "c-allow");
+        assert_eq!(forwarded.name, "read");
+
+        drop(call_tx);
+        let _ = router.await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_rpc_and_close_session_do_not_leak_response_entries() {
+        let (server, mut outbox_rx) = test_dummy_server().await;
+        let _streams = server.open_session("sess-1");
+        let routes = &server.routes;
+        // Dropping an in-flight rpc future must remove its response slot.
+        let fut = server.rpc("session/load", json!({}));
+        let _ = tokio::time::timeout(Duration::from_millis(5), fut).await;
+        assert!(lock(routes).responses.is_empty());
+
+        // `close_session` sends session/close without registering a oneshot response.
+        server.close_session("sess-1");
+        assert!(lock(routes).responses.is_empty());
+        assert!(outbox_rx.try_recv().is_ok());
     }
 }

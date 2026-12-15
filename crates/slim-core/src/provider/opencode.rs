@@ -93,6 +93,7 @@ impl<F: OpenCodeFlavor> OpenCodeAdapter<F> {
         } else {
             endpoint
         };
+        let session_id = Self::new_session_id();
         let wire = match model.api {
             OpenCodeApi::ChatCompletions => {
                 let mut config = ProviderConfig::openai(
@@ -103,7 +104,16 @@ impl<F: OpenCodeFlavor> OpenCodeAdapter<F> {
                 if let Some(effort) = reasoning_effort {
                     config = config.with_reasoning_effort(effort);
                 }
-                WireAdapter::Chat(OpenAiCompatibleAdapter::new(config)?)
+                WireAdapter::Chat(
+                    OpenAiCompatibleAdapter::new(config)?
+                        .with_tool_result_images(model.accepts_images)
+                        .with_closing_tool_choice(true)
+                        .with_prompt_cache_key(super::is_openai_gpt_model(&model.id))
+                        .with_chat_cache_breakpoints(super::is_chat_cache_breakpoint_model(
+                            &model.id,
+                        ))
+                        .with_session_id(&session_id),
+                )
             }
             OpenCodeApi::AnthropicMessages if F::SUPPORTS_MESSAGES_API => {
                 let mut config = ProviderConfig::anthropic_bearer(
@@ -114,7 +124,12 @@ impl<F: OpenCodeFlavor> OpenCodeAdapter<F> {
                 if let Some(effort) = reasoning_effort {
                     config = config.with_reasoning_effort(effort);
                 }
-                WireAdapter::Messages(AnthropicAdapter::new(config)?)
+                let is_claude = model.id.to_ascii_lowercase().contains("claude");
+                WireAdapter::Messages(
+                    AnthropicAdapter::new(config)?
+                        .with_closing_tool_choice(true)
+                        .with_eager_input_streaming(is_claude),
+                )
             }
             OpenCodeApi::AnthropicMessages => {
                 return Err(ProviderError::InvalidResponse {
@@ -125,18 +140,22 @@ impl<F: OpenCodeFlavor> OpenCodeAdapter<F> {
                     ),
                 })
             }
-            OpenCodeApi::Responses => WireAdapter::Responses(ResponsesWire::new(
-                protocol_url(effective_endpoint, "responses"),
-                &model.id,
-                api_key,
-                F::ACCOUNT,
-                reasoning_effort,
-            )?),
+            OpenCodeApi::Responses => {
+                let mut responses = ResponsesWire::new(
+                    protocol_url(effective_endpoint, "responses"),
+                    &model.id,
+                    api_key,
+                    F::ACCOUNT,
+                    reasoning_effort,
+                )?;
+                responses.set_conversation_key(session_id.clone());
+                WireAdapter::Responses(responses)
+            }
         };
         Ok(Self {
             model,
             wire,
-            session_id: Self::new_session_id(),
+            session_id,
             flavor: PhantomData,
         })
     }
@@ -146,11 +165,11 @@ impl<F: OpenCodeFlavor> OpenCodeAdapter<F> {
     }
 
     pub fn with_session_id(mut self, session_id: &str) -> Self {
-        let opaque = opaque_session_id(session_id);
-        if let WireAdapter::Responses(wire) = &mut self.wire {
-            wire.set_conversation_key(opaque.clone());
+        if !session_id.trim().is_empty() {
+            let opaque = opaque_session_id(session_id);
+            self.wire.set_session_id(opaque.clone());
+            self.session_id = opaque;
         }
-        self.session_id = opaque;
         self
     }
 
@@ -201,8 +220,24 @@ impl<F: OpenCodeFlavor> ProviderAdapter for OpenCodeAdapter<F> {
         self.wire.wire_kind()
     }
 
+    fn fork_conversation(&self) -> Option<Self> {
+        let session_id = Self::new_session_id();
+        let mut wire = self.wire.fork_conversation()?;
+        wire.set_session_id(session_id.clone());
+        Some(Self {
+            model: self.model.clone(),
+            wire,
+            session_id,
+            flavor: PhantomData,
+        })
+    }
+
     fn model(&self) -> &str {
         &self.model.id
+    }
+
+    fn accepts_tool_result_images(&self) -> bool {
+        self.model.accepts_images
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -219,6 +254,52 @@ impl<F: OpenCodeFlavor> ProviderAdapter for OpenCodeAdapter<F> {
             .iter()
             .any(|level| level == "low")
             .then_some("low")
+    }
+
+    fn with_adaptive_reasoning_effort(
+        &self,
+        request: PreparedProviderRequest,
+        effort: &str,
+    ) -> PreparedProviderRequest {
+        if self.wire_kind() == ProviderKind::Anthropic {
+            return request;
+        }
+        if self.model.reasoning_levels.iter().any(|level| level == effort) {
+            super::lower_request_reasoning_effort(self, request, effort)
+        } else {
+            request
+        }
+    }
+
+    fn supports_serialized_thinking_disable(&self) -> bool {
+        self.wire_kind() == ProviderKind::Anthropic
+    }
+
+    fn soft_compaction_window_cap(&self) -> Option<u64> {
+        (self.wire_kind() == ProviderKind::Anthropic
+            && self.model.id.to_ascii_lowercase().contains("claude"))
+        .then_some(185_000)
+    }
+
+    fn fast_compaction_model(&self) -> Option<(&'static str, u64)> {
+        let lower = self.model.id.to_ascii_lowercase();
+        if lower.contains("flash")
+            || lower.contains("fast")
+            || lower.contains("haiku")
+            || lower.contains("mini")
+            || lower.contains("lightning")
+        {
+            return None;
+        }
+        match (F::KIND, self.wire_kind()) {
+            (ProviderKind::OpenCodeGo, ProviderKind::OpenAiCompatible) => {
+                Some(("deepseek-v4.1-flash", 1_000_000))
+            }
+            (ProviderKind::OpenCodeZen, ProviderKind::OpenAiCompatible) => {
+                Some(("deepseek-v4-flash-free", 200_000))
+            }
+            _ => None,
+        }
     }
 
     fn materialize_prompt_cache_intent(&self, body: &mut Value) {

@@ -301,13 +301,23 @@ fn env_credential(access: String) -> ProviderCredential {
     }
 }
 
-pub(crate) struct AuthSnapshot(Option<AuthDocument>);
+pub struct AuthSnapshot(Option<AuthDocument>);
 
 impl AuthSnapshot {
-    pub(crate) fn active_provider_key(&self) -> Option<&str> {
+    pub fn active_provider_key(&self) -> Option<&str> {
         self.0
             .as_ref()
             .and_then(|document| document.active_provider.as_deref())
+    }
+
+    pub fn resolve_provider_credential(
+        &self,
+        kind: ProviderKind,
+    ) -> Result<Option<ProviderCredential>, AuthError> {
+        if let Some(credential) = resolve_env_credential(kind) {
+            return Ok(Some(credential));
+        }
+        self.provider_credential(kind)
     }
 
     pub(crate) fn provider_credential(
@@ -367,11 +377,11 @@ impl AuthSnapshot {
     }
 }
 
-pub(crate) fn load_auth_snapshot_at(path: &Path) -> Result<AuthSnapshot, AuthError> {
+pub fn load_auth_snapshot_at(path: &Path) -> Result<AuthSnapshot, AuthError> {
     read_auth_document(path).map(AuthSnapshot)
 }
 
-pub(crate) fn load_auth_snapshot() -> Result<AuthSnapshot, AuthError> {
+pub fn load_auth_snapshot() -> Result<AuthSnapshot, AuthError> {
     let Some(path) = auth_file_path()? else {
         return Ok(AuthSnapshot(None));
     };
@@ -470,8 +480,13 @@ pub fn save_api_key(kind: ProviderKind, api_key: &str) -> Result<(), AuthError> 
 }
 
 pub fn delete_api_key_file(path: &Path, kind: ProviderKind) -> Result<(), AuthError> {
-    if !path.exists() {
-        return Ok(());
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(AuthError::Read),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(AuthError::InvalidPath);
     }
     update_auth_file(path, |document| {
         let provider_slot = provider_slot_mut(&mut document.providers, kind);
@@ -528,18 +543,72 @@ fn read_auth_document(path: &Path) -> Result<Option<AuthDocument>, AuthError> {
 }
 
 pub(crate) fn validate_auth_document_value(value: &serde_json::Value) -> Result<(), AuthError> {
-    let document: AuthDocument =
-        serde_json::from_value(value.clone()).map_err(|error| match error.classify() {
-            serde_json::error::Category::Data | serde_json::error::Category::Eof => {
-                AuthError::InvalidSchema
-            }
-            serde_json::error::Category::Syntax => AuthError::MalformedJson,
-            serde_json::error::Category::Io => AuthError::Read,
-        })?;
+    use serde::Deserialize;
+    let document = AuthDocument::deserialize(value).map_err(|error| match error.classify() {
+        serde_json::error::Category::Data | serde_json::error::Category::Eof => {
+            AuthError::InvalidSchema
+        }
+        serde_json::error::Category::Syntax => AuthError::MalformedJson,
+        serde_json::error::Category::Io => AuthError::Read,
+    })?;
     if document.version != 1 {
         return Err(AuthError::UnsupportedVersion);
     }
     Ok(())
+}
+
+pub(crate) fn provider_aliases(canonical: &str) -> &'static [&'static str] {
+    match canonical {
+        "openai-compatible" => &["openai_compatible", "openai"],
+        "opencode-go" => &["opencode_go"],
+        "opencode-zen" => &["opencode_zen"],
+        "clinepass" => &["cline-pass"],
+        "command-code" => &["commandcode", "command_code"],
+        "open-design" => &["opendesign", "open_design"],
+        "antigravity-cli" => &["antigravity"],
+        _ => &[],
+    }
+}
+
+/// Merges any legacy alias entry into `canonical` and removes the alias keys so
+/// saving never leaves duplicate fields that brick `AuthProviders` decoding (`OA-3`).
+pub(crate) fn canonicalize_provider_entry(document: &mut serde_json::Value, canonical: &str) {
+    let aliases = provider_aliases(canonical);
+    if aliases.is_empty() {
+        return;
+    }
+    if document
+        .get("active_provider")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|active| aliases.contains(&active))
+    {
+        document["active_provider"] = serde_json::Value::String(canonical.to_owned());
+    }
+    let Some(providers) = document
+        .get_mut("providers")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    let mut alias_objects = Vec::new();
+    for &alias in aliases {
+        if let Some(serde_json::Value::Object(obj)) = providers.remove(alias) {
+            alias_objects.push(obj);
+        }
+    }
+    if alias_objects.is_empty() {
+        return;
+    }
+    let entry = providers
+        .entry(canonical.to_owned())
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(canonical_obj) = entry.as_object_mut() {
+        for obj in alias_objects {
+            for (k, v) in obj {
+                canonical_obj.entry(k).or_insert(v);
+            }
+        }
+    }
 }
 
 fn provider_name(kind: ProviderKind) -> &'static str {
@@ -607,7 +676,10 @@ fn update_auth_file(path: &Path, update: impl FnOnce(&mut AuthDocument)) -> Resu
     {
         return Err(AuthError::InvalidPath);
     }
-    let parent = path.parent().ok_or(AuthError::InvalidPath)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|_| AuthError::Write)?;
     if fs::symlink_metadata(parent)
         .is_ok_and(|metadata| metadata.file_type().is_symlink() || !metadata.is_dir())
@@ -617,14 +689,19 @@ fn update_auth_file(path: &Path, update: impl FnOnce(&mut AuthDocument)) -> Resu
 
     let _guard = lock_auth_store(path)?;
 
-    let mut document = if path.exists() {
-        parse_auth_document(&secure_auth_file(path)?)?
-    } else {
-        AuthDocument {
+    let mut document = match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(AuthError::InvalidPath);
+            }
+            parse_auth_document(&secure_auth_file(path)?)?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => AuthDocument {
             version: 1,
             active_provider: None,
             providers: AuthProviders::default(),
-        }
+        },
+        Err(_) => return Err(AuthError::Read),
     };
     if document.version != 1 {
         return Err(AuthError::UnsupportedVersion);
@@ -680,10 +757,11 @@ impl From<AuthError> for OAuthRefreshLockError {
 }
 
 pub(crate) fn auth_lock_path(auth_file: &Path) -> Result<PathBuf, AuthError> {
-    Ok(auth_file
+    let parent = auth_file
         .parent()
-        .ok_or(AuthError::InvalidPath)?
-        .join(".auth.lock"))
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(parent.join(".auth.lock"))
 }
 
 pub(crate) fn lock_auth_store(auth_file: &Path) -> Result<AuthStoreLock, AuthError> {
@@ -1654,5 +1732,43 @@ mod tests {
                 .as_deref(),
             Some("model-fixture-key")
         );
+    }
+
+    #[test]
+    fn auth_snapshot_resolves_multiple_providers_and_active_from_one_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-auth-snapshot-plb4-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("auth.json");
+        save_api_key_file(&auth_path, ProviderKind::Devin, "devin-fixture").unwrap();
+        save_api_key_file(&auth_path, ProviderKind::OpenCodeGo, "go-fixture").unwrap();
+        let snapshot = load_auth_snapshot_at(&auth_path).unwrap();
+        assert_eq!(snapshot.active_provider_key(), Some("opencode-go"));
+        assert_eq!(
+            snapshot
+                .resolve_provider_credential(ProviderKind::Devin)
+                .unwrap()
+                .map(|c| c.access)
+                .as_deref(),
+            Some("devin-fixture")
+        );
+        assert_eq!(
+            snapshot
+                .resolve_provider_credential(ProviderKind::OpenCodeGo)
+                .unwrap()
+                .map(|c| c.access)
+                .as_deref(),
+            Some("go-fixture")
+        );
+        assert_eq!(
+            snapshot
+                .resolve_provider_credential(ProviderKind::Xai)
+                .unwrap(),
+            None
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

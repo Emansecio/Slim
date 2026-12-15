@@ -2,7 +2,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use slim_core::provider::{
@@ -12,6 +13,15 @@ use slim_core::provider::{
 
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
+static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct MemoizedCache {
+    path: PathBuf,
+    stamp: Option<(SystemTime, u64)>,
+    snapshot: CatalogSnapshot,
+}
+
+static MEMO_CACHE: Mutex<Option<MemoizedCache>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CatalogSource {
@@ -93,7 +103,35 @@ impl CommandCodeCatalog {
         })
     }
 
+    pub fn cache_is_fresh(&self, ttl: Duration) -> bool {
+        fs::symlink_metadata(&self.cache_path)
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age <= ttl)
+    }
+
     pub async fn refresh(&self) -> Result<CatalogSnapshot, slim_core::ProviderError> {
+        let _guard = REFRESH_LOCK.lock().await;
+        self.refresh_unlocked().await
+    }
+
+    pub async fn refresh_if_stale(
+        &self,
+        ttl: Duration,
+    ) -> Result<Option<CatalogSnapshot>, slim_core::ProviderError> {
+        if self.cache_is_fresh(ttl) {
+            return Ok(None);
+        }
+        let _guard = REFRESH_LOCK.lock().await;
+        if self.cache_is_fresh(ttl) {
+            return Ok(None);
+        }
+        self.refresh_unlocked().await.map(Some)
+    }
+
+    async fn refresh_unlocked(&self) -> Result<CatalogSnapshot, slim_core::ProviderError> {
         let mut response = self
             .client
             .get(&self.url)
@@ -130,7 +168,13 @@ impl CommandCodeCatalog {
             bytes.extend_from_slice(&chunk);
         }
         let models = parse_command_code_catalog(&bytes)?;
-        self.write_cache(&models)?;
+        let this = self.clone();
+        let to_write = models.clone();
+        tokio::task::spawn_blocking(move || this.write_cache(&to_write))
+            .await
+            .map_err(|_| slim_core::ProviderError::InvalidResponse {
+                message: "Command Code catalog cache I/O failed".into(),
+            })??;
         Ok(CatalogSnapshot {
             models,
             source: CatalogSource::Live,
@@ -151,6 +195,16 @@ impl CommandCodeCatalog {
                 message: "Command Code catalog cache path is unsafe".into(),
             });
         }
+        let stamp = metadata.modified().ok().map(|m| (m, metadata.len()));
+        if stamp.is_some() {
+            if let Ok(guard) = MEMO_CACHE.lock() {
+                if let Some(memo) = guard.as_ref() {
+                    if memo.path == self.cache_path && memo.stamp == stamp {
+                        return Ok(memo.snapshot.clone());
+                    }
+                }
+            }
+        }
         let bytes =
             fs::read(&self.cache_path).map_err(|_| slim_core::ProviderError::InvalidResponse {
                 message: "Command Code catalog cache I/O failed".into(),
@@ -160,12 +214,12 @@ impl CommandCodeCatalog {
                 message: "Command Code catalog schema is invalid".into(),
             }
         })?;
-        if document.version != 1 {
+        if document.version != 1 || document.models.is_empty() {
             return Err(slim_core::ProviderError::InvalidResponse {
                 message: "Command Code catalog schema is invalid".into(),
             });
         }
-        Ok(CatalogSnapshot {
+        let snapshot = CatalogSnapshot {
             models: document
                 .models
                 .into_iter()
@@ -176,7 +230,15 @@ impl CommandCodeCatalog {
                 })
                 .collect(),
             source: CatalogSource::Cache,
-        })
+        };
+        if let Ok(mut guard) = MEMO_CACHE.lock() {
+            *guard = Some(MemoizedCache {
+                path: self.cache_path.clone(),
+                stamp,
+                snapshot: snapshot.clone(),
+            });
+        }
+        Ok(snapshot)
     }
 
     fn write_cache(
@@ -235,5 +297,27 @@ impl CommandCodeCatalog {
             let _ = fs::remove_file(&temporary);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_cache_falls_back_to_bundled_models() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-command-code-catalog-oa11-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("command-code-models.json");
+        fs::write(&path, r#"{"version":1,"models":[]}"#).unwrap();
+        let catalog = CommandCodeCatalog::at("http://127.0.0.1:9/v1/models", &path).unwrap();
+        let snapshot = catalog.load_or_fallback();
+        assert_eq!(snapshot.source, CatalogSource::Fallback);
+        assert!(!snapshot.models.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

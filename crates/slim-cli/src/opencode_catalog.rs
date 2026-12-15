@@ -8,7 +8,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use slim_core::provider::OpenCodeModel;
@@ -17,6 +18,14 @@ const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 const MAX_CATALOG_ENTRIES: usize = 256;
 const MAX_MODEL_ID_BYTES: usize = 128;
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+struct MemoizedZenCache {
+    path: PathBuf,
+    stamp: Option<(SystemTime, u64)>,
+    snapshot: CatalogSnapshot,
+}
+
+static MEMO_CACHE: Mutex<Option<MemoizedZenCache>> = Mutex::new(None);
 
 /// What differs between the catalogs: naming and the local model metadata.
 pub(crate) struct CatalogSpec {
@@ -200,7 +209,11 @@ impl CatalogClient {
             bytes.extend_from_slice(&chunk);
         }
         let model_ids = parse_kind(self.spec, &bytes)?;
-        self.write_cache(&model_ids)?;
+        let this = self.clone();
+        let to_write = model_ids.clone();
+        tokio::task::spawn_blocking(move || this.write_cache(&to_write))
+            .await
+            .map_err(|_| Kind::CacheIo)??;
         Ok(CatalogSnapshot {
             model_ids,
             source: CatalogSource::Live,
@@ -215,6 +228,16 @@ impl CatalogClient {
         {
             return Err(Kind::UnsafeCache);
         }
+        let stamp = metadata.modified().ok().map(|m| (m, metadata.len()));
+        if stamp.is_some() {
+            if let Ok(guard) = MEMO_CACHE.lock() {
+                if let Some(memo) = guard.as_ref() {
+                    if memo.path == self.cache_path && memo.stamp == stamp {
+                        return Ok(memo.snapshot.clone());
+                    }
+                }
+            }
+        }
         let bytes = fs::read(&self.cache_path).map_err(|_| Kind::CacheIo)?;
         let document: CacheDocument =
             serde_json::from_slice(&bytes).map_err(|_| Kind::InvalidSchema)?;
@@ -222,10 +245,18 @@ impl CatalogClient {
             return Err(Kind::InvalidSchema);
         }
         validate_cached_ids(self.spec, &document.model_ids)?;
-        Ok(CatalogSnapshot {
+        let snapshot = CatalogSnapshot {
             model_ids: document.model_ids,
             source: CatalogSource::Cache,
-        })
+        };
+        if let Ok(mut guard) = MEMO_CACHE.lock() {
+            *guard = Some(MemoizedZenCache {
+                path: self.cache_path.clone(),
+                stamp,
+                snapshot: snapshot.clone(),
+            });
+        }
+        Ok(snapshot)
     }
 
     fn write_cache(&self, model_ids: &[String]) -> Result<(), Kind> {
@@ -314,7 +345,7 @@ fn parse_kind(spec: &CatalogSpec, bytes: &[u8]) -> Result<Vec<String>, Kind> {
 }
 
 fn validate_cached_ids(spec: &CatalogSpec, model_ids: &[String]) -> Result<(), Kind> {
-    if model_ids.len() > MAX_CATALOG_ENTRIES {
+    if model_ids.is_empty() || model_ids.len() > MAX_CATALOG_ENTRIES {
         return Err(Kind::InvalidSchema);
     }
     let mut unique = HashSet::with_capacity(model_ids.len());
@@ -376,4 +407,27 @@ fn replace_file(source: &Path, destination: &Path) -> Result<(), Kind> {
 #[cfg(not(windows))]
 fn replace_file(source: &Path, destination: &Path) -> Result<(), Kind> {
     fs::rename(source, destination).map_err(|_| Kind::CacheIo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::opencode_zen_catalog::OpenCodeZenCatalog;
+
+    #[test]
+    fn empty_zen_cache_falls_back_to_bundled_models() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-opencode-zen-oa11-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("opencode-zen-models.json");
+        fs::write(&path, r#"{"version":1,"model_ids":[]}"#).unwrap();
+        let catalog = OpenCodeZenCatalog::at("http://127.0.0.1:9/zen/v1/models", &path).unwrap();
+        let snapshot = catalog.load_or_fallback();
+        assert_eq!(snapshot.source, CatalogSource::Fallback);
+        assert!(!snapshot.model_ids.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

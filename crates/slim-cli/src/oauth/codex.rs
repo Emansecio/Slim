@@ -8,8 +8,8 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-use super::browser::BrowserLauncher;
-use super::callback::await_callback;
+use super::browser::{open_async, BrowserLauncher};
+use super::callback::{await_callback_listeners, bind_loopback_listeners};
 use super::pkce::{generate_pkce, generate_state};
 use super::{
     parse_json_response_bounded, OAuthCredential, OAuthEndpoints, OAuthError, OAuthProgress,
@@ -35,8 +35,8 @@ pub async fn login(
     progress: &mpsc::UnboundedSender<OAuthProgress>,
     cancel: watch::Receiver<bool>,
 ) -> Result<OAuthCredential, OAuthError> {
-    match TcpListener::bind(("127.0.0.1", CALLBACK_PORT)).await {
-        Ok(listener) => browser_login(client, endpoints, browser, progress, cancel, listener).await,
+    match bind_loopback_listeners(CALLBACK_PORT).await {
+        Ok(listeners) => browser_login(client, endpoints, browser, progress, cancel, listeners).await,
         Err(_) => device_login(client, endpoints, browser, progress, cancel).await,
     }
 }
@@ -47,7 +47,7 @@ async fn browser_login(
     browser: Arc<dyn BrowserLauncher>,
     progress: &mpsc::UnboundedSender<OAuthProgress>,
     cancel: watch::Receiver<bool>,
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
 ) -> Result<OAuthCredential, OAuthError> {
     let pkce = generate_pkce()?;
     let state = generate_state()?;
@@ -73,9 +73,9 @@ async fn browser_login(
         url: url.clone(),
         user_code: None,
     });
-    let _ = browser.open(&url);
-    let code = await_callback(
-        listener,
+    let _ = open_async(browser, url).await;
+    let code = await_callback_listeners(
+        listeners,
         CALLBACK_PATH,
         &state,
         cancel,
@@ -122,17 +122,26 @@ async fn device_login(
         .get("user_code")
         .and_then(Value::as_str)
         .ok_or_else(|| OAuthError::InvalidResponse("Codex user code is missing".into()))?;
+    if *cancel.borrow() {
+        return Err(OAuthError::Cancelled);
+    }
     let interval = poll_interval_secs(&value);
     let _ = progress.send(OAuthProgress::AuthUrl {
         url: endpoints.codex_device_verify.clone(),
         user_code: Some(user_code.into()),
     });
-    let _ = browser.open(&endpoints.codex_device_verify);
-    for _ in 0..120 {
+    let _ = open_async(browser, endpoints.codex_device_verify.clone()).await;
+    // Cap overall device-code polling to 15 minutes regardless of server `interval` (`OA-9`).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15 * 60);
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(OAuthError::Timeout);
+        }
+        let sleep_for = Duration::from_secs(interval).min(deadline - now);
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
-            changed = cancel.changed() => {
-                let _ = changed;
+            _ = tokio::time::sleep(sleep_for) => {}
+            _ = wait_cancelled_codex(&mut cancel) => {
                 return Err(OAuthError::Cancelled);
             }
         }
@@ -176,7 +185,6 @@ async fn device_login(
         )
         .await;
     }
-    Err(OAuthError::Timeout)
 }
 
 pub async fn refresh_with_dispatch(
@@ -245,9 +253,17 @@ async fn parse_token(
             .or_else(|| prior_refresh.map(str::to_owned))
             .filter(|value| !value.is_empty())
             .ok_or_else(|| OAuthError::InvalidResponse("Codex refresh token is missing".into()))?,
-        expires: now_ms().saturating_add(token.expires_in.saturating_mul(1000)),
+        expires: now_ms().saturating_add(token.expires_in.min(365 * 86_400).saturating_mul(1000)),
         account_id: Some(account_id),
     })
+}
+
+async fn wait_cancelled_codex(cancel: &mut watch::Receiver<bool>) {
+    while !*cancel.borrow() {
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 pub fn account_id(access_token: &str) -> Result<String, OAuthError> {

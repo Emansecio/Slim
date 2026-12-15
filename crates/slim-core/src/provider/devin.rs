@@ -168,12 +168,10 @@ fn proto_packed_varints(out: &mut Vec<u8>, field: u32, values: &[u64]) {
     proto_len_field(out, field, &packed);
 }
 
-/// One decoded protobuf field: number, wire type, and where its payload sits.
+/// One decoded protobuf field: number and where its payload sits.
 #[derive(Clone, Copy)]
 struct ProtoField<'a> {
     number: u32,
-    #[allow(dead_code)]
-    wire: u8,
     varint: u64,
     /// Length-delimited payload (field data for `WIRE_LENGTH`, all-zero for
     /// scalar wires which store the value in `varint`/fixed slices).
@@ -218,7 +216,6 @@ impl<'a> ProtoCursor<'a> {
         let field = match wire {
             WIRE_VARINT => ProtoField {
                 number,
-                wire,
                 varint: self.read_varint()?,
                 bytes: &[],
             },
@@ -232,7 +229,6 @@ impl<'a> ProtoCursor<'a> {
                 self.pos = end;
                 ProtoField {
                     number,
-                    wire,
                     varint: u64::from_le_bytes(fixed),
                     bytes: &[],
                 }
@@ -247,7 +243,6 @@ impl<'a> ProtoCursor<'a> {
                 self.pos = end;
                 ProtoField {
                     number,
-                    wire,
                     varint: 0,
                     bytes,
                 }
@@ -262,7 +257,6 @@ impl<'a> ProtoCursor<'a> {
                 self.pos = end;
                 ProtoField {
                     number,
-                    wire,
                     varint: u64::from(u32::from_le_bytes(fixed)),
                     bytes: &[],
                 }
@@ -291,15 +285,6 @@ impl ProtoField<'_> {
     fn string(&self) -> &str {
         std::str::from_utf8(self.bytes).unwrap_or("")
     }
-    #[allow(dead_code)]
-    fn double(&self) -> f64 {
-        match self.wire {
-            WIRE_64BIT => f64::from_le_bytes(self.varint.to_le_bytes()),
-            WIRE_32BIT => f64::from(f32::from_bits(self.varint as u32)),
-            WIRE_VARINT => self.varint as f64,
-            _ => 0.0,
-        }
-    }
 }
 
 // ---------- Cascade message encoders ----------
@@ -308,11 +293,11 @@ impl ProtoField<'_> {
 fn encode_cli_metadata(api_key: &str, user_jwt: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(160);
     proto_string_field(&mut out, 1, "devin-cli");
-    proto_string_field(&mut out, 2, "3000.11.205"); // extension_version
+    proto_string_field(&mut out, 2, "3000.16.16"); // extension_version
     proto_string_field(&mut out, 3, &encode_devin_credential(api_key));
     proto_string_field(&mut out, 4, "en");
     proto_string_field(&mut out, 5, devin_os());
-    proto_string_field(&mut out, 7, "3000.11.205"); // ide_version
+    proto_string_field(&mut out, 7, "3000.16.16"); // ide_version
     proto_string_field(&mut out, 12, "chisel"); // extension_name
     proto_string_field(&mut out, 21, user_jwt);
     proto_string_field(&mut out, 28, "chisel"); // ide_type
@@ -343,14 +328,7 @@ fn deterministic_uuid(seed: &str) -> String {
     // RFC 4122 variant + version nibble so the ids parse as UUIDs.
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3],
-        bytes[4], bytes[5],
-        bytes[6], bytes[7],
-        bytes[8], bytes[9],
-        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    )
+    deterministic_uuid_from_bytes(&bytes)
 }
 fn random_uuid() -> String {
     // Entropy source: a monotonic counter salted with pid + clock. Cascade ids
@@ -522,11 +500,47 @@ fn encode_tool_choice_auto() -> Vec<u8> {
 /// Fields of `GetChatMessageRequest` that precede auth: everything except
 /// `metadata` (1), `chat_model_uid` (21) and `model_assignment_jwt` (26), which
 /// the pre-request splices in once the fresh JWT/assignment exists.
+#[derive(Clone, Copy)]
+struct DevinBodyDigestContext {
+    system_sha256: [u8; 32],
+    tools_sha256: [u8; 32],
+    messages_sha256: [u8; 32],
+    max_output_tokens: u32,
+    parallel_tool_calls: bool,
+    include_prompt_cache: bool,
+}
+
+fn compute_devin_body_digest(
+    ctx: &DevinBodyDigestContext,
+    chat_model_uid: &str,
+    reasoning_effort: Option<&str>,
+) -> [u8; 32] {
+    let mut body_hasher = Sha256::new();
+    body_hasher.update(b"devin-body-v1\n");
+    sha256_len_bytes(&mut body_hasher, chat_model_uid.as_bytes());
+    sha256_len_bytes(
+        &mut body_hasher,
+        reasoning_effort.unwrap_or("").as_bytes(),
+    );
+    body_hasher.update(ctx.max_output_tokens.to_le_bytes());
+    body_hasher.update([
+        u8::from(ctx.parallel_tool_calls),
+        u8::from(ctx.include_prompt_cache),
+    ]);
+    body_hasher.update(ctx.system_sha256);
+    body_hasher.update(ctx.tools_sha256);
+    body_hasher.update(ctx.messages_sha256);
+    body_hasher.finalize().into()
+}
+
 struct PendingChatBody {
     /// Already-framed Connect envelope of the full request minus auth fields.
     body: Vec<u8>,
     /// chat_model_uid that goes out once auth lands (assigned uid for routers).
     chat_model_uid: String,
+    /// Whether this request should run through AssignModel (false when overridden
+    /// to a concrete fast sibling such as `swe-1-6-fast`).
+    use_model_router: bool,
     /// Router prompt for AssignModel; only Some for `model_router` models.
     router_prompt: Vec<u8>,
     /// Cascade thread id shared by AssignModel and GetChatMessage.
@@ -544,6 +558,10 @@ struct PendingChatBody {
     stable_prefixes: super::ProviderRequestFingerprints,
     /// Per-message fingerprints captured from the incremental prefix cache.
     input_item_hashes: Vec<u64>,
+    /// Deterministic 256-bit digest of the logical request body for cache keys.
+    body_digest: [u8; 32],
+    /// Pre-hashed inputs for recomputing `body_digest` in `with_model_override`.
+    digest_ctx: DevinBodyDigestContext,
 }
 
 #[derive(Clone)]
@@ -556,12 +574,86 @@ struct CachedDevinJwt {
     refresh_after: Instant,
 }
 
+#[derive(Clone, Copy)]
+enum JwtFailureKind {
+    Http(u16),
+    Transport { safe_to_retry: bool },
+    InvalidResponse,
+}
+
+impl JwtFailureKind {
+    fn from_error(err: &ProviderError) -> (Self, String) {
+        match err {
+            ProviderError::Http { status, message, .. } => {
+                (Self::Http(*status), message.clone())
+            }
+            ProviderError::Transport {
+                safe_to_retry,
+                message,
+            } => (
+                Self::Transport {
+                    safe_to_retry: *safe_to_retry,
+                },
+                message.clone(),
+            ),
+            ProviderError::InvalidResponse { message } | ProviderError::Remote { message } => {
+                (Self::InvalidResponse, message.clone())
+            }
+            other => (Self::InvalidResponse, format!("{other:?}")),
+        }
+    }
+
+    fn into_error(self, message: String) -> ProviderError {
+        match self {
+            Self::Http(status) => ProviderError::Http {
+                status,
+                retry_after: None,
+                message,
+            },
+            Self::Transport { safe_to_retry } => ProviderError::Transport {
+                safe_to_retry,
+                message,
+            },
+            Self::InvalidResponse => ProviderError::InvalidResponse { message },
+        }
+    }
+}
+
+#[derive(Clone)]
+enum JwtInflightState {
+    Pending,
+    Ready { user_jwt: String, base_url: String },
+    Failed {
+        kind: JwtFailureKind,
+        message: String,
+    },
+}
+
+type JwtInflightSender = Arc<tokio::sync::watch::Sender<JwtInflightState>>;
+type JwtInflightMap = Mutex<HashMap<[u8; 32], JwtInflightSender>>;
+
 static JWT_CACHE: OnceLock<Mutex<HashMap<[u8; 32], CachedDevinJwt>>> = OnceLock::new();
-static JWT_INFLIGHT: OnceLock<Mutex<HashMap<[u8; 32], Arc<tokio::sync::Notify>>>> = OnceLock::new();
+static JWT_INFLIGHT: OnceLock<JwtInflightMap> = OnceLock::new();
 
 struct JwtInflightGuard {
     key: [u8; 32],
-    notify: Arc<tokio::sync::Notify>,
+    tx: JwtInflightSender,
+    outcome: Option<JwtInflightState>,
+}
+
+impl JwtInflightGuard {
+    fn set_result(&mut self, result: &Result<(String, String), ProviderError>) {
+        self.outcome = Some(match result {
+            Ok((user_jwt, base_url)) => JwtInflightState::Ready {
+                user_jwt: user_jwt.clone(),
+                base_url: base_url.clone(),
+            },
+            Err(err) => {
+                let (kind, message) = JwtFailureKind::from_error(err);
+                JwtInflightState::Failed { kind, message }
+            }
+        });
+    }
 }
 
 impl Drop for JwtInflightGuard {
@@ -570,12 +662,16 @@ impl Drop for JwtInflightGuard {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
             if guard
                 .get(&self.key)
-                .is_some_and(|existing| Arc::ptr_eq(existing, &self.notify))
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.tx))
             {
                 guard.remove(&self.key);
             }
         }
-        self.notify.notify_waiters();
+        let state = self.outcome.take().unwrap_or_else(|| JwtInflightState::Failed {
+            kind: JwtFailureKind::Transport { safe_to_retry: true },
+            message: "Devin auth request cancelled".into(),
+        });
+        let _ = self.tx.send(state);
     }
 }
 
@@ -658,33 +754,39 @@ fn jwt_exp_cache_ttl(jwt: &str) -> Option<Duration> {
 /// AssignModel result reused while its assignment JWT is valid.
 #[derive(Clone)]
 struct CachedAssignment {
+    cascade_id: String,
     model_uid: String,
     assignment_jwt: String,
     expires_at: Instant,
 }
 
-/// Per-adapter memo of router assignments. The router scores only the current
-/// user turn, so tool-continuation turns of one run send the same
-/// `(cascade_id, router uid, router_prompt)` and get the same answer.
+/// Process-wide memo of router assignments so multi-turn sessions sharing a
+/// `cascade_id` avoid repeating `AssignModel` when their adapter is rebuilt.
 #[derive(Default)]
 struct AssignmentMemo {
     entries: Mutex<HashMap<[u8; 32], CachedAssignment>>,
 }
 
-const MAX_MEMOIZED_ASSIGNMENTS: usize = 16;
+static GLOBAL_ASSIGNMENTS: OnceLock<Arc<AssignmentMemo>> = OnceLock::new();
+
+fn global_assignments() -> Arc<AssignmentMemo> {
+    Arc::clone(GLOBAL_ASSIGNMENTS.get_or_init(|| Arc::new(AssignmentMemo::default())))
+}
+
+const MAX_MEMOIZED_ASSIGNMENTS: usize = 64;
 
 impl AssignmentMemo {
-    /// Bound to the user JWT too: an assignment is never replayed under a
-    /// different (refreshed) user token.
-    fn key(user_jwt: &str, pending: &PendingChatBody) -> [u8; 32] {
+    /// Bound to the credential scope (not the short-lived rotating `user_jwt`)
+    /// so background JWT refresh never invalidates warm router assignments.
+    fn key(auth_scope: &[u8; 32], pending: &PendingChatBody) -> [u8; 32] {
         let (cascade_id, router_uid, router_prompt) = (
             pending.cascade_id.as_str(),
             pending.chat_model_uid.as_str(),
             pending.router_prompt.as_slice(),
         );
         let mut hasher = Sha256::new();
-        hasher.update(b"slim-devin-assign-v1\0");
-        hasher.update(user_jwt.as_bytes());
+        hasher.update(b"slim-devin-assign-v2\0");
+        hasher.update(auth_scope);
         hasher.update(b"\0");
         hasher.update(cascade_id.as_bytes());
         hasher.update(b"\0");
@@ -709,7 +811,7 @@ impl AssignmentMemo {
     }
 
     /// Stores an assignment only when its JWT declares a usable `exp`.
-    fn insert(&self, key: [u8; 32], model_uid: &str, assignment_jwt: &str) {
+    fn insert(&self, key: [u8; 32], cascade_id: &str, model_uid: &str, assignment_jwt: &str) {
         let Some(ttl) = jwt_exp_cache_ttl(assignment_jwt).filter(|ttl| !ttl.is_zero()) else {
             return;
         };
@@ -724,6 +826,7 @@ impl AssignmentMemo {
         guard.insert(
             key,
             CachedAssignment {
+                cascade_id: cascade_id.to_owned(),
                 model_uid: model_uid.to_owned(),
                 assignment_jwt: assignment_jwt.to_owned(),
                 expires_at: now + ttl,
@@ -731,36 +834,289 @@ impl AssignmentMemo {
         );
     }
 
-    fn clear(&self) {
-        self.lock().clear();
+    fn clear_cascade(&self, cascade_id: &str) {
+        self.lock()
+            .retain(|_, entry| entry.cascade_id != cascade_id);
     }
 }
 
-fn invalidate_cached_jwt(endpoint: &str, api_key: &str) {
+fn jwt_cache_key_hex(key: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in key {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn should_persist_jwt_for_endpoint(endpoint: &str) -> bool {
+    endpoint.starts_with("https://") && !super::is_loopback_url(endpoint)
+}
+
+fn devin_jwt_disk_cache_path() -> Option<std::path::PathBuf> {
+    if let Ok(home) = std::env::var("SLIM_HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed).join("devin-jwt-cache.json"));
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())?;
+    Some(std::path::PathBuf::from(home).join(".slim").join("devin-jwt-cache.json"))
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct PersistedDevinJwtEntry {
+    user_jwt: String,
+    base_url: String,
+    expires_at_unix: u64,
+}
+
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct PersistedDevinJwtFile {
+    version: u32,
+    entries: HashMap<String, PersistedDevinJwtEntry>,
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn load_persisted_jwt_file(path: &std::path::Path) -> PersistedDevinJwtFile {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return PersistedDevinJwtFile {
+            version: 1,
+            entries: HashMap::new(),
+        };
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
+        return PersistedDevinJwtFile {
+            version: 1,
+            entries: HashMap::new(),
+        };
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return PersistedDevinJwtFile {
+            version: 1,
+            entries: HashMap::new(),
+        };
+    };
+    serde_json::from_slice::<PersistedDevinJwtFile>(&bytes)
+        .ok()
+        .filter(|doc| doc.version == 1)
+        .unwrap_or(PersistedDevinJwtFile {
+            version: 1,
+            entries: HashMap::new(),
+        })
+}
+
+fn write_persisted_jwt_file(path: &std::path::Path, doc: &PersistedDevinJwtFile) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(doc) else {
+        return;
+    };
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = parent.join(format!(".devin-jwt-cache-{}-{nonce}.tmp", std::process::id()));
+    #[cfg(unix)]
+    let write_res = {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut file| file.write_all(&bytes))
+    };
+    #[cfg(not(unix))]
+    let write_res = std::fs::write(&tmp, &bytes);
+    if write_res.is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+static JWT_DISK_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static JWT_DISK_GENERATIONS: OnceLock<Mutex<HashMap<[u8; 32], u64>>> = OnceLock::new();
+static NEXT_JWT_DISK_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn bump_jwt_gen(key: &[u8; 32]) -> u64 {
+    let gen = NEXT_JWT_DISK_GEN.fetch_add(1, Ordering::Relaxed);
+    let mut map = JWT_DISK_GENERATIONS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() > 128 {
+        map.clear();
+    }
+    map.insert(*key, gen);
+    gen
+}
+
+fn current_jwt_gen(key: &[u8; 32]) -> Option<u64> {
+    JWT_DISK_GENERATIONS
+        .get()?
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .copied()
+}
+
+fn persist_jwt_to_disk_gen(
+    key: &[u8; 32],
+    expected_gen: u64,
+    user_jwt: &str,
+    base_url: &str,
+    ttl: Duration,
+) {
+    let Some(path) = devin_jwt_disk_cache_path() else {
+        return;
+    };
+    let now = now_unix_secs();
+    let expires_at_unix = now.saturating_add(ttl.as_secs());
+    let _guard = JWT_DISK_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Reject queued writes whose JWT was invalidated before reaching disk (`AG-5`).
+    if current_jwt_gen(key) != Some(expected_gen) {
+        return;
+    }
+    let mut doc = load_persisted_jwt_file(&path);
+    doc.version = 1;
+    doc.entries.retain(|_, entry| entry.expires_at_unix > now);
+    if doc.entries.len() >= 16 {
+        doc.entries.clear();
+    }
+    doc.entries.insert(
+        jwt_cache_key_hex(key),
+        PersistedDevinJwtEntry {
+            user_jwt: user_jwt.to_owned(),
+            base_url: base_url.to_owned(),
+            expires_at_unix,
+        },
+    );
+    write_persisted_jwt_file(&path, &doc);
+}
+
+fn remove_persisted_jwt_from_disk(key: &[u8; 32]) {
+    let Some(path) = devin_jwt_disk_cache_path() else {
+        return;
+    };
+    let _guard = JWT_DISK_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut doc = load_persisted_jwt_file(&path);
+    if doc.entries.remove(&jwt_cache_key_hex(key)).is_some() {
+        write_persisted_jwt_file(&path, &doc);
+    }
+}
+
+fn load_jwt_from_disk_into_cache(key: &[u8; 32]) -> Option<(String, String, bool)> {
+    let path = devin_jwt_disk_cache_path()?;
+    let gen_before = current_jwt_gen(key);
+    let doc = {
+        let _guard = JWT_DISK_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        load_persisted_jwt_file(&path)
+    };
+    if current_jwt_gen(key) != gen_before {
+        return None;
+    }
+    let entry = doc.entries.get(&jwt_cache_key_hex(key))?;
+    let now_unix = now_unix_secs();
+    let remaining_secs = entry.expires_at_unix.saturating_sub(now_unix);
+    if remaining_secs < 15 {
+        return None;
+    }
+    let ttl = Duration::from_secs(remaining_secs.min(900));
+    let now = Instant::now();
+    let refresh_after = jwt_refresh_after(now, ttl);
+    let needs_refresh = remaining_secs <= 90;
+    let cache = JWT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        *key,
+        CachedDevinJwt {
+            user_jwt: entry.user_jwt.clone(),
+            base_url: entry.base_url.clone(),
+            expires_at: now + ttl,
+            refresh_after,
+        },
+    );
+    Some((entry.user_jwt.clone(), entry.base_url.clone(), needs_refresh))
+}
+
+fn spawn_remove_persisted_jwt(key: [u8; 32]) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || remove_persisted_jwt_from_disk(&key));
+    } else {
+        remove_persisted_jwt_from_disk(&key);
+    }
+}
+
+fn invalidate_cached_jwt_key(key: &[u8; 32], persist_on_disk: bool) {
+    bump_jwt_gen(key);
     if let Some(cache) = JWT_CACHE.get() {
         cache
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .remove(&jwt_cache_key(endpoint, api_key));
+            .remove(key);
+    }
+    if persist_on_disk {
+        spawn_remove_persisted_jwt(*key);
     }
 }
 
-fn lookup_cached_jwt(endpoint: &str, api_key: &str) -> Option<(String, String, bool)> {
+fn invalidate_cached_jwt(endpoint: &str, api_key: &str) {
+    let key = jwt_cache_key(endpoint, api_key);
+    invalidate_cached_jwt_key(&key, should_persist_jwt_for_endpoint(endpoint));
+}
+
+fn lookup_cached_jwt_ram(endpoint: &str, api_key: &str) -> Option<(String, String, bool)> {
+    let key = jwt_cache_key(endpoint, api_key);
     let cache = JWT_CACHE.get()?;
     let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
-    let entry = guard.get(&jwt_cache_key(endpoint, api_key))?;
+    let entry = guard.get(&key)?;
     let now = Instant::now();
-    (now < entry.expires_at).then(|| {
-        (
+    if now < entry.expires_at {
+        return Some((
             entry.user_jwt.clone(),
             entry.base_url.clone(),
             now >= entry.refresh_after,
-        )
-    })
+        ));
+    }
+    None
 }
 
-fn valid_cached_jwt(endpoint: &str, api_key: &str) -> Option<(String, String)> {
-    lookup_cached_jwt(endpoint, api_key).map(|(jwt, base_url, _)| (jwt, base_url))
+async fn lookup_cached_jwt_async(endpoint: &str, api_key: &str) -> Option<(String, String, bool)> {
+    if let Some(hit) = lookup_cached_jwt_ram(endpoint, api_key) {
+        return Some(hit);
+    }
+    if should_persist_jwt_for_endpoint(endpoint) {
+        let key = jwt_cache_key(endpoint, api_key);
+        return tokio::task::spawn_blocking(move || load_jwt_from_disk_into_cache(&key))
+            .await
+            .ok()
+            .flatten();
+    }
+    None
 }
 
 fn trigger_background_jwt_refresh(endpoint: &str, api_key: &str) {
@@ -791,17 +1147,27 @@ fn trigger_background_jwt_refresh(endpoint: &str, api_key: &str) {
     let api_key = api_key.to_owned();
     handle.spawn(async move {
         if let Ok(adapter) = DevinAdapter::new(&endpoint, DEVIN_DEFAULT_MODEL, &api_key, None) {
-            let _ = adapter.resolve_user_jwt(&client, true).await;
+            let _ = adapter.resolve_user_jwt(&client, true, true).await;
         }
     });
 }
 
-/// Warms Devin's short-lived user JWT while the user types or while catalog,
-/// MCP and workspace setup run. Errors only retry on the authoritative request.
+/// Warms Devin's short-lived user JWT (and the target chat host's HTTP/2
+/// connection) while the user types or while catalog, MCP and workspace setup
+/// run. Errors only retry on the authoritative request.
 pub fn prewarm_devin_auth(endpoint: &str, api_key: &str, connect: Duration) {
     const PREWARM_COOLDOWN: Duration = Duration::from_secs(60);
     static WARMING: OnceLock<Mutex<HashMap<[u8; 32], Instant>>> = OnceLock::new();
-    if api_key.trim().is_empty() || valid_cached_jwt(endpoint, api_key).is_some() {
+    if api_key.trim().is_empty() {
+        return;
+    }
+    if let Some((_, base_url, needs_refresh)) = lookup_cached_jwt_ram(endpoint, api_key) {
+        // Warm the true resolved chat host (`custom_api_server_url` or default)
+        // immediately without firing a redundant `GetUserJwt` RPC.
+        super::prewarm_connection(&base_url, connect);
+        if needs_refresh {
+            trigger_background_jwt_refresh(endpoint, api_key);
+        }
         return;
     }
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -829,7 +1195,7 @@ pub fn prewarm_devin_auth(endpoint: &str, api_key: &str, connect: Duration) {
     let api_key = api_key.to_owned();
     handle.spawn(async move {
         let result = match DevinAdapter::new(&endpoint, DEVIN_DEFAULT_MODEL, &api_key, None) {
-            Ok(adapter) => adapter.resolve_user_jwt(&client, false).await.map(|_| ()),
+            Ok(adapter) => adapter.resolve_user_jwt(&client, false, true).await.map(|_| ()),
             Err(error) => Err(error),
         };
         if result.is_err() {
@@ -869,7 +1235,14 @@ fn build_chat_prompts(adapter: &DevinAdapter, messages: &[ProviderMessage]) -> V
     for (index, message) in messages.iter().enumerate() {
         match message.role.as_str() {
             "user" | "system" | "developer" => {
-                let (prompt, images) = message_text_and_images(message);
+                let (mut prompt, images) = message_text_and_images(message);
+                if index == 0 && message.role == "user" {
+                    if let Some((snapshot, user_and_dynamic)) =
+                        super::split_shared_workspace_snapshot(&prompt)
+                    {
+                        prompt = format!("{snapshot}\n\n{user_and_dynamic}");
+                    }
+                }
                 prompts.push(ChatPromptParts {
                     message_id: deterministic_uuid(&format!(
                         "{cascade_id}\0{index}\0{}",
@@ -1025,6 +1398,14 @@ pub fn is_devin_model_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'))
 }
 
+/// Devin composite Fusion pairing ids (`fusion-*`), excluded from Slim's catalog.
+pub fn is_fusion_devin_model_id(id: &str) -> bool {
+    id.trim()
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"fusion-"))
+}
+
 /// Whether `model` is a server-side router uid that must go through
 /// `AssignModel`. Known routers (`adaptive`, `subagent-*`) are handled without
 /// a catalog; harness-backed composites (`fusion-*`) are valid chat uids and
@@ -1088,6 +1469,12 @@ struct DevinCatalogEntrySerde {
     model_router: bool,
     #[serde(default)]
     default: bool,
+    #[serde(default)]
+    request_model: Option<String>,
+    #[serde(default)]
+    effort_routes: Vec<(String, String)>,
+    #[serde(default)]
+    parallel_tool_calls: bool,
 }
 
 /// Parse a cached `~/.slim/devin-models.json` snapshot.
@@ -1106,7 +1493,7 @@ pub fn parse_devin_models_json(bytes: &[u8]) -> Result<Vec<DevinCatalogEntry>, P
     let mut seen = std::collections::HashSet::new();
     let mut entries = Vec::new();
     for entry in document.models {
-        if !is_devin_model_id(&entry.id) {
+        if !is_devin_model_id(&entry.id) || is_fusion_devin_model_id(&entry.id) {
             continue;
         }
         if !seen.insert(entry.id.clone()) {
@@ -1132,8 +1519,10 @@ pub fn parse_devin_models_json(bytes: &[u8]) -> Result<Vec<DevinCatalogEntry>, P
             accepts_images: entry.accepts_images,
             model_router: entry.model_router || is_devin_router_model(&entry.id),
             default: entry.default,
+            request_model: entry.request_model.filter(|m| !m.is_empty()),
+            effort_routes: entry.effort_routes,
+            parallel_tool_calls: entry.parallel_tool_calls,
             id: entry.id,
-            ..DevinCatalogEntry::default()
         });
     }
     Ok(entries)
@@ -1144,7 +1533,7 @@ pub fn encode_devin_models_json(entries: &[DevinCatalogEntry]) -> Vec<u8> {
     let models = entries
         .iter()
         .map(|entry| {
-            json!({
+            let mut obj = json!({
                 "id": entry.id,
                 "name": entry.name,
                 "context_window": entry.context_window,
@@ -1152,7 +1541,15 @@ pub fn encode_devin_models_json(entries: &[DevinCatalogEntry]) -> Vec<u8> {
                 "accepts_images": entry.accepts_images,
                 "model_router": entry.model_router,
                 "default": entry.default,
-            })
+                "parallel_tool_calls": entry.parallel_tool_calls,
+            });
+            if let Some(request_model) = &entry.request_model {
+                obj["request_model"] = json!(request_model);
+            }
+            if !entry.effort_routes.is_empty() {
+                obj["effort_routes"] = json!(entry.effort_routes);
+            }
+            obj
         })
         .collect::<Vec<_>>();
     serde_json::to_vec_pretty(&json!({ "version": 1, "models": models }))
@@ -1425,25 +1822,6 @@ fn collapse_family_lanes(
     }
 }
 
-/// Lead chat uid of `fusion-<lead>[-fast]-sidekick-<sidekick>`: `None` for
-/// other uids, `Some(None)` for a pairing whose lead is not live.
-fn fusion_lead(uid: &str, live: &BTreeMap<String, &ClientModelConfig>) -> Option<Option<String>> {
-    let rest = uid.strip_prefix("fusion-")?;
-    let cut = rest.find("-sidekick-").filter(|cut| *cut > 0)?;
-    let lead = &rest[..cut];
-    if live.contains_key(lead) {
-        return Some(Some(lead.to_owned()));
-    }
-    let Some(base) = lead.strip_suffix("-fast") else {
-        return Some(None);
-    };
-    let priority = format!("{base}-priority");
-    if live.contains_key(&priority) {
-        return Some(Some(priority));
-    }
-    Some(live.contains_key(base).then(|| base.to_owned()))
-}
-
 fn config_context_window(config: &ClientModelConfig) -> u64 {
     if config.max_tokens > 0 {
         config.max_tokens as u64
@@ -1484,13 +1862,6 @@ fn normalize_model_configs(payload: &[u8]) -> Vec<DevinCatalogEntry> {
             _ => {}
         }
     }
-    let mut live = BTreeMap::new();
-    for config in configs.iter().filter(|config| !config.disabled) {
-        let uid = config.model_uid.trim();
-        if !uid.is_empty() {
-            live.entry(uid.to_owned()).or_insert(config);
-        }
-    }
     let mut seen = std::collections::HashSet::new();
     let mut entries = Vec::new();
     let mut lanes = Vec::new();
@@ -1499,17 +1870,11 @@ fn normalize_model_configs(payload: &[u8]) -> Vec<DevinCatalogEntry> {
         if config.disabled
             || is_internal_display(config.info_display_option)
             || uid.is_empty()
+            || is_fusion_devin_model_id(uid)
             || !seen.insert(uid.to_owned())
         {
             continue;
         }
-        let lead = match fusion_lead(uid, &live) {
-            Some(None) => continue,
-            Some(Some(lead)) => Some(lead),
-            None => None,
-        };
-        let source = lead.as_deref().and_then(|lead| live.get(lead).copied());
-        let limits = source.unwrap_or(config);
         let is_router =
             config.info_display_option == DISPLAY_OPTION_MODEL_ROUTER || config.info_is_model_router;
         entries.push(DevinCatalogEntry {
@@ -1519,14 +1884,14 @@ fn normalize_model_configs(payload: &[u8]) -> Vec<DevinCatalogEntry> {
             } else {
                 config.label.trim().to_owned()
             },
-            context_window: config_context_window(limits),
-            max_output_tokens: config_max_output_tokens(limits),
-            accepts_images: config_accepts_images(limits, lead.as_deref().unwrap_or(uid)),
+            context_window: config_context_window(config),
+            max_output_tokens: config_max_output_tokens(config),
+            accepts_images: config_accepts_images(config, uid),
             model_router: is_router && !config.info_has_harness_uids,
             default: uid == default_uid,
-            request_model: lead,
+            request_model: None,
             effort_routes: Vec::new(),
-            parallel_tool_calls: limits.feature_parallel_tools,
+            parallel_tool_calls: config.feature_parallel_tools,
         });
         // A router is a dispatcher, not an effort tier, even when filed under a family.
         if !is_router {
@@ -1770,6 +2135,7 @@ pub struct DevinAdapter {
     /// Final `chat_model_uid` (or router uid); `model_id` is the logical model.
     chat_model_uid: String,
     parallel_tool_calls: bool,
+    accepts_images: bool,
     /// See [`compactable_history_bytes`]; recorded per prepared request.
     history_bytes: AtomicUsize,
     next_pending_id: AtomicU64,
@@ -1782,8 +2148,9 @@ pub struct DevinAdapter {
     /// Router assignments reused across the turns of a run; shared with the
     /// stream parsers so a rejected stream drops them.
     assignments: Arc<AssignmentMemo>,
-    /// The tool list and its encodings, reused while the tools stay the same.
-    tools_memo: Mutex<ToolsMemo>,
+    /// The tool list and its encodings, reused while the tools stay the same
+    /// and shared across forked subagent conversations.
+    tools_memo: Arc<Mutex<ToolsMemo>>,
     /// Incremental protobuf cache for the append-only message prefix.
     prompt_prefix_cache: Mutex<PromptPrefixCache>,
 }
@@ -1798,12 +2165,128 @@ struct CachedEncodedMessage {
     bucket: u8,
     /// Whether this message emitted a prompt entry (used for `active_tail` accounting).
     emitted: bool,
+    /// Deterministic SHA-256 of the message's semantic fields (without `cascade_id`).
+    content_sha256: [u8; 32],
 }
 
 #[derive(Default)]
 struct PromptPrefixCache {
     cascade_id: String,
-    entries: Vec<CachedEncodedMessage>,
+    entries: Vec<Arc<CachedEncodedMessage>>,
+}
+
+fn sha256_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn sha256_json_value(hasher: &mut Sha256, value: &Value) {
+    match value {
+        Value::Null => hasher.update([0u8]),
+        Value::Bool(b) => hasher.update([1u8, u8::from(*b)]),
+        Value::Number(n) => {
+            hasher.update([2u8]);
+            if let Some(u) = n.as_u64() {
+                hasher.update([0u8]);
+                hasher.update(u.to_le_bytes());
+            } else if let Some(i) = n.as_i64() {
+                hasher.update([1u8]);
+                hasher.update(i.to_le_bytes());
+            } else if let Some(f) = n.as_f64() {
+                hasher.update([2u8]);
+                hasher.update(f.to_bits().to_le_bytes());
+            }
+        }
+        Value::String(s) => {
+            hasher.update([3u8]);
+            sha256_len_bytes(hasher, s.as_bytes());
+        }
+        Value::Array(items) => {
+            hasher.update([4u8]);
+            hasher.update((items.len() as u64).to_le_bytes());
+            for item in items {
+                sha256_json_value(hasher, item);
+            }
+        }
+        Value::Object(map) => {
+            hasher.update([5u8]);
+            hasher.update((map.len() as u64).to_le_bytes());
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for key in keys {
+                sha256_len_bytes(hasher, key.as_bytes());
+                if let Some(val) = map.get(key) {
+                    sha256_json_value(hasher, val);
+                }
+            }
+        }
+    }
+}
+
+fn message_content_sha256(adapter: &DevinAdapter, message: &ProviderMessage) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    sha256_len_bytes(&mut hasher, message.role.as_bytes());
+    sha256_len_bytes(&mut hasher, message.content.as_bytes());
+    sha256_len_bytes(
+        &mut hasher,
+        message.name.as_deref().unwrap_or("").as_bytes(),
+    );
+    sha256_len_bytes(
+        &mut hasher,
+        message.tool_call_id.as_deref().unwrap_or("").as_bytes(),
+    );
+    hasher.update((message.content_blocks.len() as u64).to_le_bytes());
+    for block in &message.content_blocks {
+        match block {
+            super::ProviderContentBlock::Text(t) => {
+                hasher.update([1u8]);
+                sha256_len_bytes(&mut hasher, t.as_bytes());
+            }
+            super::ProviderContentBlock::Image { media_type, data } => {
+                hasher.update([2u8]);
+                sha256_len_bytes(&mut hasher, media_type.as_bytes());
+                sha256_len_bytes(&mut hasher, data.as_bytes());
+            }
+            super::ProviderContentBlock::Audio { media_type, data } => {
+                hasher.update([3u8]);
+                sha256_len_bytes(&mut hasher, media_type.as_bytes());
+                sha256_len_bytes(&mut hasher, data.as_bytes());
+            }
+            super::ProviderContentBlock::File { media_type, data } => {
+                hasher.update([4u8]);
+                sha256_len_bytes(&mut hasher, media_type.as_bytes());
+                sha256_len_bytes(&mut hasher, data.as_bytes());
+            }
+            super::ProviderContentBlock::Unsupported { kind } => {
+                hasher.update([5u8]);
+                sha256_len_bytes(&mut hasher, kind.as_bytes());
+            }
+        }
+    }
+    hasher.update((message.tool_calls.len() as u64).to_le_bytes());
+    for call in &message.tool_calls {
+        sha256_len_bytes(&mut hasher, call.id.as_bytes());
+        sha256_len_bytes(&mut hasher, call.name.as_bytes());
+        sha256_len_bytes(&mut hasher, call.arguments.as_bytes());
+    }
+    if let Some(reasoning) = message
+        .chat_reasoning
+        .as_ref()
+        .filter(|state| state.belongs_to(adapter))
+    {
+        hasher.update([1u8]);
+        sha256_len_bytes(&mut hasher, reasoning.content.as_bytes());
+        let sig = reasoning
+            .details
+            .first()
+            .and_then(|d| d.get("signature"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        sha256_len_bytes(&mut hasher, sig.as_bytes());
+    } else {
+        hasher.update([0u8]);
+    }
+    hasher.finalize().into()
 }
 
 fn hash_json_value(hasher: &mut impl std::hash::Hasher, value: &Value) {
@@ -1921,7 +2404,14 @@ fn encode_single_message_for_cache(
     let cascade_id = adapter.cascade_id.as_str();
     let parts = match message.role.as_str() {
         "user" | "system" | "developer" => {
-            let (prompt, images) = message_text_and_images(message);
+            let (mut prompt, images) = message_text_and_images(message);
+            if index == 0 && message.role == "user" {
+                if let Some((snapshot, user_and_dynamic)) =
+                    super::split_shared_workspace_snapshot(&prompt)
+                {
+                    prompt = format!("{snapshot}\n\n{user_and_dynamic}");
+                }
+            }
             Some(ChatPromptParts {
                 message_id: deterministic_uuid(&format!("{cascade_id}\0{index}\0{}", message.role)),
                 source: CHAT_SOURCE_USER,
@@ -1998,6 +2488,7 @@ fn encode_single_message_for_cache(
         "tool" => 1,
         _ => 2,
     };
+    let content_sha256 = message_content_sha256(adapter, message);
     match parts {
         Some(parts) => {
             let payload = encode_chat_message_prompt(&parts);
@@ -2010,6 +2501,7 @@ fn encode_single_message_for_cache(
                 raw_len,
                 bucket,
                 emitted: true,
+                content_sha256,
             }
         }
         None => CachedEncodedMessage {
@@ -2018,6 +2510,7 @@ fn encode_single_message_for_cache(
             raw_len: 0,
             bucket,
             emitted: false,
+            content_sha256,
         },
     }
 }
@@ -2029,7 +2522,7 @@ const TOOLS_MEMO_ENCODINGS: usize = 8;
 /// `ChatToolDefinition` bytes per `(tools fingerprint, chat_model_uid)`.
 #[derive(Default)]
 struct ToolsMemo {
-    tools: Option<(u64, Arc<[Value]>, u64)>,
+    tools: Option<(u64, Arc<[Value]>, u64, [u8; 32])>,
     encoded: HashMap<(u64, String), Arc<Vec<u8>>>,
 }
 
@@ -2073,29 +2566,33 @@ impl DevinAdapter {
                 message: format!("unsupported Devin model: {model}"),
             });
         }
+        let model_spec = devin_model(model);
+        let model_router =
+            model_spec.is_some_and(|model| model.model_router) || is_devin_router_model(model);
+        let accepts_images = !model_router && model_spec.is_some_and(|model| model.accepts_images);
         Ok(Self {
             endpoint: endpoint.trim_end_matches('/').to_owned(),
             model_id: model.to_owned(),
             api_key: api_key.to_owned(),
             cascade_id: random_uuid(),
-            max_output_tokens: devin_model(model)
+            max_output_tokens: model_spec
                 .map_or(super::DEFAULT_MAX_OUTPUT_TOKENS, |model| {
                     model.max_output_tokens
                 }),
             system_prompt: None,
             response_cache_scope_id: Some(super::next_response_cache_scope_id()),
-            model_router: devin_model(model).is_some_and(|model| model.model_router)
-                || is_devin_router_model(model),
+            model_router,
             reasoning_effort: reasoning_effort.map(str::to_owned),
             chat_model_uid: model.to_owned(),
             parallel_tool_calls: false,
+            accepts_images,
             history_bytes: AtomicUsize::new(0),
             next_pending_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             stream_history_bytes: Mutex::new(HashMap::new()),
             stream: Mutex::new(DevinStreamState::default()),
-            assignments: Arc::new(AssignmentMemo::default()),
-            tools_memo: Mutex::new(ToolsMemo::default()),
+            assignments: global_assignments(),
+            tools_memo: Arc::new(Mutex::new(ToolsMemo::default())),
             prompt_prefix_cache: Mutex::new(PromptPrefixCache::default()),
         })
     }
@@ -2125,6 +2622,7 @@ impl DevinAdapter {
             .to_owned();
         self.model_router = entry.model_router;
         self.parallel_tool_calls = entry.parallel_tool_calls;
+        self.accepts_images = !entry.model_router && entry.accepts_images;
         Ok(self)
     }
 
@@ -2135,7 +2633,10 @@ impl DevinAdapter {
 
     /// Threads the session's turns on the server: `cascade_id` is its id.
     pub fn with_session_id(mut self, id: impl Into<String>) -> Self {
-        self.cascade_id = id.into();
+        let id = id.into();
+        if !id.trim().is_empty() {
+            self.cascade_id = id;
+        }
         self
     }
 
@@ -2170,38 +2671,86 @@ impl DevinAdapter {
             _ => 0,
         };
 
-        let (mut body, history_bytes, mut components, input_item_hashes) = {
-            let mut cache = self
-                .prompt_prefix_cache
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if cache.cascade_id != self.cascade_id {
-                cache.cascade_id.clone_from(&self.cascade_id);
-                cache.entries.clear();
-            }
-            let mut common = 0usize;
-            for (index, message) in messages.iter().enumerate() {
-                if index >= cache.entries.len() {
-                    break;
+        let fps: Vec<u64> = messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| message_prefix_fingerprint(self, index, message))
+            .collect();
+        let snapshot: Vec<Arc<CachedEncodedMessage>> = {
+            let (hit, common) = {
+                let mut cache = self
+                    .prompt_prefix_cache
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if cache.cascade_id != self.cascade_id {
+                    cache.cascade_id.clone_from(&self.cascade_id);
+                    cache.entries.clear();
                 }
-                let fp = message_prefix_fingerprint(self, index, message);
-                if cache.entries[index].msg_fp == fp {
-                    common += 1;
-                } else {
-                    break;
-                }
-            }
-            cache.entries.truncate(common);
-            for (index, message) in messages.iter().enumerate().skip(common) {
-                let fp = message_prefix_fingerprint(self, index, message);
-                cache
+                let common = cache
                     .entries
-                    .push(encode_single_message_for_cache(self, index, message, fp));
+                    .iter()
+                    .zip(fps.iter())
+                    .take_while(|(entry, fp)| entry.msg_fp == **fp)
+                    .count();
+                if common == messages.len() {
+                    cache.entries.truncate(common);
+                    (Some(cache.entries.clone()), common)
+                } else {
+                    (None, common)
+                }
+            };
+            if let Some(entries) = hit {
+                entries
+            } else {
+                let built: Vec<Arc<CachedEncodedMessage>> = (common..messages.len())
+                    .map(|idx| {
+                        Arc::new(encode_single_message_for_cache(
+                            self,
+                            idx,
+                            &messages[idx],
+                            fps[idx],
+                        ))
+                    })
+                    .collect();
+                let mut cache = self
+                    .prompt_prefix_cache
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if cache.cascade_id != self.cascade_id {
+                    cache.cascade_id.clone_from(&self.cascade_id);
+                    cache.entries.clear();
+                }
+                let now_common = cache
+                    .entries
+                    .iter()
+                    .zip(fps.iter())
+                    .take_while(|(entry, fp)| entry.msg_fp == **fp)
+                    .count();
+                cache.entries.truncate(now_common);
+                if now_common >= common {
+                    let skip = now_common - common;
+                    if skip <= built.len() {
+                        cache.entries.extend(built.into_iter().skip(skip));
+                    }
+                } else {
+                    for idx in now_common..common {
+                        cache.entries.push(Arc::new(encode_single_message_for_cache(
+                            self,
+                            idx,
+                            &messages[idx],
+                            fps[idx],
+                        )));
+                    }
+                    cache.entries.extend(built);
+                }
+                cache.entries.clone()
             }
-            let total_emitted = cache.entries.iter().filter(|e| e.emitted).count();
+        };
+
+        let (mut body, history_bytes, mut components, input_item_hashes, messages_sha256) = {
+            let total_emitted = snapshot.iter().filter(|e| e.emitted).count();
             let compactable_emitted = total_emitted.saturating_sub(active_tail);
-            let total_encoded_bytes: usize =
-                cache.entries.iter().map(|e| e.encoded_field.len()).sum();
+            let total_encoded_bytes: usize = snapshot.iter().map(|e| e.encoded_field.len()).sum();
             let mut body = Vec::with_capacity(system_prompt.len() + total_encoded_bytes + 512);
             proto_string_field(&mut body, 2, system_prompt);
             let mut history_bytes = 0usize;
@@ -2212,8 +2761,11 @@ impl DevinAdapter {
                 history_bytes: 0,
                 tool_result_bytes: 0,
             };
-            let mut input_item_hashes = Vec::with_capacity(cache.entries.len());
-            for entry in &cache.entries {
+            let mut input_item_hashes = Vec::with_capacity(snapshot.len());
+            let mut messages_hasher = Sha256::new();
+            messages_hasher.update((snapshot.len() as u64).to_le_bytes());
+            for entry in &snapshot {
+                messages_hasher.update(entry.content_sha256);
                 input_item_hashes.push(entry.msg_fp);
                 let accounted = entry.raw_len as u64;
                 match entry.bucket {
@@ -2232,7 +2784,8 @@ impl DevinAdapter {
                     seen_emitted += 1;
                 }
             }
-            (body, history_bytes, components, input_item_hashes)
+            let messages_sha256: [u8; 32] = messages_hasher.finalize().into();
+            (body, history_bytes, components, input_item_hashes, messages_sha256)
         };
         self.history_bytes.store(history_bytes, Ordering::Relaxed);
         proto_varint_field(&mut body, 7, REQUEST_TYPE_CASCADE);
@@ -2246,18 +2799,45 @@ impl DevinAdapter {
         proto_varint_field(&mut body, 20, PLANNER_MODE_DEFAULT);
         proto_string_field(&mut body, 22, &random_uuid());
 
-        let (shared_tools, tools_fp, tool_schema_bytes) = self.shared_tools(tools);
+        let (shared_tools, tools_fp, tool_schema_bytes, tools_sha256) = self.shared_tools(tools);
         components.tool_schema_bytes = tool_schema_bytes;
         let stable_prefixes = super::ProviderRequestFingerprints {
             system: super::fnv1a64(system_prompt.as_bytes()),
             tools: tools_fp,
         };
+        let system_sha256: [u8; 32] = {
+            let mut sh = Sha256::new();
+            sha256_len_bytes(&mut sh, system_prompt.as_bytes());
+            sh.finalize().into()
+        };
+        let digest_ctx = DevinBodyDigestContext {
+            system_sha256,
+            tools_sha256,
+            messages_sha256,
+            max_output_tokens: self.max_output_tokens,
+            parallel_tool_calls: self.parallel_tool_calls,
+            include_prompt_cache,
+        };
+        let body_digest = compute_devin_body_digest(
+            &digest_ctx,
+            &self.chat_model_uid,
+            self.reasoning_effort.as_deref(),
+        );
         let router_prompt = if self.model_router {
-            // The router scores the current user turn on its own.
+            // The router scores the current user turn on its own; prefer the
+            // actual user message so synthetic runtime `developer` reminders
+            // mid-tool-loop do not invalidate AssignmentMemo and force an
+            // extra AssignModel RTT.
             messages
                 .iter()
                 .rev()
-                .find(|message| matches!(message.role.as_str(), "user" | "developer"))
+                .find(|message| message.role == "user")
+                .or_else(|| {
+                    messages
+                        .iter()
+                        .rev()
+                        .find(|message| message.role == "developer")
+                })
                 .map(|message| {
                     let (prompt, images) = message_text_and_images(message);
                     encode_chat_message_prompt(&ChatPromptParts {
@@ -2281,6 +2861,7 @@ impl DevinAdapter {
         PendingChatBody {
             body,
             chat_model_uid: self.chat_model_uid.clone(),
+            use_model_router: self.model_router,
             router_prompt,
             cascade_id: self.cascade_id.clone(),
             tools: shared_tools,
@@ -2289,29 +2870,37 @@ impl DevinAdapter {
             components,
             stable_prefixes,
             input_item_hashes,
+            body_digest,
+            digest_ctx,
         }
     }
 
     /// The request's tool list, shared with the previous request while the
     /// tools are unchanged instead of cloned every turn.
-    fn shared_tools(&self, tools: &[Value]) -> (Arc<[Value]>, u64, u64) {
+    fn shared_tools(&self, tools: &[Value]) -> (Arc<[Value]>, u64, u64, [u8; 32]) {
         let fp = tools_fingerprint(tools);
         let mut memo = self
             .tools_memo
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some((cached_fp, cached, schema_bytes)) = &memo.tools {
+        if let Some((cached_fp, cached, schema_bytes, tools_sha256)) = &memo.tools {
             if *cached_fp == fp && cached.as_ref() == tools {
-                return (Arc::clone(cached), fp, *schema_bytes);
+                return (Arc::clone(cached), fp, *schema_bytes, *tools_sha256);
             }
         }
         let schema_bytes = tools
             .iter()
             .map(super::provider_serialized_value_bytes)
             .fold(0u64, u64::saturating_add);
+        let mut tools_hasher = Sha256::new();
+        tools_hasher.update((tools.len() as u64).to_le_bytes());
+        for tool in tools {
+            sha256_json_value(&mut tools_hasher, tool);
+        }
+        let tools_sha256: [u8; 32] = tools_hasher.finalize().into();
         let shared: Arc<[Value]> = Arc::from(tools.to_vec());
-        memo.tools = Some((fp, Arc::clone(&shared), schema_bytes));
-        (shared, fp, schema_bytes)
+        memo.tools = Some((fp, Arc::clone(&shared), schema_bytes, tools_sha256));
+        (shared, fp, schema_bytes, tools_sha256)
     }
 
     /// [`Self::encode_tools`] memoized by `(tools fingerprint, chat_model_uid)`.
@@ -2404,6 +2993,7 @@ impl DevinAdapter {
         let serialized_chars = pending.body.len() as u64;
         let components = pending.components;
         let stable_prefixes = pending.stable_prefixes;
+        let body_digest = pending.body_digest;
         let input_item_hashes = std::mem::take(&mut pending.input_item_hashes);
         let requests_reasoning = self
             .reasoning_effort
@@ -2422,7 +3012,9 @@ impl DevinAdapter {
             Some(self.api_key.clone()),
             self,
         )
-        .with_connect_request_id(req_id);
+        .with_connect_request_id(req_id)
+        .with_body_digest(body_digest)
+        .with_reasoning_effort(self.reasoning_effort.clone());
         {
             let mut map = self
                 .pending
@@ -2444,7 +3036,7 @@ impl DevinAdapter {
         base_url: &str,
         path: &str,
         body: Vec<u8>,
-        api_key: &str,
+        secrets: &[String],
         operation: &str,
     ) -> Result<Vec<u8>, ProviderError> {
         let url = format!("{}{}", base_url.trim_end_matches('/'), path);
@@ -2461,7 +3053,7 @@ impl DevinAdapter {
                 safe_to_retry: error.is_connect() || error.is_timeout(),
                 message: format!(
                     "Devin {operation} connection: {}",
-                    redact_values(&error.without_url().to_string(), &[api_key.to_owned()])
+                    redact_values(&error.without_url().to_string(), secrets)
                 ),
             })?;
         let status = response.status();
@@ -2472,7 +3064,7 @@ impl DevinAdapter {
                 safe_to_retry: false,
                 message: format!(
                     "Devin {operation} body: {}",
-                    redact_values(&error.without_url().to_string(), &[api_key.to_owned()])
+                    redact_values(&error.without_url().to_string(), secrets)
                 ),
             })?;
         if !status.is_success() {
@@ -2483,7 +3075,7 @@ impl DevinAdapter {
                 message: format!(
                     "devin {operation} error ({}): {}",
                     status.as_u16(),
-                    redact_values(&detail, &[api_key.to_owned()])
+                    redact_values(&detail, secrets)
                 ),
             });
         }
@@ -2529,6 +3121,10 @@ impl ProviderAdapter for DevinAdapter {
         &self.model_id
     }
 
+    fn accepts_tool_result_images(&self) -> bool {
+        self.accepts_images
+    }
+
     fn capabilities(&self) -> ProviderCapabilities {
         // The wire carries prompt-cache options (EPHEMERAL on the system
         // prompt) and reports cache-read/write tokens in ModelUsageStats.
@@ -2540,13 +3136,62 @@ impl ProviderAdapter for DevinAdapter {
         }
     }
 
-    fn sensitive_values(&self) -> Vec<String> {
-        let mut values = vec![self.api_key.clone()];
-        let encoded = encode_devin_credential(&self.api_key);
-        if encoded != self.api_key {
-            values.push(encoded);
+    fn cache_write_penalty_multiplier(&self) -> usize {
+        let lower = self.chat_model_uid.to_ascii_lowercase();
+        let model_lower = self.model_id.to_ascii_lowercase();
+        if self.model_router || lower.contains("claude") || model_lower.contains("claude") {
+            12
+        } else {
+            4
         }
-        values
+    }
+
+    fn fast_compaction_model(&self) -> Option<(&'static str, u64)> {
+        let lower = self.model_id.to_ascii_lowercase();
+        if lower.contains("fast") || lower.contains("flash") || lower.contains("haiku") || lower.contains("mini") {
+            return None;
+        }
+        Some(("swe-1-6-fast", 200_000))
+    }
+
+    fn with_model_override(
+        &self,
+        mut request: PreparedProviderRequest,
+        model: &str,
+    ) -> PreparedProviderRequest {
+        let trimmed = model.trim();
+        if trimmed.is_empty() || trimmed == self.model_id {
+            return request;
+        }
+        let mut next_digest = None;
+        if let Some(id) = request.connect_request_id {
+            let mut map = self
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(pending) = map.get_mut(&id) {
+                let next_uid = devin_model(trimmed)
+                    .map(|m| m.id.to_owned())
+                    .unwrap_or_else(|| trimmed.to_owned());
+                pending.chat_model_uid = next_uid.clone();
+                pending.use_model_router = false;
+                let digest = compute_devin_body_digest(
+                    &pending.digest_ctx,
+                    &next_uid,
+                    self.reasoning_effort.as_deref(),
+                );
+                pending.body_digest = digest;
+                next_digest = Some(digest);
+            }
+        }
+        if let Some(digest) = next_digest {
+            request = request.with_body_digest(digest);
+        }
+        request.with_routing_identity(self.kind(), self.wire_kind(), trimmed)
+    }
+
+    fn sensitive_values(&self) -> Vec<String> {
+        sensitive_values_for(&self.api_key, None)
     }
 
     /// A subagent threads its turns on a cascade of its own. On the parent's
@@ -2565,19 +3210,24 @@ impl ProviderAdapter for DevinAdapter {
             reasoning_effort: self.reasoning_effort.clone(),
             chat_model_uid: self.chat_model_uid.clone(),
             parallel_tool_calls: self.parallel_tool_calls,
+            accepts_images: self.accepts_images,
             history_bytes: AtomicUsize::new(0),
             next_pending_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             stream_history_bytes: Mutex::new(HashMap::new()),
             stream: Mutex::new(DevinStreamState::default()),
-            assignments: Arc::new(AssignmentMemo::default()),
-            tools_memo: Mutex::new(ToolsMemo::default()),
+            assignments: global_assignments(),
+            tools_memo: Arc::clone(&self.tools_memo),
             prompt_prefix_cache: Mutex::new(PromptPrefixCache::default()),
         })
     }
 
     fn system_prompt_for_budget(&self) -> Option<&str> {
         self.system_prompt.as_deref()
+    }
+
+    fn request_envelope_upper_bound_chars(&self) -> Option<u64> {
+        Some(2_048)
     }
 
     fn response_cache_scope_id(&self) -> Option<u64> {
@@ -2678,15 +3328,16 @@ impl ProviderAdapter for DevinAdapter {
                 hist.insert(id, pending.history_bytes);
             }
 
-            let (mut user_jwt, mut base_url) = self.resolve_user_jwt(client, false).await?;
+            let (mut user_jwt, mut base_url) = self.resolve_user_jwt(client, false, false).await?;
 
             // Router uids resolve through AssignModel on the same cascade id.
             // Tool-continuation turns repeat the router input, so a still-valid
             // assignment for it is reused instead of a serial round trip.
-            let (chat_model_uid, assignment_jwt) = if self.model_router {
+            let auth_scope = jwt_cache_key(&self.endpoint, &self.api_key);
+            let (chat_model_uid, assignment_jwt) = if pending.use_model_router {
                 if let Some(assigned) = self
                     .assignments
-                    .get(&AssignmentMemo::key(&user_jwt, &pending))
+                    .get(&AssignmentMemo::key(&auth_scope, &pending))
                 {
                     assigned
                 } else {
@@ -2699,15 +3350,16 @@ impl ProviderAdapter for DevinAdapter {
                             status: 401 | 403, ..
                         }) => {
                             invalidate_cached_jwt(&self.endpoint, &self.api_key);
-                            self.assignments.clear();
-                            (user_jwt, base_url) = self.resolve_user_jwt(client, true).await?;
+                            self.assignments.clear_cascade(&pending.cascade_id);
+                            (user_jwt, base_url) = self.resolve_user_jwt(client, true, false).await?;
                             self.assign_model(client, &base_url, &user_jwt, &pending)
                                 .await?
                         }
                         Err(err) => return Err(err),
                     };
                     self.assignments.insert(
-                        AssignmentMemo::key(&user_jwt, &pending),
+                        AssignmentMemo::key(&auth_scope, &pending),
+                        &pending.cascade_id,
                         &assigned.0,
                         &assigned.1,
                     );
@@ -2756,6 +3408,9 @@ impl ProviderAdapter for DevinAdapter {
             .unwrap_or_else(|| self.history_bytes.load(Ordering::Relaxed));
         Some(Box::new(DevinConnectParser {
             model_id: self.model_id.clone(),
+            cascade_id: self.cascade_id.clone(),
+            jwt_key: jwt_cache_key(&self.endpoint, &self.api_key),
+            persist_jwt_on_disk: should_persist_jwt_for_endpoint(&self.endpoint),
             response_cache_scope_id: self.response_cache_scope_id,
             reasoning_scope_fingerprint: self.reasoning_scope_fingerprint(),
             sensitive_values: self.sensitive_values(),
@@ -2773,7 +3428,7 @@ impl ProviderAdapter for DevinAdapter {
     fn on_http_error(&self, status: u16) {
         // A rejected chat request may stem from a stale assignment: the next
         // attempt asks the router again.
-        self.assignments.clear();
+        self.assignments.clear_cascade(&self.cascade_id);
         if matches!(status, 401 | 403) {
             invalidate_cached_jwt(&self.endpoint, &self.api_key);
         }
@@ -2795,7 +3450,10 @@ impl ProviderAdapter for DevinAdapter {
         let mut state = self.lock_stream();
         let parsed = parse_connect_frame_with_state(&ctx, &mut state, payload, trailer);
         if trailer && parsed.is_err() {
-            self.assignments.clear();
+            self.assignments.clear_cascade(&self.cascade_id);
+            if is_auth_rejection_trailer(payload) {
+                invalidate_cached_jwt(&self.endpoint, &self.api_key);
+            }
         }
         parsed
     }
@@ -2817,6 +3475,9 @@ struct FrameParseCtx<'a> {
 
 struct DevinConnectParser {
     model_id: String,
+    cascade_id: String,
+    jwt_key: [u8; 32],
+    persist_jwt_on_disk: bool,
     response_cache_scope_id: Option<u64>,
     reasoning_scope_fingerprint: u64,
     sensitive_values: Vec<String>,
@@ -2828,8 +3489,22 @@ struct DevinConnectParser {
     compressed_url: Option<String>,
 }
 
-/// A Connect trailer refusing the request's compression (`unimplemented`,
-/// naming the encoding), as Connect servers answer an unknown codec.
+fn is_auth_rejection_trailer(payload: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(payload) else {
+        return false;
+    };
+    let Some(code) = value
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    code.eq_ignore_ascii_case("unauthenticated") || code.eq_ignore_ascii_case("permission_denied")
+}
+
+/// A Connect trailer refusing the request's compression (`unimplemented` or
+/// `invalid_argument` naming the encoding), as Connect servers answer an unknown codec.
 fn is_compression_refusal(payload: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(payload) else {
         return false;
@@ -2843,8 +3518,8 @@ fn is_compression_refusal(payload: &[u8]) -> bool {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    code.eq_ignore_ascii_case("unimplemented")
-        && (message.contains("compress") || message.contains("encoding"))
+    (code.eq_ignore_ascii_case("unimplemented") || code.eq_ignore_ascii_case("invalid_argument"))
+        && (message.contains("compress") || message.contains("encoding") || message.contains("gzip"))
 }
 
 impl ConnectFrameParser for DevinConnectParser {
@@ -2862,18 +3537,21 @@ impl ConnectFrameParser for DevinConnectParser {
         };
         let parsed = parse_connect_frame_with_state(&ctx, &mut self.state, payload, trailer);
         // A stream the server rejected (auth, stale or invalid assignment)
-        // must not keep feeding the memoized assignment to the next turn.
+        // must not keep feeding the memoized assignment or stale JWT to the next turn.
         if trailer && parsed.is_err() {
-            self.assignments.clear();
             if let Some(url) = &self.compressed_url {
                 if is_compression_refusal(payload) {
                     super::note_request_compression_rejected(url);
-                    // Refused before any work: the retry goes uncompressed.
+                    // Refused before any work: keep the memoized assignment and retry uncompressed.
                     return Err(ProviderError::TransientRemote {
                         message: "devin refused the compressed request; retrying uncompressed"
                             .into(),
                     });
                 }
+            }
+            self.assignments.clear_cascade(&self.cascade_id);
+            if is_auth_rejection_trailer(payload) {
+                invalidate_cached_jwt_key(&self.jwt_key, self.persist_jwt_on_disk);
             }
         }
         parsed
@@ -2928,6 +3606,26 @@ fn parse_connect_frame_with_state(
     }
     for (id, name, args) in delta.tool_calls {
         let call_id = if !id.is_empty() {
+            if let Some(prev_id) = state.last_tool_id.as_deref() {
+                if prev_id != id
+                    && state.tool_args.get(prev_id).is_some_and(String::is_empty)
+                {
+                    // Close an earlier zero-arg tool call as soon as the next
+                    // tool call begins so speculative execution does not wait
+                    // for the end-of-stream trailer.
+                    if let Some(&prev_idx) = state.tool_indices.get(prev_id) {
+                        state
+                            .tool_args
+                            .insert(prev_id.to_owned(), "{}".to_owned());
+                        events.push(ProviderEvent::ToolCallDelta {
+                            index: Some(prev_idx),
+                            id: Some(prev_id.to_owned()),
+                            name: state.tool_names.get(prev_id).cloned(),
+                            arguments: "{}".to_owned(),
+                        });
+                    }
+                }
+            }
             state.last_tool_id = Some(id.clone());
             id
         } else {
@@ -3135,11 +3833,12 @@ impl DevinAdapter {
         &self,
         client: &reqwest::Client,
         force_refresh: bool,
+        prewarm_custom_base: bool,
     ) -> Result<(String, String), ProviderError> {
         let key = jwt_cache_key(&self.endpoint, &self.api_key);
         if !force_refresh {
             if let Some((user_jwt, base_url, needs_refresh)) =
-                lookup_cached_jwt(&self.endpoint, &self.api_key)
+                lookup_cached_jwt_async(&self.endpoint, &self.api_key).await
             {
                 if needs_refresh {
                     trigger_background_jwt_refresh(&self.endpoint, &self.api_key);
@@ -3147,38 +3846,63 @@ impl DevinAdapter {
                 return Ok((user_jwt, base_url));
             }
         }
-        // Singleflight: coalesce concurrent cold-cache GetUserJwt calls (e.g.
-        // parallel subagents) into a single network round-trip.
-        let leader_guard = loop {
+        // Singleflight: coalesce concurrent cold-cache and forced-refresh GetUserJwt
+        // calls into a single RPC and share both success and failure across waiters (`AG-12`).
+        let mut leader_guard = loop {
             let waiter = {
                 let mut map = JWT_INFLIGHT
                     .get_or_init(|| Mutex::new(HashMap::new()))
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some(existing) = map.get(&key) {
-                    Some(Arc::clone(existing))
+                    Some(existing.subscribe())
                 } else {
-                    let notify = Arc::new(tokio::sync::Notify::new());
-                    map.insert(key, Arc::clone(&notify));
-                    break JwtInflightGuard { key, notify };
+                    let (tx, _) = tokio::sync::watch::channel(JwtInflightState::Pending);
+                    let tx = Arc::new(tx);
+                    map.insert(key, Arc::clone(&tx));
+                    break JwtInflightGuard {
+                        key,
+                        tx,
+                        outcome: None,
+                    };
                 }
             };
-            if let Some(notify) = waiter {
-                let _ = tokio::time::timeout(Duration::from_secs(12), notify.notified()).await;
-                if !force_refresh {
-                    if let Some(cached) = valid_cached_jwt(&self.endpoint, &self.api_key) {
-                        return Ok(cached);
+            if let Some(mut rx) = waiter {
+                if matches!(*rx.borrow(), JwtInflightState::Pending) {
+                    let _ = tokio::time::timeout(Duration::from_secs(12), rx.changed()).await;
+                }
+                match rx.borrow().clone() {
+                    JwtInflightState::Ready { user_jwt, base_url } => {
+                        return Ok((user_jwt, base_url));
                     }
+                    JwtInflightState::Failed { kind, message } => {
+                        return Err(kind.into_error(message));
+                    }
+                    JwtInflightState::Pending => {}
                 }
             }
         };
-        let _guard = leader_guard;
+        let secrets = sensitive_values_for(&self.api_key, None);
+        let outcome = self
+            .fetch_user_jwt(client, &key, prewarm_custom_base, &secrets)
+            .await;
+        leader_guard.set_result(&outcome);
+        outcome
+    }
+
+    async fn fetch_user_jwt(
+        &self,
+        client: &reqwest::Client,
+        key: &[u8; 32],
+        prewarm_custom_base: bool,
+        secrets: &[String],
+    ) -> Result<(String, String), ProviderError> {
         let jwt_payload = Self::unary_rpc(
             client,
             &self.endpoint,
             DEVIN_AUTH_PATH,
             unary_request_body(encode_cli_metadata(&self.api_key, "")),
-            &self.api_key,
+            secrets,
             "auth",
         )
         .await?;
@@ -3195,11 +3919,12 @@ impl DevinAdapter {
                 .trim_end_matches('/')
                 .to_owned()
         };
-        if base_url != self.endpoint {
+        if prewarm_custom_base && base_url != self.endpoint {
             super::prewarm_connection(&base_url, super::PRODUCTION_CONNECT_TIMEOUT);
         }
         let ttl = jwt_cache_ttl(&jwt.user_jwt);
         if ttl > Duration::ZERO {
+            let gen = bump_jwt_gen(key);
             let now = Instant::now();
             let cache = JWT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
             let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
@@ -3212,7 +3937,7 @@ impl DevinAdapter {
                 }
             }
             guard.insert(
-                key,
+                *key,
                 CachedDevinJwt {
                     user_jwt: jwt.user_jwt.clone(),
                     base_url: base_url.clone(),
@@ -3220,6 +3945,25 @@ impl DevinAdapter {
                     refresh_after: jwt_refresh_after(now, ttl),
                 },
             );
+            drop(guard);
+            if should_persist_jwt_for_endpoint(&self.endpoint) {
+                let persist_key = *key;
+                let persist_jwt = jwt.user_jwt.clone();
+                let persist_base = base_url.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || {
+                        persist_jwt_to_disk_gen(
+                            &persist_key,
+                            gen,
+                            &persist_jwt,
+                            &persist_base,
+                            ttl,
+                        );
+                    });
+                } else {
+                    persist_jwt_to_disk_gen(key, gen, &persist_jwt, &persist_base, ttl);
+                }
+            }
         }
         Ok((jwt.user_jwt, base_url))
     }
@@ -3240,12 +3984,13 @@ impl DevinAdapter {
         proto_string_field(&mut assign_body, 2, &pending.chat_model_uid);
         proto_string_field(&mut assign_body, 3, &pending.cascade_id);
         proto_message_field(&mut assign_body, 5, pending.router_prompt.clone());
+        let secrets = sensitive_values_for(&self.api_key, Some(user_jwt));
         let assign_payload = Self::unary_rpc(
             client,
             base_url,
             DEVIN_ASSIGN_MODEL_PATH,
             assign_body,
-            &self.api_key,
+            &secrets,
             "AssignModel",
         )
         .await?;
@@ -3256,6 +4001,27 @@ impl DevinAdapter {
         })?;
         Ok((assignment.model_uid, assignment.assignment_jwt))
     }
+}
+
+fn sensitive_values_for(api_key: &str, user_jwt: Option<&str>) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut push = |val: String| {
+        if !val.is_empty() && !values.contains(&val) {
+            values.push(val);
+        }
+    };
+    push(api_key.to_owned());
+    push(api_key.trim().to_owned());
+    let encoded = encode_devin_credential(api_key);
+    if let Some(raw) = encoded.strip_prefix(DEVIN_SESSION_TOKEN_PREFIX) {
+        push(raw.to_owned());
+    }
+    push(encoded);
+    if let Some(jwt) = user_jwt {
+        push(jwt.to_owned());
+        push(jwt.trim().to_owned());
+    }
+    values
 }
 
 /// `GetUserJwt`/`GetCliModelConfigs` request bodies are a single field-1
@@ -3424,7 +4190,7 @@ mod tests {
     }
 
     #[test]
-    fn fusion_pairing_runs_its_lead_and_is_dropped_without_one() {
+    fn fusion_pairings_are_excluded_from_catalog() {
         let config = |uid: &str, output: u64| {
             let mut info = Vec::new();
             proto_varint_field(&mut info, 13, output);
@@ -3438,10 +4204,41 @@ mod tests {
         proto_message_field(&mut payload, 1, config("fusion-swe-2-fast-sidekick-a", 0));
         proto_message_field(&mut payload, 1, config("fusion-gone-sidekick-a", 0));
         let entries = normalize_model_configs(&payload);
-        assert_eq!(entries.len(), 2);
-        let fusion = entries.iter().find(|entry| entry.id.starts_with("fusion")).unwrap();
-        assert_eq!(fusion.chat_model_uid(None), "swe-2");
-        assert_eq!(fusion.max_output_tokens, 1000);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "swe-2");
+        assert!(is_fusion_devin_model_id("fusion-swe-2-fast-sidekick-a"));
+        assert!(is_fusion_devin_model_id("Fusion-Test"));
+        assert!(!is_fusion_devin_model_id("swe-2"));
+    }
+
+    #[test]
+    fn unauthenticated_trailer_invalidates_cached_jwt() {
+        let endpoint = "https://jwt-invalidation.devin.test";
+        let api_key = "test-invalid-jwt-key";
+        let key = jwt_cache_key(endpoint, api_key);
+        let now = Instant::now();
+        JWT_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap()
+            .insert(
+                key,
+                CachedDevinJwt {
+                    user_jwt: "stale-jwt".into(),
+                    base_url: endpoint.into(),
+                    expires_at: now + Duration::from_secs(300),
+                    refresh_after: now + Duration::from_secs(200),
+                },
+            );
+        assert!(lookup_cached_jwt_ram(endpoint, api_key).is_some());
+        let adapter = DevinAdapter::new(endpoint, "swe-1-6", api_key, None).unwrap();
+        let req = adapter.prepare(&[ProviderMessage::user("hi")], &[]);
+        let mut parser = adapter.new_connect_parser(&req).unwrap();
+        let err = parser
+            .parse_frame(br#"{"error":{"code":"unauthenticated","message":"expired"}}"#, true)
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("unauthenticated"));
+        assert!(lookup_cached_jwt_ram(endpoint, api_key).is_none());
     }
 
     #[test]
@@ -3832,6 +4629,7 @@ mod tests {
         PendingChatBody {
             body: Vec::new(),
             chat_model_uid: router_uid.to_owned(),
+            use_model_router: true,
             router_prompt: router_prompt.to_vec(),
             cascade_id: cascade_id.to_owned(),
             tools: Arc::from(Vec::new()),
@@ -3840,6 +4638,15 @@ mod tests {
             components: super::super::ProviderRequestComponents::default(),
             stable_prefixes: super::super::ProviderRequestFingerprints::default(),
             input_item_hashes: Vec::new(),
+            body_digest: [0; 32],
+            digest_ctx: DevinBodyDigestContext {
+                system_sha256: [0; 32],
+                tools_sha256: [0; 32],
+                messages_sha256: [0; 32],
+                max_output_tokens: 64_000,
+                parallel_tool_calls: false,
+                include_prompt_cache: false,
+            },
         }
     }
 
@@ -3850,10 +4657,12 @@ mod tests {
             .unwrap()
             .as_secs();
         let memo = AssignmentMemo::default();
+        let scope_a = jwt_cache_key("https://devin.example", "key-a");
+        let scope_b = jwt_cache_key("https://devin.example", "key-b");
         let pending = pending_for("cascade-1", "router-uid", b"prompt");
-        let key = AssignmentMemo::key("user-jwt", &pending);
+        let key = AssignmentMemo::key(&scope_a, &pending);
         let assignment = test_jwt(json!({ "exp": now + 600 }));
-        memo.insert(key, "claude-x", &assignment);
+        memo.insert(key, "cascade-1", "claude-x", &assignment);
         assert_eq!(
             memo.get(&key),
             Some(("claude-x".to_owned(), assignment.clone())),
@@ -3861,20 +4670,20 @@ mod tests {
         );
 
         for other in [
-            AssignmentMemo::key("user-jwt", &pending_for("cascade-1", "router-uid", b"next prompt")),
-            AssignmentMemo::key("user-jwt", &pending_for("cascade-2", "router-uid", b"prompt")),
-            AssignmentMemo::key("user-jwt", &pending_for("cascade-1", "other-uid", b"prompt")),
-            AssignmentMemo::key("refreshed-jwt", &pending),
+            AssignmentMemo::key(&scope_a, &pending_for("cascade-1", "router-uid", b"next prompt")),
+            AssignmentMemo::key(&scope_a, &pending_for("cascade-2", "router-uid", b"prompt")),
+            AssignmentMemo::key(&scope_a, &pending_for("cascade-1", "other-uid", b"prompt")),
+            AssignmentMemo::key(&scope_b, &pending),
         ] {
             assert_ne!(other, key);
             assert_eq!(memo.get(&other), None);
         }
 
         // Tokens without a readable or usable `exp` are never memoized.
-        let other = AssignmentMemo::key("user-jwt", &pending_for("c", "u", b"p"));
-        memo.insert(other, "m", "not-a-jwt");
-        memo.insert(other, "m", &test_jwt(json!({ "sub": "x" })));
-        memo.insert(other, "m", &test_jwt(json!({ "exp": now + 30 })));
+        let other = AssignmentMemo::key(&scope_a, &pending_for("c", "u", b"p"));
+        memo.insert(other, "c", "m", "not-a-jwt");
+        memo.insert(other, "c", "m", &test_jwt(json!({ "sub": "x" })));
+        memo.insert(other, "c", "m", &test_jwt(json!({ "exp": now + 30 })));
         assert_eq!(memo.get(&other), None);
 
         // An entry whose deadline passed is dropped on lookup.
@@ -3890,7 +4699,8 @@ mod tests {
             .unwrap()
             .as_secs();
         let assignment = test_jwt(json!({ "exp": now + 600 }));
-        let key = AssignmentMemo::key("user-jwt", &pending_for("c", "u", b"p"));
+        let scope = jwt_cache_key("https://devin.example", "devin-test-key");
+        let key = AssignmentMemo::key(&scope, &pending_for("c", "u", b"p"));
         let adapter = DevinAdapter::new(
             "https://devin.example",
             DEVIN_DEFAULT_MODEL,
@@ -3899,14 +4709,17 @@ mod tests {
         )
         .expect("adapter");
         for status in [401, 403, 500] {
-            adapter.assignments.insert(key, "m", &assignment);
+            adapter.assignments.insert(key, &adapter.cascade_id, "m", &assignment);
             adapter.on_http_error(status);
             assert_eq!(adapter.assignments.get(&key), None, "status {status}");
         }
 
-        adapter.assignments.insert(key, "m", &assignment);
+        adapter.assignments.insert(key, &adapter.cascade_id, "m", &assignment);
         let mut parser = DevinConnectParser {
             model_id: DEVIN_DEFAULT_MODEL.to_owned(),
+            cascade_id: adapter.cascade_id.clone(),
+            jwt_key: jwt_cache_key(&adapter.endpoint, &adapter.api_key),
+            persist_jwt_on_disk: false,
             response_cache_scope_id: None,
             reasoning_scope_fingerprint: 0,
             sensitive_values: Vec::new(),
@@ -3920,9 +4733,12 @@ mod tests {
         assert_eq!(adapter.assignments.get(&key), None);
 
         // A clean trailer keeps the assignment for the next turn.
-        adapter.assignments.insert(key, "m", &assignment);
+        adapter.assignments.insert(key, &adapter.cascade_id, "m", &assignment);
         let mut parser = DevinConnectParser {
             model_id: DEVIN_DEFAULT_MODEL.to_owned(),
+            cascade_id: adapter.cascade_id.clone(),
+            jwt_key: jwt_cache_key(&adapter.endpoint, &adapter.api_key),
+            persist_jwt_on_disk: false,
             response_cache_scope_id: None,
             reasoning_scope_fingerprint: 0,
             sensitive_values: Vec::new(),
@@ -3961,8 +4777,8 @@ mod tests {
     fn encoded_tools_are_memoized_per_tool_list_and_chat_uid() {
         let adapter = adapter();
         let tools = vec![json!({"name": "read", "description": "Read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}})];
-        let (shared, fp, _) = adapter.shared_tools(&tools);
-        let (again, again_fp, _) = adapter.shared_tools(&tools);
+        let (shared, fp, _, _) = adapter.shared_tools(&tools);
+        let (again, again_fp, _, _) = adapter.shared_tools(&tools);
         assert_eq!(fp, again_fp);
         assert!(Arc::ptr_eq(&shared, &again), "unchanged tools are shared, not cloned");
         let first = adapter.encoded_tools(&shared, fp, "uid-a");
@@ -3974,7 +4790,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &gemini));
         // Changed tools get a new fingerprint and encoding.
         let changed = vec![json!({"name": "write", "description": "Write", "input_schema": {"type": "object"}})];
-        let (changed_shared, changed_fp, _) = adapter.shared_tools(&changed);
+        let (changed_shared, changed_fp, _, _) = adapter.shared_tools(&changed);
         assert_ne!(changed_fp, fp);
         assert!(!Arc::ptr_eq(&changed_shared, &shared));
         let encoded = adapter.encoded_tools(&changed_shared, changed_fp, "uid-a");
@@ -3994,6 +4810,9 @@ mod tests {
         let refusal = br#"{"error":{"code":"unimplemented","message":"unknown compression \"gzip\""}}"#;
         let mut plain = DevinConnectParser {
             model_id: adapter.model_id.clone(),
+            cascade_id: adapter.cascade_id.clone(),
+            jwt_key: jwt_cache_key(&adapter.endpoint, &adapter.api_key),
+            persist_jwt_on_disk: false,
             response_cache_scope_id: None,
             reasoning_scope_fingerprint: 0,
             sensitive_values: Vec::new(),
@@ -4010,6 +4829,9 @@ mod tests {
         assert!(!super::super::request_compression_rejected(url));
         let mut compressed = DevinConnectParser {
             compressed_url: Some(url.to_owned()),
+            cascade_id: adapter.cascade_id.clone(),
+            jwt_key: jwt_cache_key(&adapter.endpoint, &adapter.api_key),
+            persist_jwt_on_disk: false,
             state: DevinStreamState::default(),
             assignments: Arc::clone(&adapter.assignments),
             sensitive_values: Vec::new(),
@@ -4154,6 +4976,287 @@ mod tests {
                 (Some(0), Some("call_a".into())),
                 (Some(1), Some("call_b".into())),
             ]
+        );
+    }
+
+    #[test]
+    fn prepared_response_cache_keys_distinguish_prompts_tools_and_tenants() {
+        let a1 = DevinAdapter::new(DEVIN_DEFAULT_BASE_URL, "swe-1-6", "key-a", Some("high"))
+            .unwrap()
+            .with_response_cache_scope_id(42);
+        let a2 = DevinAdapter::new(DEVIN_DEFAULT_BASE_URL, "swe-1-6", "key-a", Some("high"))
+            .unwrap()
+            .with_response_cache_scope_id(42);
+        let other_key = DevinAdapter::new(DEVIN_DEFAULT_BASE_URL, "swe-1-6", "key-b", Some("high"))
+            .unwrap()
+            .with_response_cache_scope_id(42);
+        let other_effort =
+            DevinAdapter::new(DEVIN_DEFAULT_BASE_URL, "swe-1-6", "key-a", Some("low"))
+                .unwrap()
+                .with_response_cache_scope_id(42);
+
+        let msg_hello = [ProviderMessage::user("hello")];
+        let msg_bye = [ProviderMessage::user("goodbye")];
+        let tool = [json!({"name": "read", "input_schema": {"type": "object"}})];
+
+        let req_hello_1 = a1
+            .prepare_messages_request_with_tools_checked(&msg_hello, &[])
+            .unwrap();
+        let req_hello_2 = a2
+            .prepare_messages_request_with_tools_checked(&msg_hello, &[])
+            .unwrap();
+        let req_bye = a1
+            .prepare_messages_request_with_tools_checked(&msg_bye, &[])
+            .unwrap();
+        let req_tool = a1
+            .prepare_messages_request_with_tools_checked(&msg_hello, &tool)
+            .unwrap();
+        let req_other_key = other_key
+            .prepare_messages_request_with_tools_checked(&msg_hello, &[])
+            .unwrap();
+        let req_other_effort = other_effort
+            .prepare_messages_request_with_tools_checked(&msg_hello, &[])
+            .unwrap();
+
+        assert_eq!(
+            a1.cache_key_for_prepared(&req_hello_1),
+            a2.cache_key_for_prepared(&req_hello_2),
+            "identical logical Devin requests must share v4 cache key despite different cascade_id"
+        );
+        assert_ne!(
+            a1.cache_key_for_prepared(&req_hello_1),
+            a1.cache_key_for_prepared(&req_bye),
+            "distinct Devin prompts must not collide on v4 cache key"
+        );
+        assert_ne!(
+            a1.cache_key_for_prepared(&req_hello_1),
+            a1.cache_key_for_prepared(&req_tool),
+            "distinct Devin tool lists must not collide on v4 cache key"
+        );
+        assert_ne!(
+            a1.cache_key_for_prepared(&req_hello_1),
+            other_effort.cache_key_for_prepared(&req_other_effort),
+            "distinct reasoning efforts must not collide on v4 cache key"
+        );
+
+        let v5_hello_1 = super::super::persistent_response_cache_key_v5(
+            ProviderKind::Devin,
+            a1.model(),
+            &req_hello_1,
+        );
+        let v5_hello_2 = super::super::persistent_response_cache_key_v5(
+            ProviderKind::Devin,
+            a2.model(),
+            &req_hello_2,
+        );
+        let v5_bye = super::super::persistent_response_cache_key_v5(
+            ProviderKind::Devin,
+            a1.model(),
+            &req_bye,
+        );
+        let v5_other_key = super::super::persistent_response_cache_key_v5(
+            ProviderKind::Devin,
+            other_key.model(),
+            &req_other_key,
+        );
+        assert_eq!(v5_hello_1, v5_hello_2);
+        assert_ne!(v5_hello_1, v5_bye);
+        assert_ne!(
+            v5_hello_1, v5_other_key,
+            "persistent v5 key must isolate distinct Devin API keys"
+        );
+        assert_eq!(req_hello_1.reasoning_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn router_prompt_ignores_trailing_developer_reminders_to_preserve_assignment_memo() {
+        let adapter = DevinAdapter::new(DEVIN_DEFAULT_BASE_URL, "adaptive", "key", None).unwrap();
+        let base_msgs = vec![ProviderMessage::user("refactor parser.rs")];
+        let mut dev = ProviderMessage::user("Budget reminder: keep output concise.");
+        dev.role = "developer".into();
+        let with_dev_nudge = vec![ProviderMessage::user("refactor parser.rs"), dev];
+        let p1 = adapter.build_pending(&base_msgs, &[], None, true);
+        let p2 = adapter.build_pending(&with_dev_nudge, &[], None, true);
+        assert_eq!(
+            p1.router_prompt, p2.router_prompt,
+            "trailing runtime developer messages must not alter router_prompt or bust AssignmentMemo"
+        );
+        let scope = jwt_cache_key(DEVIN_DEFAULT_BASE_URL, "key");
+        assert_eq!(
+            AssignmentMemo::key(&scope, &p1),
+            AssignmentMemo::key(&scope, &p2)
+        );
+    }
+
+    #[test]
+    fn persistent_jwt_disk_cache_skips_loopback_and_roundtrips_remote_entries() {
+        assert!(should_persist_jwt_for_endpoint(DEVIN_DEFAULT_BASE_URL));
+        assert!(!should_persist_jwt_for_endpoint("http://127.0.0.1:8080"));
+        assert!(!should_persist_jwt_for_endpoint("https://127.0.0.1:8443"));
+        assert!(!should_persist_jwt_for_endpoint("http://server.codeium.com"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "slim-devin-jwt-disk-{}-{}.json",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let key = jwt_cache_key(DEVIN_DEFAULT_BASE_URL, "test-key");
+        let mut doc = PersistedDevinJwtFile {
+            version: 1,
+            entries: HashMap::new(),
+        };
+        doc.entries.insert(
+            jwt_cache_key_hex(&key),
+            PersistedDevinJwtEntry {
+                user_jwt: "jwt-token".into(),
+                base_url: "https://custom.codeium.com".into(),
+                expires_at_unix: now_unix_secs() + 600,
+            },
+        );
+        write_persisted_jwt_file(&tmp, &doc);
+        let loaded = load_persisted_jwt_file(&tmp);
+        let entry = loaded
+            .entries
+            .get(&jwt_cache_key_hex(&key))
+            .expect("persisted JWT entry");
+        assert_eq!(entry.user_jwt, "jwt-token");
+        assert_eq!(entry.base_url, "https://custom.codeium.com");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn zero_arg_tool_call_closes_early_when_next_tool_call_starts() {
+        let adapter = DevinAdapter::new(DEVIN_DEFAULT_BASE_URL, "swe-2-1", "key", None).unwrap();
+        let mut frame1 = Vec::new();
+        let mut tc1 = Vec::new();
+        proto_string_field(&mut tc1, 1, "call-zero");
+        proto_string_field(&mut tc1, 2, "list_jobs");
+        proto_message_field(&mut frame1, 6, tc1);
+
+        let mut frame2 = Vec::new();
+        let mut tc2 = Vec::new();
+        proto_string_field(&mut tc2, 1, "call-next");
+        proto_string_field(&mut tc2, 2, "read");
+        proto_string_field(&mut tc2, 3, "{\"path\":\"a.rs\"}");
+        proto_message_field(&mut frame2, 6, tc2);
+
+        let ev1 = adapter.parse_connect_frame(&frame1, false).unwrap();
+        assert_eq!(ev1.len(), 1);
+        let ev2 = adapter.parse_connect_frame(&frame2, false).unwrap();
+        assert!(
+            ev2.iter().any(|e| matches!(
+                e,
+                ProviderEvent::ToolCallDelta { id: Some(id), arguments, .. }
+                if id == "call-zero" && arguments == "{}"
+            )),
+            "expected zero-arg tool call to emit '{{}}' before trailer, got {ev2:?}"
+        );
+    }
+
+    #[test]
+    fn first_user_message_places_shared_workspace_snapshot_first() {
+        let adapter = DevinAdapter::new(DEVIN_DEFAULT_BASE_URL, "swe-2-1", "key", None).unwrap();
+        let snap_body = format!(
+            "Fix bug in router\n\nWorkspace paths observed before this turn:\n{}",
+            "src/file.rs\n".repeat(40)
+        );
+        let prompts = build_chat_prompts(&adapter, &[ProviderMessage::user(snap_body)]);
+        assert!(prompts[0]
+            .prompt
+            .starts_with("Workspace paths observed before this turn:"));
+        assert!(prompts[0].prompt.ends_with("Fix bug in router"));
+
+        let plain = build_chat_prompts(&adapter, &[ProviderMessage::user("plain hello")]);
+        assert_eq!(plain[0].prompt, "plain hello");
+    }
+
+    #[test]
+    fn l4_catalog_roundtrip_model_override_digest_and_blank_session_id() {
+        // AG-11: encode/parse preserve request_model, effort_routes, parallel_tool_calls.
+        let original = vec![DevinCatalogEntry {
+            id: "claude-opus-4-7".into(),
+            name: "Claude Opus 4.7".into(),
+            context_window: 200_000,
+            max_output_tokens: 64_000,
+            accepts_images: true,
+            model_router: false,
+            default: true,
+            request_model: Some("opus-4-7-default".into()),
+            effort_routes: vec![("low".into(), "opus-low".into()), ("high".into(), "opus-high".into())],
+            parallel_tool_calls: true,
+        }];
+        let json = encode_devin_models_json(&original);
+        let decoded = parse_devin_models_json(&json).unwrap();
+        assert_eq!(decoded, original);
+
+        // AG-10: with_model_override recomputes request.body_digest.
+        let adapter = DevinAdapter::new(DEVIN_DEFAULT_BASE_URL, "claude-opus-4-6", "key", None).unwrap();
+        let cold_fast = DevinAdapter::new(DEVIN_DEFAULT_BASE_URL, "swe-1-6-fast", "key", None)
+            .unwrap()
+            .with_max_output_tokens(adapter.max_output_tokens);
+        let msgs = [ProviderMessage::user("hello")];
+        let base_req = adapter.prepare_compaction_request_checked(&msgs).unwrap();
+        let old_digest = base_req.body_digest;
+        let overridden = adapter.with_model_override(base_req, "swe-1-6-fast");
+        assert_ne!(overridden.body_digest, old_digest);
+        let cold_req = cold_fast.prepare_compaction_request_checked(&msgs).unwrap();
+        assert_eq!(overridden.body_digest, cold_req.body_digest);
+
+        // AG-13: blank/whitespace with_session_id does not overwrite cascade_id.
+        let original_cascade = adapter.cascade_id.clone();
+        let kept = adapter.with_session_id("   \t\n  ");
+        assert_eq!(kept.cascade_id, original_cascade);
+
+        // AG-9: trimmed credentials and user_jwt are included in sensitive values.
+        let secrets = sensitive_values_for("  secret-key  ", Some("jwt.part.sig"));
+        assert!(secrets.contains(&"secret-key".to_owned()));
+        assert!(secrets.contains(&"jwt.part.sig".to_owned()));
+    }
+
+    #[test]
+    fn ag5_stale_generation_does_not_overwrite_disk_jwt() {
+        let key = [0x5au8; 32];
+        let old_gen = bump_jwt_gen(&key);
+        let _new_gen = bump_jwt_gen(&key);
+        // Should be a no-op because old_gen is stale (`current_jwt_gen != old_gen`).
+        persist_jwt_to_disk_gen(&key, old_gen, "stale-jwt", "https://devin.invalid", Duration::from_secs(60));
+        assert_ne!(current_jwt_gen(&key), Some(old_gen));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ag12_jwt_inflight_broadcasts_failure_without_cascade() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts_srv.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy")
+                        .await;
+                });
+            }
+        });
+        let endpoint = format!("http://{addr}");
+        let adapter = DevinAdapter::new(&endpoint, "swe-2-1", "ag12-key", None).unwrap();
+        let client = reqwest::Client::new();
+        let (r1, r2, r3) = tokio::join!(
+            adapter.resolve_user_jwt(&client, true, false),
+            adapter.resolve_user_jwt(&client, true, false),
+            adapter.resolve_user_jwt(&client, true, false),
+        );
+        assert!(r1.is_err() && r2.is_err() && r3.is_err());
+        server.abort();
+        drop(client);
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "coalesced waiters must share single failure"
         );
     }
 }

@@ -2,11 +2,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
-use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-use super::browser::BrowserLauncher;
-use super::callback::await_callback;
+use super::browser::{open_async, BrowserLauncher};
+use super::callback::{await_callback_listeners, bind_loopback_listeners};
 use super::pkce::{generate_pkce, generate_state};
 use super::{
     parse_json_response_bounded, OAuthCredential, OAuthEndpoints, OAuthError, OAuthProgress,
@@ -33,13 +32,7 @@ pub async fn login(
 ) -> Result<OAuthCredential, OAuthError> {
     let pkce = generate_pkce()?;
     let state = generate_state()?;
-    let listener = TcpListener::bind(("127.0.0.1", CALLBACK_PORT))
-        .await
-        .map_err(|_| {
-            OAuthError::Callback(format!(
-                "OAuth callback port {CALLBACK_PORT} is unavailable"
-            ))
-        })?;
+    let listeners = bind_loopback_listeners(CALLBACK_PORT).await?;
     let redirect = format!("http://localhost:{CALLBACK_PORT}{CALLBACK_PATH}");
     let mut url = reqwest::Url::parse(&endpoints.anthropic_authorize).map_err(|_| {
         OAuthError::InvalidResponse("Anthropic authorization URL is invalid".into())
@@ -58,9 +51,9 @@ pub async fn login(
         url: url.clone(),
         user_code: None,
     });
-    let _ = browser.open(&url);
-    let code = await_callback(
-        listener,
+    let _ = open_async(browser, url).await;
+    let code = await_callback_listeners(
+        listeners,
         CALLBACK_PATH,
         &state,
         cancel,

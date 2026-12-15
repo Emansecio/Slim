@@ -3,10 +3,12 @@
 //! each tool boundary. The sessions of an account share its `AgyServer`
 //! process, so parent, subagents and compaction never restart each other.
 
+use std::borrow::Borrow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,9 +22,11 @@ use super::credentials::{
     agy_credential_key, agy_credential_version, stage_agy_credentials, AgyCredential,
 };
 use super::mcp_bridge::{McpToolDefinition, McpToolOutput, ParkedToolCall};
-use super::server::{lock, AgyServer, RpcResult, SessionStreams, AGENT_NAME};
+use super::server::{
+    lock, AgyServer, AttachPendingGuard, RpcResult, SessionStreams, SessionUpdateEvent, AGENT_NAME,
+};
 use super::{AntigravityCatalogEntry, AntigravityModel};
-use crate::provider::{ProviderError, ProviderEvent, ProviderPhase};
+use crate::provider::{ProviderError, ProviderEvent, ProviderPhase, UsageBreakdown};
 
 const BRIDGE_AGENT_MD: &str = "\
 ---
@@ -36,29 +40,38 @@ excludeDefaultComponents: true
 ---
 ";
 
-const PARALLEL_TOOL_DEBOUNCE: Duration = Duration::from_millis(8);
-/// Wait window when ACP `session/update` (`tool_call`) already announced more
-/// parallel tool calls than have arrived on `McpBridge` so far.
-const ANNOUNCED_TOOL_BATCH_WAIT: Duration = Duration::from_millis(450);
+/// Live `agy acp 1.5.26` traces show `agy` executes `tools/call` strictly
+/// serially, while loopback MCP delivers truly concurrent calls in ~0.1ms.
+/// Keep the unannounced debounce at 1ms to avoid dead wait on every tool turn.
+const PARALLEL_TOOL_DEBOUNCE: Duration = Duration::from_millis(1);
+/// Tight wait window when ACP `session/update` (`tool_call`) announced more
+/// calls than have arrived on `McpBridge` so far; collapses to 1ms per server
+/// once serial dispatch is observed.
+const ANNOUNCED_TOOL_BATCH_WAIT: Duration = Duration::from_millis(3);
 /// Hard cap for coalescing one parallel tool batch from the first arrived call.
-const MAX_TOOL_COALESCE_WAIT: Duration = Duration::from_millis(1500);
+const MAX_TOOL_COALESCE_WAIT: Duration = Duration::from_millis(15);
 const ACP_EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// `agy` settles a cancelled prompt within milliseconds; past this the session is discarded.
 const PROMPT_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
-const IDLE_RETIRE: Duration = Duration::from_secs(5 * 60);
+/// Keep live `agy acp` processes and conversations warm longer than Slim
+/// Desktop's 15-minute engine idle life so pausing mid-session never forces a
+/// ~1.8s cold restart or loses server-side KV cache.
+const IDLE_RETIRE: Duration = Duration::from_secs(20 * 60);
 const PREWARM_COOLDOWN: Duration = Duration::from_secs(30);
 
 pub struct AcpStepInput {
     pub model: String,
     pub effort: Option<String>,
     pub system_prompt: String,
-    pub messages: Vec<Value>,
+    pub messages: Vec<Arc<Value>>,
+    pub precomputed_message_ids: Vec<u64>,
     pub tools: Arc<Vec<McpToolDefinition>>,
+    pub tools_key: String,
     pub credential: AgyCredential,
     pub cwd: PathBuf,
     pub session_key: String,
-    /// Runs the step in a throwaway ACP session (compaction), leaving the
-    /// session of `session_key` untouched.
+    /// Runs the step in a throwaway ACP session (compaction, title/micro calls),
+    /// leaving the session of `session_key` and warm spares untouched.
     pub ephemeral: bool,
 }
 
@@ -70,6 +83,13 @@ struct Account {
 }
 
 impl Account {
+    /// Isolated empty working directory passed to `agy acp` so it never scans
+    /// the user's git repository during `initialize` or `session/new` (Slim
+    /// executes all workspace tools itself and injects repo context explicitly).
+    fn bridge_cwd(&self) -> PathBuf {
+        self.gemini_dir.join("bridge_cwd")
+    }
+
     /// Stages the credential and the bridge agent definition that `agy acp`
     /// reads when it starts. A refreshed token only rewrites the staged file:
     /// running processes keep their sessions and renew their own token.
@@ -79,11 +99,19 @@ impl Account {
         let credential_version = agy_credential_version(cred);
         ensure_staged_credentials(cred, &gemini_dir, &credential_version)?;
         ensure_bridge_agent(&gemini_dir)?;
+        let _ = ensure_bridge_cwd(&gemini_dir.join("bridge_cwd"));
         Ok(Self {
             key,
             gemini_dir,
             credential_version,
         })
+    }
+
+    async fn stage_async(cred: &AgyCredential) -> Result<Self, String> {
+        let cloned = cred.clone();
+        tokio::task::spawn_blocking(move || Self::stage(&cloned))
+            .await
+            .map_err(|e| format!("Antigravity credential staging task failed: {e}"))?
     }
 }
 
@@ -102,11 +130,31 @@ struct Conversation {
     prompt: Option<oneshot::Receiver<RpcResult>>,
     /// Tool calls parked on the bridge, waiting for Slim's next step.
     parked: HashMap<String, oneshot::Sender<McpToolOutput>>,
+    /// Whether the previous prompt on this live ACP session completed cleanly
+    /// (`TurnEvent::Done(Ok)`), so `agy` already holds its own assistant reply.
+    last_completed_cleanly: bool,
     last_used: Instant,
 }
 
 impl Conversation {
     async fn open(server: Arc<AgyServer>, cwd: &Path) -> Result<Self, String> {
+        Self::open_with_options(server, cwd, false).await
+    }
+
+    async fn open_with_options(
+        server: Arc<AgyServer>,
+        cwd: &Path,
+        tools_disabled: bool,
+    ) -> Result<Self, String> {
+        Self::open_with_policy(server, cwd, tools_disabled, None).await
+    }
+
+    async fn open_with_policy(
+        server: Arc<AgyServer>,
+        cwd: &Path,
+        tools_disabled: bool,
+        allowed_tools: Option<HashSet<String>>,
+    ) -> Result<Self, String> {
         let created = server
             .rpc(
                 "session/new",
@@ -118,7 +166,7 @@ impl Conversation {
             .and_then(Value::as_str)
             .ok_or("agy acp `session/new` returned no session id")?
             .to_owned();
-        let streams = server.open_session(&session_id);
+        let streams = server.open_session_with_policy(&session_id, tools_disabled, allowed_tools);
         let mut conversation = Self {
             server,
             session_id,
@@ -130,6 +178,7 @@ impl Conversation {
             delivered: Vec::new(),
             prompt: None,
             parked: HashMap::new(),
+            last_completed_cleanly: false,
             last_used: Instant::now(),
         };
         conversation.adopt_config(&created);
@@ -161,26 +210,51 @@ impl Conversation {
 
     fn adopt_config(&mut self, payload: &Value) {
         self.advertised_models = extract_config_option_values(payload, "model");
+        if let Some(models) = self.advertised_models.clone() {
+            self.server.set_advertised_models(models);
+        }
         self.configured_model = extract_config_current_value(payload, "model");
         self.configured_effort = extract_config_current_value(payload, "thought_level");
     }
 
     /// Whether `messages` end with results for tool calls parked here.
-    fn has_parked_results(&self, messages: &[Value]) -> bool {
+    fn has_parked_results(&self, messages: &[Arc<Value>]) -> bool {
         trailing_tool_messages(messages)
             .filter_map(|m| m.get("tool_call_id").and_then(Value::as_str))
             .any(|id| self.parked.contains_key(id))
     }
 
-    fn deliver_parked_results(&mut self, messages: &[Value]) {
+    fn deliver_parked_results(&mut self, messages: &[Arc<Value>], dev_notes: &[String]) {
+        let mut deliveries: Vec<(
+            oneshot::Sender<McpToolOutput>,
+            String,
+            Vec<(String, String)>,
+        )> = Vec::new();
         for msg in trailing_tool_messages(messages) {
             let Some(id) = msg.get("tool_call_id").and_then(Value::as_str) else {
                 continue;
             };
             if let Some(reply) = self.parked.remove(id) {
-                let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
-                let _ = reply.send(McpToolOutput::text(content, false));
+                let content = msg
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let images = extract_message_images(msg);
+                deliveries.push((reply, content, images));
             }
+        }
+        if !dev_notes.is_empty() {
+            if let Some((_, content, _)) = deliveries.last_mut() {
+                if !content.is_empty() {
+                    content.push_str("\n\n");
+                }
+                content.push_str("[developer]\n");
+                content.push_str(&dev_notes.join("\n\n"));
+            }
+        }
+        for (reply, content, images) in deliveries {
+            let _ = reply.send(McpToolOutput::text_and_images(content, images, false));
         }
         self.skip_parked_calls();
     }
@@ -199,6 +273,7 @@ impl Conversation {
         let Some(mut response) = self.prompt.take() else {
             return true;
         };
+        self.last_completed_cleanly = false;
         self.skip_parked_calls();
         let mut settled = !matches!(response.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         if !settled {
@@ -231,6 +306,8 @@ type ConversationSlot = Arc<AsyncMutex<Option<Conversation>>>;
 struct Pool {
     servers: Vec<Arc<AgyServer>>,
     conversations: HashMap<String, ConversationSlot>,
+    /// Prewarmed unkeyed conversations awaiting the first matching turn's claim.
+    spares: HashMap<(String, PathBuf), ConversationSlot>,
 }
 
 fn pool() -> MutexGuard<'static, Pool> {
@@ -242,41 +319,111 @@ fn slot_key(account_key: &str, session_key: &str) -> String {
     format!("{account_key}:{session_key}")
 }
 
-fn conversation_slot(key: &str) -> ConversationSlot {
-    let mut pool = pool();
-    if pool.conversations.len() > 16 {
-        // Dropping a conversation closes its ACP session. A slot someone
-        // else holds is in use or about to be.
-        pool.conversations.retain(|other, slot| {
-            other == key
-                || Arc::strong_count(slot) > 1
-                || slot.try_lock().is_ok_and(|conversation| {
-                    conversation
-                        .as_ref()
-                        .is_some_and(|c| c.last_used.elapsed() <= IDLE_RETIRE)
-                })
-        });
-    }
-    Arc::clone(pool.conversations.entry(key.to_owned()).or_default())
+fn canonical_cwd(cwd: &Path) -> PathBuf {
+    std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
 }
 
-/// Non-blocking check whether `(account_key, session_key)` currently has a live
-/// `agy acp` turn parked on MCP tool results, allowing the adapter to take its
-/// lightweight tool-continuation prepare path.
-pub(crate) fn has_active_parked_prompt(account_key: &str, session_key: &str) -> bool {
-    let Some(slot) = pool()
-        .conversations
-        .get(&slot_key(account_key, session_key))
-        .cloned()
-    else {
-        return false;
+fn spare_slot_key(account_key: &str, cwd: &Path) -> (String, PathBuf) {
+    (account_key.to_owned(), canonical_cwd(cwd))
+}
+
+fn take_idle_slots(map: &mut HashMap<impl Eq + std::hash::Hash, ConversationSlot>) -> Vec<ConversationSlot> {
+    let mut evicted = Vec::new();
+    map.retain(|_, slot| {
+        if Arc::strong_count(slot) > 1 {
+            return true;
+        }
+        let idle = slot.try_lock().is_ok_and(|conversation| {
+            conversation
+                .as_ref()
+                .is_some_and(|c| c.last_used.elapsed() > IDLE_RETIRE)
+        });
+        if idle {
+            evicted.push(Arc::clone(slot));
+            false
+        } else {
+            true
+        }
+    });
+    evicted
+}
+
+fn evict_idle_conversations(pool: &mut Pool) -> Vec<ConversationSlot> {
+    let mut evicted = take_idle_slots(&mut pool.spares);
+    evicted.extend(take_idle_slots(&mut pool.conversations));
+    evicted
+}
+
+fn spare_slot(account_key: &str, cwd: &Path) -> ConversationSlot {
+    let key = spare_slot_key(account_key, cwd);
+    let (slot, evicted) = {
+        let mut pool = pool();
+        let evicted = evict_idle_conversations(&mut pool);
+        if pool.spares.len() > 8 {
+            pool.spares.retain(|other, slot| {
+                other == &key
+                    || Arc::strong_count(slot) > 1
+                    || slot.try_lock().is_ok_and(|conversation| {
+                        conversation
+                            .as_ref()
+                            .is_some_and(|c| c.last_used.elapsed() <= IDLE_RETIRE)
+                    })
+            });
+        }
+        (Arc::clone(pool.spares.entry(key).or_default()), evicted)
     };
-    let Ok(conversation) = slot.try_lock() else {
-        return false;
+    drop(evicted);
+    slot
+}
+
+async fn claim_spare_conversation_for_key(
+    account: &Account,
+    key: (String, PathBuf),
+) -> Option<Conversation> {
+    let existing = pool().spares.get(&key).cloned()?;
+    let mut held = existing.lock().await;
+    let conv = held.take()?;
+    (conv.server.is_alive()
+        && conv.server.credential_version == account.credential_version
+        && conv.delivered.is_empty()
+        && conv.last_used.elapsed() <= IDLE_RETIRE)
+        .then_some(conv)
+}
+
+async fn claim_spare_conversation(account: &Account, cwd: &Path) -> Option<Conversation> {
+    let key = spare_slot_key(&account.key, cwd);
+    if let Some(conv) = claim_spare_conversation_for_key(account, key).await {
+        return Some(conv);
+    }
+    let bridge = account.bridge_cwd();
+    if canonical_cwd(&bridge) != canonical_cwd(cwd) {
+        let fallback_key = spare_slot_key(&account.key, &bridge);
+        return claim_spare_conversation_for_key(account, fallback_key).await;
+    }
+    None
+}
+
+fn conversation_slot(key: &str) -> ConversationSlot {
+    let (slot, evicted) = {
+        let mut pool = pool();
+        let evicted = evict_idle_conversations(&mut pool);
+        if pool.conversations.len() > 16 {
+            // Dropping a conversation closes its ACP session. A slot someone
+            // else holds is in use or about to be.
+            pool.conversations.retain(|other, slot| {
+                other == key
+                    || Arc::strong_count(slot) > 1
+                    || slot.try_lock().is_ok_and(|conversation| {
+                        conversation
+                            .as_ref()
+                            .is_some_and(|c| c.last_used.elapsed() <= IDLE_RETIRE)
+                    })
+            });
+        }
+        (Arc::clone(pool.conversations.entry(key.to_owned()).or_default()), evicted)
     };
-    conversation
-        .as_ref()
-        .is_some_and(|c| c.prompt.is_some() && !c.parked.is_empty())
+    drop(evicted);
+    slot
 }
 
 /// Closes the ACP session of a conversation no adapter will address again.
@@ -290,6 +437,13 @@ pub(crate) fn release_conversation(account_key: &str, session_key: &str) {
 /// The live processes of the account, after forgetting the ones that exited
 /// or have hosted no session for a while.
 fn account_servers(account_key: &str) -> Vec<Arc<AgyServer>> {
+    let evicted = {
+        let mut pool = pool();
+        evict_idle_conversations(&mut pool)
+    };
+    // Dropping idle conversations closes their ACP session routes before
+    // checking `unused_for(IDLE_RETIRE)`.
+    drop(evicted);
     let mut pool = pool();
     pool.servers
         .retain(|server| server.is_alive() && !server.unused_for(IDLE_RETIRE));
@@ -308,10 +462,16 @@ async fn spawn_server(
     tools_key: String,
 ) -> Result<Arc<AgyServer>, String> {
     let binary = resolve_agy_binary(client).await?;
+    let bridge_cwd = account.bridge_cwd();
+    let spawn_cwd = if ensure_bridge_cwd_async(&bridge_cwd).await.is_ok() {
+        bridge_cwd.as_path()
+    } else {
+        cwd
+    };
     let server = AgyServer::spawn(
         &binary,
         &account.gemini_dir,
-        cwd,
+        spawn_cwd,
         account.key.clone(),
         account.credential_version.clone(),
         tools,
@@ -327,9 +487,10 @@ async fn spawn_server(
 /// to prompt with.
 static ATTACHING: AsyncMutex<()> = AsyncMutex::const_new(());
 
-/// The account's process that advertises `tools`, cheapest first: one that
-/// already does, one whose tools can be swapped in place, or a new one.
-/// `own_session` is the caller's session, which does not pin the tools.
+/// The account's process that advertises `tools`, cheapest first: exact
+/// `tools_key` match, any live process for `no_tools` (ephemeral or
+/// `forbid_tools`), a warm process whose tools are a superset (subagents),
+/// an idle process whose tools can be swapped in place, or a fresh spawn.
 async fn server_with_tools(
     client: &Client,
     account: &Account,
@@ -337,16 +498,51 @@ async fn server_with_tools(
     tools: &[McpToolDefinition],
     tools_key: &str,
     own_session: Option<&str>,
-) -> Result<Arc<AgyServer>, String> {
+    no_tools: bool,
+) -> Result<(Arc<AgyServer>, Option<HashSet<String>>, AttachPendingGuard), String> {
     let servers = account_servers(&account.key);
-    if let Some(server) = servers.iter().find(|s| s.tools_key() == tools_key) {
-        return Ok(Arc::clone(server));
+    let matches_cred = |s: &&Arc<AgyServer>| s.credential_version == account.credential_version;
+    if let Some(server) = servers
+        .iter()
+        .find(|s| matches_cred(s) && s.tools_key() == tools_key && !s.is_swapping_tools())
+    {
+        let guard = server.begin_attach();
+        if server.tools_key() == tools_key && !server.is_swapping_tools() {
+            return Ok((Arc::clone(server), None, guard));
+        }
     }
-    if let Some(server) = servers.iter().find(|s| s.serves_only(own_session)) {
+    if no_tools {
+        if let Some(server) = servers
+            .iter()
+            .find(|s| matches_cred(s))
+        {
+            let guard = server.begin_attach();
+            return Ok((Arc::clone(server), None, guard));
+        }
+    } else if let Some(server) = servers
+        .iter()
+        .find(|s| matches_cred(s) && !s.is_swapping_tools() && s.advertises_superset(tools))
+    {
+        let guard = server.begin_attach();
+        if !server.is_swapping_tools() && server.advertises_superset(tools) {
+            let allowed: HashSet<String> = tools.iter().map(|t| t.name.clone()).collect();
+            return Ok((Arc::clone(server), Some(allowed), guard));
+        }
+    } else if let Some((server, swap_guard)) = servers.iter().find_map(|s| {
+        if !matches_cred(&s) {
+            return None;
+        }
+        s.try_begin_tool_swap(own_session)
+            .map(|guard| (s, guard))
+    }) {
         server.set_tools(tools.to_vec(), tools_key.to_owned()).await;
-        return Ok(Arc::clone(server));
+        let guard = server.begin_attach();
+        drop(swap_guard);
+        return Ok((Arc::clone(server), None, guard));
     }
-    spawn_server(client, account, cwd, tools.to_vec(), tools_key.to_owned()).await
+    let server = spawn_server(client, account, cwd, tools.to_vec(), tools_key.to_owned()).await?;
+    let guard = server.begin_attach();
+    Ok((server, None, guard))
 }
 
 /// Leaves in `slot` a session ready for the step's prompt, on a process that
@@ -359,34 +555,101 @@ async fn attach(
     message_ids: &[u64],
     slot: &mut Option<Conversation>,
 ) -> Result<(), String> {
-    let _attaching = ATTACHING.lock().await;
     let system_hash = fnv1a(input.system_prompt.as_bytes());
-    let reusable = slot.as_ref().is_some_and(|c| {
-        c.delivered.is_empty()
-            || (c.system_hash == system_hash && extends(message_ids, &c.delivered))
-    });
-    if !reusable {
-        *slot = None;
+    let tools_key = if input.tools_key.is_empty() {
+        tools_fingerprint(&input.tools)
+    } else {
+        input.tools_key.clone()
+    };
+    let no_tools = input.tools.is_empty();
+    let is_reusable = |c: &Conversation| {
+        if !c.server.is_alive() {
+            return false;
+        }
+        if c.delivered.is_empty() {
+            c.server.credential_version == account.credential_version
+        } else {
+            c.system_hash == system_hash && extends(message_ids, &c.delivered)
+        }
+    };
+
+    // Fast path: reuse an already-attached live session without touching the
+    // global `ATTACHING` mutex, synchronized against `try_begin_tool_swap` via
+    // `pending_attaches` / `tools_swapping` SeqCst barriers (`AG-1`).
+    if let Some(conversation) = slot.as_mut().filter(|c| is_reusable(c)) {
+        let _attach_guard = conversation.server.begin_attach();
+        if !conversation.server.is_swapping_tools() {
+            let matched = if conversation.server.tools_key() == tools_key {
+                Some((false, None))
+            } else if no_tools {
+                Some((true, None))
+            } else if conversation.server.advertises_superset(&input.tools) {
+                let allowed: HashSet<String> = input.tools.iter().map(|t| t.name.clone()).collect();
+                Some((false, Some(allowed)))
+            } else {
+                None
+            };
+            if let Some((tools_disabled, allowed_tools)) = matched {
+                conversation.server.set_session_tool_policy(
+                    &conversation.session_id,
+                    tools_disabled,
+                    allowed_tools,
+                );
+                conversation.system_hash = system_hash;
+                conversation.server.mark_prompted(&conversation.session_id);
+                return Ok(());
+            }
+        }
     }
-    let server = server_with_tools(
-        client,
-        account,
-        &input.cwd,
-        &input.tools,
-        &tools_fingerprint(&input.tools),
-        slot.as_ref().map(|c| c.session_id.as_str()),
-    )
-    .await?;
+
+    let bridge_cwd = account.bridge_cwd();
+    let session_cwd = if ensure_bridge_cwd_async(&bridge_cwd).await.is_ok() {
+        bridge_cwd.as_path()
+    } else {
+        input.cwd.as_path()
+    };
+
+    // Serialize server selection / tool swap / spawn, then release `ATTACHING`
+    // while `pending_attaches` pins the chosen server across `session/new`.
+    let (server, allowed_tools, _attach_guard) = {
+        let _attaching = ATTACHING.lock().await;
+        if !slot.as_ref().is_some_and(is_reusable) {
+            *slot = None;
+        }
+        server_with_tools(
+            client,
+            account,
+            session_cwd,
+            &input.tools,
+            &tools_key,
+            slot.as_ref().map(|c| c.session_id.as_str()),
+            no_tools,
+        )
+        .await?
+    };
     // Out of the slot while it moves: a move that fails, or that the runtime
-    // drops halfway, leaves no half-moved session behind.
+    // drops halfway, leaves no half-moved session behind. An unprompted
+    // warm spare has no history to preserve, so skip `session/load` and open
+    // fresh on the target server instead.
     if let Some(mut moving) = slot.take_if(|c| !Arc::ptr_eq(&c.server, &server)) {
-        if moving.move_to(Arc::clone(&server), &input.cwd).await.is_ok() {
+        if !moving.delivered.is_empty()
+            && moving.move_to(Arc::clone(&server), session_cwd).await.is_ok()
+        {
             *slot = Some(moving);
         }
     }
     let conversation = match slot {
-        Some(conversation) => conversation,
-        None => slot.insert(Conversation::open(server, &input.cwd).await?),
+        Some(conversation) => {
+            conversation.server.set_session_tool_policy(
+                &conversation.session_id,
+                no_tools,
+                allowed_tools,
+            );
+            conversation
+        }
+        None => slot.insert(
+            Conversation::open_with_policy(server, session_cwd, no_tools, allowed_tools).await?,
+        ),
     };
     conversation.system_hash = system_hash;
     conversation.server.mark_prompted(&conversation.session_id);
@@ -398,24 +661,26 @@ fn extends(messages: &[u64], delivered: &[u64]) -> bool {
     messages.len() > delivered.len() && messages.starts_with(delivered)
 }
 
+pub(crate) fn message_id_from_value(message: &Value) -> u64 {
+    let role = message.get("role").and_then(Value::as_str).unwrap_or("user");
+    let field = |name| message.get(name).and_then(Value::as_str);
+    let mut hasher = DefaultHasher::new();
+    role.hash(&mut hasher);
+    field("tool_call_id").hash(&mut hasher);
+    if !matches!(role, "tool" | "assistant") {
+        field("content").hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Identity of each message, for telling whether an ACP session still
 /// reflects Slim's history. Tool and assistant bodies are left out: the
 /// runtime rewrites old ones in place (elision) while `agy` keeps the
 /// originals, so only the conversation's shape and its user turns count.
-pub(crate) fn message_ids(messages: &[Value]) -> Vec<u64> {
+pub(crate) fn message_ids<T: Borrow<Value>>(messages: &[T]) -> Vec<u64> {
     messages
         .iter()
-        .map(|message| {
-            let role = message.get("role").and_then(Value::as_str).unwrap_or("user");
-            let field = |name| message.get(name).and_then(Value::as_str);
-            let mut hasher = DefaultHasher::new();
-            role.hash(&mut hasher);
-            field("tool_call_id").hash(&mut hasher);
-            if !matches!(role, "tool" | "assistant") {
-                field("content").hash(&mut hasher);
-            }
-            hasher.finish()
-        })
+        .map(|message| message_id_from_value(message.borrow()))
         .collect()
 }
 
@@ -437,18 +702,34 @@ pub async fn run_acp_step(
     events_tx: UnboundedSender<ProviderEvent>,
 ) -> Result<bool, ProviderError> {
     let started = Instant::now();
-    let account = Account::stage(&input.credential).map_err(transport_error)?;
+    let account = Account::stage_async(&input.credential)
+        .await
+        .map_err(transport_error)?;
     let shared;
     let mut held;
     let mut throwaway = None;
+    let mut claimed_spare = false;
     let slot = if input.ephemeral {
         &mut throwaway
     } else {
         shared = conversation_slot(&slot_key(&account.key, &input.session_key));
         held = shared.lock().await;
+        if held.is_none() {
+            *held = claim_spare_conversation(&account, &input.cwd).await;
+            claimed_spare = held.is_some();
+        }
         &mut *held
     };
-    let result = run_step(client, &account, &input, slot, &events_tx, started).await;
+    let result = run_step(
+        client,
+        &account,
+        &input,
+        slot,
+        &events_tx,
+        started,
+        claimed_spare,
+    )
+    .await;
     if result.is_err() {
         if let Some(failed) = slot.take() {
             // A process started with an older credential may hold a token it
@@ -463,6 +744,60 @@ pub async fn run_acp_step(
     result
 }
 
+/// Slices `delta` for a live ACP continuation: when the previous turn finished
+/// cleanly, `agy`'s live session already holds its own assistant reply, so
+/// echoing leading `role == "assistant"` messages back in the user prompt only
+/// doubles context tokens and degrades prefill/KV-cache locality.
+pub(crate) fn live_session_delta<T: Borrow<Value>>(
+    delta: &[T],
+    skip_leading_assistant: bool,
+) -> &[T] {
+    if !skip_leading_assistant {
+        return delta;
+    }
+    let first_non_assistant = delta
+        .iter()
+        .position(|m| m.borrow().get("role").and_then(Value::as_str) != Some("assistant"));
+    match first_non_assistant {
+        Some(idx) if idx > 0 => &delta[idx..],
+        _ => delta,
+    }
+}
+
+/// Opens a fresh warm spare conversation (~9ms on an already-running `AgyServer`)
+/// off the critical path right after the previous spare was claimed.
+fn spawn_spare_replenish(
+    server: Arc<AgyServer>,
+    account_key: String,
+    slot_cwd: PathBuf,
+    session_cwd: PathBuf,
+    model: String,
+    effort: Option<String>,
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        if !server.is_alive() {
+            return;
+        }
+        let slot = spare_slot(&account_key, &slot_cwd);
+        let Ok(mut held) = slot.try_lock() else {
+            return;
+        };
+        if held.is_some() {
+            return;
+        }
+        let Ok(mut conv) = Conversation::open(server, &session_cwd).await else {
+            return;
+        };
+        if !model.trim().is_empty() {
+            let _ = configure_session(&mut conv, &model, effort.as_deref()).await;
+        }
+        *held = Some(conv);
+    });
+}
+
 async fn run_step(
     client: &Client,
     account: &Account,
@@ -470,21 +805,41 @@ async fn run_step(
     slot: &mut Option<Conversation>,
     events_tx: &UnboundedSender<ProviderEvent>,
     started: Instant,
+    claimed_spare: bool,
 ) -> Result<bool, ProviderError> {
-    let message_ids = message_ids(&input.messages);
+    let owned_ids;
+    let message_ids = if input.precomputed_message_ids.len() == input.messages.len() {
+        &input.precomputed_message_ids
+    } else {
+        owned_ids = message_ids(&input.messages);
+        &owned_ids
+    };
     // The previous step stopped at a tool boundary (or was interrupted) with
     // its prompt still in flight.
     let mut resumed = false;
+    let mut drop_poisoned_slot = false;
     if let Some(conversation) = slot.as_mut().filter(|c| c.prompt.is_some()) {
         if conversation.has_parked_results(&input.messages) {
-            conversation.deliver_parked_results(&input.messages);
+            let prev_delivered = conversation.delivered.len();
+            let dev_notes = collect_trailing_developer_notes(&input.messages, prev_delivered);
+            conversation.deliver_parked_results(&input.messages, &dev_notes);
             resumed = true;
+        } else if !conversation.parked.is_empty() {
+            // The runtime concluded early (e.g. Code Mode `finish(answer)`) or
+            // interrupted while tools were parked. Drop this ACP session so
+            // `Drop` cancels it without poisoning the next turn with a
+            // `"Tool call skipped by host."` error in `agy`'s native history;
+            // `attach` opens a clean ~9ms `session/new` on the warm `AgyServer`.
+            drop_poisoned_slot = true;
         } else if !conversation.abandon_prompt().await {
-            *slot = None;
+            drop_poisoned_slot = true;
         }
     }
+    if drop_poisoned_slot {
+        *slot = None;
+    }
     if !resumed {
-        attach(client, account, input, &message_ids, slot)
+        attach(client, account, input, message_ids, slot)
             .await
             .map_err(transport_error)?;
     }
@@ -494,24 +849,50 @@ async fn run_step(
             .await
             .map_err(transport_error)?;
         // A new session gets the system prompt and the whole transcript; a
-        // live one only what Slim added since.
+        // live one only what Slim added since (without re-echoing the reply
+        // `agy` already generated and stored in its native ACP history).
         let first_prompt = conversation.delivered.is_empty();
         let system = (first_prompt && !input.system_prompt.trim().is_empty())
             .then(|| input.system_prompt.clone());
-        let text = format_transcript(&input.messages[conversation.delivered.len()..]);
+        let raw_delta = &input.messages[conversation.delivered.len()..];
+        let delta = live_session_delta(raw_delta, !first_prompt && conversation.last_completed_cleanly);
+        let text = format_transcript(delta);
+        let delta_images: Vec<(String, String)> = delta
+            .iter()
+            .flat_map(|m| extract_message_images(m.as_ref()))
+            .collect();
+        conversation.last_completed_cleanly = false;
         let response = conversation
             .server
             .request(
                 "session/prompt",
                 json!({
                     "sessionId": conversation.session_id,
-                    "prompt": build_prompt_blocks(system, &text),
+                    "prompt": build_prompt_blocks_with_images(system, &text, &delta_images),
                 }),
             )
             .map_err(transport_error)?;
         conversation.prompt = Some(response);
     }
-    conversation.delivered = message_ids;
+    // Replenish the warm spare AFTER `session/prompt` is already enqueued so
+    // background `session/new` + `set_config_option` never queue ahead of Turn 1.
+    if claimed_spare {
+        let bridge_cwd = account.bridge_cwd();
+        let session_cwd = if ensure_bridge_cwd_async(&bridge_cwd).await.is_ok() {
+            bridge_cwd
+        } else {
+            input.cwd.clone()
+        };
+        spawn_spare_replenish(
+            Arc::clone(&conversation.server),
+            account.key.clone(),
+            input.cwd.clone(),
+            session_cwd,
+            input.model.clone(),
+            input.effort.clone(),
+        );
+    }
+    conversation.delivered = message_ids.to_vec();
     conversation.last_used = Instant::now();
     // The session is set up and `agy` has the step's input: what follows is model time.
     let _ = events_tx.send(ProviderEvent::Phase {
@@ -524,8 +905,11 @@ async fn run_step(
         session_id: conversation.session_id.clone(),
         armed: true,
     };
-    let result = drive_turn(conversation, events_tx, started).await;
+    let result = drive_turn(conversation, events_tx, started, resumed).await;
     cancel.armed = false;
+    if result.is_ok() && conversation.prompt.is_none() {
+        conversation.last_completed_cleanly = true;
+    }
     result
 }
 
@@ -557,14 +941,56 @@ pub(crate) fn extract_announced_tool_call_id(update: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(crate) fn extract_acp_tool_progress(update: &Value) -> (Option<String>, u64) {
+    let raw_name = update
+        .get("name")
+        .or_else(|| update.get("toolName"))
+        .or_else(|| update.get("tool_name"))
+        .or_else(|| update.get("tool").and_then(|t| t.get("name")))
+        .or_else(|| update.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let name = raw_name.map(|n| {
+        n.strip_prefix("mcp__slim__")
+            .or_else(|| n.strip_prefix("slim__"))
+            .or_else(|| n.strip_prefix("slim-ide-tools__"))
+            .unwrap_or(n)
+            .to_owned()
+    });
+    let bytes = update
+        .get("rawInput")
+        .or_else(|| update.get("raw_input"))
+        .or_else(|| update.get("input"))
+        .or_else(|| update.get("arguments"))
+        .map(|v| match v {
+            Value::String(s) => s.len() as u64,
+            Value::Null => 0,
+            other => other.to_string().len() as u64,
+        })
+        .unwrap_or(0);
+    (name, bytes)
+}
+
+#[cfg(test)]
 pub(crate) fn next_tool_debounce_deadline(
     now: tokio::time::Instant,
     first_tool_at: tokio::time::Instant,
     received_calls: usize,
     announced_calls: usize,
 ) -> tokio::time::Instant {
+    next_tool_debounce_deadline_adaptive(now, first_tool_at, received_calls, announced_calls, false)
+}
+
+fn next_tool_debounce_deadline_adaptive(
+    now: tokio::time::Instant,
+    first_tool_at: tokio::time::Instant,
+    received_calls: usize,
+    announced_calls: usize,
+    serial_dispatch: bool,
+) -> tokio::time::Instant {
     let hard_cap = first_tool_at + MAX_TOOL_COALESCE_WAIT;
-    let wait = if announced_calls > received_calls {
+    let wait = if announced_calls > received_calls && !serial_dispatch {
         ANNOUNCED_TOOL_BATCH_WAIT
     } else {
         PARALLEL_TOOL_DEBOUNCE
@@ -573,7 +999,7 @@ pub(crate) fn next_tool_debounce_deadline(
 }
 
 enum TurnEvent {
-    Update(Value),
+    Update(SessionUpdateEvent),
     ToolCall(ParkedToolCall),
     Done(RpcResult),
     Deadline,
@@ -584,13 +1010,48 @@ async fn drive_turn(
     conversation: &mut Conversation,
     events_tx: &UnboundedSender<ProviderEvent>,
     started: Instant,
+    resumed: bool,
 ) -> Result<bool, ProviderError> {
+    let serial_flag = conversation.server.serial_dispatch_flag();
     let Conversation {
         streams,
         prompt,
         parked,
         ..
     } = conversation;
+    drive_turn_streams_with_serial(
+        streams,
+        prompt,
+        parked,
+        events_tx,
+        started,
+        resumed,
+        Some(serial_flag),
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn drive_turn_streams(
+    streams: &mut SessionStreams,
+    prompt: &mut Option<oneshot::Receiver<RpcResult>>,
+    parked: &mut HashMap<String, oneshot::Sender<McpToolOutput>>,
+    events_tx: &UnboundedSender<ProviderEvent>,
+    started: Instant,
+    resumed: bool,
+) -> Result<bool, ProviderError> {
+    drive_turn_streams_with_serial(streams, prompt, parked, events_tx, started, resumed, None).await
+}
+
+async fn drive_turn_streams_with_serial(
+    streams: &mut SessionStreams,
+    prompt: &mut Option<oneshot::Receiver<RpcResult>>,
+    parked: &mut HashMap<String, oneshot::Sender<McpToolOutput>>,
+    events_tx: &UnboundedSender<ProviderEvent>,
+    started: Instant,
+    resumed: bool,
+    serial_flag: Option<&AtomicBool>,
+) -> Result<bool, ProviderError> {
     let Some(response) = prompt.as_mut() else {
         return Err(transport_error("Antigravity CLI has no prompt in flight".into()));
     };
@@ -601,6 +1062,7 @@ async fn drive_turn(
         text_tail: String::new(),
     };
     let mut awaiting_first_byte = true;
+    let mut saw_inference_activity = false;
     let mut tool_index = 0u32;
     let mut debounce_deadline: Option<tokio::time::Instant> = None;
     let mut first_tool_at: Option<tokio::time::Instant> = None;
@@ -645,7 +1107,15 @@ async fn drive_turn(
                 });
             }
             TurnEvent::Deadline => {
+                if announced_tool_ids.len() > received_mcp_calls && received_mcp_calls == 1 {
+                    if let Some(flag) = serial_flag {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                }
                 output.end_reasoning();
+                if resumed && !saw_inference_activity {
+                    let _ = events_tx.send(ProviderEvent::ToolQueueContinuation);
+                }
                 let _ = events_tx.send(ProviderEvent::Stopped {
                     reason: "tool_calls".into(),
                 });
@@ -667,37 +1137,74 @@ async fn drive_turn(
                 received_mcp_calls = received_mcp_calls.saturating_add(1);
                 let now = tokio::time::Instant::now();
                 let first = *first_tool_at.get_or_insert(now);
-                debounce_deadline = Some(next_tool_debounce_deadline(
+                let serial = serial_flag.is_some_and(|f| f.load(Ordering::Relaxed));
+                debounce_deadline = Some(next_tool_debounce_deadline_adaptive(
                     now,
                     first,
                     received_mcp_calls,
                     announced_tool_ids.len(),
+                    serial,
                 ));
             }
-            TurnEvent::Update(update) => {
+            TurnEvent::Update(SessionUpdateEvent::AgentThoughtChunk(text)) => {
+                saw_inference_activity = true;
+                if !output.on_thought_chunk(text) {
+                    let _ = events_tx.send(ProviderEvent::Heartbeat);
+                }
+            }
+            TurnEvent::Update(SessionUpdateEvent::AgentMessageChunk(text)) => {
+                saw_inference_activity = true;
+                if !output.on_message_chunk(text)? {
+                    let _ = events_tx.send(ProviderEvent::Heartbeat);
+                }
+            }
+            TurnEvent::Update(SessionUpdateEvent::Other(update)) => {
                 let kind = update
                     .get("sessionUpdate")
                     .or_else(|| update.get("type"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if kind != "tool_call" {
-                    output.on_chunk(kind, &update)?;
+                if matches!(
+                    kind,
+                    "usage_update" | "agent_thought_chunk" | "agent_message_chunk"
+                ) {
+                    saw_inference_activity = true;
+                }
+                if kind == "usage_update" {
+                    if let Some((breakdown, _, _)) = extract_update_usage(&update) {
+                        let _ = events_tx.send(ProviderEvent::UsageBreakdown { usage: breakdown });
+                    }
+                    let _ = events_tx.send(ProviderEvent::Heartbeat);
                     continue;
                 }
-                let id = extract_announced_tool_call_id(&update).unwrap_or_else(|| {
-                    announced_anon_seq += 1;
-                    format!("anon-{announced_anon_seq}")
-                });
-                announced_tool_ids.insert(id);
-                if let Some(first) = first_tool_at {
-                    if announced_tool_ids.len() > received_mcp_calls {
-                        debounce_deadline = Some(next_tool_debounce_deadline(
-                            tokio::time::Instant::now(),
-                            first,
-                            received_mcp_calls,
-                            announced_tool_ids.len(),
-                        ));
+                if kind == "tool_call" || kind == "tool_call_update" {
+                    output.end_reasoning();
+                    let (name, bytes) = extract_acp_tool_progress(&update);
+                    let _ = events_tx.send(ProviderEvent::ToolCallProgress { name, bytes });
+                    if kind == "tool_call" {
+                        let id = extract_announced_tool_call_id(&update).unwrap_or_else(|| {
+                            announced_anon_seq += 1;
+                            format!("anon-{announced_anon_seq}")
+                        });
+                        announced_tool_ids.insert(id);
+                        if let Some(first) = first_tool_at {
+                            if announced_tool_ids.len() > received_mcp_calls {
+                                let serial = serial_flag.is_some_and(|f| f.load(Ordering::Relaxed));
+                                debounce_deadline = Some(next_tool_debounce_deadline_adaptive(
+                                    tokio::time::Instant::now(),
+                                    first,
+                                    received_mcp_calls,
+                                    announced_tool_ids.len(),
+                                    serial,
+                                ));
+                            }
+                        }
                     }
+                    continue;
+                }
+                let emitted_chunk = output.on_chunk(kind, &update)?;
+                if !emitted_chunk {
+                    let _ = events_tx.send(ProviderEvent::Heartbeat);
                 }
             }
             TurnEvent::Done(result) => {
@@ -725,43 +1232,56 @@ impl TurnOutput<'_> {
         }
     }
 
-    fn on_chunk(&mut self, kind: &str, update: &Value) -> Result<(), ProviderError> {
+    fn on_thought_chunk(&mut self, text: String) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if !self.in_reasoning {
+            self.in_reasoning = true;
+            let _ = self.events.send(ProviderEvent::ReasoningStarted);
+        }
+        let _ = self.events.send(ProviderEvent::ReasoningDelta(text));
+        self.emitted_any = true;
+        true
+    }
+
+    fn on_message_chunk(&mut self, text: String) -> Result<bool, ProviderError> {
+        if text.is_empty() {
+            return Ok(false);
+        }
+        self.end_reasoning();
+        let line_start = self.text_tail.rfind('\n').map_or(0, |idx| idx + 1);
+        let line_probe = format!("{}{text}", &self.text_tail[line_start..]);
+        if let Some(err) = quota_notice_error(&line_probe) {
+            return Err(err);
+        }
+        self.text_tail.push_str(&text);
+        if self.text_tail.len() > 2048 {
+            let cut = self.text_tail.len() - 1024;
+            let cut = self.text_tail.ceil_char_boundary(cut);
+            self.text_tail.drain(..cut);
+        }
+        let _ = self.events.send(ProviderEvent::TextDelta(text));
+        self.emitted_any = true;
+        Ok(true)
+    }
+
+    fn on_chunk(&mut self, kind: &str, update: &Value) -> Result<bool, ProviderError> {
         let Some(text) = extract_update_text(update).filter(|text| !text.is_empty()) else {
-            return Ok(());
+            return Ok(false);
         };
         match kind {
-            "agent_thought_chunk" => {
-                if !self.in_reasoning {
-                    self.in_reasoning = true;
-                    let _ = self.events.send(ProviderEvent::ReasoningStarted);
-                }
-                let _ = self.events.send(ProviderEvent::ReasoningDelta(text));
-                self.emitted_any = true;
-            }
-            "agent_message_chunk" => {
-                self.end_reasoning();
-                if let Some(err) = quota_notice_error(&text) {
-                    return Err(err);
-                }
-                self.text_tail.push_str(&text);
-                if self.text_tail.len() > 2048 {
-                    let cut = self.text_tail.len() - 1024;
-                    let cut = self.text_tail.ceil_char_boundary(cut);
-                    self.text_tail.drain(..cut);
-                }
-                let _ = self.events.send(ProviderEvent::TextDelta(text));
-                self.emitted_any = true;
-            }
-            _ => {}
+            "agent_thought_chunk" => Ok(self.on_thought_chunk(text)),
+            "agent_message_chunk" => self.on_message_chunk(text),
+            _ => Ok(false),
         }
-        Ok(())
     }
 
     /// Ends the step with the outcome of its `session/prompt`.
     fn finish(mut self, result: RpcResult) -> Result<bool, ProviderError> {
         self.end_reasoning();
         let result = result.map_err(|message| {
-            quota_notice_error(&message).unwrap_or(ProviderError::Remote { message })
+            quota_error_from_rpc(&message).unwrap_or(ProviderError::Remote { message })
         })?;
         if let Some(rate) = quota_notice_error(&self.text_tail) {
             return Err(rate);
@@ -774,6 +1294,15 @@ impl TurnOutput<'_> {
                 message: "Antigravity CLI cancelled the turn".into(),
             });
         }
+        if let Some((breakdown, input_tokens, output_tokens)) = extract_prompt_usage(&result) {
+            let _ = self
+                .events
+                .send(ProviderEvent::UsageBreakdown { usage: breakdown });
+            let _ = self.events.send(ProviderEvent::Usage {
+                input_tokens,
+                output_tokens,
+            });
+        }
         let _ = self.events.send(ProviderEvent::Stopped {
             reason: "stop".into(),
         });
@@ -781,29 +1310,119 @@ impl TurnOutput<'_> {
     }
 }
 
+fn extract_update_usage(update: &Value) -> Option<(UsageBreakdown, u64, u64)> {
+    extract_prompt_usage(update).or_else(|| {
+        let wrapped = json!({ "usage": update });
+        extract_prompt_usage(&wrapped)
+    })
+}
+
+fn extract_prompt_usage(result: &Value) -> Option<(UsageBreakdown, u64, u64)> {
+    let usage = result.get("usage")?.as_object()?;
+    let raw_input_tokens = usage.get("inputTokens").and_then(Value::as_u64)?;
+    let output_tokens = usage.get("outputTokens").and_then(Value::as_u64)?;
+    let cache_read_tokens = usage
+        .get("cachedReadTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write_tokens = usage
+        .get("cachedWriteTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let reasoning_tokens = usage
+        .get("thoughtTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_tokens = usage.get("totalTokens").and_then(Value::as_u64);
+    let cached_total = cache_read_tokens.saturating_add(cache_write_tokens);
+
+    // Per the ACP Usage contract, `inputTokens` reports regular (uncached) input tokens
+    // excluding `cachedReadTokens` / `cachedWriteTokens`. Only treat `inputTokens` as
+    // already inclusive of cache when `totalTokens` explicitly proves it matches
+    // `input + output` rather than `input + cached + output`.
+    let input_includes_cache = cached_total > 0
+        && raw_input_tokens >= cached_total
+        && total_tokens.is_some_and(|total| {
+            let inclusive_base = raw_input_tokens.saturating_add(output_tokens);
+            let exclusive_base = inclusive_base.saturating_add(cached_total);
+            let inclusive_dist = total
+                .abs_diff(inclusive_base)
+                .min(total.abs_diff(inclusive_base.saturating_add(reasoning_tokens)));
+            let exclusive_dist = total
+                .abs_diff(exclusive_base)
+                .min(total.abs_diff(exclusive_base.saturating_add(reasoning_tokens)));
+            inclusive_dist < exclusive_dist
+        });
+
+    let (uncached_input_tokens, total_input_tokens) = if input_includes_cache {
+        (
+            raw_input_tokens.saturating_sub(cached_total),
+            raw_input_tokens,
+        )
+    } else {
+        (
+            raw_input_tokens,
+            raw_input_tokens.saturating_add(cached_total),
+        )
+    };
+    Some((
+        UsageBreakdown {
+            uncached_input_tokens,
+            cache_write_tokens,
+            cache_read_tokens,
+            output_tokens,
+            reasoning_tokens,
+            usage_unknown: false,
+        },
+        total_input_tokens,
+        output_tokens,
+    ))
+}
+
 /// Probes the live models advertised by `agy acp` for the authenticated account.
+/// Reuses an existing warm process when available (0ms cached or ~9ms new session),
+/// and seeds the warm server pool + spare conversation when a cold spawn is needed
+/// instead of discarding the freshly started process.
 pub async fn probe_antigravity_models(
     client: &Client,
     cred: &AgyCredential,
 ) -> Result<Vec<AntigravityCatalogEntry>, String> {
-    let binary = resolve_agy_binary(client).await?;
-    let account_key = agy_credential_key(cred);
-    let gemini_dir = agy_gemini_dir().join(&account_key);
-    stage_agy_credentials(cred, &gemini_dir)?;
-    write_bridge_agent(&gemini_dir)?;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| gemini_dir.clone());
-    let server = AgyServer::spawn(
-        &binary,
-        &gemini_dir,
-        &cwd,
-        account_key,
-        agy_credential_version(cred),
-        Vec::new(),
-        tools_fingerprint(&[]),
-    )
-    .await?;
+    let account = Account::stage_async(cred).await?;
+    let cwd = account.bridge_cwd();
+    let _ = ensure_bridge_cwd_async(&cwd).await;
+    if let Some(existing) = account_servers(&account.key)
+        .into_iter()
+        .find(|s| s.credential_version == account.credential_version)
+    {
+        if let Some(advertised) = existing.advertised_models() {
+            return Ok(collapse_advertised_models(&advertised));
+        }
+        let session = Conversation::open(existing, &cwd).await?;
+        let advertised = session.advertised_models.clone().unwrap_or_default();
+        return Ok(collapse_advertised_models(&advertised));
+    }
+    let server = {
+        let _attaching = ATTACHING.lock().await;
+        if let Some(existing) = account_servers(&account.key)
+            .into_iter()
+            .find(|s| s.credential_version == account.credential_version)
+        {
+            existing
+        } else {
+            spawn_server(client, &account, &cwd, Vec::new(), tools_fingerprint(&[])).await?
+        }
+    };
+    if let Some(advertised) = server.advertised_models() {
+        return Ok(collapse_advertised_models(&advertised));
+    }
     let session = Conversation::open(server, &cwd).await?;
     let advertised = session.advertised_models.clone().unwrap_or_default();
+    let spare = spare_slot(&account.key, &cwd);
+    if let Ok(mut held) = spare.try_lock() {
+        if held.is_none() {
+            *held = Some(session);
+        }
+    }
     Ok(collapse_advertised_models(&advertised))
 }
 
@@ -813,7 +1432,48 @@ async fn configure_session(
     effort: Option<&str>,
 ) -> Result<(), String> {
     let agy_model = agy_model_value(model_id, effort, conversation.advertised_models.as_deref());
-    if conversation.configured_model.as_deref() != Some(agy_model.as_str()) {
+    let need_model = conversation.configured_model.as_deref() != Some(agy_model.as_str());
+    let want_effort = (agy_model == model_id)
+        .then_some(effort)
+        .flatten()
+        .filter(|eff| conversation.configured_effort.as_deref() != Some(*eff));
+    if need_model && want_effort.is_some() {
+        // Pipeline both config updates in a single IPC turn while preserving
+        // write order (`model` first, then `thought_level`).
+        let eff = want_effort.expect("checked Some");
+        let model_fut = conversation.server.rpc(
+            "session/set_config_option",
+            json!({
+                "sessionId": conversation.session_id,
+                "configId": "model",
+                "value": agy_model,
+            }),
+        );
+        let effort_fut = conversation.server.rpc(
+            "session/set_config_option",
+            json!({
+                "sessionId": conversation.session_id,
+                "configId": "thought_level",
+                "value": eff,
+            }),
+        );
+        let (model_res, effort_res) = tokio::join!(model_fut, effort_fut);
+        let resp = model_res?;
+        if let Some(updated) = extract_config_option_values(&resp, "model") {
+            conversation.advertised_models = Some(updated);
+        }
+        if let Some(current_effort) = extract_config_current_value(&resp, "thought_level") {
+            conversation.configured_effort = Some(current_effort);
+        }
+        conversation.configured_model = Some(agy_model);
+        if let Ok(effort_resp) = effort_res {
+            let applied = extract_config_current_value(&effort_resp, "thought_level")
+                .unwrap_or_else(|| eff.to_owned());
+            conversation.configured_effort = Some(applied);
+        }
+        return Ok(());
+    }
+    if need_model {
         let resp = conversation
             .server
             .rpc(
@@ -835,8 +1495,8 @@ async fn configure_session(
     }
     if agy_model == model_id {
         if let Some(eff) = effort {
-            if conversation.configured_effort.as_deref() != Some(eff) {
-                let _ = conversation
+            if conversation.configured_effort.as_deref() != Some(eff)
+                && conversation
                     .server
                     .rpc(
                         "session/set_config_option",
@@ -846,7 +1506,9 @@ async fn configure_session(
                             "value": eff,
                         }),
                     )
-                    .await;
+                    .await
+                    .is_ok()
+            {
                 conversation.configured_effort = Some(eff.to_owned());
             }
         }
@@ -882,17 +1544,48 @@ pub fn agy_model_value(
     model_id.to_owned()
 }
 
+fn quota_error_429(text: &str) -> ProviderError {
+    ProviderError::Http {
+        status: 429,
+        retry_after: None,
+        message: format!("Antigravity CLI quota exhausted: {}", text.trim()),
+    }
+}
+
+fn quota_error_from_rpc(message: &str) -> Option<ProviderError> {
+    (message.contains("RESOURCE_EXHAUSTED")
+        || message.contains("code 429")
+        || message.contains("Quota reached")
+        || message.contains("quota reached"))
+    .then(|| quota_error_429(message))
+}
+
 pub fn quota_notice_error(text: &str) -> Option<ProviderError> {
-    if text.contains("RESOURCE_EXHAUSTED")
-        || text.contains("code 429")
-        || text.contains("Quota reached")
-        || text.contains("quota reached")
-    {
-        return Some(ProviderError::Http {
-            status: 429,
-            retry_after: None,
-            message: format!("Antigravity CLI quota exhausted: {}", text.trim()),
-        });
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let has_notice_prefix = trimmed.starts_with('⚠')
+            || trimmed.starts_with("API error:")
+            || trimmed.starts_with("Error:")
+            || trimmed.starts_with("Quota reached")
+            || trimmed.starts_with("You have exhausted your capacity")
+            || trimmed.starts_with("TerminalQuotaError")
+            || trimmed.starts_with('{');
+        let has_quota_phrase = trimmed.contains("RESOURCE_EXHAUSTED")
+            || trimmed.contains("code 429")
+            || trimmed.contains("\"code\": 429")
+            || trimmed.contains("\"status\": 429")
+            || trimmed.contains("Quota reached")
+            || trimmed.contains("quota reached")
+            || trimmed.contains("exhausted your capacity");
+        if (has_notice_prefix && has_quota_phrase)
+            || (trimmed.len() <= 200
+                && (trimmed.starts_with("RESOURCE_EXHAUSTED") || trimmed.starts_with("code 429")))
+        {
+            return Some(quota_error_429(text));
+        }
     }
     None
 }
@@ -1001,9 +1694,10 @@ const MAX_TRANSCRIPT_BYTES: usize = 100 * 1024;
 /// process restart or session resume.
 const MAX_OLD_TOOL_OUTPUT_BYTES: usize = 1_500;
 
-fn trailing_tool_messages(messages: &[Value]) -> impl Iterator<Item = &Value> {
+fn trailing_tool_messages<T: Borrow<Value>>(messages: &[T]) -> impl Iterator<Item = &Value> {
     messages
         .iter()
+        .map(Borrow::borrow)
         .rev()
         .take_while(|m| {
             matches!(
@@ -1012,6 +1706,26 @@ fn trailing_tool_messages(messages: &[Value]) -> impl Iterator<Item = &Value> {
             )
         })
         .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+}
+
+fn collect_trailing_developer_notes(messages: &[Arc<Value>], already_delivered: usize) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (idx, msg) in messages.iter().enumerate().rev() {
+        let role = msg.get("role").and_then(Value::as_str);
+        if !matches!(role, Some("tool" | "developer")) {
+            break;
+        }
+        if idx >= already_delivered && role == Some("developer") {
+            if let Some(text) = msg.get("content").and_then(Value::as_str) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    notes.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    notes.reverse();
+    notes
 }
 
 fn truncate_utf8_middle(text: &str, max_bytes: usize) -> String {
@@ -1030,22 +1744,32 @@ fn truncate_utf8_middle(text: &str, max_bytes: usize) -> String {
     )
 }
 
-pub(crate) fn format_transcript(messages: &[Value]) -> String {
+pub(crate) fn format_transcript<T: Borrow<Value>>(messages: &[T]) -> String {
     let last_user_idx = messages
         .iter()
-        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"));
+        .rposition(|m| m.borrow().get("role").and_then(Value::as_str) == Some("user"));
     let mut entries: Vec<String> = Vec::new();
     let mut saw_non_user_before = false;
 
     for (idx, msg) in messages.iter().enumerate() {
+        let msg = msg.borrow();
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
         if role == "system" {
             continue;
         }
         let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
-        if content.trim().is_empty() {
+        let has_images = msg
+            .get("images")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        if content.trim().is_empty() && !has_images {
             continue;
         }
+        let content = if content.trim().is_empty() {
+            "[image attached]"
+        } else {
+            content
+        };
         let formatted = match role {
             "user" => {
                 if saw_non_user_before {
@@ -1116,6 +1840,20 @@ pub(crate) fn format_transcript(messages: &[Value]) -> String {
     out
 }
 
+pub(crate) fn extract_message_images(msg: &Value) -> Vec<(String, String)> {
+    let Some(items) = msg.get("images").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let media_type = item.get("media_type").and_then(Value::as_str)?;
+            let data = item.get("data").and_then(Value::as_str)?;
+            Some((media_type.to_owned(), data.to_owned()))
+        })
+        .collect()
+}
+
 pub(crate) fn build_prompt_blocks(pending_system: Option<String>, prompt_text: &str) -> Vec<Value> {
     let mut blocks = Vec::with_capacity(2);
     if let Some(sys) = pending_system {
@@ -1125,6 +1863,22 @@ pub(crate) fn build_prompt_blocks(pending_system: Option<String>, prompt_text: &
         }));
     }
     blocks.push(json!({ "type": "text", "text": prompt_text }));
+    blocks
+}
+
+pub(crate) fn build_prompt_blocks_with_images(
+    pending_system: Option<String>,
+    prompt_text: &str,
+    images: &[(String, String)],
+) -> Vec<Value> {
+    let mut blocks = build_prompt_blocks(pending_system, prompt_text);
+    for (media_type, data) in images {
+        blocks.push(json!({
+            "type": "image",
+            "data": data,
+            "mimeType": media_type,
+        }));
+    }
     blocks
 }
 
@@ -1140,9 +1894,10 @@ pub(crate) fn extract_config_current_value(payload: &Value, config_id: &str) -> 
 }
 
 /// Starts the account's `agy acp` process in the background while the user
-/// opens a session or types, taking the cold start (about 1.5s) out of the
-/// first turn. With a `session_key` it also leaves that conversation's ACP
-/// session open and configured.
+/// opens a session or types, taking the cold start (about 1.8s) out of the
+/// first turn. Keeps a pre-opened, model-configured ACP session ready: under
+/// `session_key` when provided, or as a warm spare per `(account_key, cwd)`
+/// for the first unkeyed/new session to claim.
 pub fn prewarm_antigravity_host(
     cred: AgyCredential,
     cwd: PathBuf,
@@ -1150,67 +1905,149 @@ pub fn prewarm_antigravity_host(
     model: Option<String>,
     effort: Option<String>,
 ) {
+    prewarm_antigravity_host_with_tools(cred, cwd, session_key, model, effort, Vec::new());
+}
+
+/// Same as [`prewarm_antigravity_host`], pre-advertising `tools` on the spawned
+/// `agy acp` process so Turn 1 hits an exact `tools_key` match with zero
+/// `notifications/tools/list_changed` round-trip.
+pub fn prewarm_antigravity_host_with_tools(
+    cred: AgyCredential,
+    cwd: PathBuf,
+    session_key: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    tools: Vec<McpToolDefinition>,
+) {
     static PREWARMING: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let slot_key = slot_key(
-        &agy_credential_key(&cred),
-        session_key.as_deref().unwrap_or_default(),
+    let account_key = agy_credential_key(&cred);
+    let session_key = session_key.filter(|s| !s.trim().is_empty());
+    let named_slot_key = session_key.as_deref().map(|id| slot_key(&account_key, id));
+    let base_key = named_slot_key
+        .clone()
+        .unwrap_or_else(|| format!("{account_key}::__spare__:{}", canonical_cwd(&cwd).display()));
+    // Include model, effort, and tools_key in the cooldown key so switching
+    // model, effort, or mode immediately re-configures the warm unprompted ACP
+    // session instead of waiting out the 30s cooldown.
+    let tools_key = tools_fingerprint(&tools);
+    let cooldown_key = format!(
+        "{base_key}|{}|{}|{tools_key}",
+        model.as_deref().unwrap_or(""),
+        effort.as_deref().unwrap_or("")
     );
     let now = Instant::now();
     {
         let mut map = lock(PREWARMING.get_or_init(Mutex::default));
+        if map.len() > 128 {
+            map.retain(|_, last| now.saturating_duration_since(*last) < PREWARM_COOLDOWN);
+        }
         if map
-            .get(&slot_key)
+            .get(&cooldown_key)
             .is_some_and(|last| now.saturating_duration_since(*last) < PREWARM_COOLDOWN)
         {
             return;
         }
-        map.insert(slot_key.clone(), now);
+        map.insert(cooldown_key, now);
     }
     let Ok(client) = crate::provider::shared_http_client(crate::provider::PRODUCTION_CONNECT_TIMEOUT)
     else {
         return;
     };
     handle.spawn(async move {
-        let Ok(account) = Account::stage(&cred) else {
+        let Ok(account) = Account::stage_async(&cred).await else {
             return;
         };
-        let slot = session_key.map(|_| conversation_slot(&slot_key));
-        let mut held = match &slot {
-            Some(slot) => Some(slot.lock().await),
-            None => None,
+        let bridge_cwd = account.bridge_cwd();
+        let session_cwd = if ensure_bridge_cwd_async(&bridge_cwd).await.is_ok() {
+            bridge_cwd
+        } else {
+            cwd.clone()
         };
-        if held.as_ref().is_some_and(|conversation| conversation.is_some()) {
-            return;
+        let slot = match named_slot_key {
+            Some(ref key) => conversation_slot(key),
+            None => spare_slot(&account.key, &cwd),
+        };
+        let mut held = slot.lock().await;
+        if held.is_none() && named_slot_key.is_some() {
+            *held = claim_spare_conversation(&account, &cwd).await;
         }
-        let _attaching = ATTACHING.lock().await;
-        // Any process of the account will do: the first turn swaps in its tools.
-        let server = match account_servers(&account.key).into_iter().next() {
-            // Already warm, and no conversation to prepare a session for.
-            Some(_) if held.is_none() => return,
-            Some(server) => server,
-            None => {
-                let spawned =
-                    spawn_server(&client, &account, &cwd, Vec::new(), tools_fingerprint(&[])).await;
-                let Ok(server) = spawned else {
+        if let Some(conv) = held.as_mut() {
+            if !conv.delivered.is_empty() {
+                return;
+            }
+            if conv.server.is_alive()
+                && conv.server.credential_version == account.credential_version
+                && conv.last_used.elapsed() <= IDLE_RETIRE
+            {
+                if !tools.is_empty()
+                    && conv.server.tools_key() != tools_key
+                    && !conv.server.advertises_superset(&tools)
+                {
+                    let _attaching = ATTACHING.lock().await;
+                    if conv.server.tools_key() != tools_key && !conv.server.advertises_superset(&tools) {
+                        if let Some(_swap_guard) =
+                            conv.server.try_begin_tool_swap(Some(&conv.session_id))
+                        {
+                            conv.server.set_tools(tools, tools_key).await;
+                        }
+                    }
+                }
+                if let Some(model_id) = model.as_deref().filter(|m| !m.trim().is_empty()) {
+                    let _ = configure_session(conv, model_id, effort.as_deref()).await;
+                }
+                conv.last_used = Instant::now();
+                return;
+            }
+        }
+        *held = None;
+        let (server, _attach_guard) = {
+            let _attaching = ATTACHING.lock().await;
+            let servers = account_servers(&account.key);
+            let server = if let Some(s) = servers.iter().find(|s| {
+                s.credential_version == account.credential_version && s.tools_key() == tools_key
+            }) {
+                Arc::clone(s)
+            } else if let Some(swap_target) = servers.iter().find_map(|s| {
+                if s.credential_version != account.credential_version {
+                    return None;
+                }
+                if tools.is_empty() {
+                    return Some((Arc::clone(s), None));
+                }
+                s.try_begin_tool_swap(None)
+                    .map(|guard| (Arc::clone(s), Some(guard)))
+            }) {
+                let (s, swap_guard) = swap_target;
+                if swap_guard.is_some() && !tools.is_empty() {
+                    s.set_tools(tools, tools_key).await;
+                }
+                let guard = s.begin_attach();
+                drop(swap_guard);
+                drop(guard);
+                s
+            } else {
+                let Ok(server) =
+                    spawn_server(&client, &account, &session_cwd, tools, tools_key).await
+                else {
                     return;
                 };
                 server
-            }
+            };
+            let guard = server.begin_attach();
+            (server, guard)
         };
-        // A process pays its cold start on the first session it opens.
-        let Ok(mut conversation) = Conversation::open(server, &cwd).await else {
-            return;
-        };
-        let Some(held) = held.as_mut() else {
+        // A process pays its cold start on the first session it opens (~1.2s),
+        // then subsequent sessions on the same process open in ~9ms.
+        let Ok(mut conversation) = Conversation::open(server, &session_cwd).await else {
             return;
         };
         if let Some(model_id) = model.as_deref().filter(|m| !m.trim().is_empty()) {
             let _ = configure_session(&mut conversation, model_id, effort.as_deref()).await;
         }
-        **held = Some(conversation);
+        *held = Some(conversation);
     });
 }
 
@@ -1238,6 +2075,37 @@ fn ensure_staged_credentials(
         guard.clear();
     }
     guard.insert(gemini_dir.to_path_buf(), cred_version.to_owned());
+    Ok(())
+}
+
+async fn ensure_bridge_cwd_async(bridge_cwd: &Path) -> Result<(), String> {
+    let dir = bridge_cwd.to_path_buf();
+    tokio::task::spawn_blocking(move || ensure_bridge_cwd(&dir))
+        .await
+        .map_err(|e| format!("Failed to create bridge cwd task: {e}"))?
+}
+
+fn ensure_bridge_cwd(bridge_cwd: &Path) -> Result<(), String> {
+    static CREATED: OnceLock<std::sync::Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    {
+        let guard = CREATED
+            .get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.contains(bridge_cwd) && bridge_cwd.is_dir() {
+            return Ok(());
+        }
+    }
+    std::fs::create_dir_all(bridge_cwd)
+        .map_err(|e| format!("Failed to create bridge cwd: {e}"))?;
+    let mut guard = CREATED
+        .get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 64 {
+        guard.clear();
+    }
+    guard.insert(bridge_cwd.to_path_buf());
     Ok(())
 }
 
@@ -1277,10 +2145,12 @@ fn write_bridge_agent(gemini_dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to write bridge agent definition: {e}"))
 }
 
-fn tools_fingerprint(tools: &[McpToolDefinition]) -> String {
+pub(super) fn tools_fingerprint(tools: &[McpToolDefinition]) -> String {
     let mut s = String::new();
     for t in tools {
         s.push_str(&t.name);
+        s.push(':');
+        s.push_str(&t.description);
         s.push(':');
         if let Ok(schema) = serde_json::to_string(&t.input_schema) {
             s.push_str(&schema);
@@ -1370,6 +2240,659 @@ mod tests {
         assert!(pool().conversations.contains_key(&key));
         release_conversation("account-under-test", "released-session");
         assert!(!pool().conversations.contains_key(&key));
-        assert!(!has_active_parked_prompt("account-under-test", "released-session"));
+        let fresh = conversation_slot(&key);
+        assert!(fresh.try_lock().is_ok_and(|c| c.is_none()));
+        drop(fresh);
+        release_conversation("account-under-test", "released-session");
+        assert!(!pool().conversations.contains_key(&key));
+    }
+
+    #[test]
+    fn spare_slot_key_isolates_accounts_and_normalizes_cwd() {
+        let tmp = std::env::temp_dir();
+        let a = spare_slot_key("acct-a", &tmp);
+        let b = spare_slot_key("acct-b", &tmp);
+        assert_ne!(a, b);
+        let dot = spare_slot_key("acct-a", &tmp.join("."));
+        assert_eq!(a, dot);
+        let other = spare_slot_key("acct-a", &tmp.join("nonexistent-sub-xyz"));
+        assert_ne!(a, other);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_spare_conversation_is_claimed_once_and_reused_by_attach() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nc_available = std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).any(|d| d.join("nc").is_file()))
+            .unwrap_or_else(|| Path::new("/usr/bin/nc").is_file());
+        if !nc_available {
+            return;
+        }
+
+        let unique = format!(
+            "slim-agy-spare-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let tmp = std::env::temp_dir().join(&unique);
+        let gemini_dir = tmp.join("gemini");
+        let work_dir = tmp.join("work");
+        let other_dir = tmp.join("other");
+        std::fs::create_dir_all(&gemini_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let log_file = tmp.join("rpc.log");
+        let mock_bin = tmp.join("mock-agy.sh");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      printf 'initialize\n' >> "{log}"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"warm-sess-1","configOptions":[{{"id":"model","currentValue":"default-model","options":[{{"value":"default-model"}},{{"value":"gemini-4-carbon"}}]}},{{"id":"thought_level","currentValue":"medium","options":[{{"value":"low"}},{{"value":"medium"}},{{"value":"high"}}]}}]}}}}\n' "$id"
+      printf 'session/new\n' >> "{log}"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      printf 'session/set_config_option\n' >> "{log}"
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      printf 'session/close\n' >> "{log}"
+      ;;
+  esac
+done
+"#,
+            log = log_file.display()
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_bin, perms).unwrap();
+
+        struct Cleanup {
+            account_key: String,
+            dir: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut p = pool();
+                p.spares.retain(|(acct, _), _| acct != &self.account_key);
+                p.servers.retain(|s| s.account_key != self.account_key);
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        let account_key = format!("acct-{unique}");
+        let _cleanup = Cleanup {
+            account_key: account_key.clone(),
+            dir: tmp.clone(),
+        };
+
+        let account = Account {
+            key: account_key.clone(),
+            gemini_dir: gemini_dir.clone(),
+            credential_version: "v1".into(),
+        };
+        let server = AgyServer::spawn(
+            &mock_bin,
+            &gemini_dir,
+            &work_dir,
+            account_key.clone(),
+            "v1".into(),
+            Vec::new(),
+            tools_fingerprint(&[]),
+        )
+        .await
+        .unwrap();
+        pool().servers.push(Arc::clone(&server));
+
+        let mut conv = Conversation::open(Arc::clone(&server), &work_dir)
+            .await
+            .unwrap();
+        configure_session(&mut conv, "gemini-4-carbon", Some("high"))
+            .await
+            .unwrap();
+        {
+            let spare = spare_slot(&account.key, &work_dir);
+            *spare.lock().await = Some(conv);
+        }
+
+        // Mismatched cwd, account, or credential version must not claim the spare.
+        assert!(claim_spare_conversation(&account, &other_dir).await.is_none());
+        let other_account = Account {
+            key: format!("other-{unique}"),
+            gemini_dir: gemini_dir.clone(),
+            credential_version: "v1".into(),
+        };
+        assert!(claim_spare_conversation(&other_account, &work_dir).await.is_none());
+        let stale_cred_account = Account {
+            key: account_key.clone(),
+            gemini_dir: gemini_dir.clone(),
+            credential_version: "v2".into(),
+        };
+
+        // Claiming with matching account + cwd succeeds once and drains the spare.
+        let claimed = claim_spare_conversation(&account, &work_dir)
+            .await
+            .expect("matching warm spare should be claimed");
+        assert_eq!(claimed.session_id, "warm-sess-1");
+        assert!(claim_spare_conversation(&account, &work_dir).await.is_none());
+
+        // `attach` + `configure_session` reuses the claimed conversation in-place
+        // without opening a second ACP session or re-sending matching config RPCs.
+        let client = reqwest::Client::new();
+        let tools = Arc::new(vec![McpToolDefinition {
+            name: "read".into(),
+            description: "Read a file".into(),
+            input_schema: json!({ "type": "object" }),
+        }]);
+        let input = AcpStepInput {
+            model: "gemini-4-carbon".into(),
+            effort: Some("high".into()),
+            system_prompt: "You are Slim.".into(),
+            messages: vec![Arc::new(json!({ "role": "user", "content": "hi" }))],
+            precomputed_message_ids: Vec::new(),
+            tools_key: tools_fingerprint(&tools),
+            tools,
+            credential: AgyCredential {
+                access: "ya29.test".into(),
+                refresh: String::new(),
+                expires_ms: u64::MAX / 2,
+                email: None,
+                account_id: None,
+            },
+            cwd: work_dir.clone(),
+            session_key: "unkeyed-session".into(),
+            ephemeral: false,
+        };
+        let ids = message_ids(&input.messages);
+        let mut slot = Some(claimed);
+        attach(&client, &account, &input, &ids, &mut slot)
+            .await
+            .unwrap();
+        let attached = slot.as_mut().unwrap();
+        assert_eq!(attached.session_id, "warm-sess-1");
+        configure_session(attached, &input.model, input.effort.as_deref())
+            .await
+            .unwrap();
+
+        // Stale credential version rejects a parked spare instead of reusing it.
+        {
+            let spare = spare_slot(&account.key, &work_dir);
+            *spare.lock().await = slot.take();
+        }
+        assert!(claim_spare_conversation(&stale_cred_account, &work_dir).await.is_none());
+
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        let new_count = log.lines().filter(|l| *l == "session/new").count();
+        let cfg_count = log.lines().filter(|l| *l == "session/set_config_option").count();
+        assert_eq!(new_count, 1, "expected exactly 1 session/new, log:\n{log}");
+        assert_eq!(
+            cfg_count, 2,
+            "expected only prewarm's model + effort config RPCs, log:\n{log}"
+        );
+    }
+
+    #[test]
+    fn extract_prompt_usage_parses_live_acp_usage_and_cache_breakdown() {
+        let live = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 3150,
+                "outputTokens": 224,
+                "cachedReadTokens": 0,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 141,
+                "totalTokens": 3374
+            }
+        });
+        assert_eq!(
+            extract_prompt_usage(&live),
+            Some((
+                UsageBreakdown {
+                    uncached_input_tokens: 3150,
+                    cache_write_tokens: 0,
+                    cache_read_tokens: 0,
+                    output_tokens: 224,
+                    reasoning_tokens: 141,
+                    usage_unknown: false,
+                },
+                3150,
+                224,
+            ))
+        );
+
+        // ACP exclusive `inputTokens` (real `agy acp` behavior where `cachedReadTokens` can
+        // exceed `inputTokens`, and must never collapse `uncached_input_tokens` to 0).
+        let acp_exclusive = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 6846,
+                "outputTokens": 1567,
+                "cachedReadTokens": 149655,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 200,
+                "totalTokens": 158068
+            }
+        });
+        assert_eq!(
+            extract_prompt_usage(&acp_exclusive),
+            Some((
+                UsageBreakdown {
+                    uncached_input_tokens: 6846,
+                    cache_write_tokens: 0,
+                    cache_read_tokens: 149655,
+                    output_tokens: 1567,
+                    reasoning_tokens: 200,
+                    usage_unknown: false,
+                },
+                156501,
+                1567,
+            ))
+        );
+
+        // ACP exclusive `inputTokens` even when `cachedReadTokens < inputTokens` (no `totalTokens`).
+        let acp_exclusive_small_cache = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 5000,
+                "outputTokens": 300,
+                "cachedReadTokens": 3200,
+                "cachedWriteTokens": 800,
+                "thoughtTokens": 50
+            }
+        });
+        assert_eq!(
+            extract_prompt_usage(&acp_exclusive_small_cache),
+            Some((
+                UsageBreakdown {
+                    uncached_input_tokens: 5000,
+                    cache_write_tokens: 800,
+                    cache_read_tokens: 3200,
+                    output_tokens: 300,
+                    reasoning_tokens: 50,
+                    usage_unknown: false,
+                },
+                9000,
+                300,
+            ))
+        );
+
+        // Inclusive `inputTokens` explicitly proven by `totalTokens == input + output`.
+        let inclusive_proven = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 5000,
+                "outputTokens": 300,
+                "cachedReadTokens": 3200,
+                "cachedWriteTokens": 800,
+                "thoughtTokens": 50,
+                "totalTokens": 5300
+            }
+        });
+        assert_eq!(
+            extract_prompt_usage(&inclusive_proven),
+            Some((
+                UsageBreakdown {
+                    uncached_input_tokens: 1000,
+                    cache_write_tokens: 800,
+                    cache_read_tokens: 3200,
+                    output_tokens: 300,
+                    reasoning_tokens: 50,
+                    usage_unknown: false,
+                },
+                5000,
+                300,
+            ))
+        );
+
+        assert_eq!(
+            extract_prompt_usage(&json!({ "stopReason": "end_turn" })),
+            None
+        );
+    }
+
+    #[test]
+    fn turn_output_finish_emits_usage_breakdown_and_usage_before_stopped() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let output = TurnOutput {
+            events: &tx,
+            emitted_any: true,
+            in_reasoning: false,
+            text_tail: String::new(),
+        };
+        let emitted = output
+            .finish(Ok(json!({
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 3150,
+                    "outputTokens": 224,
+                    "cachedReadTokens": 0,
+                    "cachedWriteTokens": 0,
+                    "thoughtTokens": 141,
+                    "totalTokens": 3374
+                }
+            })))
+            .unwrap();
+        assert!(emitted);
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::UsageBreakdown {
+                    usage: UsageBreakdown {
+                        uncached_input_tokens: 3150,
+                        cache_write_tokens: 0,
+                        cache_read_tokens: 0,
+                        output_tokens: 224,
+                        reasoning_tokens: 141,
+                        usage_unknown: false,
+                    },
+                },
+                ProviderEvent::Usage {
+                    input_tokens: 3150,
+                    output_tokens: 224,
+                },
+                ProviderEvent::Stopped {
+                    reason: "stop".into(),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn drive_turn_emits_tool_queue_continuation_only_for_resumed_serial_calls() {
+        async fn run_case(
+            resumed: bool,
+            send_usage_update: bool,
+        ) -> Vec<ProviderEvent> {
+            let (updates_tx, updates_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (calls_tx, calls_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_prompt_tx, prompt_rx) = oneshot::channel::<RpcResult>();
+            let mut streams = SessionStreams {
+                updates: updates_rx,
+                calls: calls_rx,
+            };
+            let mut prompt = Some(prompt_rx);
+            let mut parked = HashMap::new();
+            let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+
+            if send_usage_update {
+                updates_tx
+                    .send(SessionUpdateEvent::Other(json!({
+                        "sessionUpdate": "usage_update",
+                        "used": 956,
+                        "size": 1048576
+                    })))
+                    .unwrap();
+            }
+            let (reply_tx, _reply_rx) = oneshot::channel();
+            calls_tx
+                .send(ParkedToolCall {
+                    call_id: "call-1".into(),
+                    session_id: None,
+                    name: "read".into(),
+                    arguments: json!({ "path": "a.rs" }),
+                    reply: reply_tx,
+                })
+                .unwrap();
+
+            let emitted = drive_turn_streams(
+                &mut streams,
+                &mut prompt,
+                &mut parked,
+                &events_tx,
+                Instant::now(),
+                resumed,
+            )
+            .await
+            .unwrap();
+            assert!(emitted);
+            let mut events = Vec::new();
+            while let Ok(ev) = events_rx.try_recv() {
+                events.push(ev);
+            }
+            events
+        }
+
+        let resumed_serial = run_case(true, false).await;
+        assert!(
+            resumed_serial.ends_with(&[
+                ProviderEvent::ToolQueueContinuation,
+                ProviderEvent::Stopped {
+                    reason: "tool_calls".into(),
+                },
+            ]),
+            "expected ToolQueueContinuation before Stopped, got {resumed_serial:?}"
+        );
+
+        let resumed_with_inference = run_case(true, true).await;
+        assert!(
+            !resumed_with_inference.contains(&ProviderEvent::ToolQueueContinuation),
+            "unexpected ToolQueueContinuation after usage_update: {resumed_with_inference:?}"
+        );
+
+        let initial_turn = run_case(false, false).await;
+        assert!(
+            !initial_turn.contains(&ProviderEvent::ToolQueueContinuation),
+            "unexpected ToolQueueContinuation on non-resumed turn: {initial_turn:?}"
+        );
+    }
+
+    #[test]
+    fn live_session_delta_skips_leading_assistant_only_on_clean_continuation() {
+        let msgs = vec![
+            json!({ "role": "assistant", "content": "Long previous reply already inside agy." }),
+            json!({ "role": "user", "content": "Next question" }),
+        ];
+        // Clean continuation on live ACP session strips echoed assistant reply.
+        let clean = live_session_delta(&msgs, true);
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean[0]["role"], "user");
+        assert_eq!(format_transcript(clean), "Next question");
+
+        // Fresh/restarted or interrupted session keeps full delta.
+        let fresh = live_session_delta(&msgs, false);
+        assert_eq!(fresh.len(), 2);
+        assert!(format_transcript(fresh).contains("[previous assistant]"));
+
+        // Developer note between assistant and user is preserved.
+        let with_dev = vec![
+            json!({ "role": "assistant", "content": "Prev" }),
+            json!({ "role": "developer", "content": "Mode update" }),
+            json!({ "role": "user", "content": "Go" }),
+        ];
+        let trimmed = live_session_delta(&with_dev, true);
+        assert_eq!(trimmed.len(), 2);
+        assert_eq!(trimmed[0]["role"], "developer");
+
+        // Never returns empty if delta somehow only contains assistant messages.
+        let only_assistant = vec![json!({ "role": "assistant", "content": "Solo" })];
+        assert_eq!(live_session_delta(&only_assistant, true).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn drive_turn_emits_tool_call_progress_and_heartbeat_for_acp_updates() {
+        let (updates_tx, updates_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (calls_tx, calls_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut streams = SessionStreams {
+            updates: updates_rx,
+            calls: calls_rx,
+        };
+        let (_done_tx, done_rx) = oneshot::channel::<RpcResult>();
+        let mut prompt = Some(done_rx);
+        let mut parked = HashMap::new();
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Reasoning chunk, then non-text usage_update (heartbeat), then tool_call announcement.
+        updates_tx
+            .send(SessionUpdateEvent::AgentThoughtChunk("planning".into()))
+            .unwrap();
+        updates_tx
+            .send(SessionUpdateEvent::Other(
+                json!({ "sessionUpdate": "usage_update", "used": 100, "size": 1000 }),
+            ))
+            .unwrap();
+        updates_tx
+            .send(SessionUpdateEvent::Other(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-1",
+                "name": "mcp__slim__write",
+                "rawInput": "{\"path\":\"a.rs\",\"content\":\"fn main() {}\"}"
+            })))
+            .unwrap();
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        calls_tx
+            .send(ParkedToolCall {
+                session_id: Some("sess".into()),
+                call_id: "tc-1".into(),
+                name: "write".into(),
+                arguments: json!({ "path": "a.rs" }),
+                reply: reply_tx,
+            })
+            .unwrap();
+
+        let emitted = drive_turn_streams(
+            &mut streams,
+            &mut prompt,
+            &mut parked,
+            &events_tx,
+            Instant::now(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(emitted);
+        let mut events = Vec::new();
+        while let Ok(ev) = events_rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events.contains(&ProviderEvent::Heartbeat),
+            "usage_update must emit Heartbeat: {events:?}"
+        );
+        let ended_pos = events
+            .iter()
+            .position(|e| matches!(e, ProviderEvent::ReasoningEnded));
+        let prog_pos = events.iter().position(|e| {
+            matches!(
+                e,
+                ProviderEvent::ToolCallProgress {
+                    name: Some(name),
+                    bytes,
+                } if name == "write" && *bytes > 0
+            )
+        });
+        assert!(
+            matches!((ended_pos, prog_pos), (Some(e), Some(p)) if e < p),
+            "ACP tool_call must end reasoning and emit ToolCallProgress: {events:?}"
+        );
+    }
+
+    #[test]
+    fn quota_notice_error_ignores_assistant_prose_and_flags_real_notices() {
+        assert!(quota_notice_error(
+            "When calling the API, handle HTTP code 429 and RESOURCE_EXHAUSTED with exponential backoff."
+        )
+        .is_none());
+        assert!(quota_notice_error("⚠ API error: RESOURCE_EXHAUSTED (code 429)").is_some());
+        assert!(quota_notice_error("Quota reached for Gemini 3. Reset in 1h.").is_some());
+        assert!(quota_error_from_rpc("server rejected: RESOURCE_EXHAUSTED").is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deliver_parked_results_forwards_trailing_developer_notes() {
+        let (server, _rx) = crate::provider::antigravity::server::test_dummy_server().await;
+        let streams = server.open_session("dev-sess");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let mut parked = HashMap::new();
+        parked.insert("tc-dev".to_owned(), reply_tx);
+        let mut conv = Conversation {
+            server,
+            session_id: "dev-sess".into(),
+            streams,
+            advertised_models: None,
+            configured_model: None,
+            configured_effort: None,
+            system_hash: 0,
+            delivered: vec![1, 2],
+            prompt: None,
+            parked,
+            last_completed_cleanly: false,
+            last_used: Instant::now(),
+        };
+        let msgs = vec![
+            Arc::new(json!({ "role": "user", "content": "check" })),
+            Arc::new(json!({ "role": "assistant", "content": "" })),
+            Arc::new(json!({ "role": "tool", "tool_call_id": "tc-dev", "content": "tool body" })),
+            Arc::new(json!({ "role": "developer", "content": "Turn budget low" })),
+        ];
+        let notes = collect_trailing_developer_notes(&msgs, conv.delivered.len());
+        conv.deliver_parked_results(&msgs, &notes);
+        let out = reply_rx.await.unwrap();
+        let text = match out.content.first() {
+            Some(super::super::mcp_bridge::McpContent::Text(t)) => t.as_str(),
+            _ => panic!("expected text content"),
+        };
+        assert!(text.contains("tool body"));
+        assert!(text.contains("[developer]\nTurn budget low"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ag1_and_ag2_swap_guard_and_idle_eviction_work() {
+        let (server, _rx) = crate::provider::antigravity::server::test_dummy_server().await;
+        // AG-1: While an attach guard is held, `try_begin_tool_swap` declines.
+        let attach_guard = server.begin_attach();
+        assert!(server.try_begin_tool_swap(None).is_none());
+        drop(attach_guard);
+
+        // Once swap begins, `is_swapping_tools()` warns the lock-free `attach` fast path.
+        let swap_guard = server.try_begin_tool_swap(None).expect("idle swap allowed");
+        assert!(server.is_swapping_tools());
+        drop(swap_guard);
+        assert!(!server.is_swapping_tools());
+
+        // AG-2: Small maps (<=8 spares / <=16 conversations) still evict idle conversations
+        // past IDLE_RETIRE, freeing the server's session route.
+        let streams = server.open_session("idle-sess");
+        let stale_conv = Conversation {
+            server: Arc::clone(&server),
+            session_id: "idle-sess".into(),
+            streams,
+            advertised_models: None,
+            configured_model: None,
+            configured_effort: None,
+            system_hash: 0,
+            delivered: Vec::new(),
+            prompt: None,
+            parked: HashMap::new(),
+            last_completed_cleanly: false,
+            last_used: Instant::now() - IDLE_RETIRE - Duration::from_secs(5),
+        };
+        let slot_k = slot_key("ag2-test-acct", "idle-sess");
+        {
+            let slot = conversation_slot(&slot_k);
+            *slot.lock().await = Some(stale_conv);
+        }
+        // Trigger `account_servers`, which evicts idle conversations even with <= 16 entries.
+        let _ = account_servers("ag2-test-acct");
+        assert!(
+            pool().conversations.get(&slot_k).is_none(),
+            "idle named session must be evicted past IDLE_RETIRE"
+        );
     }
 }

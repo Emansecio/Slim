@@ -129,8 +129,11 @@ use request_estimate::{
 #[cfg(test)]
 use stream_normalizer::sensitive_tool_arguments;
 pub(crate) use stream_normalizer::{
-    take_redacted_stream_chunk, tool_events_contain_sensitive_values, ProviderStreamNormalizer,
+    take_redacted_stream_chunk_filtered, tool_events_contain_sensitive_values,
+    ProviderStreamNormalizer, SecretStreamFilter,
 };
+#[cfg(test)]
+pub(crate) use stream_normalizer::take_redacted_stream_chunk;
 use tool_arguments::{
     assign_missing_call_ids, object_arguments, validate_tool_arguments, ArgumentShape,
 };

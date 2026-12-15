@@ -21,6 +21,9 @@ pub(super) struct ResponsesWire {
     /// Narrows the prompt cache key to one conversation, where the provider
     /// routes its cache by conversation.
     conversation_key: Option<String>,
+    /// Optional HTTP header that carries `conversation_key` for L7 prefix-cache
+    /// routing (e.g. `x-grok-conv-id` on xAI).
+    conversation_header: Option<&'static str>,
     /// Opts into server-side response storage for providers that support
     /// `previous_response_id` delta chains (ChatGPT Codex stays `store: false`).
     store_responses: bool,
@@ -45,6 +48,7 @@ impl ResponsesWire {
             max_output_tokens: super::DEFAULT_MAX_OUTPUT_TOKENS,
             extra_headers: Vec::new(),
             conversation_key: None,
+            conversation_header: None,
             store_responses: false,
         })
     }
@@ -55,6 +59,25 @@ impl ResponsesWire {
 
     pub(super) fn set_conversation_key(&mut self, key: String) {
         self.conversation_key = Some(key);
+    }
+
+    pub(super) fn set_conversation_header(&mut self, header: &'static str) {
+        self.conversation_header = Some(header);
+    }
+
+    pub(super) fn fork_conversation(&self) -> Option<Self> {
+        let mut parser = self.parser.fork_conversation()?;
+        parser.clear_session_id();
+        Some(Self {
+            parser,
+            endpoint: self.endpoint.clone(),
+            api_key: self.api_key.clone(),
+            max_output_tokens: self.max_output_tokens,
+            extra_headers: self.extra_headers.clone(),
+            conversation_key: Some(super::opencode::new_conversation_id()),
+            conversation_header: self.conversation_header,
+            store_responses: self.store_responses,
+        })
     }
 
     pub(super) fn scope_prompt_cache_key(&self, body: &mut Value) {
@@ -83,6 +106,9 @@ impl ResponsesWire {
             ("accept".into(), "text/event-stream".into()),
             ("content-type".into(), "application/json".into()),
         ];
+        if let (Some(header), Some(conv)) = (self.conversation_header, &self.conversation_key) {
+            headers.push((header.into(), conv.clone()));
+        }
         headers.extend(self.extra_headers.iter().cloned());
         headers
     }
@@ -107,6 +133,7 @@ impl ResponsesWire {
         messages: &[ProviderMessage],
         tools: &[Value],
     ) -> Result<PreparedProviderRequest, ProviderError> {
+        super::normalize_messages(messages)?;
         let (mut body, stable_prefixes) = self.parser.request_body_with_prefixes(messages, tools);
         body["max_output_tokens"] = Value::from(self.max_output_tokens);
         if self.store_responses {
@@ -127,7 +154,8 @@ impl ResponsesWire {
         owner: &dyn ProviderAdapter,
         messages: &[ProviderMessage],
     ) -> Result<PreparedProviderRequest, ProviderError> {
-        let (mut body, _) = self.parser.request_body_with_prefixes(messages, &[]);
+        super::normalize_messages(messages)?;
+        let (mut body, _) = self.parser.request_body_with_prefixes_uncached(messages, &[]);
         body["max_output_tokens"] = Value::from(self.max_output_tokens);
         harden_compaction_body(&mut body, false)?;
         let stable_prefixes = materialize_native_prompt_cache_key(&self.parser, &mut body);
@@ -181,11 +209,27 @@ impl WireAdapter {
         }
     }
 
+    pub(super) fn set_session_id(&mut self, session_id: String) {
+        match self {
+            Self::Chat(adapter) => adapter.set_session_id(&session_id),
+            Self::Responses(wire) => wire.set_conversation_key(session_id),
+            Self::Messages(_) => {}
+        }
+    }
+
     pub(super) fn push_extra_header(&mut self, name: &str, value: &str) {
         match self {
             Self::Chat(adapter) => adapter.config.push_extra_header(name, value),
             Self::Messages(adapter) => adapter.config.push_extra_header(name, value),
             Self::Responses(wire) => wire.extra_headers.push((name.into(), value.into())),
+        }
+    }
+
+    pub(super) fn fork_conversation(&self) -> Option<Self> {
+        match self {
+            Self::Chat(adapter) => adapter.fork_conversation().map(Self::Chat),
+            Self::Messages(adapter) => adapter.fork_conversation().map(Self::Messages),
+            Self::Responses(wire) => wire.fork_conversation().map(Self::Responses),
         }
     }
 

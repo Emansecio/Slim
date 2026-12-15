@@ -46,15 +46,39 @@ pub fn agy_credential_env() -> [(&'static str, &'static str); 2] {
     ]
 }
 
+pub(crate) const MAX_RFC3339_MS: u64 = 253_402_300_799_000;
+
 /// Stable, non-secret directory key isolating one Google account's `--gemini-dir`.
 pub fn agy_credential_key(cred: &AgyCredential) -> String {
-    let seed = cred
+    let email = cred
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let account_id = cred
         .account_id
         .as_deref()
-        .filter(|s| !s.is_empty())
-        .or(cred.email.as_deref().filter(|s| !s.is_empty()))
-        .unwrap_or(&cred.refresh);
-    let hash = Sha256::digest(seed.as_bytes());
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut h = Sha256::new();
+    // Prefer stable e-mail identity so gaining a `sub` during refresh does not
+    // move the staged directory. Callers passing an e-mail via `account_id`
+    // normalize onto the same key.
+    if let Some(email_id) = email.or_else(|| account_id.filter(|id| id.contains('@'))) {
+        h.update(b"email:");
+        h.update(email_id.to_ascii_lowercase().as_bytes());
+    } else if let Some(account_id) = account_id {
+        h.update(b"account:");
+        h.update(account_id.as_bytes());
+    } else if !cred.refresh.trim().is_empty() {
+        h.update(b"refresh:");
+        h.update(cred.refresh.as_bytes());
+    } else {
+        // Distinct raw access tokens without refresh/identity must not collide on "".
+        h.update(b"access:");
+        h.update(cred.access.trim().as_bytes());
+    }
+    let hash = h.finalize();
     let mut out = String::with_capacity(24);
     for b in &hash[..12] {
         use std::fmt::Write;
@@ -310,7 +334,9 @@ pub fn stage_agy_credentials(cred: &AgyCredential, gemini_dir: &Path) -> Result<
     });
     let bytes = serde_json::to_vec(&payload)
         .map_err(|e| format!("Failed to serialize agy credential: {e}"))?;
-    let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
+    static TMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = TMP_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = file.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
     std::fs::write(&tmp, &bytes).map_err(|e| format!("Failed to write agy credential: {e}"))?;
     #[cfg(unix)]
     {
@@ -537,9 +563,10 @@ fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
     Some(hours * 3600 + mins * 60)
 }
 
-/// Formats Unix milliseconds as `YYYY-MM-DDTHH:MM:SSZ`.
+/// Formats Unix milliseconds as `YYYY-MM-DDTHH:MM:SSZ`, clamping huge
+/// placeholder expiries to a valid 4-digit year (`9999-12-31T23:59:59Z`).
 pub(crate) fn format_rfc3339_ms(ms: u64) -> String {
-    let secs = ms / 1000;
+    let secs = ms.min(MAX_RFC3339_MS) / 1000;
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let hour = rem / 3600;
@@ -612,5 +639,20 @@ mod tests {
         let both = credential(Some("dev@example.com"), Some("1093"));
         assert!(identity_changed(&both, Some("dev@example.com"), Some("2204")));
         assert!(identity_changed(&both, Some("other@example.com"), Some("1093")));
+    }
+
+    #[test]
+    fn credential_key_stays_stable_across_sub_addition_and_distinguishes_raw_tokens() {
+        let pre = credential(Some("Dev@Example.com"), None);
+        let refreshed = credential(Some("dev@example.com"), Some("1093"));
+        assert_eq!(agy_credential_key(&pre), agy_credential_key(&refreshed));
+
+        let mut tok_a = credential(None, None);
+        tok_a.refresh.clear();
+        tok_a.access = "ya29.alpha".into();
+        let mut tok_b = tok_a.clone();
+        tok_b.access = "ya29.beta".into();
+        assert_ne!(agy_credential_key(&tok_a), agy_credential_key(&tok_b));
+        assert_eq!(format_rfc3339_ms(u64::MAX / 2), "9999-12-31T23:59:59Z");
     }
 }

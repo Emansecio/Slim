@@ -134,6 +134,76 @@ impl ThinkingAssembly {
     }
 }
 
+/// Precomputed first-byte filter for normalized sensitive values so stream
+/// redaction skips substring/prefix scans in O(1) when no secret first byte
+/// appears in a chunk or its tail window.
+#[derive(Clone)]
+pub(crate) struct SecretStreamFilter {
+    first_bytes: [bool; 256],
+    max_secret_len: usize,
+    has_secrets: bool,
+}
+
+impl SecretStreamFilter {
+    pub(crate) fn new(sensitive_values: &[String]) -> Self {
+        let mut first_bytes = [false; 256];
+        let mut max_secret_len = 0_usize;
+        let mut has_secrets = false;
+        for value in sensitive_values {
+            if let Some(&first) = value.as_bytes().first() {
+                first_bytes[usize::from(first)] = true;
+                max_secret_len = max_secret_len.max(value.len());
+                has_secrets = true;
+            }
+        }
+        Self {
+            first_bytes,
+            max_secret_len,
+            has_secrets,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_secrets(&self) -> bool {
+        self.has_secrets
+    }
+
+    #[inline]
+    pub(crate) fn may_match_slice(&self, bytes: &[u8]) -> bool {
+        self.has_secrets
+            && bytes
+                .iter()
+                .any(|&byte| self.first_bytes[usize::from(byte)])
+    }
+}
+
+/// Order- and duplicate-independent 64-bit fingerprint of the non-empty secret
+/// set so callers that already ran `ProviderEventRedactor` over the exact same
+/// secrets can skip duplicate stream redaction and tool-argument scanning.
+pub(crate) fn sensitive_values_fingerprint(values: &[String]) -> u64 {
+    let mut non_empty: Vec<&str> = values
+        .iter()
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .collect();
+    non_empty.sort_unstable();
+    non_empty.dedup();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mix = |hash: &mut u64, bytes: &[u8]| {
+        for &byte in bytes {
+            *hash ^= u64::from(byte);
+            *hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&mut hash, &(non_empty.len() as u64).to_le_bytes());
+    for value in non_empty {
+        mix(&mut hash, &(value.len() as u64).to_le_bytes());
+        mix(&mut hash, value.as_bytes());
+        mix(&mut hash, b"\0");
+    }
+    hash
+}
+
 /// Converts the raw provider event stream into the runtime ledger, redacting
 /// secrets on the fly and buffering streamed tool calls per adapter style.
 pub(crate) struct ProviderStreamNormalizer {
@@ -141,8 +211,12 @@ pub(crate) struct ProviderStreamNormalizer {
     next_seq: u64,
     openai_calls: Vec<BufferedToolCall>,
     anthropic_calls: Vec<BufferedToolCall>,
+    last_anthropic_start_index: Option<u32>,
     standalone_calls: Vec<BufferedToolCall>,
     sensitive_values: Vec<String>,
+    sensitive_filter: SecretStreamFilter,
+    sensitive_values_fp: u64,
+    pre_redacted_secrets_fp: Option<u64>,
     text_pending: String,
     reasoning_pending: String,
     reasoning_open: bool,
@@ -158,17 +232,34 @@ pub(crate) struct ProviderStreamNormalizer {
     input_usage_complete_seen: bool,
     output_usage_complete_seen: bool,
     preparing_tool_announced: bool,
+    started_at: Instant,
+    last_heartbeat_at: Option<Instant>,
+    last_preparing_detail: Option<String>,
+    saw_visible_output: bool,
 }
 
+/// Minimum interval between transient heartbeat phases emitted to the UI.
+const STREAM_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl ProviderStreamNormalizer {
+    pub(crate) fn sensitive_values_fingerprint(values: &[String]) -> u64 {
+        sensitive_values_fingerprint(values)
+    }
+
     pub(crate) fn new(kind: ProviderKind, next_seq: u64, sensitive_values: Vec<String>) -> Self {
+        let sensitive_filter = SecretStreamFilter::new(&sensitive_values);
+        let sensitive_values_fp = sensitive_values_fingerprint(&sensitive_values);
         Self {
             wire: Wire::of(kind),
             next_seq,
             openai_calls: Vec::new(),
             anthropic_calls: Vec::new(),
+            last_anthropic_start_index: None,
             standalone_calls: Vec::new(),
             sensitive_values,
+            sensitive_filter,
+            sensitive_values_fp,
+            pre_redacted_secrets_fp: None,
             text_pending: String::new(),
             reasoning_pending: String::new(),
             reasoning_open: false,
@@ -184,6 +275,10 @@ impl ProviderStreamNormalizer {
             input_usage_complete_seen: false,
             output_usage_complete_seen: false,
             preparing_tool_announced: false,
+            started_at: Instant::now(),
+            last_heartbeat_at: None,
+            last_preparing_detail: None,
+            saw_visible_output: false,
         }
     }
 
@@ -193,6 +288,25 @@ impl ProviderStreamNormalizer {
     ) -> Self {
         self.reasoning_classification = classification;
         self
+    }
+
+    /// Declares that the upstream transport (`ProviderEventRedactor`) already
+    /// redacted text/reasoning deltas and gated tool calls against the secret
+    /// set identified by `secrets_fp`. Only skips duplicate redaction when
+    /// `secrets_fp` matches this normalizer's own secret-set fingerprint.
+    pub(crate) fn with_pre_redacted_secrets_fp(mut self, secrets_fp: u64) -> Self {
+        self.pre_redacted_secrets_fp = Some(secrets_fp);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_redacted_for_secrets(&mut self, secrets_fp: u64) {
+        self.pre_redacted_secrets_fp = Some(secrets_fp);
+    }
+
+    #[inline]
+    fn is_pre_redacted(&self) -> bool {
+        self.pre_redacted_secrets_fp == Some(self.sensitive_values_fp)
     }
 
     /// Keeps the response's thinking blocks for the next request of the
@@ -351,19 +465,21 @@ impl ProviderStreamNormalizer {
             }
             let mut call_ids = std::collections::BTreeSet::new();
             let mut normalized = Vec::with_capacity(calls.len());
+            let skip_secret_check = self.is_pre_redacted();
             for call in &calls {
                 normalized.push(validate_buffered_call(call)?.into_owned());
-                if sensitive_tool_arguments(&call.arguments, &self.sensitive_values)
-                    || [
-                        call.id.as_deref().unwrap_or(""),
-                        call.name.as_deref().unwrap_or(""),
-                    ]
-                    .iter()
-                    .any(|value| {
-                        self.sensitive_values
-                            .iter()
-                            .any(|secret| !secret.is_empty() && value.contains(secret))
-                    })
+                if !skip_secret_check
+                    && (sensitive_tool_arguments(&call.arguments, &self.sensitive_values)
+                        || [
+                            call.id.as_deref().unwrap_or(""),
+                            call.name.as_deref().unwrap_or(""),
+                        ]
+                        .iter()
+                        .any(|value| {
+                            self.sensitive_values
+                                .iter()
+                                .any(|secret| !secret.is_empty() && value.contains(secret))
+                        }))
                 {
                     return Err(ProviderError::InvalidResponse {
                         message: "tool call contains registered sensitive material; use a configured credential reference".into(),
@@ -461,24 +577,26 @@ impl ProviderStreamNormalizer {
             ProviderEvent::ToolCallProgress { name, bytes } => {
                 self.on_tool_progress(app, name.as_deref(), bytes)
             }
+            ProviderEvent::Heartbeat => self.on_stream_heartbeat(app),
             ProviderEvent::ResponsesReasoning(mut state) => {
                 if state.provenance == 0 {
                     state.provenance = self.reasoning_provenance;
                 }
                 self.responses_reasoning.push(state);
-                Ok(())
+                self.on_stream_heartbeat(app)
             }
             ProviderEvent::ChatReasoning(mut state) => {
                 if state.provenance == 0 {
                     state.provenance = self.reasoning_provenance;
                 }
-                self.on_chat_reasoning(state)
+                self.on_chat_reasoning(state)?;
+                self.on_stream_heartbeat(app)
             }
             ProviderEvent::ThinkingBlock { index, fragment } => {
                 if let Some(thinking) = self.thinking.as_mut() {
                     thinking.push(index, fragment);
                 }
-                Ok(())
+                self.on_stream_heartbeat(app)
             }
             ProviderEvent::TextDelta(text) => self.emit_chunk(app, false, &text, false),
             ProviderEvent::ReasoningDelta(text) => {
@@ -496,6 +614,11 @@ impl ProviderStreamNormalizer {
             ProviderEvent::ResponseCacheHit => {
                 push_runtime_event(app, &mut self.next_seq, crate::EventKind::ResponseCacheHit)
             }
+            ProviderEvent::ToolQueueContinuation => push_runtime_event(
+                app,
+                &mut self.next_seq,
+                crate::EventKind::ToolQueueContinuation,
+            ),
             ProviderEvent::ResponseId(_) => Ok(()),
             ProviderEvent::Usage {
                 input_tokens,
@@ -557,17 +680,52 @@ impl ProviderStreamNormalizer {
         name: Option<&str>,
         bytes: u64,
     ) -> Result<(), ProviderError> {
+        let detail = tool_progress_detail(
+            name.map(|name| redact_values(&self.sensitive_values, name))
+                .as_deref(),
+            bytes,
+        );
+        self.last_preparing_detail = Some(detail.clone());
+        self.last_heartbeat_at = Some(Instant::now());
         push_runtime_transient_event(
             app,
             &mut self.next_seq,
             crate::EventKind::ProviderPhase {
                 phase: crate::provider::ProviderPhase::PreparingTool,
-                elapsed_ms: 0,
-                detail: Some(tool_progress_detail(
-                    name.map(|name| redact_values(&self.sensitive_values, name))
-                        .as_deref(),
-                    bytes,
-                )),
+                elapsed_ms: elapsed_millis(self.started_at).max(1),
+                detail: Some(detail),
+            },
+        )
+    }
+
+    fn on_stream_heartbeat(&mut self, app: &mut AppHandle) -> Result<(), ProviderError> {
+        if self
+            .last_heartbeat_at
+            .is_some_and(|at| at.elapsed() < STREAM_HEARTBEAT_INTERVAL)
+        {
+            return Ok(());
+        }
+        self.last_heartbeat_at = Some(Instant::now());
+        let elapsed_ms = elapsed_millis(self.started_at).max(1);
+        let (phase, detail) = if self.reasoning_open {
+            (
+                crate::provider::ProviderPhase::FirstSemantic,
+                Some("Thinking".to_owned()),
+            )
+        } else if let Some(detail) = self.last_preparing_detail.clone() {
+            (crate::provider::ProviderPhase::PreparingTool, Some(detail))
+        } else if self.saw_visible_output {
+            (crate::provider::ProviderPhase::FirstSemantic, None)
+        } else {
+            (crate::provider::ProviderPhase::FirstByte, None)
+        };
+        push_runtime_transient_event(
+            app,
+            &mut self.next_seq,
+            crate::EventKind::ProviderPhase {
+                phase,
+                elapsed_ms,
+                detail,
             },
         )
     }
@@ -719,10 +877,12 @@ impl ProviderStreamNormalizer {
         name: String,
     ) -> Result<(), ProviderError> {
         start_anthropic_call(&mut self.anthropic_calls, index, id, name.clone())?;
+        self.last_anthropic_start_index = Some(index);
         self.announce_preparing(app, &name)
     }
 
     fn on_anthropic_input(&mut self, index: u32, partial_json: &str) -> Result<(), ProviderError> {
+        self.last_anthropic_start_index = None;
         let Some(call) = self
             .anthropic_calls
             .iter_mut()
@@ -740,6 +900,9 @@ impl ProviderStreamNormalizer {
     }
 
     fn on_anthropic_stop(&mut self, index: u32) {
+        if self.last_anthropic_start_index == Some(index) {
+            self.last_anthropic_start_index = None;
+        }
         let Some(position) = self
             .anthropic_calls
             .iter()
@@ -754,10 +917,27 @@ impl ProviderStreamNormalizer {
     }
 
     fn on_legacy_call(&mut self, name: String, arguments: String) -> Result<(), ProviderError> {
-        if self.wire == Wire::Anthropic
-            && attach_legacy_call(&mut self.anthropic_calls, &name, &arguments)?
-        {
-            return Ok(());
+        if self.wire == Wire::Anthropic {
+            if let Some(start_idx) = self.last_anthropic_start_index.take() {
+                if let Some(position) = self
+                    .anthropic_calls
+                    .iter()
+                    .position(|call| call.index == Some(start_idx))
+                {
+                    if self.anthropic_calls[position].name.as_deref() == Some(name.as_str())
+                        && attach_legacy_call(
+                            std::slice::from_mut(&mut self.anthropic_calls[position]),
+                            &name,
+                            &arguments,
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            if attach_legacy_call(&mut self.anthropic_calls, &name, &arguments)? {
+                return Ok(());
+            }
         }
         if self.wire.is_openai() && attach_legacy_call(&mut self.openai_calls, &name, &arguments)? {
             return Ok(());
@@ -773,6 +953,7 @@ impl ProviderStreamNormalizer {
     }
 
     fn on_stopped(&mut self, app: &mut AppHandle, reason: String) -> Result<(), ProviderError> {
+        self.last_anthropic_start_index = None;
         if let Some(existing) = &self.stop_reason {
             if existing.trim().eq_ignore_ascii_case(reason.trim()) {
                 return Ok(());
@@ -817,18 +998,35 @@ impl ProviderStreamNormalizer {
         delta: &str,
         flush: bool,
     ) -> Result<(), ProviderError> {
+        let pre_redacted = self.is_pre_redacted();
         let pending = if reasoning {
             &mut self.reasoning_pending
         } else {
             &mut self.text_pending
         };
-        let text = take_redacted_stream_chunk(pending, delta, &self.sensitive_values, flush);
+        let text = if pre_redacted && pending.is_empty() {
+            if delta.is_empty() {
+                return Ok(());
+            }
+            delta.to_owned()
+        } else {
+            take_redacted_stream_chunk_filtered(
+                pending,
+                delta,
+                &self.sensitive_values,
+                &self.sensitive_filter,
+                flush,
+            )
+        };
         if text.is_empty() {
             return Ok(());
         }
+        self.last_heartbeat_at = Some(Instant::now());
         let kind = if reasoning {
             crate::EventKind::ReasoningDelta { text }
         } else {
+            self.saw_visible_output = true;
+            self.last_preparing_detail = None;
             crate::EventKind::AssistantTextDelta { text }
         };
         push_runtime_event(app, &mut self.next_seq, kind)
@@ -867,6 +1065,7 @@ pub(super) fn stop_requires_tool_calls(reason: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn take_redacted_stream_chunk(
     pending: &mut String,
     delta: &str,
@@ -874,44 +1073,109 @@ pub(crate) fn take_redacted_stream_chunk(
     flush: bool,
 ) -> String {
     if sensitive_values.is_empty() {
+        if pending.is_empty() {
+            return delta.to_owned();
+        }
+        pending.push_str(delta);
+        return std::mem::take(pending);
+    }
+    let filter = SecretStreamFilter::new(sensitive_values);
+    take_redacted_stream_chunk_filtered(pending, delta, sensitive_values, &filter, flush)
+}
+
+pub(crate) fn take_redacted_stream_chunk_filtered(
+    pending: &mut String,
+    delta: &str,
+    sensitive_values: &[String],
+    filter: &SecretStreamFilter,
+    flush: bool,
+) -> String {
+    if !filter.has_secrets() {
+        if pending.is_empty() {
+            return delta.to_owned();
+        }
         pending.push_str(delta);
         return std::mem::take(pending);
     }
     if pending.is_empty() {
+        if delta.is_empty() {
+            return String::new();
+        }
+        if !filter.may_match_slice(delta.as_bytes()) {
+            return delta.to_owned();
+        }
         // Nothing carried over: split the delta itself and keep only its tail.
         let split_at = if flush {
             delta.len()
         } else {
-            safe_stream_split(delta, sensitive_values)
+            safe_stream_split_filtered(delta, sensitive_values, filter)
         };
-        pending.push_str(&delta[split_at..]);
-        return redact_values(sensitive_values, &delta[..split_at]);
+        if split_at < delta.len() {
+            pending.push_str(&delta[split_at..]);
+        }
+        let head = &delta[..split_at];
+        if !filter.may_match_slice(head.as_bytes()) {
+            return head.to_owned();
+        }
+        return redact_values(sensitive_values, head);
     }
     pending.push_str(delta);
     let split_at = if flush {
         pending.len()
     } else {
-        safe_stream_split(pending, sensitive_values)
+        safe_stream_split_filtered(pending, sensitive_values, filter)
     };
-    let ready = redact_values(sensitive_values, &pending[..split_at]);
-    pending.drain(..split_at);
+    let head = &pending[..split_at];
+    let ready = if !filter.may_match_slice(head.as_bytes()) {
+        head.to_owned()
+    } else {
+        redact_values(sensitive_values, head)
+    };
+    if split_at == pending.len() {
+        pending.clear();
+    } else {
+        pending.drain(..split_at);
+    }
     ready
 }
 
 pub(super) fn safe_stream_split(input: &str, sensitive_values: &[String]) -> usize {
-    let held_bytes = sensitive_values
-        .iter()
-        .flat_map(|value| {
-            value
-                .char_indices()
-                .skip(1)
-                .take_while(|(index, _)| *index <= input.len())
-                .map(move |(index, _)| &value[..index])
-        })
-        .filter(|prefix| input.ends_with(prefix))
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
+    if sensitive_values.is_empty() || input.is_empty() {
+        return input.len();
+    }
+    let filter = SecretStreamFilter::new(sensitive_values);
+    safe_stream_split_filtered(input, sensitive_values, &filter)
+}
+
+pub(super) fn safe_stream_split_filtered(
+    input: &str,
+    sensitive_values: &[String],
+    filter: &SecretStreamFilter,
+) -> usize {
+    if !filter.has_secrets() || input.is_empty() || filter.max_secret_len <= 1 {
+        return input.len();
+    }
+    let bytes = input.as_bytes();
+    let max_prefix = filter.max_secret_len - 1;
+    let tail_start = bytes.len().saturating_sub(max_prefix);
+    let mut held_bytes = 0_usize;
+    for pos in tail_start..bytes.len() {
+        let first = bytes[pos];
+        if !filter.first_bytes[usize::from(first)] {
+            continue;
+        }
+        let suffix = &bytes[pos..];
+        let matched = sensitive_values.iter().any(|value| {
+            let v = value.as_bytes();
+            v.len() > suffix.len() && v[0] == first && v.starts_with(suffix)
+        });
+        if matched {
+            // Scanning from smallest `pos` upward finds the longest matching
+            // proper prefix first.
+            held_bytes = suffix.len();
+            break;
+        }
+    }
     let mut split_at = input.len().saturating_sub(held_bytes);
     // Nothing is held: a match cannot straddle the end of the input.
     if held_bytes == 0 {
@@ -920,9 +1184,10 @@ pub(super) fn safe_stream_split(input: &str, sensitive_values: &[String]) -> usi
     loop {
         let adjusted = sensitive_values
             .iter()
+            .filter(|value| !value.is_empty() && value.len() <= input.len())
             .flat_map(|value| {
                 input
-                    .match_indices(value)
+                    .match_indices(value.as_str())
                     .map(move |(start, _)| (start, start + value.len()))
             })
             .filter(|(start, end)| *start < split_at && split_at < *end)
@@ -944,6 +1209,7 @@ pub(super) fn event_closes_reasoning(event: &ProviderEvent) -> bool {
         }
         ProviderEvent::ToolCallStart { .. }
         | ProviderEvent::ToolCallInputDelta { .. }
+        | ProviderEvent::ToolCallProgress { .. }
         | ProviderEvent::ToolCallComplete { .. }
         | ProviderEvent::ToolCall { .. }
         | ProviderEvent::ContentBlockStop { .. }
@@ -1011,24 +1277,24 @@ pub(crate) fn tool_events_contain_sensitive_values(
                 id,
                 name,
                 arguments,
-            } => append_openai_delta(
+            } => append_openai_delta_str(
                 &mut calls,
                 *index,
-                id.clone(),
-                name.clone(),
-                arguments.clone(),
+                id.as_deref(),
+                name.as_deref(),
+                arguments,
             ),
-            ProviderEvent::ToolCallStart { index, id, name } => append_openai_delta(
+            ProviderEvent::ToolCallStart { index, id, name } => append_openai_delta_str(
                 &mut calls,
                 Some(*index),
-                Some(id.clone()),
-                Some(name.clone()),
-                String::new(),
+                Some(id.as_str()),
+                Some(name.as_str()),
+                "",
             ),
             ProviderEvent::ToolCallInputDelta {
                 index,
                 partial_json,
-            } => append_openai_delta(&mut calls, Some(*index), None, None, partial_json.clone()),
+            } => append_openai_delta_str(&mut calls, Some(*index), None, None, partial_json),
             ProviderEvent::ToolCallComplete {
                 id,
                 name,
@@ -1161,6 +1427,16 @@ pub(super) fn append_openai_delta(
     name: Option<String>,
     arguments: String,
 ) {
+    append_openai_delta_str(calls, index, id.as_deref(), name.as_deref(), &arguments);
+}
+
+fn append_openai_delta_str(
+    calls: &mut Vec<BufferedToolCall>,
+    index: Option<u32>,
+    id: Option<&str>,
+    name: Option<&str>,
+    arguments: &str,
+) {
     let id = id.filter(|id| !id.is_empty());
     let name = name.filter(|name| !name.trim().is_empty());
     if index.is_none() && id.is_none() && name.is_none() && arguments.is_empty() {
@@ -1168,14 +1444,20 @@ pub(super) fn append_openai_delta(
         return;
     }
     let by_index = index.and_then(|value| calls.iter().position(|call| call.index == Some(value)));
-    let by_id = id.as_ref().and_then(|value| {
+    let by_id = id.and_then(|value| {
         calls
             .iter()
-            .position(|call| call.id.as_ref() == Some(value))
+            .position(|call| call.id.as_deref() == Some(value))
     });
     if let (Some(index_position), Some(id_position)) = (by_index, by_id) {
         if index_position != id_position {
-            push_malformed(calls, index, id, name, arguments);
+            push_malformed(
+                calls,
+                index,
+                id.map(str::to_owned),
+                name.map(str::to_owned),
+                arguments.to_owned(),
+            );
             return;
         }
     }
@@ -1185,23 +1467,37 @@ pub(super) fn append_openai_delta(
         match calls.len() {
             1 => 0,
             0 if name.is_some() => {
-                calls.push(BufferedToolCall::new(index, id.clone(), name.clone()));
+                calls.push(BufferedToolCall::new(
+                    index,
+                    id.map(str::to_owned),
+                    name.map(str::to_owned),
+                ));
                 0
             }
             _ => {
-                push_malformed(calls, index, id, name, arguments);
+                push_malformed(
+                    calls,
+                    index,
+                    id.map(str::to_owned),
+                    name.map(str::to_owned),
+                    arguments.to_owned(),
+                );
                 return;
             }
         }
     } else {
-        calls.push(BufferedToolCall::new(index, id.clone(), name.clone()));
+        calls.push(BufferedToolCall::new(
+            index,
+            id.map(str::to_owned),
+            name.map(str::to_owned),
+        ));
         calls.len() - 1
     };
     let call = &mut calls[position];
     call.malformed |= merge_field(&mut call.index, index);
-    call.malformed |= merge_field(&mut call.id, id);
-    call.malformed |= merge_field(&mut call.name, name);
-    call.arguments.push_str(&arguments);
+    call.malformed |= merge_field(&mut call.id, id.map(str::to_owned));
+    call.malformed |= merge_field(&mut call.name, name.map(str::to_owned));
+    call.arguments.push_str(arguments);
 }
 
 pub(super) fn start_anthropic_call(
@@ -1350,5 +1646,157 @@ mod tests {
     #[test]
     fn devin_tool_deltas_buffer_like_chat() {
         assert!(Wire::of(ProviderKind::Devin).is_openai());
+    }
+
+    #[test]
+    fn secret_stream_filter_and_split_match_boundary_and_utf8_cases() {
+        use super::{safe_stream_split, take_redacted_stream_chunk};
+        let secrets = vec![
+            "sk-live-9999".to_owned(),
+            "ábcdef".to_owned(),
+            "".to_owned(),
+        ];
+        // No secret first byte in tail: returns full length immediately.
+        assert_eq!(safe_stream_split("hello world", &secrets), "hello world".len());
+        // Partial ASCII prefix held back at tail.
+        assert_eq!(safe_stream_split("token=sk-li", &secrets), "token=".len());
+        // Partial multibyte UTF-8 prefix held back cleanly at char boundary.
+        assert_eq!(safe_stream_split("ok ábc", &secrets), "ok ".len());
+        // Secret split across two chunks is still redacted on flush/continuation.
+        let mut pending = String::new();
+        let a = take_redacted_stream_chunk(&mut pending, "key=sk-live-", &secrets, false);
+        assert_eq!(a, "key=");
+        let b = take_redacted_stream_chunk(&mut pending, "9999!", &secrets, false);
+        assert_eq!(b, "[REDACTED]!");
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pre_redacted_secrets_fp_skips_only_when_exact_secret_set_matches() {
+        use super::{sensitive_values_fingerprint, ProviderStreamNormalizer};
+        use crate::{AppHandle, EventKind, ProviderEvent};
+
+        let s1 = vec!["secret-alpha".to_owned(), "secret-beta".to_owned()];
+        let s2 = vec![
+            "secret-beta".to_owned(),
+            "".to_owned(),
+            "secret-alpha".to_owned(),
+            "secret-alpha".to_owned(),
+        ];
+        let s3 = vec!["secret-alpha".to_owned(), "secret-gamma".to_owned()];
+        assert_eq!(sensitive_values_fingerprint(&s1), sensitive_values_fingerprint(&s2));
+        assert_ne!(sensitive_values_fingerprint(&s1), sensitive_values_fingerprint(&s3));
+
+        // Mismatched fingerprint MUST keep full redaction active.
+        let mut app = AppHandle::fake();
+        let mut norm = ProviderStreamNormalizer::new(ProviderKind::OpenAiCompatible, 1, s1.clone())
+            .with_pre_redacted_secrets_fp(sensitive_values_fingerprint(&s3));
+        norm.push(&mut app, ProviderEvent::TextDelta("leak=secret-alpha".into()));
+        norm.push(&mut app, ProviderEvent::Stopped { reason: "stop".into() });
+        norm.finish(&mut app).expect("finish");
+        let text: String = app
+            .drain_events()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::AssistantTextDelta { text } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "leak=[REDACTED]");
+
+        // Matching fingerprint takes the pre-redacted fast path without holding a prefix tail.
+        let mut app2 = AppHandle::fake();
+        let mut fast = ProviderStreamNormalizer::new(ProviderKind::OpenAiCompatible, 1, s1.clone())
+            .with_pre_redacted_secrets_fp(sensitive_values_fingerprint(&s1));
+        fast.push(&mut app2, ProviderEvent::TextDelta("prefix=secret-a".into()));
+        let immediate: Vec<_> = app2
+            .events()
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::AssistantTextDelta { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(immediate, vec!["prefix=secret-a".to_owned()]);
+    }
+
+    #[test]
+    fn anthropic_overlapping_same_named_tool_blocks_without_stop_do_not_collide() {
+        use super::{ProviderKind, ProviderStreamNormalizer};
+        use crate::{AppHandle, ProviderEvent};
+
+        let mut app = AppHandle::fake();
+        let mut norm = ProviderStreamNormalizer::new(ProviderKind::Anthropic, 1, Vec::new());
+
+        norm.push(
+            &mut app,
+            ProviderEvent::ToolCallStart {
+                index: 0,
+                id: "t1".into(),
+                name: "read".into(),
+            },
+        );
+        norm.push(
+            &mut app,
+            ProviderEvent::ToolCall {
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+        );
+        norm.push(
+            &mut app,
+            ProviderEvent::ToolCallInputDelta {
+                index: 0,
+                partial_json: r#"{"path":"a.rs"}"#.into(),
+            },
+        );
+        // Second same-named block starts before `ContentBlockStop` arrives for block 0.
+        norm.push(
+            &mut app,
+            ProviderEvent::ToolCallStart {
+                index: 1,
+                id: "t2".into(),
+                name: "read".into(),
+            },
+        );
+        norm.push(
+            &mut app,
+            ProviderEvent::ToolCall {
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+        );
+        norm.push(
+            &mut app,
+            ProviderEvent::ToolCallInputDelta {
+                index: 1,
+                partial_json: r#"{"path":"b.rs"}"#.into(),
+            },
+        );
+        norm.push(&mut app, ProviderEvent::ContentBlockStop { index: 0 });
+        norm.push(&mut app, ProviderEvent::ContentBlockStop { index: 1 });
+        norm.push(
+            &mut app,
+            ProviderEvent::Stopped {
+                reason: "tool_use".into(),
+            },
+        );
+
+        let _res = norm.finish(&mut app).expect("overlapping Anthropic calls must normalize");
+        let prepared: Vec<_> = app
+            .drain_events()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                crate::EventKind::ProviderToolCall { id, name, arguments, .. } => {
+                    Some((id, name, arguments))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(prepared[0].0, "t1");
+        assert_eq!(prepared[0].2, r#"{"path":"a.rs"}"#);
+        assert_eq!(prepared[1].0, "t2");
+        assert_eq!(prepared[1].2, r#"{"path":"b.rs"}"#);
     }
 }

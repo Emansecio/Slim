@@ -2,7 +2,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use slim_core::provider::{
@@ -13,6 +14,15 @@ pub use crate::command_code_catalog::CatalogSource;
 
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
+static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct MemoizedCache {
+    path: PathBuf,
+    stamp: Option<(SystemTime, u64)>,
+    snapshot: OpenDesignCatalogSnapshot,
+}
+
+static MEMO_CACHE: Mutex<Option<MemoizedCache>> = Mutex::new(None);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenDesignCatalogSnapshot {
@@ -102,12 +112,48 @@ impl OpenDesignCatalog {
             })
     }
 
+    pub fn cache_is_fresh(&self, ttl: Duration) -> bool {
+        fs::symlink_metadata(&self.cache_path)
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age <= ttl)
+    }
+
     pub async fn refresh(
         &self,
         api_key: &str,
     ) -> Result<OpenDesignCatalogSnapshot, slim_core::ProviderError> {
+        let _guard = REFRESH_LOCK.lock().await;
+        self.refresh_unlocked(api_key).await
+    }
+
+    pub async fn refresh_if_stale(
+        &self,
+        api_key: &str,
+        ttl: Duration,
+    ) -> Result<Option<OpenDesignCatalogSnapshot>, slim_core::ProviderError> {
+        if self.cache_is_fresh(ttl) {
+            return Ok(None);
+        }
+        let _guard = REFRESH_LOCK.lock().await;
+        if self.cache_is_fresh(ttl) {
+            return Ok(None);
+        }
+        self.refresh_unlocked(api_key).await.map(Some)
+    }
+
+    async fn refresh_unlocked(
+        &self,
+        api_key: &str,
+    ) -> Result<OpenDesignCatalogSnapshot, slim_core::ProviderError> {
         let models = fetch_open_design_catalog(&self.client, &self.url, api_key).await?;
-        self.write_cache(&models)?;
+        let this = self.clone();
+        let to_write = models.clone();
+        tokio::task::spawn_blocking(move || this.write_cache(&to_write))
+            .await
+            .map_err(|_| failure("cache I/O failed"))??;
         Ok(OpenDesignCatalogSnapshot {
             models,
             source: CatalogSource::Live,
@@ -123,28 +169,50 @@ impl OpenDesignCatalog {
         {
             return Err(failure("cache path is unsafe"));
         }
+        let stamp = metadata.modified().ok().map(|m| (m, metadata.len()));
+        if stamp.is_some() {
+            if let Ok(guard) = MEMO_CACHE.lock() {
+                if let Some(memo) = guard.as_ref() {
+                    if memo.path == self.cache_path && memo.stamp == stamp {
+                        return Ok(memo.snapshot.clone());
+                    }
+                }
+            }
+        }
         let bytes = fs::read(&self.cache_path).map_err(|_| failure("cache I/O failed"))?;
         let document: CacheDocument =
             serde_json::from_slice(&bytes).map_err(|_| failure("schema is invalid"))?;
         if document.version != 1 || document.models.is_empty() {
             return Err(failure("schema is invalid"));
         }
-        Ok(OpenDesignCatalogSnapshot {
-            models: document
-                .models
-                .into_iter()
-                .filter(|entry| slim_core::provider::is_open_design_model_id(&entry.id))
-                .map(|entry| OpenDesignCatalogEntry {
-                    id: entry.id,
-                    name: entry.name,
-                    context_window: entry.context_window.max(1),
-                    max_output_tokens: entry.max_output_tokens.max(1),
-                    accepts_images: entry.accepts_images,
-                    default: entry.default,
-                })
-                .collect(),
+        let models: Vec<OpenDesignCatalogEntry> = document
+            .models
+            .into_iter()
+            .filter(|entry| slim_core::provider::is_open_design_model_id(&entry.id))
+            .map(|entry| OpenDesignCatalogEntry {
+                id: entry.id,
+                name: entry.name,
+                context_window: entry.context_window.max(1),
+                max_output_tokens: entry.max_output_tokens.max(1),
+                accepts_images: entry.accepts_images,
+                default: entry.default,
+            })
+            .collect();
+        if models.is_empty() {
+            return Err(failure("cache is empty"));
+        }
+        let snapshot = OpenDesignCatalogSnapshot {
+            models,
             source: CatalogSource::Cache,
-        })
+        };
+        if let Ok(mut guard) = MEMO_CACHE.lock() {
+            *guard = Some(MemoizedCache {
+                path: self.cache_path.clone(),
+                stamp,
+                snapshot: snapshot.clone(),
+            });
+        }
+        Ok(snapshot)
     }
 
     fn write_cache(
@@ -224,6 +292,15 @@ mod tests {
         let cached = catalog.load_or_fallback();
         assert_eq!(cached.source, CatalogSource::Cache);
         assert_eq!(cached.models, models);
+
+        fs::write(
+            &path,
+            r#"{"version":1,"models":[{"id":"bad id with spaces","name":"Bad","context_window":100,"max_output_tokens":10}]}"#,
+        )
+        .unwrap();
+        let fallback_on_filtered_empty = catalog.load_or_fallback();
+        assert_eq!(fallback_on_filtered_empty.source, CatalogSource::Fallback);
+        assert!(!fallback_on_filtered_empty.models.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

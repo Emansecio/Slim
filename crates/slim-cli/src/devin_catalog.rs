@@ -78,25 +78,37 @@ static DEVIN_CATALOG_MEMORY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedDevinCa
     OnceLock::new();
 
 impl DevinCatalog {
+    pub fn default_cache_path() -> Result<PathBuf, slim_core::ProviderError> {
+        if let Some(path) = std::env::var_os("SLIM_DEVIN_MODELS_FILE") {
+            return Ok(PathBuf::from(path));
+        }
+        let profile =
+            crate::auth::user_home_var().ok_or_else(|| failure("cache path is unsafe"))?;
+        Ok(PathBuf::from(profile).join(".slim").join("devin-models.json"))
+    }
+
     pub fn production() -> Result<Self, slim_core::ProviderError> {
-        let cache_path = if let Some(path) = std::env::var_os("SLIM_DEVIN_MODELS_FILE") {
-            PathBuf::from(path)
-        } else {
-            let profile =
-                crate::auth::user_home_var().ok_or_else(|| failure("cache path is unsafe"))?;
-            PathBuf::from(profile)
-                .join(".slim")
-                .join("devin-models.json")
-        };
-        Self::at(DEVIN_DEFAULT_BASE_URL, cache_path)
+        Self::at(DEVIN_DEFAULT_BASE_URL, Self::default_cache_path()?)
+    }
+
+    /// Reads one model entry from the in-memory/disk catalog cache (falling
+    /// back to the static seed table) without building a `reqwest::Client`.
+    pub fn cached_entry(model: &str) -> Option<DevinCatalogEntry> {
+        let snapshot = Self::default_cache_path()
+            .ok()
+            .and_then(|path| Self::load_cache_from_path(&path).ok())
+            .unwrap_or_else(Self::fallback_snapshot);
+        snapshot.find(model).cloned()
     }
 
     pub fn at(
         url: impl Into<String>,
         cache_path: impl Into<PathBuf>,
     ) -> Result<Self, slim_core::ProviderError> {
-        let client = slim_core::provider::shared_http_client(Duration::from_secs(15))
-            .map_err(|_| failure("request failed"))?;
+        let client = slim_core::provider::shared_http_client(
+            slim_core::provider::PRODUCTION_CONNECT_TIMEOUT,
+        )
+        .map_err(|_| failure("request failed"))?;
         Ok(Self {
             url: url.into(),
             cache_path: cache_path.into(),
@@ -104,24 +116,27 @@ impl DevinCatalog {
         })
     }
 
+    fn fallback_snapshot() -> DevinCatalogSnapshot {
+        DevinCatalogSnapshot {
+            models: devin_models()
+                .iter()
+                .map(|model| DevinCatalogEntry {
+                    id: model.id.to_owned(),
+                    name: model.name.to_owned(),
+                    context_window: model.context_window,
+                    max_output_tokens: model.max_output_tokens,
+                    accepts_images: model.accepts_images,
+                    model_router: model.model_router,
+                    default: model.id == slim_core::provider::DEVIN_DEFAULT_MODEL,
+                    ..DevinCatalogEntry::default()
+                })
+                .collect(),
+            source: CatalogSource::Fallback,
+        }
+    }
+
     pub fn load_or_fallback(&self) -> DevinCatalogSnapshot {
-        self.load_cache()
-            .unwrap_or_else(|_| DevinCatalogSnapshot {
-                models: devin_models()
-                    .iter()
-                    .map(|model| DevinCatalogEntry {
-                        id: model.id.to_owned(),
-                        name: model.name.to_owned(),
-                        context_window: model.context_window,
-                        max_output_tokens: model.max_output_tokens,
-                        accepts_images: model.accepts_images,
-                        model_router: model.model_router,
-                        default: model.id == slim_core::provider::DEVIN_DEFAULT_MODEL,
-                        ..DevinCatalogEntry::default()
-                    })
-                    .collect(),
-                source: CatalogSource::Fallback,
-            })
+        self.load_cache().unwrap_or_else(|_| Self::fallback_snapshot())
     }
 
     pub fn cache_is_fresh(&self, ttl: Duration) -> bool {
@@ -161,7 +176,11 @@ impl DevinCatalog {
         api_key: &str,
     ) -> Result<DevinCatalogSnapshot, slim_core::ProviderError> {
         let models = fetch_devin_model_configs(&self.client, &self.url, api_key).await?;
-        self.write_cache(&models)?;
+        let this = self.clone();
+        let to_write = models.clone();
+        tokio::task::spawn_blocking(move || this.write_cache(&to_write))
+            .await
+            .map_err(|_| failure("cache I/O failed"))??;
         Ok(DevinCatalogSnapshot {
             models,
             source: CatalogSource::Live,
@@ -169,8 +188,14 @@ impl DevinCatalog {
     }
 
     fn load_cache(&self) -> Result<DevinCatalogSnapshot, slim_core::ProviderError> {
+        Self::load_cache_from_path(&self.cache_path)
+    }
+
+    fn load_cache_from_path(
+        cache_path: &std::path::Path,
+    ) -> Result<DevinCatalogSnapshot, slim_core::ProviderError> {
         let metadata =
-            fs::symlink_metadata(&self.cache_path).map_err(|_| failure("cache I/O failed"))?;
+            fs::symlink_metadata(cache_path).map_err(|_| failure("cache I/O failed"))?;
         if metadata.file_type().is_symlink()
             || !metadata.is_file()
             || metadata.len() > MAX_CATALOG_BYTES as u64
@@ -183,36 +208,43 @@ impl DevinCatalog {
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&self.cache_path)
+            .get(cache_path)
             .filter(|entry| entry.modified == modified && entry.len == len)
             .map(|entry| entry.snapshot.clone())
         {
             return Ok(cached);
         }
-        let bytes = fs::read(&self.cache_path).map_err(|_| failure("cache I/O failed"))?;
+        let bytes = fs::read(cache_path).map_err(|_| failure("cache I/O failed"))?;
         let document: CacheDocument =
             serde_json::from_slice(&bytes).map_err(|_| failure("schema is invalid"))?;
         if document.version != 1 || document.models.is_empty() {
             return Err(failure("schema is invalid"));
         }
+        let models: Vec<DevinCatalogEntry> = document
+            .models
+            .into_iter()
+            .filter(|entry| {
+                slim_core::provider::is_devin_model_id(&entry.id)
+                    && !slim_core::provider::is_fusion_devin_model_id(&entry.id)
+            })
+            .map(|entry| DevinCatalogEntry {
+                id: entry.id,
+                name: entry.name,
+                context_window: entry.context_window.max(1),
+                max_output_tokens: entry.max_output_tokens.max(1),
+                accepts_images: entry.accepts_images,
+                model_router: entry.model_router,
+                default: entry.default,
+                request_model: entry.request_model,
+                effort_routes: entry.effort_routes,
+                parallel_tool_calls: entry.parallel_tool_calls,
+            })
+            .collect();
+        if models.is_empty() {
+            return Err(failure("cache is empty"));
+        }
         let snapshot = DevinCatalogSnapshot {
-            models: document
-                .models
-                .into_iter()
-                .filter(|entry| slim_core::provider::is_devin_model_id(&entry.id))
-                .map(|entry| DevinCatalogEntry {
-                    id: entry.id,
-                    name: entry.name,
-                    context_window: entry.context_window.max(1),
-                    max_output_tokens: entry.max_output_tokens.max(1),
-                    accepts_images: entry.accepts_images,
-                    model_router: entry.model_router,
-                    default: entry.default,
-                    request_model: entry.request_model,
-                    effort_routes: entry.effort_routes,
-                    parallel_tool_calls: entry.parallel_tool_calls,
-                })
-                .collect(),
+            models,
             source: CatalogSource::Cache,
         };
         let mut cache = DEVIN_CATALOG_MEMORY_CACHE
@@ -223,7 +255,7 @@ impl DevinCatalog {
             cache.clear();
         }
         cache.insert(
-            self.cache_path.clone(),
+            cache_path.to_path_buf(),
             CachedDevinCatalogDisk {
                 modified,
                 len,
@@ -318,6 +350,16 @@ mod tests {
         let cached = catalog.load_or_fallback();
         assert_eq!(cached.source, CatalogSource::Cache);
         assert_eq!(cached.models, models);
+
+        // OA-11: filtered-empty cache falls back instead of returning an empty Cache snapshot.
+        fs::write(
+            &path,
+            r#"{"version":1,"models":[{"id":"bad id with spaces","name":"Bad","context_window":100,"max_output_tokens":10}]}"#,
+        )
+        .unwrap();
+        let after_empty_filter = catalog.load_or_fallback();
+        assert_eq!(after_empty_filter.source, CatalogSource::Fallback);
+        assert!(!after_empty_filter.models.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

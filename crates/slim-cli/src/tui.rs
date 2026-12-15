@@ -152,6 +152,67 @@ struct TuiStartup {
     queue_bridge: Option<slim_tui::QueueJournalBridge>,
 }
 
+fn reset_turn_routing(startup: &mut TuiStartup) {
+    startup.options.turn_routing = Some(crate::headless::SharedTurnRouting::default());
+}
+
+fn turn_routing_fingerprint_for(
+    options: &ProviderRunOptions,
+    resume_path: Option<&Path>,
+    request: &ProviderRequest,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(&request.kind).hash(&mut hasher);
+    request.endpoint.hash(&mut hasher);
+    request.model.hash(&mut hasher);
+    request.api_key.hash(&mut hasher);
+    request.account_id.hash(&mut hasher);
+    std::mem::discriminant(&request.mode).hash(&mut hasher);
+    options.reasoning_effort.hash(&mut hasher);
+    resume_path.hash(&mut hasher);
+    options.provider_session_id.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn sync_turn_routing_options(
+    options: &mut ProviderRunOptions,
+    resume_path: Option<&Path>,
+    request: &ProviderRequest,
+) {
+    let fp = turn_routing_fingerprint_for(options, resume_path, request);
+    let matches = options
+        .turn_routing
+        .as_ref()
+        .is_some_and(|shared| shared.fingerprint == Some(fp));
+    if !matches {
+        options.turn_routing = Some(crate::headless::SharedTurnRouting {
+            routing: slim_core::provider::TurnRouting::default(),
+            fingerprint: Some(fp),
+        });
+    }
+}
+
+fn sync_turn_routing(startup: &mut TuiStartup, request: &ProviderRequest) {
+    sync_turn_routing_options(&mut startup.options, startup.resume_path.as_deref(), request);
+}
+
+fn is_official_anthropic_endpoint_url(endpoint: &str) -> bool {
+    let rest = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .unwrap_or(endpoint);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .split(':')
+        .next()
+        .unwrap_or("");
+    host.eq_ignore_ascii_case("api.anthropic.com")
+}
+
 static NEXT_TUI_SESSION_SUFFIX: AtomicU64 = AtomicU64::new(1);
 
 struct SelectedTuiSession {
@@ -250,14 +311,80 @@ fn valid_slash_skill_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+#[derive(Clone, Eq, PartialEq)]
+struct SkillDirStamp {
+    path: PathBuf,
+    exists: bool,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+#[derive(Clone)]
+struct CachedSkillNames {
+    stamps: Vec<SkillDirStamp>,
+    names: Vec<String>,
+    warnings: String,
+}
+
+fn skill_dir_stamps(workspace_root: &Path) -> Vec<SkillDirStamp> {
+    let mut dirs = vec![
+        workspace_root.join(".slim").join("skills"),
+        workspace_root.join(".claude").join("skills"),
+        workspace_root.join(".agents").join("skills"),
+        workspace_root.join(".codex").join("skills"),
+    ];
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    {
+        for rel in [".slim", ".agents", ".codex"] {
+            let candidate = profile.join(rel).join("skills");
+            if !dirs.iter().any(|existing| existing == &candidate) {
+                dirs.push(candidate);
+            }
+        }
+    }
+    dirs.into_iter()
+        .map(|path| match std::fs::metadata(&path) {
+            Ok(meta) => SkillDirStamp {
+                path,
+                exists: true,
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            },
+            Err(_) => SkillDirStamp {
+                path,
+                exists: false,
+                modified: None,
+                len: 0,
+            },
+        })
+        .collect()
+}
+
 /// Skill names for slash completion, discovered here (never on the TUI
-/// thread) and attached to the workspace events that carry them.
+/// thread) and attached to the workspace events that carry them. Cached by
+/// skill-directory mtime so repeated lookups avoid redundant directory walks.
 fn workspace_skill_names(workspace_root: &Path, warnings: &mut String) -> Vec<String> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, CachedSkillNames>>,
+    > = std::sync::OnceLock::new();
     warnings.clear();
     if !workspace_root.is_dir() {
         return Vec::new();
     }
-    slim_core::skills::discover_workspace(workspace_root)
+    let stamps = skill_dir_stamps(workspace_root);
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard
+            .get(workspace_root)
+            .filter(|entry| entry.stamps == stamps)
+        {
+            warnings.clone_from(&entry.warnings);
+            return entry.names.clone();
+        }
+    }
+    let names: Vec<String> = slim_core::skills::discover_workspace(workspace_root)
         .map(|discovery| {
             *warnings = discovery.diagnostic_lines().join("\n");
             discovery
@@ -267,7 +394,21 @@ fn workspace_skill_names(workspace_root: &Path, warnings: &mut String) -> Vec<St
                 .map(|entry| entry.name.clone())
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(
+            workspace_root.to_path_buf(),
+            CachedSkillNames {
+                stamps,
+                names: names.clone(),
+                warnings: warnings.clone(),
+            },
+        );
+    }
+    names
 }
 
 /// Memoized variant of [`workspace_skill_names`] so the startup
@@ -275,27 +416,27 @@ fn workspace_skill_names(workspace_root: &Path, warnings: &mut String) -> Vec<St
 /// `warnings` holds the discovery diagnostics of the latest lookup.
 #[derive(Default)]
 struct SkillNameMemo {
-    cached: Option<(PathBuf, Vec<String>, String)>,
+    cached: Option<(PathBuf, PathBuf, Vec<String>, String)>,
     warnings: String,
 }
 
 impl SkillNameMemo {
     fn names(&mut self, root: Option<PathBuf>) -> Vec<String> {
-        let Some(root) = root else {
+        let Some(raw_root) = root else {
             self.warnings.clear();
             return Vec::new();
         };
-        let root = root.canonicalize().unwrap_or(root);
-        if let Some((_, names, cached_warnings)) = self
+        if let Some((_, _, names, cached_warnings)) = self
             .cached
             .as_ref()
-            .filter(|(cached, _, _)| *cached == root)
+            .filter(|(raw, canon, _, _)| *raw == raw_root || *canon == raw_root)
         {
             self.warnings.clone_from(cached_warnings);
             return names.clone();
         }
-        let names = workspace_skill_names(&root, &mut self.warnings);
-        self.cached = Some((root, names.clone(), self.warnings.clone()));
+        let canon = raw_root.canonicalize().unwrap_or_else(|_| raw_root.clone());
+        let names = workspace_skill_names(&canon, &mut self.warnings);
+        self.cached = Some((raw_root, canon, names.clone(), self.warnings.clone()));
         names
     }
 }
@@ -447,6 +588,7 @@ fn create_tui_session(startup: &mut TuiStartup) -> Result<Option<CreatedTuiSessi
                 super::headless::ensure_resume_preflight(&preflight)
                     .map_err(|error| format!("session preflight: {error}"))?;
                 startup.resume_path = Some(preflight.path.clone());
+                startup.options.provider_session_id = Some(id.clone());
                 startup.resume_preflight = Some(preflight);
                 return Ok(Some(CreatedTuiSession {
                     id,
@@ -696,7 +838,7 @@ fn codemode_steps_by_parent(
     grouped
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn transcript_messages(history: &[ProviderMessage]) -> Vec<TranscriptMessage> {
     let mut empty = std::collections::HashMap::new();
     transcript_messages_with_steps(history, &mut empty)
@@ -906,6 +1048,12 @@ async fn switch_session(
     startup.options.tool_registry = None;
     startup.options.ensure_shared_tool_registry();
     startup.resume_path = Some(selected.preflight.path.clone());
+    startup.options.provider_session_id = selected
+        .preflight
+        .header
+        .as_ref()
+        .map(|h| h.id.clone())
+        .or_else(|| Some(session_id.clone()));
     startup.resume_preflight = Some(selected.preflight);
     startup.pending_session_title = None;
     user_shell_context.clear();
@@ -1141,7 +1289,8 @@ fn prepare_tui_in_with(
     let model_override = explicit_model
         .clone()
         .or_else(|| layered_config.model.clone());
-    let configured_effort = parsed
+    let explicit_effort = parsed.effort.is_some();
+    let mut configured_effort = parsed
         .effort
         .or_else(|| std::env::var("SLIM_EFFORT").ok())
         .filter(|value| !value.is_empty())
@@ -1270,6 +1419,32 @@ fn prepare_tui_in_with(
                 configured_effort.is_some(),
                 "OpenCode Zen",
             )?;
+        }
+    }
+    if let Some(entry) = request
+        .as_ref()
+        .filter(|request| request.kind == ProviderKind::Devin)
+        .and_then(|request| crate::headless::devin_entry(&request.model))
+    {
+        if !entry.effort_routes.is_empty() {
+            let levels: Vec<&str> = entry
+                .effort_routes
+                .iter()
+                .map(|(route, _)| route.as_str())
+                .collect();
+            if !levels.contains(&effort.id()) {
+                if explicit_effort {
+                    return Err(TuiError::new(
+                        ExitCode::InputRequired,
+                        "configured effort is unsupported by the Devin model",
+                    ));
+                }
+                configured_effort = None;
+                effort = levels
+                    .iter()
+                    .find_map(|level| ReasoningEffort::parse(level))
+                    .unwrap_or(ReasoningEffort::High);
+            }
         }
     }
     let image_labels = parsed
@@ -1699,6 +1874,12 @@ fn switch_api_key_model(
     };
     request.model.clone_from(&model);
     if switched {
+        let connect = slim_core::provider::ProviderTimeouts::production(startup.timeout).connect;
+        if request.kind == ProviderKind::Devin {
+            slim_core::provider::prewarm_devin_auth(&request.endpoint, &request.api_key, connect);
+        } else {
+            slim_core::provider::prewarm_connection(&request.endpoint, connect);
+        }
         let _ = sink.send(UiEvent::AuthStateChanged {
             provider: Some(spec.login),
             authenticated: true,
@@ -1968,6 +2149,7 @@ fn oauth_session_for_kind(
         OAuthProvider::Anthropic,
         OAuthProvider::OpenAiCodex,
         OAuthProvider::Xai,
+        OAuthProvider::AntigravityCli,
     ]
     .into_iter()
     .find(|provider| provider_kind_for_oauth(*provider) == kind) else {
@@ -2227,6 +2409,8 @@ pub struct EmbeddedRuntimeExtras {
     /// startup must not build a separate unmanaged private pool.
     pub external_code_intelligence_managed: bool,
     pub skip_restored_transcript: bool,
+    pub disable_subagents: bool,
+    pub disable_mcp: bool,
 }
 
 /// Builds a shared project-scoped [`McpHandle`] (one per canonical checkout)
@@ -2281,23 +2465,48 @@ pub fn build_project_code_intelligence(
 }
 
 /// Builds a process-wide shared [`crate::headless::LspPoolHandle`] respecting
-/// global `slim.toml` `[lsp]` pool settings (`max_servers`,
+/// layered global + project `slim.toml` `[lsp]` pool settings (`max_servers`,
 /// `idle_shutdown_minutes`) with a host-provided `max_servers_floor`.
 pub fn build_shared_lsp_pool(max_servers_floor: usize) -> crate::headless::LspPoolHandle {
-    let defaults = crate::config::LspConfig::default();
-    let global_lsp = crate::config::global_config_path()
-        .and_then(|path| crate::config::FileConfig::load(&path).ok().flatten())
-        .and_then(|cfg| cfg.lsp);
-    let max_servers = global_lsp
-        .as_ref()
-        .and_then(|lsp| lsp.max_servers)
-        .unwrap_or(defaults.max_servers)
-        .max(max_servers_floor)
-        .max(1);
-    let idle_shutdown_minutes = global_lsp
-        .as_ref()
-        .and_then(|lsp| lsp.idle_shutdown_minutes)
-        .unwrap_or(defaults.idle_shutdown_minutes);
+    build_shared_lsp_pool_for(None, max_servers_floor)
+}
+
+/// Builds a shared [`crate::headless::LspPoolHandle`] from layered global +
+/// project `slim.toml` settings for `workspace` (or the current directory when
+/// `None`), falling back to global-only settings if the project config cannot
+/// be loaded.
+pub(crate) fn build_shared_lsp_pool_for(
+    workspace: Option<&Path>,
+    max_servers_floor: usize,
+) -> crate::headless::LspPoolHandle {
+    let layered_lsp = match workspace {
+        Some(ws) => crate::config::load_layered_for(ws).ok(),
+        None => crate::config::load_layered().ok(),
+    }
+    .map(|cfg| cfg.lsp);
+    let (max_servers, idle_shutdown_minutes) = if let Some(lsp) = layered_lsp {
+        (
+            lsp.max_servers.max(max_servers_floor).max(1),
+            lsp.idle_shutdown_minutes,
+        )
+    } else {
+        let defaults = crate::config::LspConfig::default();
+        let global_lsp = crate::config::global_config_path()
+            .and_then(|path| crate::config::FileConfig::load(&path).ok().flatten())
+            .and_then(|cfg| cfg.lsp);
+        (
+            global_lsp
+                .as_ref()
+                .and_then(|lsp| lsp.max_servers)
+                .unwrap_or(defaults.max_servers)
+                .max(max_servers_floor)
+                .max(1),
+            global_lsp
+                .as_ref()
+                .and_then(|lsp| lsp.idle_shutdown_minutes)
+                .unwrap_or(defaults.idle_shutdown_minutes),
+        )
+    };
     crate::headless::LspPoolHandle::new(max_servers, idle_shutdown_minutes)
 }
 
@@ -2311,8 +2520,10 @@ pub fn build_project_code_intelligence_with_pool(
     pool: &crate::headless::LspPoolHandle,
 ) -> Option<crate::headless::CodeIntelligenceHandle> {
     let layered = crate::config::load_layered_for(cwd).ok()?;
+    let lsp_pool = pool.pool();
+    lsp_pool.raise_max_servers(layered.lsp.max_servers);
     let trust = crate::code_intel::project_trust(&layered.lsp, cwd, trust_project);
-    crate::code_intel::build_code_intelligence_with_pool(&layered.lsp, trust.trusted, pool.pool())
+    crate::code_intel::build_code_intelligence_with_pool(&layered.lsp, trust.trusted, lsp_pool)
         .map(crate::headless::CodeIntelligenceHandle::new)
 }
 
@@ -2389,8 +2600,11 @@ pub fn spawn_embedded_runtime_deferred_with_extras(
             .extend(extras.readonly_mcp_allowlist);
     }
     startup.options.skip_restored_transcript = extras.skip_restored_transcript;
+    startup.options.disable_subagents = extras.disable_subagents;
     if let Some(shared_mcp) = extras.shared_mcp {
         startup.options.mcp = Some(shared_mcp);
+        startup.options.shared_mcp_external = true;
+    } else if extras.disable_mcp {
         startup.options.shared_mcp_external = true;
     }
     if extras.external_code_intelligence_managed || extras.shared_code_intelligence.is_some() {
@@ -2409,10 +2623,14 @@ fn spawn_tui_session(
     oauth: OAuthService,
 ) -> Result<(TuiRuntimeHandle, UiChannels), ProviderError> {
     startup.options.ensure_shared_tool_registry();
-    startup
-        .options
-        .provider_session_id
-        .get_or_insert_with(slim_core::provider::OpenCodeGoAdapter::new_session_id);
+    if startup.options.provider_session_id.is_none() {
+        startup.options.provider_session_id = startup
+            .resume_preflight
+            .as_ref()
+            .and_then(|p| p.header.as_ref())
+            .map(|h| h.id.clone())
+            .or_else(|| Some(slim_core::provider::OpenCodeGoAdapter::new_session_id()));
+    }
     if startup.options.workspace_root.is_none() {
         startup.options.workspace_root =
             Some(
@@ -2567,8 +2785,25 @@ impl EventSink {
                     if cancellation.is_cancelled() && !survives_cancellation {
                         return true;
                     }
-                    event = pending;
-                    let _ = self.lane_space.wait_timeout(Duration::from_millis(50));
+                    // Arm before probing again so a consumer using `notify_waiter()`
+                    // that drains between `Full` and `wait_timeout` still wakes us.
+                    self.lane_space.arm();
+                    match sender.try_send(pending) {
+                        Ok(()) => {
+                            self.lane_space.disarm();
+                            self.wake.notify_waiter();
+                            return true;
+                        }
+                        Err(mpsc::TrySendError::Full(pending)) => {
+                            event = pending;
+                            let _ = self.lane_space.wait_timeout(Duration::from_millis(50));
+                            self.lane_space.disarm();
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                            self.lane_space.disarm();
+                            return false;
+                        }
+                    }
                 }
                 Err(mpsc::TrySendError::Disconnected(_)) => return false,
             }
@@ -2614,6 +2849,80 @@ struct ActiveRunLaunch {
     request: ProviderRequest,
     options: ProviderRunOptions,
     skill_instructions: Option<SkillInstructions>,
+}
+
+fn is_job_command(command: &UiCommand) -> bool {
+    matches!(
+        command,
+        UiCommand::JobsRefresh
+            | UiCommand::JobOutput { .. }
+            | UiCommand::JobControl { .. }
+            | UiCommand::RunBackgroundShell { .. }
+    )
+}
+
+fn handle_job_command_from_startup(
+    startup: &TuiStartup,
+    command: UiCommand,
+    sink: &EventSink,
+) -> Option<UiCommand> {
+    if !is_job_command(&command) {
+        return Some(command);
+    }
+    let Some(jobs) = startup.options.shell_jobs.as_ref() else {
+        return Some(command);
+    };
+    let result = match command {
+        UiCommand::JobsRefresh => {
+            sink.send(UiEvent::JobsChanged { jobs: jobs.list() });
+            return None;
+        }
+        UiCommand::JobOutput { id, offset, before } => {
+            let result = if let Some(before) = before {
+                jobs.output_before(&id, before, 64 * 1024)
+            } else {
+                jobs.output(&id, offset, offset.is_none().then_some(1000), 64 * 1024)
+            };
+            match result {
+                Ok(output) => {
+                    sink.send(UiEvent::JobOutput {
+                        id,
+                        offset,
+                        before,
+                        output: Box::new(output),
+                    });
+                }
+                Err(message) => {
+                    sink.send(UiEvent::Notification { message });
+                }
+            }
+            return None;
+        }
+        UiCommand::JobControl { id, interrupt } => {
+            if !startup.mode.allows_mutation() {
+                Err("Controle de processos exige Auto ou Code (/mode auto)".into())
+            } else if interrupt {
+                jobs.interrupt(&id)
+            } else {
+                jobs.cancel(&id)
+            }
+        }
+        UiCommand::RunBackgroundShell { command } => {
+            if !startup.mode.allows_mutation() {
+                Err("Comandos com !& exigem Auto ou Code (/mode auto)".into())
+            } else if let Some(context) = JobCommandContext::from_startup(startup) {
+                return context.handle(UiCommand::RunBackgroundShell { command }, sink);
+            } else {
+                return Some(UiCommand::RunBackgroundShell { command });
+            }
+        }
+        other => return Some(other),
+    };
+    if let Err(message) = result {
+        sink.send(UiEvent::Notification { message });
+    }
+    sink.send(UiEvent::JobsChanged { jobs: jobs.list() });
+    None
 }
 
 #[derive(Clone)]
@@ -2870,12 +3179,20 @@ async fn receive_tui_command(
                 UiCommand::SubagentPause { id } => Some(subagents.pause(id)),
                 UiCommand::SubagentResume { id } => Some(subagents.resume(id)),
                 UiCommand::SubagentMessage { id, message, steer } => {
-                    let delivery = if *steer {
-                        slim_core::runtime::SubagentDelivery::Steer
+                    if subagents.get(id).is_some_and(|s| s.status.is_terminal()) {
+                        Some(
+                            subagents
+                                .resume_with_message(id, Some(message.clone()), None)
+                                .map(|_| ()),
+                        )
                     } else {
-                        slim_core::runtime::SubagentDelivery::Queue
-                    };
-                    Some(subagents.send_message(id, message.clone(), delivery))
+                        let delivery = if *steer {
+                            slim_core::runtime::SubagentDelivery::Steer
+                        } else {
+                            slim_core::runtime::SubagentDelivery::Queue
+                        };
+                        Some(subagents.send_message(id, message.clone(), delivery))
+                    }
                 }
                 UiCommand::SubagentCancel { id } => Some(subagents.cancel(id)),
                 _ => None,
@@ -2887,23 +3204,16 @@ async fn receive_tui_command(
                 continue;
             }
         }
-        match JobCommandContext::from_startup(startup) {
-            Some(context) => {
-                if let Some(command) = context.handle(command, sink) {
-                    return Some(command);
-                }
-                if jobs_handle.as_ref().is_some_and(|jobs| jobs.is_dirty()) && persist_at.is_none()
-                {
-                    *persist_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
-                }
-            }
-            None => return Some(command),
+        if let Some(command) = handle_job_command_from_startup(startup, command, sink) {
+            return Some(command);
+        }
+        if jobs_handle.as_ref().is_some_and(|jobs| jobs.is_dirty()) && persist_at.is_none() {
+            *persist_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
         }
     }
 }
 
 struct PendingRun {
-    jobs: Option<JobCommandContext>,
     run_id: u64,
     admission: Option<PromptAdmission>,
     result: Option<Result<Result<ProviderExecution, ProviderError>, tokio::task::JoinError>>,
@@ -3049,6 +3359,7 @@ async fn start_prompt_run(
     let _ = sink.send(UiEvent::UserMessageAdded {
         text: display_prompt,
     });
+    sync_turn_routing(startup, &request);
     let mut run_options = startup.options.clone();
     run_options.content_blocks.extend(
         shell_notes
@@ -3321,9 +3632,30 @@ fn answer_active_question(
 
 /// Applies a mode change to the startup state and the active request.
 fn apply_mode_change(startup: &mut TuiStartup, sink: &EventSink, mode: slim_core::OperatingMode) {
+    let changed = startup.mode != mode;
     startup.mode = mode;
     if let Some(request) = startup.request.as_mut() {
         request.mode = mode;
+        if changed && request.kind == ProviderKind::AntigravityCli {
+            let cwd = startup
+                .options
+                .workspace_root
+                .clone()
+                .or_else(|| std::env::current_dir().ok());
+            let code_intel_enabled = startup.options.code_intelligence.is_some();
+            let mcp_enabled = startup.options.mcp.is_some();
+            prewarm_provider_with_flags(
+                "antigravity-cli",
+                None,
+                cwd.as_deref(),
+                startup.options.provider_session_id.as_deref(),
+                Some(request.model.as_str()),
+                startup.options.reasoning_effort.as_deref(),
+                mode,
+                code_intel_enabled,
+                mcp_enabled,
+            );
+        }
     }
     let _ = sink.send(UiEvent::ModeChanged { mode });
 }
@@ -3370,6 +3702,78 @@ pub fn prewarm_provider_endpoint(endpoint: &str) {
     }
 }
 
+pub(crate) fn antigravity_prewarm_tools_for(
+    mode: slim_core::OperatingMode,
+    code_intel_enabled: bool,
+    mcp_enabled: bool,
+) -> Vec<slim_core::provider::McpToolDefinition> {
+    let defs = slim_core::runtime::Runtime::advertised_tool_definitions_for_flags(
+        mode,
+        true,
+        false,
+        true,
+        code_intel_enabled,
+        true,
+        mcp_enabled,
+        true,
+    );
+    slim_core::provider::parse_antigravity_tool_definitions(&defs)
+}
+
+#[cfg(test)]
+pub(crate) fn default_antigravity_prewarm_tools() -> Vec<slim_core::provider::McpToolDefinition> {
+    static DEFAULT_TOOLS: std::sync::OnceLock<Vec<slim_core::provider::McpToolDefinition>> =
+        std::sync::OnceLock::new();
+    DEFAULT_TOOLS
+        .get_or_init(|| antigravity_prewarm_tools_for(slim_core::OperatingMode::Auto, true, false))
+        .clone()
+}
+
+pub(crate) fn agy_credential_from_oauth(
+    cred: &OAuthCredential,
+) -> slim_core::provider::AgyCredential {
+    slim_core::provider::AgyCredential {
+        access: cred.access.clone(),
+        refresh: cred.refresh.clone(),
+        expires_ms: cred.expires,
+        email: cred.account_id.clone(),
+        account_id: cred.account_id.clone(),
+    }
+}
+
+pub(crate) async fn resolve_antigravity_prewarm_credential(
+) -> Option<slim_core::provider::AgyCredential> {
+    const PROACTIVE_REFRESH_MS: u64 = 5 * 60 * 1000;
+    if let Some(env_cred) = crate::auth::resolve_env_credential(ProviderKind::AntigravityCli) {
+        return slim_core::provider::AntigravityCliAdapter::credential_from_api_key(
+            &env_cred.access,
+        )
+        .ok();
+    }
+    let snapshot = crate::auth::load_auth_snapshot().ok()?;
+    if let Ok(Some(mut cred)) = snapshot.oauth_credential(OAuthProvider::AntigravityCli) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        if cred.expires.saturating_sub(now_ms) < PROACTIVE_REFRESH_MS {
+            if let Ok(service) = OAuthService::production() {
+                if let Ok(fresh) = service
+                    .fresh_credential(OAuthProvider::AntigravityCli, cred.clone())
+                    .await
+                {
+                    cred = fresh.credential;
+                }
+            }
+        }
+        return Some(agy_credential_from_oauth(&cred));
+    }
+    let raw = snapshot
+        .provider_credential(ProviderKind::AntigravityCli)
+        .ok()??
+        .access;
+    slim_core::provider::AntigravityCliAdapter::credential_from_api_key(&raw).ok()
+}
+
 /// Prewarms transport, auth JWTs, or stateful subprocesses for `provider` off
 /// the UI thread while the user opens a session or composes a prompt.
 pub fn prewarm_provider(
@@ -3380,6 +3784,56 @@ pub fn prewarm_provider(
     model: Option<&str>,
     effort: Option<&str>,
 ) {
+    prewarm_provider_with_mode(
+        provider,
+        endpoint,
+        cwd,
+        session_id,
+        model,
+        effort,
+        slim_core::OperatingMode::Auto,
+    );
+}
+
+/// Like [`prewarm_provider`], but matches the session's `OperatingMode` so
+/// Antigravity ACP tool schemas match Turn 1 with zero `tools/list_changed` swap.
+pub fn prewarm_provider_with_mode(
+    provider: &str,
+    endpoint: Option<&str>,
+    cwd: Option<&std::path::Path>,
+    session_id: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    mode: slim_core::OperatingMode,
+) {
+    prewarm_provider_with_flags(
+        provider,
+        endpoint,
+        cwd,
+        session_id,
+        model,
+        effort,
+        mode,
+        true,
+        false,
+    );
+}
+
+/// Like [`prewarm_provider_with_mode`], additionally passing the workspace's
+/// live `code_intel_enabled` and `mcp_enabled` flags so Antigravity ACP
+/// prewarms the exact tool schema envelope used on Turn 1.
+#[allow(clippy::too_many_arguments)]
+pub fn prewarm_provider_with_flags(
+    provider: &str,
+    endpoint: Option<&str>,
+    cwd: Option<&std::path::Path>,
+    session_id: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    mode: slim_core::OperatingMode,
+    code_intel_enabled: bool,
+    mcp_enabled: bool,
+) {
     let Ok(rt) = shared_tui_runtime() else {
         return;
     };
@@ -3389,13 +3843,22 @@ pub fn prewarm_provider(
     let session_id = session_id.map(str::to_owned);
     let model = model.map(str::to_owned);
     let effort = effort.map(str::to_owned);
+    if let Some(ws_cwd) = cwd.clone() {
+        rt.spawn_blocking(move || {
+            slim_core::runtime::prewarm_workspace_context(&ws_cwd);
+        });
+    }
+    if matches!(mode, slim_core::OperatingMode::Code | slim_core::OperatingMode::Auto) {
+        let subagents_enabled = mode == slim_core::OperatingMode::Code;
+        slim_core::runtime::prewarm_codemode_with_flags(code_intel_enabled, subagents_enabled);
+    }
     rt.spawn(async move {
         let connect = slim_core::provider::PRODUCTION_CONNECT_TIMEOUT;
-        if let Some(ep) = endpoint.as_deref() {
-            slim_core::provider::prewarm_connection(ep, connect);
-        }
         match provider.as_str() {
             "devin" => {
+                // `prewarm_devin_auth` warms the resolved chat host directly
+                // (from memory/disk JWT cache or via GetUserJwt), avoiding a
+                // competing cold TLS handshake on `endpoint`.
                 let ep = endpoint
                     .as_deref()
                     .unwrap_or(slim_core::provider::DEVIN_DEFAULT_BASE_URL);
@@ -3404,19 +3867,42 @@ pub fn prewarm_provider(
                 }
             }
             "antigravity-cli" | "antigravity" | "agy" => {
-                if let Ok(Some(raw)) = crate::auth::resolve_api_key(ProviderKind::AntigravityCli) {
-                    if let Ok(cred) =
-                        slim_core::provider::AntigravityCliAdapter::credential_from_api_key(&raw)
-                    {
-                        let cwd = cwd.unwrap_or_else(|| {
-                            std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
-                        });
-                        let key = session_id.filter(|s| !s.trim().is_empty());
-                        slim_core::provider::prewarm_antigravity_host(cred, cwd, key, model, effort);
+                if let Some(cred) = resolve_antigravity_prewarm_credential().await {
+                    let cwd = cwd.unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
+                    });
+                    let key = session_id.filter(|s| !s.trim().is_empty());
+                    let eff = effort
+                        .filter(|e| !e.trim().is_empty())
+                        .or_else(|| Some("high".to_owned()));
+                    slim_core::provider::prewarm_antigravity_host_with_tools(
+                        cred,
+                        cwd,
+                        key,
+                        model,
+                        eff,
+                        antigravity_prewarm_tools_for(mode, code_intel_enabled, mcp_enabled),
+                    );
+                }
+            }
+            _ => {
+                if let Some(ep) = endpoint.as_deref() {
+                    slim_core::provider::prewarm_connection(ep, connect);
+                }
+                let oauth_provider = match provider.as_str() {
+                    "anthropic" => Some(OAuthProvider::Anthropic),
+                    "openai-codex" | "codex" => Some(OAuthProvider::OpenAiCodex),
+                    "xai" => Some(OAuthProvider::Xai),
+                    _ => None,
+                };
+                if let Some(oauth_provider) = oauth_provider {
+                    if let Ok(service) = OAuthService::production() {
+                        if let Ok(Some(cred)) = service.credential(oauth_provider) {
+                            let _ = service.fresh_credential(oauth_provider, cred).await;
+                        }
                     }
                 }
             }
-            _ => {}
         }
     });
 }
@@ -3455,7 +3941,6 @@ fn run_worker(
         // The first message reuses a connection opened while the user types.
         if let Some(request) = &startup.request {
             let connect = slim_core::provider::ProviderTimeouts::production(startup.timeout).connect;
-            slim_core::provider::prewarm_connection(&request.endpoint, connect);
             if request.kind == ProviderKind::Devin {
                 slim_core::provider::prewarm_devin_auth(&request.endpoint, &request.api_key, connect);
             } else if request.kind == ProviderKind::AntigravityCli {
@@ -3468,16 +3953,26 @@ fn run_worker(
                         .clone()
                         .or_else(|| std::env::current_dir().ok())
                         .unwrap_or_else(std::env::temp_dir);
-                    // A turn runs under its durable session's id, unknown
-                    // until the first prompt: warm the process alone.
-                    slim_core::provider::prewarm_antigravity_host(
+                    let resumed_session_key = startup
+                        .resume_preflight
+                        .as_ref()
+                        .and_then(|p| p.header.as_ref())
+                        .map(|h| h.id.clone());
+                    slim_core::provider::prewarm_antigravity_host_with_tools(
                         cred,
                         prewarm_cwd,
-                        None,
+                        resumed_session_key,
                         Some(request.model.clone()),
                         Some(startup.effort.id().to_owned()),
+                        antigravity_prewarm_tools_for(
+                            startup.mode,
+                            startup.options.code_intelligence.is_some(),
+                            startup.options.mcp.is_some(),
+                        ),
                     );
                 }
+            } else {
+                slim_core::provider::prewarm_connection(&request.endpoint, connect);
             }
         }
         let jobs = match slim_core::runtime::ShellJobs::new(startup.options.shell_job_limits.clone()) {
@@ -3486,14 +3981,27 @@ fn run_worker(
         };
         if let Some(preflight) = &startup.resume_preflight { jobs.restore_lost(&session_job_metadata(preflight)); }
         startup.options.shell_jobs = Some(jobs.clone());
-        let subagents = slim_core::runtime::SubagentRegistry::new();
-        {
+        let subagents = if startup.options.disable_subagents {
+            None
+        } else {
+            let reg = slim_core::runtime::SubagentRegistry::new();
             let sink_sub = sink.clone();
-            subagents.set_on_change(Arc::new(move |list| {
+            reg.set_on_change(Arc::new(move |list| {
                 sink_sub.send(UiEvent::SubagentsChanged { subagents: list });
             }));
-        }
-        startup.options.subagents = Some(subagents.clone());
+            let sink_usage = sink.clone();
+            reg.set_on_usage(Arc::new(move |delta| {
+                sink_usage.send(UiEvent::SubagentUsageDelta {
+                    uncached_input_tokens: delta.uncached_input_tokens,
+                    cache_read_tokens: delta.cache_read_tokens,
+                    cache_write_tokens: delta.cache_write_tokens,
+                    output_tokens: delta.output_tokens,
+                    reasoning_tokens: delta.reasoning_tokens,
+                });
+            }));
+            Some(reg)
+        };
+        startup.options.subagents = subagents.clone();
         // One inbox for the whole worker: the shared handle is cloned into
         // every spawned run's options, so mid-run steers reach the live run.
         startup.options.steer_inbox = Some(slim_core::runtime::SteerInbox::default());
@@ -3721,6 +4229,8 @@ fn run_worker(
             };
             manager.start_background_connect();
             startup.options.mcp = Some(McpHandle::new(manager));
+        } else if startup.options.shared_mcp_external {
+            // Host opted out of MCP setup (`PL-B1`, e.g., Settings/Accounts runtime).
         } else {
             let cwd = mcp_workspace(&startup);
             // Servers that cannot start (untrusted project, unresolved
@@ -3800,7 +4310,7 @@ fn run_worker(
         // re-send an identical one a second later.
         let mcp_seen_revision = Arc::new(AtomicU64::new(0_u64));
         let mut mcp_watch_tick = tokio::time::interval(Duration::from_secs(1));
-        let mut job_wake_tick = tokio::time::interval(Duration::from_millis(500));
+        mcp_watch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // One shared handle cloned once: the select arm borrows it instead of
         // `startup` so `receive_tui_command` can keep its `&mut` borrow.
         let wake_jobs = startup.options.shell_jobs.clone();
@@ -3968,7 +4478,6 @@ fn run_worker(
                 continue;
             }
             if let Some(mut run) = pending.take() {
-                run.jobs = JobCommandContext::from_startup(&startup);
                 if let Some(projector) = run.projector.take() {
                     let finished = if projector.is_finished() {
                         let _ = projector.join();
@@ -3986,6 +4495,7 @@ fn run_worker(
                                     &mut mcp_watch,
                                     &mcp_manager,
                                     &mcp_logins,
+                                    Some(&startup),
                                 );
                             }
                             _ = run.projector_done.notified() => {
@@ -4038,18 +4548,46 @@ fn run_worker(
                     &mut mcp_watch,
                     &mcp_manager,
                     &mcp_logins,
+                    Some(&startup),
                 ) {
                     PendingDeliveryStep::Complete => {}
                     PendingDeliveryStep::Pending => {
                         if !delivery_space_inflight.swap(true, Ordering::AcqRel) {
-                            let lane_space = sink.lane_space.clone();
-                            let space_notify = Arc::clone(&delivery_space);
-                            let inflight = Arc::clone(&delivery_space_inflight);
-                            tokio::task::spawn_blocking(move || {
-                                let _ = lane_space.wait_timeout(Duration::from_millis(50));
-                                inflight.store(false, Ordering::Release);
-                                space_notify.notify_one();
-                            });
+                            sink.lane_space.arm();
+                            // Re-probe once after arming so a drain between `Full` and
+                            // `arm()` cannot miss a `notify_waiter()` signal.
+                            match advance_pending_delivery(
+                                &mut run,
+                                &mut async_rx,
+                                &sink,
+                                &mut mcp_watch,
+                                &mcp_manager,
+                                &mcp_logins,
+                                Some(&startup),
+                            ) {
+                                PendingDeliveryStep::Complete => {
+                                    sink.lane_space.disarm();
+                                    delivery_space_inflight.store(false, Ordering::Release);
+                                    continue;
+                                }
+                                PendingDeliveryStep::Shutdown
+                                | PendingDeliveryStep::Disconnected => {
+                                    sink.lane_space.disarm();
+                                    delivery_space_inflight.store(false, Ordering::Release);
+                                    break;
+                                }
+                                PendingDeliveryStep::Pending => {
+                                    let lane_space = sink.lane_space.clone();
+                                    let space_notify = Arc::clone(&delivery_space);
+                                    let inflight = Arc::clone(&delivery_space_inflight);
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ = lane_space.wait_timeout(Duration::from_millis(50));
+                                        lane_space.disarm();
+                                        inflight.store(false, Ordering::Release);
+                                        space_notify.notify_one();
+                                    });
+                                }
+                            }
                         }
                         tokio::select! {
                             command = receive_tui_command(&mut async_rx, &mut startup, &sink, false, &mut job_persist_at) => {
@@ -4060,6 +4598,7 @@ fn run_worker(
                                     &mut mcp_watch,
                                     &mcp_manager,
                                     &mcp_logins,
+                                    Some(&startup),
                                 ) {
                                     break;
                                 }
@@ -4419,7 +4958,7 @@ fn run_worker(
                             }
                         }
                     }
-                    ActiveEvent::Finished(result) => {
+                    ActiveEvent::Finished(mut result) => {
                         // An Esc-armed run that settles on its own still counts
                         // as user-cancelled, so the terminal reads RunCancelled
                         // (not RunFailed) via send_cancel_result.
@@ -4429,25 +4968,32 @@ fn run_worker(
                         // anymore, so undelivered steers go back to the queue
                         // before the terminal event reaches the UI.
                         refund_steers(&startup.options, &sink);
-                        if let Ok(Ok(execution)) = &*result {
-                            for message in &execution.warnings {
-                                let _ = sink.send(UiEvent::Notification {
-                                    message: message.clone(),
-                                });
+                        if let Ok(Ok(execution)) = &mut *result {
+                            for message in std::mem::take(&mut execution.warnings) {
+                                let _ = sink.send(UiEvent::Notification { message });
                             }
-                            if execution.history.is_some() {
-                                startup.options.task_facts.clone_from(&execution.task_facts);
-                            }
-                            if let Some(preflight) = execution.resume_preflight.clone() {
+                            if let Some(preflight) = execution.resume_preflight.take() {
                                 startup.options.artifact_ids =
                                     crate::headless::session_artifact_ids(&preflight);
+                                if let Some(header) = preflight.header.as_ref() {
+                                    startup.options.provider_session_id = Some(header.id.clone());
+                                }
                                 startup.resume_path = Some(preflight.path.clone());
                                 startup.resume_preflight = Some(preflight);
                             }
-                            if let Some(history) = execution.history.as_ref() {
-                                startup.options.history.clone_from(history);
+                            if let Some(history) = execution.history.take() {
+                                if history.len() < startup.options.history.len()
+                                    || active.as_ref().is_some_and(|run| run.idle_compaction.is_some())
+                                {
+                                    reset_turn_routing(&mut startup);
+                                }
+                                startup.options.task_facts =
+                                    std::mem::take(&mut execution.task_facts);
+                                startup.options.history = history;
                             } else if execution.result.code == ExitCode::Success
-                                && !active.as_ref().is_some_and(|run| run.job_wake)
+                                && !active
+                                    .as_ref()
+                                    .is_some_and(|run| run.job_wake || run.idle_compaction.is_some())
                             {
                                 if let Some(request) = startup.request.as_ref() {
                                     record_completed_turn(
@@ -4471,7 +5017,6 @@ fn run_worker(
                             }
                             ignored_prep_cancel = false;
                             pending = Some(PendingRun {
-                                jobs: JobCommandContext::from_startup(&startup),
                                 run_id: run.run_id,
                                 admission: run.admission,
                                 result: Some(*result),
@@ -4486,13 +5031,39 @@ fn run_worker(
                             });
                         }
                         if should_speculate {
-                            maybe_spawn_speculative(&startup, &mut speculative_job);
+                            maybe_spawn_speculative(&startup, &mut speculative_job, &sink);
                         }
                     }
                 }
                 continue;
             }
 
+            let can_wake_jobs = wake_jobs.as_ref().is_some_and(|jobs| jobs.may_wake())
+                && startup
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| !request.prompt.trim().is_empty());
+            let job_wake_ready = async {
+                let Some(jobs) = wake_jobs.as_ref() else {
+                    std::future::pending::<()>().await;
+                    return;
+                };
+                let mut changed = std::pin::pin!(jobs.changed());
+                let mut checked = false;
+                std::future::poll_fn(|cx| {
+                    if changed.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(());
+                    }
+                    if !checked {
+                        checked = true;
+                        if jobs.has_pending_model_completions() {
+                            return std::task::Poll::Ready(());
+                        }
+                    }
+                    std::task::Poll::Pending
+                })
+                .await;
+            };
             let command = tokio::select! {
                 command = receive_tui_command(&mut async_rx, &mut startup, &sink, true, &mut job_persist_at) => command,
                 // Status polling only runs while the /mcp overlay is open; a
@@ -4509,11 +5080,11 @@ fn run_worker(
                     }
                     continue;
                 }
-                // A model job that finished while idle wakes the agent so its
-                // completion is delivered inside a run of its own. The tick
-                // only arms while something can still wake: no live or
-                // unclaimed work means zero polling.
-                _ = job_wake_tick.tick(), if wake_jobs.as_ref().is_some_and(|jobs| jobs.may_wake()) => {
+                // A model job that finished while idle wakes the agent immediately
+                // via `ShellJobs::changed()` (register-then-check so completions
+                // that landed while busy are never missed).
+                _ = job_wake_ready, if can_wake_jobs => {
+                    cancel_and_adopt_speculative(&mut startup, &mut speculative_job).await;
                     maybe_start_job_wake(
                         &mut startup,
                         &sink,
@@ -4526,11 +5097,11 @@ fn run_worker(
                 }
             };
             let Some(command) = command else {
-                cancel_speculative(&mut speculative_job);
+                cancel_and_adopt_speculative(&mut startup, &mut speculative_job).await;
                 break;
             };
             if cancels_speculative_job(&command) {
-                cancel_speculative(&mut speculative_job);
+                cancel_and_adopt_speculative(&mut startup, &mut speculative_job).await;
             }
             match command {
                 UiCommand::PreparePrompt { prompt, admission }
@@ -4613,6 +5184,18 @@ fn run_worker(
                         });
                         continue;
                     };
+                    if let Some(fresh) = oauth.try_fast_cached_credential(provider, &credential) {
+                        let task = tokio::spawn(async move {
+                            Ok::<Option<FreshCredential>, OAuthError>(Some(fresh))
+                        });
+                        preparing = Some(ActivePromptPreparation {
+                            admission,
+                            prompt,
+                            skill_instructions,
+                            task,
+                        });
+                        continue;
+                    }
                     let request = match oauth.request_fresh_credential(provider, credential) {
                         Ok(request) => request,
                         Err(error) => {
@@ -4665,6 +5248,8 @@ fn run_worker(
                                 "Previous session restored. Send a prompt to continue.",
                             )
                             .await;
+                            reset_turn_routing(&mut startup);
+                            let _ = sink.send(UiEvent::SpeculativeCompactionReady { ready: false });
                         }
                         Ok(None) => {
                             let _ = sink.send(UiEvent::Notification {
@@ -4696,7 +5281,9 @@ fn run_worker(
                     });
                 }
                 UiCommand::ResumeSession { id } => {
-                    subagents.reset();
+                    if let Some(subagents) = subagents.as_ref() {
+                        subagents.reset();
+                    }
                     sessions::resume_session_by_id(
                         &mut startup,
                         &sink,
@@ -4705,16 +5292,24 @@ fn run_worker(
                         &id,
                     )
                     .await;
+                    reset_turn_routing(&mut startup);
+                    let _ = sink.send(UiEvent::SpeculativeCompactionReady { ready: false });
                 }
                 UiCommand::NewSession => {
-                    subagents.reset();
+                    if let Some(subagents) = subagents.as_ref() {
+                        subagents.reset();
+                    }
                     start_new_session(&mut startup, &sink, &mut skill_memo, &user_shell_context);
+                    reset_turn_routing(&mut startup);
+                    let _ = sink.send(UiEvent::SpeculativeCompactionReady { ready: false });
                 }
                 UiCommand::RewindSession {
                     first_seq,
                     restore_files,
                 } => {
-                    subagents.reset();
+                    if let Some(subagents) = subagents.as_ref() {
+                        subagents.reset();
+                    }
                     sessions::rewind_current_session(
                         &mut startup,
                         &sink,
@@ -4725,9 +5320,13 @@ fn run_worker(
                         &mut last_undo_checkpoint,
                     )
                     .await;
+                    reset_turn_routing(&mut startup);
+                    let _ = sink.send(UiEvent::SpeculativeCompactionReady { ready: false });
                 }
                 UiCommand::UndoLastRewind => {
                     sessions::undo_last_rewind(&startup, &sink, &mut last_undo_checkpoint);
+                    reset_turn_routing(&mut startup);
+                    let _ = sink.send(UiEvent::SpeculativeCompactionReady { ready: false });
                 }
                 UiCommand::StartLogin(provider) => {
                     if let Some(provider) = oauth_provider(provider) {
@@ -4755,32 +5354,114 @@ fn run_worker(
                 }
                 UiCommand::CancelLogin => {}
                 UiCommand::RefreshCodexModels => {
-                    let Some(request) = startup
-                        .request
-                        .as_ref()
-                        .filter(|request| request.kind == ProviderKind::OpenAiCodex)
-                    else {
-                        // No Codex login: the bundled seed stays as the list.
-                        continue;
-                    };
                     if codex_catalog.is_none() {
                         codex_catalog = crate::codex_catalog::CodexCatalog::production().ok();
                     }
                     let Some(catalog) = codex_catalog.clone() else {
+                        let _ = sink.send(live_catalog_unavailable(
+                            "OpenAI Codex",
+                            "catalog path unavailable",
+                        ));
                         continue;
                     };
-                    let endpoint = request.endpoint.clone();
-                    let token = request.api_key.clone();
-                    let Some(account_id) = request.account_id.clone() else {
-                        continue;
-                    };
-                    if let Ok(Some(snapshot)) = catalog.load_cached(&endpoint, &account_id) {
-                        let _ = sink
-                            .send(codex_catalog_event(snapshot.entries, CodexCatalogSource::Cache));
+                    let req_info = startup
+                        .request
+                        .as_ref()
+                        .filter(|request| request.kind == ProviderKind::OpenAiCodex)
+                        .map(|request| {
+                            (
+                                request.endpoint.clone(),
+                                request.api_key.clone(),
+                                request.account_id.clone(),
+                            )
+                        });
+                    if let Some((ref endpoint, _, Some(ref account_id))) = req_info {
+                        if let Ok(Some(snapshot)) = catalog.load_cached(endpoint, account_id) {
+                            let _ = sink.send(codex_catalog_event(
+                                snapshot.entries,
+                                CodexCatalogSource::Cache,
+                            ));
+                        }
                     }
+                    let seeded_from_req = matches!(&req_info, Some((_, _, Some(_))));
+                    let oauth_handle = oauth.clone();
+                    let default_endpoint = startup
+                        .endpoint_override
+                        .clone()
+                        .or_else(|| {
+                            startup
+                                .layered_config
+                                .as_ref()
+                                .and_then(|c| c.endpoint.clone())
+                        })
+                        .unwrap_or_else(|| slim_core::provider::CODEX_BACKEND_ENDPOINT.to_owned());
+                    let sink_cached = sink.clone();
                     let sink_live = sink.clone();
                     codex_refresh.spawn(
-                        async move { catalog.load(&endpoint, &token, &account_id).await },
+                        async move {
+                            let (endpoint, token, account_id) = match req_info {
+                                Some((endpoint, token, Some(account_id))) => {
+                                    (endpoint, token, account_id)
+                                }
+                                Some((endpoint, token, None)) => {
+                                    let account_id = crate::oauth::codex_account_id(&token)
+                                        .map_err(|_| "Codex account id unavailable".to_owned())?;
+                                    (endpoint, token, account_id)
+                                }
+                                None => {
+                                    let svc = oauth_handle.clone();
+                                    let oauth_cred = tokio::task::spawn_blocking(move || {
+                                        svc.credential(OAuthProvider::OpenAiCodex)
+                                    })
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                                    .flatten();
+                                    let cred = if let Some(stored) = oauth_cred {
+                                        oauth_handle
+                                            .fresh_credential(OAuthProvider::OpenAiCodex, stored)
+                                            .await
+                                            .map(|f| f.credential)
+                                            .map_err(|e| e.to_string())?
+                                    } else {
+                                        let resolved = tokio::task::spawn_blocking(|| {
+                                            crate::auth::resolve_provider_credential(
+                                                ProviderKind::OpenAiCodex,
+                                            )
+                                        })
+                                        .await
+                                        .map_err(|_| "credential lookup failed".to_owned())?
+                                        .map_err(|e| e.to_string())?
+                                        .ok_or_else(|| "Codex login unavailable".to_owned())?;
+                                        crate::oauth::OAuthCredential {
+                                            access: resolved.access,
+                                            refresh: String::new(),
+                                            expires: u64::MAX,
+                                            account_id: resolved.account_id,
+                                        }
+                                    };
+                                    let account_id = cred
+                                        .account_id
+                                        .or_else(|| crate::oauth::codex_account_id(&cred.access).ok())
+                                        .ok_or_else(|| "Codex account id unavailable".to_owned())?;
+                                    (default_endpoint, cred.access, account_id)
+                                }
+                            };
+                            if !seeded_from_req {
+                                if let Ok(Some(snapshot)) =
+                                    catalog.load_cached(&endpoint, &account_id)
+                                {
+                                    let _ = sink_cached.send(codex_catalog_event(
+                                        snapshot.entries,
+                                        CodexCatalogSource::Cache,
+                                    ));
+                                }
+                            }
+                            catalog
+                                .load(&endpoint, &token, &account_id)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
                         move |result| {
                             let _ = sink_live.send(match result {
                                 Ok(snapshot) => codex_catalog_event(
@@ -4869,12 +5550,31 @@ fn run_worker(
                         .as_ref()
                         .filter(|request| request.kind == ProviderKind::ClinePass)
                         .map(|r| r.api_key.clone())
+                        .or_else(|| crate::auth::resolve_api_key(ProviderKind::ClinePass).ok().flatten())
                         .unwrap_or_default();
                     let catalog_endpoint = startup
                         .endpoint_override
                         .clone()
                         .unwrap_or_else(|| CLINEPASS_BASE_URL.into());
                     let authenticated = !api_key.is_empty();
+                    if !authenticated {
+                        let models = slim_core::provider::clinepass_models()
+                            .iter()
+                            .map(|m| OpenCodeModelView {
+                                id: m.id.to_owned(),
+                                name: m.name.to_owned(),
+                                context_window_tokens: m.context_window,
+                                max_output_tokens: m.max_output_tokens as u64,
+                                reasoning_levels: clinepass_reasoning_levels(m.id),
+                                accepts_images: m.accepts_images,
+                            })
+                            .collect::<Vec<_>>();
+                        let _ = sink.send(UiEvent::ClinePassCatalogLoaded {
+                            models,
+                            source: ClinePassCatalogSource::Cache,
+                        });
+                        continue;
+                    }
                     let sink = sink.clone();
                     cline_refresh.spawn(
                         async move {
@@ -5090,37 +5790,190 @@ fn run_worker(
                     } else {
                         model.trim().to_owned()
                     };
+                    if !crate::provider_compatible_model(ProviderKind::AntigravityCli, &resolved_model)
+                    {
+                        let _ = sink.send(UiEvent::Notification {
+                            message: "Unsupported Antigravity CLI model".into(),
+                        });
+                        continue;
+                    }
                     let switching_provider = !startup
                         .request
                         .as_ref()
                         .is_some_and(|request| request.kind == ProviderKind::AntigravityCli);
                     if switching_provider {
-                        if let Ok(Some(credential)) = oauth.credential(OAuthProvider::AntigravityCli)
-                        {
-                            if let Ok(req) = oauth_request(
-                                OAuthProvider::AntigravityCli,
-                                &credential,
-                                startup.mode,
-                                None,
-                                Some(&resolved_model),
-                            ) {
-                                let _ = oauth.activate(OAuthProvider::AntigravityCli, &credential);
-                                startup.request = Some(req);
-                                startup.oauth_session =
-                                    Some((OAuthProvider::AntigravityCli, credential));
+                        let activated = match oauth.credential(OAuthProvider::AntigravityCli) {
+                            Ok(Some(credential)) => {
+                                match oauth_request(
+                                    OAuthProvider::AntigravityCli,
+                                    &credential,
+                                    startup.mode,
+                                    None,
+                                    Some(&resolved_model),
+                                )
+                                .and_then(|request| {
+                                    oauth
+                                        .activate(OAuthProvider::AntigravityCli, &credential)
+                                        .map_err(tui_auth_error)
+                                        .map(|()| {
+                                            (request, Some((OAuthProvider::AntigravityCli, credential)))
+                                        })
+                                }) {
+                                    Ok(pair) => Ok(pair),
+                                    Err(error) => Err(error.to_string()),
+                                }
+                            }
+                            Ok(None) => match oauth.activate_api_key("antigravity-cli") {
+                                Ok(Some(api_key)) => Ok((
+                                    ProviderRequest {
+                                        prompt: String::new(),
+                                        mode: startup.mode,
+                                        kind: ProviderKind::AntigravityCli,
+                                        endpoint: crate::cli::default_provider_endpoint(
+                                            ProviderKind::AntigravityCli,
+                                        )
+                                        .into(),
+                                        model: resolved_model.clone(),
+                                        api_key,
+                                        account_id: None,
+                                        timeout: Duration::from_secs(120),
+                                    },
+                                    None,
+                                )),
+                                Ok(None) => match crate::auth::resolve_env_credential(
+                                    ProviderKind::AntigravityCli,
+                                ) {
+                                    Some(credential) => Ok((
+                                        ProviderRequest {
+                                            prompt: String::new(),
+                                            mode: startup.mode,
+                                            kind: ProviderKind::AntigravityCli,
+                                            endpoint: crate::cli::default_provider_endpoint(
+                                                ProviderKind::AntigravityCli,
+                                            )
+                                            .into(),
+                                            model: resolved_model.clone(),
+                                            api_key: credential.access,
+                                            account_id: credential.account_id,
+                                            timeout: Duration::from_secs(120),
+                                        },
+                                        None,
+                                    )),
+                                    None => Err(
+                                        "Antigravity CLI login is not saved. Use /login.".into(),
+                                    ),
+                                },
+                                Err(error) => Err(format!("Authentication: {error}")),
+                            },
+                            Err(error) => Err(format!("Authentication: {error}")),
+                        };
+                        match activated {
+                            Ok((request, oauth_session)) => {
+                                startup.request = Some(request);
+                                startup.oauth_session = oauth_session;
+                                let _ = sink.send(UiEvent::AuthStateChanged {
+                                    provider: Some(LoginProvider::AntigravityCli),
+                                    authenticated: true,
+                                });
+                                let _ = sink.send(UiEvent::Notification {
+                                    message: "Connected: Antigravity CLI".into(),
+                                });
+                            }
+                            Err(message) => {
+                                let _ = sink.send(UiEvent::Notification { message });
+                                continue;
                             }
                         }
                     } else if let Some(req) = startup.request.as_mut() {
-                        req.model = resolved_model.clone();
+                        req.model.clone_from(&resolved_model);
                     }
+                    startup.model_override = Some(resolved_model.clone());
                     if let Some(eff) = effort {
+                        startup.effort = eff;
                         startup.options.reasoning_effort = Some(eff.id().to_owned());
                     }
+                    startup.options.context_window_tokens = None;
+                    if let Some(request) = startup.request.as_ref() {
+                        if let Ok(cred) =
+                            slim_core::provider::AntigravityCliAdapter::credential_from_api_key(
+                                &request.api_key,
+                            )
+                        {
+                            let prewarm_cwd = startup
+                                .options
+                                .workspace_root
+                                .clone()
+                                .or_else(|| std::env::current_dir().ok())
+                                .unwrap_or_else(std::env::temp_dir);
+                            let session_key = startup
+                                .resume_preflight
+                                .as_ref()
+                                .and_then(|p| p.header.as_ref())
+                                .map(|h| h.id.clone());
+                            slim_core::provider::prewarm_antigravity_host_with_tools(
+                                cred,
+                                prewarm_cwd,
+                                session_key,
+                                Some(resolved_model.clone()),
+                                Some(startup.effort.id().to_owned()),
+                                antigravity_prewarm_tools_for(
+                                    startup.mode,
+                                    startup.options.code_intelligence.is_some(),
+                                    startup.options.mcp.is_some(),
+                                ),
+                            );
+                        }
+                    }
+                    let _ = sink.send(UiEvent::Notification {
+                        message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
+                    });
                     let _ = sink.send(UiEvent::ModelChanged {
                         model: resolved_model,
                     });
+                    if let Some(eff) = effort {
+                        let _ = sink.send(UiEvent::EffortChanged { effort: eff });
+                    }
                 }
                 UiCommand::SetXaiModel { model, effort } => {
+                    let switching_provider = !startup
+                        .request
+                        .as_ref()
+                        .is_some_and(|request| request.kind == ProviderKind::Xai);
+                    if switching_provider {
+                        if let Ok(Some(credential)) = oauth.credential(OAuthProvider::Xai) {
+                            if let Ok(request) = oauth_request(
+                                OAuthProvider::Xai,
+                                &credential,
+                                startup.mode,
+                                None,
+                                Some(&model),
+                            ) {
+                                if oauth.activate(OAuthProvider::Xai, &credential).is_ok() {
+                                    let connect = slim_core::provider::ProviderTimeouts::production(startup.timeout).connect;
+                                    slim_core::provider::prewarm_connection(&request.endpoint, connect);
+                                    startup.request = Some(request);
+                                    startup.oauth_session = Some((OAuthProvider::Xai, credential));
+                                    startup.model_override = Some(model.clone());
+                                    startup.effort = effort;
+                                    startup.options.reasoning_effort = Some(effort.id().into());
+                                    startup.options.context_window_tokens = None;
+                                    let _ = sink.send(UiEvent::AuthStateChanged {
+                                        provider: Some(LoginProvider::Xai),
+                                        authenticated: true,
+                                    });
+                                    let _ = sink.send(UiEvent::Notification {
+                                        message: "Connected: xAI".into(),
+                                    });
+                                    let _ = sink.send(UiEvent::Notification {
+                                        message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
+                                    });
+                                    let _ = sink.send(UiEvent::ModelChanged { model });
+                                    let _ = sink.send(UiEvent::EffortChanged { effort });
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     switch_api_key_model(LoginProvider::Xai, &mut startup, &oauth, &sink, model, Some(effort));
                 }
                 UiCommand::SetAnthropicModel { model, effort } => {
@@ -5198,6 +6051,8 @@ fn run_worker(
                         };
                         match activated {
                             Ok((request, oauth_session)) => {
+                                let connect = slim_core::provider::ProviderTimeouts::production(startup.timeout).connect;
+                                slim_core::provider::prewarm_connection(&request.endpoint, connect);
                                 startup.request = Some(request);
                                 startup.oauth_session = oauth_session;
                                 let _ = sink.send(UiEvent::AuthStateChanged {
@@ -5478,13 +6333,19 @@ fn run_worker(
                         display_prompt.pop();
                     }
                     let _ = sink.send(UiEvent::UserMessageAdded { text: display_prompt });
+                    let request_snapshot = request.clone();
+                    sync_turn_routing_options(
+                        &mut startup.options,
+                        startup.resume_path.as_deref(),
+                        &request_snapshot,
+                    );
                     let run_options = startup.options.clone();
                     let resume_preflight = if startup.options.shell_jobs.as_ref().is_some_and(|j| j.is_dirty()) { startup.resume_preflight = None; None } else { startup.resume_preflight.take() };
                     match start_active_run(
                         run_id,
                         None,
                         ActiveRunLaunch {
-                            request: request.clone(),
+                            request: request_snapshot,
                             options: run_options,
                             skill_instructions,
                         },
@@ -5558,8 +6419,10 @@ fn run_worker(
                                 &mut job.task,
                             )
                             .await;
+                            adopt_speculative_preflight_from_slot(&mut startup, &job.updated_preflight);
                             if !job.task.is_finished() {
-                                job.cancel();
+                                let mut pending = Some(job);
+                                cancel_and_adopt_speculative(&mut startup, &mut pending).await;
                             }
                         }
                     }
@@ -5578,11 +6441,16 @@ fn run_worker(
                             request.model
                         )
                     });
+                    let anchor = handle
+                        .as_ref()
+                        .and_then(|handle| handle.usage_anchor(usage_source.as_deref(), history));
                     let usage = slim_core::context::ContextUsage {
-                        anchor: handle
-                            .as_ref()
-                            .and_then(|handle| handle.usage_anchor(usage_source.as_deref(), history)),
-                        fixed_tokens: 0,
+                        fixed_tokens: if anchor.is_some() {
+                            0
+                        } else {
+                            estimated_fixed_context_tokens(&startup)
+                        },
+                        anchor,
                     };
                     let window = startup
                         .request
@@ -5703,6 +6571,8 @@ fn run_worker(
                             });
                             continue;
                         }
+                        let connect = slim_core::provider::ProviderTimeouts::production(startup.timeout).connect;
+                        slim_core::provider::prewarm_connection(&request.endpoint, connect);
                         startup.request = Some(request);
                         startup.oauth_session = Some((provider, credential));
                         let _ = sink.send(UiEvent::AuthStateChanged {
@@ -6016,6 +6886,22 @@ fn run_worker(
                     max_bytes,
                 } => serve_content_head_tail(&content_store, &sink, handle, request_id, max_bytes),
                 UiCommand::CacheKeepAlive => {
+                    if let Some((provider, credential)) = startup.oauth_session.take() {
+                        match oauth.fresh_credential(provider, credential.clone()).await {
+                            Ok(fresh) => {
+                                if let Some(req) = startup.request.as_mut() {
+                                    req.api_key = fresh.credential.access.clone();
+                                    if let Some(account) = fresh.credential.account_id.clone() {
+                                        req.account_id = Some(account);
+                                    }
+                                }
+                                startup.oauth_session = Some((provider, fresh.credential));
+                            }
+                            Err(_) => {
+                                startup.oauth_session = Some((provider, credential));
+                            }
+                        }
+                    }
                     if let Some(req) = startup.request.clone() {
                         let mut opts = startup.options.clone();
                         if opts.history.is_empty() {
@@ -6057,7 +6943,9 @@ fn run_worker(
                 }
             }
         }
-        subagents.cancel_all();
+        if let Some(subagents) = subagents.as_ref() {
+            subagents.cancel_all();
+        }
         jobs.shutdown().await;
         if let Err(message) = persist_job_metadata(&mut startup).await { sink.send(UiEvent::Notification { message }); }
         mcp_login::cancel_all(&mcp_logins);
@@ -6261,6 +7149,7 @@ fn advance_pending_delivery(
     mcp_watch: &mut bool,
     mcp_manager: &Option<Arc<McpManager>>,
     mcp_logins: &mcp_login::McpLogins,
+    startup: Option<&TuiStartup>,
 ) -> PendingDeliveryStep {
     loop {
         let Some(event) = run.delivery.pop_front() else {
@@ -6270,8 +7159,15 @@ fn advance_pending_delivery(
             Ok(()) => continue,
             Err(mpsc::TrySendError::Full(event)) => {
                 run.delivery.push_front(event);
-                if service_pending_command(run, commands, sink, mcp_watch, mcp_manager, mcp_logins)
-                {
+                if service_pending_command(
+                    run,
+                    commands,
+                    sink,
+                    mcp_watch,
+                    mcp_manager,
+                    mcp_logins,
+                    startup,
+                ) {
                     return PendingDeliveryStep::Shutdown;
                 }
                 if run.cancel_requested {
@@ -6303,12 +7199,15 @@ fn dispatch_pending_command(
     mcp_watch: &mut bool,
     mcp_manager: &Option<Arc<McpManager>>,
     mcp_logins: &mcp_login::McpLogins,
+    startup: Option<&TuiStartup>,
 ) -> bool {
-    let command = match (command, run.jobs.as_ref()) {
-        (Some(command), Some(context)) => match context.handle(command, sink) {
-            Some(command) => Some(command),
-            None => return false,
-        },
+    let command = match (command, startup) {
+        (Some(command), Some(startup)) => {
+            match handle_job_command_from_startup(startup, command, sink) {
+                Some(command) => Some(command),
+                None => return false,
+            }
+        }
         (command, _) => command,
     };
     match command {
@@ -6474,14 +7373,27 @@ fn service_pending_command(
     mcp_watch: &mut bool,
     mcp_manager: &Option<Arc<McpManager>>,
     mcp_logins: &mcp_login::McpLogins,
+    startup: Option<&TuiStartup>,
 ) -> bool {
     match commands.try_recv() {
-        Ok(command) => {
-            dispatch_pending_command(run, Some(command), sink, mcp_watch, mcp_manager, mcp_logins)
-        }
-        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-            dispatch_pending_command(run, None, sink, mcp_watch, mcp_manager, mcp_logins)
-        }
+        Ok(command) => dispatch_pending_command(
+            run,
+            Some(command),
+            sink,
+            mcp_watch,
+            mcp_manager,
+            mcp_logins,
+            startup,
+        ),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => dispatch_pending_command(
+            run,
+            None,
+            sink,
+            mcp_watch,
+            mcp_manager,
+            mcp_logins,
+            startup,
+        ),
         Err(tokio::sync::mpsc::error::TryRecvError::Empty) => false,
     }
 }
@@ -6758,9 +7670,14 @@ fn login_provider(provider: OAuthProvider) -> LoginProvider {
     }
 }
 
+#[cfg(test)]
 fn associate_projected_run(event: UiEvent, run_id: u64) -> UiEvent {
     let scope = format!("run-{run_id}");
-    let event = namespace_projected_ids(event, &scope);
+    associate_projected_run_with_scope(event, run_id, &scope)
+}
+
+fn associate_projected_run_with_scope(event: UiEvent, run_id: u64, scope: &str) -> UiEvent {
+    let event = namespace_projected_ids(event, scope);
     match event {
         UiEvent::FatalError {
             run_id: None,
@@ -7414,6 +8331,7 @@ fn project_codemode_source(event: &SessionEvent) -> Option<UiEvent> {
 
 fn project_context_telemetry(event: &SessionEvent) -> Option<UiEvent> {
     let EventKind::ContextSnapshot {
+        request_kind: slim_core::RequestKind::ProviderTurn,
         provider,
         model,
         system_bytes,
@@ -7421,6 +8339,7 @@ fn project_context_telemetry(event: &SessionEvent) -> Option<UiEvent> {
         history_bytes,
         tool_result_bytes,
         estimated_tokens,
+        context_tokens,
         context_window_tokens,
         ..
     } = &event.kind
@@ -7434,7 +8353,11 @@ fn project_context_telemetry(event: &SessionEvent) -> Option<UiEvent> {
         tool_schema_bytes: *tool_schema_bytes,
         history_bytes: *history_bytes,
         tool_result_bytes: *tool_result_bytes,
-        estimated_tokens: *estimated_tokens,
+        estimated_tokens: if *context_tokens > 0 {
+            *context_tokens
+        } else {
+            *estimated_tokens
+        },
         context_window_tokens: *context_window_tokens,
     })
 }
@@ -7506,7 +8429,7 @@ fn request_manual_compaction(options: &ProviderRunOptions, instructions: String,
     let result = options
         .compaction
         .as_ref()
-        .ok_or("compaction is unavailable")
+        .ok_or_else(|| "compaction is unavailable".to_owned())
         .and_then(|handle| handle.request_manual(instructions));
     let message = match result {
         Ok(()) => "Compaction queued for the next safe boundary".to_owned(),
@@ -7518,19 +8441,58 @@ fn request_manual_compaction(options: &ProviderRunOptions, instructions: String,
 struct SpeculativeJob {
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+    updated_preflight: Arc<std::sync::Mutex<Option<SessionPreflight>>>,
+    writing_to_disk: Arc<std::sync::atomic::AtomicBool>,
+    write_done: Arc<tokio::sync::Notify>,
 }
 
-impl SpeculativeJob {
-    fn cancel(self) {
-        self.cancel.cancel();
-        self.task.abort();
+fn estimated_fixed_context_tokens(startup: &TuiStartup) -> u64 {
+    let mode = startup
+        .request
+        .as_ref()
+        .map_or(slim_core::OperatingMode::Auto, |req| req.mode);
+    let tools = slim_core::tools::ToolRegistry::default().definitions_for_mode(mode);
+    slim_core::context::estimate_system_and_tools_tokens(
+        slim_core::provider::NATIVE_SYSTEM_PROMPT,
+        &tools,
+    )
+}
+
+fn adopt_speculative_preflight_from_slot(
+    startup: &mut TuiStartup,
+    slot: &Arc<std::sync::Mutex<Option<SessionPreflight>>>,
+) {
+    if let Ok(mut guard) = slot.lock() {
+        if let Some(preflight) = guard.take() {
+            if startup.resume_path.as_deref() == Some(preflight.path.as_path()) {
+                startup.resume_preflight = Some(preflight);
+            }
+        }
     }
 }
 
-fn cancel_speculative(job: &mut Option<SpeculativeJob>) {
-    if let Some(current) = job.take() {
-        current.cancel();
+async fn cancel_and_adopt_speculative(
+    startup: &mut TuiStartup,
+    job: &mut Option<SpeculativeJob>,
+) {
+    let Some(current) = job.take() else {
+        return;
+    };
+    current.cancel.cancel();
+    current.task.abort();
+    if current.writing_to_disk.load(Ordering::SeqCst) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while current.writing_to_disk.load(Ordering::SeqCst) {
+                let notified = current.write_done.notified();
+                if !current.writing_to_disk.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
     }
+    adopt_speculative_preflight_from_slot(startup, &current.updated_preflight);
 }
 
 fn cancels_speculative_job(command: &UiCommand) -> bool {
@@ -7559,18 +8521,26 @@ fn cancels_speculative_job(command: &UiCommand) -> bool {
     ) || matches!(command, UiCommand::Compact { instructions } if !instructions.trim().is_empty())
 }
 
-fn maybe_spawn_speculative(startup: &TuiStartup, slot: &mut Option<SpeculativeJob>) {
+fn maybe_spawn_speculative(
+    startup: &TuiStartup,
+    slot: &mut Option<SpeculativeJob>,
+    sink: &EventSink,
+) {
+    let Some(handle) = startup.options.compaction.clone() else {
+        return;
+    };
+    let history = &startup.options.history;
+    if handle.has_valid_speculative(history) {
+        let _ = sink.send(UiEvent::SpeculativeCompactionReady { ready: true });
+        return;
+    }
     if slot.is_some() {
         return;
     }
     let Some(request) = startup.request.clone() else {
         return;
     };
-    let Some(handle) = startup.options.compaction.clone() else {
-        return;
-    };
     let policy = handle.policy();
-    let history = &startup.options.history;
     if !policy.enabled || !policy.speculative || history.len() < 4 {
         return;
     }
@@ -7586,7 +8556,14 @@ fn maybe_spawn_speculative(startup: &TuiStartup, slot: &mut Option<SpeculativeJo
     ) else {
         return;
     };
-    if window == 0 {
+    let effective_window = if request.kind == ProviderKind::Anthropic
+        && is_official_anthropic_endpoint_url(&request.endpoint)
+    {
+        window.min(185_000)
+    } else {
+        window
+    };
+    if effective_window == 0 {
         return;
     }
     let source = format!(
@@ -7594,16 +8571,21 @@ fn maybe_spawn_speculative(startup: &TuiStartup, slot: &mut Option<SpeculativeJo
         slim_core::provider::provider_kind_name(request.kind),
         request.model
     );
+    let anchor = handle.usage_anchor(Some(&source), history);
     let usage = slim_core::context::ContextUsage {
-        anchor: handle.usage_anchor(Some(&source), history),
-        fixed_tokens: 0,
+        fixed_tokens: if anchor.is_some() {
+            0
+        } else {
+            estimated_fixed_context_tokens(startup)
+        },
+        anchor,
     };
     let current_tokens = slim_core::context::estimate_context_tokens(history, usage).tokens;
-    let effective_settings = policy.effective_settings_for_window(window);
+    let effective_settings = policy.effective_settings_for_window(effective_window);
     // Run only when >=68% full (before the threshold) so normal short
     // conversations spend zero extra tokens.
-    if current_tokens.saturating_mul(100) < window.saturating_mul(68)
-        || slim_core::context::should_compact(current_tokens, window, &effective_settings)
+    if current_tokens.saturating_mul(100) < effective_window.saturating_mul(68)
+        || slim_core::context::should_compact(current_tokens, effective_window, &effective_settings)
     {
         return;
     }
@@ -7623,30 +8605,87 @@ fn maybe_spawn_speculative(startup: &TuiStartup, slot: &mut Option<SpeculativeJo
     options.manual_retry = None;
     options.steer_inbox = None;
     let job_cancel = cancel.clone();
+    let task_sink = sink.clone();
     let persist_path = startup.persist_sessions.then(|| startup.resume_path.clone()).flatten();
+    let updated_preflight: Arc<std::sync::Mutex<Option<SessionPreflight>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let updated_preflight_tx = Arc::clone(&updated_preflight);
+    let writing_to_disk = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writing_to_disk_task = Arc::clone(&writing_to_disk);
+    let write_done = Arc::new(tokio::sync::Notify::new());
+    let write_done_task = Arc::clone(&write_done);
     let task = tokio::spawn(async move {
         if let Ok(Some(spec)) =
-            crate::headless::execute_speculative_compaction(request, options, job_cancel).await
+            crate::headless::execute_speculative_compaction(request, options, job_cancel.clone()).await
         {
-            if let Some(path) = persist_path {
-                use slim_core::session::DurableRepo as _;
-                if let Ok(mut repo) = slim_core::session::JsonlRepo::open(&path) {
-                    if let (Ok(value), Ok(seq)) = (serde_json::to_value(&spec), repo.next_seq()) {
-                        let _ = repo.append(slim_core::session::DurableRecord::Fact {
-                            seq,
-                            fact: slim_core::session::DurableFact {
-                                namespace: "compaction.speculative.v1".into(),
-                                key: "latest".into(),
-                                value,
-                            },
-                        });
-                    }
+            let spec_for_disk = persist_path.as_ref().map(|_| spec.clone());
+            handle.store_speculative(spec);
+            let _ = task_sink.send(UiEvent::SpeculativeCompactionReady { ready: true });
+            if !job_cancel.is_cancelled() {
+                if let (Some(path), Some(spec)) = (persist_path, spec_for_disk) {
+                    let cancel_blocking = job_cancel.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        struct WriteGuard {
+                            flag: Arc<std::sync::atomic::AtomicBool>,
+                            done: Arc<tokio::sync::Notify>,
+                        }
+                        impl Drop for WriteGuard {
+                            fn drop(&mut self) {
+                                self.flag.store(false, Ordering::SeqCst);
+                                self.done.notify_waiters();
+                            }
+                        }
+                        if cancel_blocking.is_cancelled() {
+                            return;
+                        }
+                        writing_to_disk_task.store(true, Ordering::SeqCst);
+                        let _guard = WriteGuard {
+                            flag: writing_to_disk_task,
+                            done: write_done_task,
+                        };
+                        if cancel_blocking.is_cancelled() {
+                            return;
+                        }
+                        use slim_core::session::DurableRepo as _;
+                        let Ok(mut repo) = slim_core::session::JsonlRepo::open(&path) else {
+                            return;
+                        };
+                        let Ok(value) = serde_json::to_value(&spec) else {
+                            return;
+                        };
+                        let Ok(seq) = repo.next_seq() else {
+                            return;
+                        };
+                        if repo
+                            .append(slim_core::session::DurableRecord::Fact {
+                                seq,
+                                fact: slim_core::session::DurableFact {
+                                    namespace: "compaction.speculative.v1".into(),
+                                    key: "latest".into(),
+                                    value,
+                                },
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let snapshot = SessionPreflight::from_open_repo(&repo);
+                        if let Ok(mut guard) = updated_preflight_tx.lock() {
+                            *guard = Some(snapshot);
+                        }
+                    })
+                    .await;
                 }
             }
-            handle.store_speculative(spec);
         }
     });
-    *slot = Some(SpeculativeJob { cancel, task });
+    *slot = Some(SpeculativeJob {
+        cancel,
+        task,
+        updated_preflight,
+        writing_to_disk,
+        write_done,
+    });
 }
 
 /// `/compact` typed while a run is active. A normal run takes it at its next
@@ -7721,6 +8760,7 @@ async fn maybe_start_job_wake(
         max_read,
         max_turns,
     ));
+    sync_turn_routing(startup, &request);
     let mut options = startup.options.clone();
     options.job_wake = true;
     let resume_preflight = if startup
@@ -7854,6 +8894,7 @@ async fn start_idle_compaction(
         max_read,
         max_turns,
     ));
+    reset_turn_routing(startup);
     let mut options = startup.options.clone();
     options.compact_only = true;
     let resume_preflight = if startup
@@ -7929,6 +8970,7 @@ fn start_active_run(
                 }
             }
             let _done = NotifyOnDrop(projector_done_tx);
+            let run_scope = format!("run-{run_id}");
             for event in core_rx {
                 let extra_source = project_codemode_source(&event);
                 let extra_telemetry = project_context_telemetry(&event);
@@ -7940,18 +8982,19 @@ fn start_active_run(
                         *skill_names =
                             workspace_skill_names(&projector_workspace_root, &mut String::new());
                     }
-                    let event = associate_projected_run(event, run_id);
+                    let event = associate_projected_run_with_scope(event, run_id, &run_scope);
                     if !sink.send_projected(event, &projector_cancellation) {
                         break;
                     }
                     if let Some(source) = extra_source {
-                        let source = associate_projected_run(source, run_id);
+                        let source = associate_projected_run_with_scope(source, run_id, &run_scope);
                         if !sink.send_projected(source, &projector_cancellation) {
                             break;
                         }
                     }
                     if let Some(telemetry) = extra_telemetry {
-                        let telemetry = associate_projected_run(telemetry, run_id);
+                        let telemetry =
+                            associate_projected_run_with_scope(telemetry, run_id, &run_scope);
                         if !sink.send_projected(telemetry, &projector_cancellation) {
                             break;
                         }
@@ -8093,7 +9136,6 @@ async fn abort_active_with_grace(
         // The task is dead: undelivered steers re-enter the prompt queue.
         refund_steers(options, sink);
         Some(PendingRun {
-            jobs: None,
             run_id: run.run_id,
             admission: run.admission,
             result: Some(result),
@@ -8296,3 +9338,112 @@ mod tests;
 
 #[cfg(test)]
 mod restored_tool_tests;
+
+#[cfg(test)]
+mod context_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn project_context_telemetry_skips_compaction_snapshots() {
+        let compaction = SessionEvent::new(
+            1,
+            EventKind::ContextSnapshot {
+                request_kind: slim_core::RequestKind::Compaction,
+                provider: "anthropic".into(),
+                model: "claude-haiku".into(),
+                system_bytes: 10,
+                tool_schema_bytes: 0,
+                history_bytes: 100,
+                tool_result_bytes: 0,
+                serialized_chars: 440,
+                estimated_tokens: 110,
+                context_window_tokens: 200_000,
+                context_tokens: 0,
+            },
+        );
+        assert_eq!(project_context_telemetry(&compaction), None);
+
+        let provider_turn = SessionEvent::new(
+            2,
+            EventKind::ContextSnapshot {
+                request_kind: slim_core::RequestKind::ProviderTurn,
+                provider: "anthropic".into(),
+                model: "claude-sonnet".into(),
+                system_bytes: 500,
+                tool_schema_bytes: 600,
+                history_bytes: 700,
+                tool_result_bytes: 800,
+                serialized_chars: 8_000,
+                estimated_tokens: 2_000,
+                context_window_tokens: 200_000,
+                context_tokens: 0,
+            },
+        );
+        assert_eq!(
+            project_context_telemetry(&provider_turn),
+            Some(UiEvent::ContextTelemetry {
+                provider: "anthropic".into(),
+                model: "claude-sonnet".into(),
+                system_bytes: 500,
+                tool_schema_bytes: 600,
+                history_bytes: 700,
+                tool_result_bytes: 800,
+                estimated_tokens: 2_000,
+                context_window_tokens: 200_000,
+            })
+        );
+
+        let anchored_turn = SessionEvent::new(
+            3,
+            EventKind::ContextSnapshot {
+                request_kind: slim_core::RequestKind::ProviderTurn,
+                provider: "antigravity-cli".into(),
+                model: "gemini-4-neon".into(),
+                system_bytes: 500,
+                tool_schema_bytes: 600,
+                history_bytes: 700,
+                tool_result_bytes: 800,
+                serialized_chars: 8_000,
+                estimated_tokens: 2_000,
+                context_window_tokens: 1_000_000,
+                context_tokens: 858_859,
+            },
+        );
+        assert_eq!(
+            project_context_telemetry(&anchored_turn),
+            Some(UiEvent::ContextTelemetry {
+                provider: "antigravity-cli".into(),
+                model: "gemini-4-neon".into(),
+                system_bytes: 500,
+                tool_schema_bytes: 600,
+                history_bytes: 700,
+                tool_result_bytes: 800,
+                estimated_tokens: 858_859,
+                context_window_tokens: 1_000_000,
+            })
+        );
+    }
+
+    #[test]
+    fn context_pruned_event_does_not_emit_warning_notice_and_disable_subagents_defaults_false() {
+        let pruned = EventKind::context_pruned("masked 3 stale tool outputs (10000 to 64 bytes)");
+        assert_eq!(pruned.context_trim_notice(), None);
+        let trimmed = EventKind::context_trimmed("dropped 4 oldest turns");
+        assert!(trimmed.context_trim_notice().is_some());
+
+        let extras = EmbeddedRuntimeExtras::default();
+        assert!(!extras.disable_subagents);
+        let opts = ProviderRunOptions::default();
+        assert!(!opts.disable_subagents);
+
+        let delta = UiEvent::SubagentUsageDelta {
+            uncached_input_tokens: 200,
+            cache_read_tokens: 700,
+            cache_write_tokens: 100,
+            output_tokens: 150,
+            reasoning_tokens: 50,
+        };
+        assert!(delta.is_accounting_telemetry());
+        assert!(!delta.is_control());
+    }
+}

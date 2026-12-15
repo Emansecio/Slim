@@ -1,10 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,6 +28,15 @@ const MAX_CATALOG_ENTRIES: usize = 256;
 const MAX_MODEL_ID_BYTES: usize = 128;
 const SUPPORTED_REASONING_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+struct MemoizedGoCache {
+    stamp: Option<(SystemTime, u64)>,
+    models: Vec<OpenCodeModelSpec>,
+}
+
+static MEMO_CACHE: OnceLock<Mutex<HashMap<PathBuf, MemoizedGoCache>>> = OnceLock::new();
+#[cfg(test)]
+static MEMO_CACHE_HITS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CatalogError {
@@ -115,8 +127,7 @@ pub fn resolve_model(id: &str) -> Option<OpenCodeModelSpec> {
         return Some(spec);
     }
     if let Some(path) = cache_path() {
-        if let Ok(models) = read_cache_file(&path) {
-            register_open_code_models(&models);
+        if read_and_register_cached(&path).is_ok() {
             if let Some(spec) = resolve_open_code_model(id) {
                 return Some(spec);
             }
@@ -165,14 +176,11 @@ impl OpenCodeCatalog {
     }
 
     pub fn load_or_fallback(&self) -> CatalogSnapshot {
-        match read_cache_file(&self.cache_path) {
-            Ok(models) => {
-                register_open_code_models(&models);
-                CatalogSnapshot {
-                    models,
-                    source: CatalogSource::Cache,
-                }
-            }
+        match read_and_register_cached(&self.cache_path) {
+            Ok(models) => CatalogSnapshot {
+                models,
+                source: CatalogSource::Cache,
+            },
             Err(_) => CatalogSnapshot {
                 models: open_code_models()
                     .iter()
@@ -198,7 +206,7 @@ impl OpenCodeCatalog {
         // Console route is unavailable or restricted.
         if let (Some(console_url), Some(key)) = (self.console_url.as_deref(), key) {
             if let Ok(models) = self.fetch_and_parse(console_url, Some(key)).await {
-                self.publish(&models).map_err(CatalogError::new)?;
+                self.publish_async(&models).await.map_err(CatalogError::new)?;
                 return Ok(CatalogSnapshot {
                     models,
                     source: CatalogSource::Live,
@@ -213,15 +221,19 @@ impl OpenCodeCatalog {
                 .map_err(|error| CatalogError::new(error.into_kind()))?,
             Err(error) => return Err(CatalogError::new(error.into_kind())),
         };
-        self.publish(&models).map_err(CatalogError::new)?;
+        self.publish_async(&models).await.map_err(CatalogError::new)?;
         Ok(CatalogSnapshot {
             models,
             source: CatalogSource::Live,
         })
     }
 
-    fn publish(&self, models: &[OpenCodeModelSpec]) -> Result<(), Kind> {
-        self.write_cache(models)?;
+    async fn publish_async(&self, models: &[OpenCodeModelSpec]) -> Result<(), Kind> {
+        let this = self.clone();
+        let to_write = models.to_vec();
+        tokio::task::spawn_blocking(move || this.write_cache(&to_write))
+            .await
+            .map_err(|_| Kind::CacheIo)??;
         register_open_code_models(models);
         Ok(())
     }
@@ -301,6 +313,11 @@ impl OpenCodeCatalog {
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
+        } else if let Ok(mut guard) = MEMO_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+        {
+            guard.remove(&self.cache_path);
         }
         result
     }
@@ -532,13 +549,25 @@ fn normalize_reasoning_levels(levels: &[Value]) -> Vec<String> {
     out
 }
 
-fn read_cache_file(path: &Path) -> Result<Vec<OpenCodeModelSpec>, Kind> {
+fn read_and_register_cached(path: &Path) -> Result<Vec<OpenCodeModelSpec>, Kind> {
     let metadata = fs::symlink_metadata(path).map_err(|_| Kind::CacheIo)?;
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
         || metadata.len() > MAX_CATALOG_BYTES as u64
     {
         return Err(Kind::UnsafeCache);
+    }
+    let stamp = metadata.modified().ok().map(|m| (m, metadata.len()));
+    if stamp.is_some() {
+        if let Ok(guard) = MEMO_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            if let Some(cached) = guard.get(path) {
+                if cached.stamp == stamp {
+                    #[cfg(test)]
+                    MEMO_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                    return Ok(cached.models.clone());
+                }
+            }
+        }
     }
     let bytes = fs::read(path).map_err(|_| Kind::CacheIo)?;
     let document: CacheDocument =
@@ -547,6 +576,19 @@ fn read_cache_file(path: &Path) -> Result<Vec<OpenCodeModelSpec>, Kind> {
         return Err(Kind::InvalidSchema);
     }
     validate_cached_specs(&document.models)?;
+    register_open_code_models(&document.models);
+    if let Ok(mut guard) = MEMO_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if guard.len() >= 8 {
+            guard.clear();
+        }
+        guard.insert(
+            path.to_path_buf(),
+            MemoizedGoCache {
+                stamp,
+                models: document.models.clone(),
+            },
+        );
+    }
     Ok(document.models)
 }
 
@@ -615,4 +657,44 @@ fn replace_file(source: &Path, destination: &Path) -> Result<(), Kind> {
 #[cfg(not(windows))]
 fn replace_file(source: &Path, destination: &Path) -> Result<(), Kind> {
     fs::rename(source, destination).map_err(|_| Kind::CacheIo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_cache_reads_memoize_without_reparsing_unchanged_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-opencode-go-oab4-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("opencode-go-models.json");
+        let catalog = OpenCodeCatalog::at("http://127.0.0.1:9/v1/models", &path).unwrap();
+        let models = vec![OpenCodeModelSpec {
+            id: "test/go-memo-model".into(),
+            name: "Memo Model".into(),
+            api: OpenCodeApi::ChatCompletions,
+            base_url: None,
+            context_window: Some(128_000),
+            max_output_tokens: Some(16_000),
+            accepts_images: false,
+            reasoning_levels: vec!["high".into()],
+        }];
+        catalog.write_cache(&models).unwrap();
+
+        let hits_before = MEMO_CACHE_HITS.load(Ordering::Relaxed);
+        let first = catalog.load_or_fallback();
+        assert_eq!(first.source, CatalogSource::Cache);
+        assert_eq!(first.models, models);
+        let second = catalog.load_or_fallback();
+        assert_eq!(second.models, models);
+        assert!(
+            MEMO_CACHE_HITS.load(Ordering::Relaxed) > hits_before,
+            "second load_or_fallback on unchanged file must hit memory cache"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

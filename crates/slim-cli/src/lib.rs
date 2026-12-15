@@ -20,14 +20,13 @@ pub mod opencode_zen_catalog;
 mod tui;
 
 pub use auth::{
-    delete_api_key, delete_api_key_file, load_auth_credential, load_auth_file, redact,
-    resolve_api_key, resolve_provider_credential, save_api_key, save_api_key_file, AuthError,
-    ProviderCredential,
+    delete_api_key, delete_api_key_file, load_auth_credential, load_auth_file, load_auth_snapshot,
+    load_auth_snapshot_at, redact, resolve_api_key, resolve_provider_credential, save_api_key,
+    save_api_key_file, AuthError, AuthSnapshot, ProviderCredential,
 };
 pub use cli::{run_cli, CliOutput};
 pub use code_intel::install_code_intel;
-pub use config::Config;
-pub use config::{global_config_path, project_config_path};
+pub use config::{Config, LayeredConfig, global_config_path, load_layered_for, project_config_path};
 pub use exit_codes::ExitCode;
 pub use fast_client::{
     resolve_fast_provider_auth, run_fast_micro_completion, FastMicroRequest, ResolvedFastAuth,
@@ -47,7 +46,9 @@ pub use mcp_cli::run_mcp_cli;
 pub use tui::{
     build_project_code_intelligence, build_project_code_intelligence_with_pool,
     build_project_mcp_handle, build_shared_lsp_pool, prewarm_provider,
-    prewarm_provider_endpoint, reconcile_project_mcp_handle, run_provider_tui_turn, run_tui,
+    prewarm_provider_endpoint, prewarm_provider_with_flags, prewarm_provider_with_mode,
+    reconcile_project_mcp_handle,
+    run_provider_tui_turn, run_tui,
     shared_runtime, spawn_embedded_runtime, spawn_embedded_runtime_deferred,
     spawn_embedded_runtime_deferred_with_extras, spawn_tui_runtime, spawn_tui_runtime_with_resume,
     EmbeddedRuntimeExtras, TuiError, TuiRuntimeHandle,

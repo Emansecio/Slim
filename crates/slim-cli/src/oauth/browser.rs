@@ -1,7 +1,39 @@
+use std::sync::Arc;
+
 use super::OAuthError;
 
 pub trait BrowserLauncher: Send + Sync {
     fn open(&self, url: &str) -> Result<(), OAuthError>;
+}
+
+/// Validates that an OAuth/verification URL is safe to hand to an OS browser launcher
+/// (`https://`, or loopback `http://` without control/whitespace characters) (`OA-1`).
+pub fn validate_browser_url(url: &str) -> Result<(), OAuthError> {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(OAuthError::Browser);
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|_| OAuthError::Browser)?;
+    match parsed.scheme() {
+        "https" if parsed.host_str().is_some_and(|h| !h.is_empty()) => Ok(()),
+        "http"
+            if parsed.host_str().is_some_and(|h| {
+                h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]" || h == "::1"
+            }) =>
+        {
+            Ok(())
+        }
+        _ => Err(OAuthError::Browser),
+    }
+}
+
+pub(super) async fn open_async(
+    browser: Arc<dyn BrowserLauncher>,
+    url: String,
+) -> Result<(), OAuthError> {
+    validate_browser_url(&url)?;
+    tokio::task::spawn_blocking(move || browser.open(&url))
+        .await
+        .map_err(|_| OAuthError::Browser)?
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -9,6 +41,7 @@ pub struct SystemBrowser;
 
 impl BrowserLauncher for SystemBrowser {
     fn open(&self, url: &str) -> Result<(), OAuthError> {
+        validate_browser_url(url)?;
         open_system_browser(url)
     }
 }

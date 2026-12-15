@@ -109,8 +109,10 @@ impl XaiAdapter {
             reasoning_effort,
         )?;
         // xAI keeps a prompt cache per server and routes by this key: one
-        // conversation's requests share a server.
+        // conversation's requests share a server via `x-grok-conv-id` and
+        // `prompt_cache_key`.
         wire.set_conversation_key(super::opencode::new_conversation_id());
+        wire.set_conversation_header("x-grok-conv-id");
         wire.set_store_responses(super::stateful_delta_enabled());
         Ok(Self { model, wire })
     }
@@ -118,8 +120,10 @@ impl XaiAdapter {
     /// Ties the cache routing to `session_id`, so a resumed session finds
     /// the server that cached it.
     pub fn with_session_id(mut self, session_id: &str) -> Self {
-        self.wire
-            .set_conversation_key(super::opencode::opaque_session_id(session_id));
+        if !session_id.trim().is_empty() {
+            self.wire
+                .set_conversation_key(super::opencode::opaque_session_id(session_id));
+        }
         self
     }
 
@@ -148,8 +152,19 @@ impl ProviderAdapter for XaiAdapter {
         ProviderKind::OpenAiCodex
     }
 
+    fn fork_conversation(&self) -> Option<Self> {
+        Some(Self {
+            model: self.model,
+            wire: self.wire.fork_conversation()?,
+        })
+    }
+
     fn model(&self) -> &str {
         self.model.id
+    }
+
+    fn accepts_tool_result_images(&self) -> bool {
+        self.model.accepts_images
     }
 
     fn reasoning_classification(&self) -> Option<crate::ReasoningClassification> {
@@ -171,6 +186,25 @@ impl ProviderAdapter for XaiAdapter {
             .reasoning_levels
             .contains(&"low")
             .then_some("low")
+    }
+
+    fn with_adaptive_reasoning_effort(
+        &self,
+        request: PreparedProviderRequest,
+        effort: &str,
+    ) -> PreparedProviderRequest {
+        if self.model.reasoning_levels.contains(&effort) {
+            super::lower_request_reasoning_effort(self, request, effort)
+        } else {
+            request
+        }
+    }
+
+    fn fast_compaction_model(&self) -> Option<(&'static str, u64)> {
+        if self.model.id == "grok-4.3" {
+            return None;
+        }
+        xai_model("grok-4.3").map(|m| (m.id, m.context_window))
     }
 
     fn materialize_prompt_cache_intent(&self, body: &mut Value) {
@@ -220,8 +254,7 @@ impl ProviderAdapter for XaiAdapter {
         tools: &[Value],
     ) -> Result<PreparedProviderRequest, ProviderError> {
         normalize_messages(messages)?;
-        let prepared = self.wire.prepare(self, messages, tools)?;
-        Ok(prepared.with_routing_identity(self.kind(), self.wire_kind(), self.model()))
+        self.wire.prepare(self, messages, tools)
     }
 
     fn prepare_compaction_request_checked(
@@ -229,8 +262,7 @@ impl ProviderAdapter for XaiAdapter {
         messages: &[ProviderMessage],
     ) -> Result<PreparedProviderRequest, ProviderError> {
         normalize_messages(messages)?;
-        let prepared = self.wire.prepare_compaction(self, messages)?;
-        Ok(prepared.with_routing_identity(self.kind(), self.wire_kind(), self.model()))
+        self.wire.prepare_compaction(self, messages)
     }
 
     fn parse_event(&self, value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
@@ -244,9 +276,28 @@ impl ProviderAdapter for XaiAdapter {
         self.wire.parser.parse_event(value)
     }
 
-    /// `response.reasoning_text.delta`, the one event handled above, never
-    /// takes the parser's hot path (it only claims `response.output_text.delta`).
     fn parse_hot_event(&self, payload: &str) -> Option<Vec<ProviderEvent>> {
+        if payload.contains("response.reasoning_text.delta") {
+            #[derive(serde::Deserialize)]
+            struct ReasoningTextHot {
+                #[serde(rename = "type")]
+                kind: String,
+                #[serde(default)]
+                delta: Option<String>,
+            }
+            if let Ok(super::HotObject(hot)) =
+                serde_json::from_str::<super::HotObject<ReasoningTextHot>>(payload)
+            {
+                if hot.kind == "response.reasoning_text.delta" {
+                    return Some(
+                        hot.delta
+                            .map(ProviderEvent::ReasoningDelta)
+                            .into_iter()
+                            .collect(),
+                    );
+                }
+            }
+        }
         self.wire.parser.parse_hot_event(payload)
     }
 }
