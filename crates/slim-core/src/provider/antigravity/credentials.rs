@@ -19,6 +19,32 @@ const AGY_OAUTH_CLIENT_SECRET_B64: &str = match option_env!("SLIM_AGY_OAUTH_CLIE
     Some(v) => v,
     None => "",
 };
+
+fn agy_oauth_client_id() -> Option<String> {
+    for key in ["SLIM_AGY_OAUTH_CLIENT_ID", "AGY_OAUTH_CLIENT_ID"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    (!AGY_OAUTH_CLIENT_ID.is_empty()).then(|| AGY_OAUTH_CLIENT_ID.to_owned())
+}
+
+fn agy_oauth_client_secret() -> Option<String> {
+    for key in ["SLIM_AGY_OAUTH_CLIENT_SECRET", "AGY_OAUTH_CLIENT_SECRET"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    (!AGY_OAUTH_CLIENT_SECRET_B64.is_empty())
+        .then(|| decode_b64_std(AGY_OAUTH_CLIENT_SECRET_B64))
+        .flatten()
+}
 const TOKEN_REL_PATH: &str = "antigravity-cli/antigravity-oauth-token";
 const KEYCHAIN_SERVICE: &str = "gemini";
 const KEYCHAIN_ACCOUNT: &str = "antigravity";
@@ -130,7 +156,15 @@ impl AgyAuthUrlParser {
                     .query_pairs()
                     .find(|(k, _)| k == "client_id")
                     .map(|(_, v)| v.into_owned());
-                if client_id.as_deref() != Some(AGY_OAUTH_CLIENT_ID) {
+                let valid_client = match agy_oauth_client_id() {
+                    Some(expected) => client_id.as_deref() == Some(expected.as_str()),
+                    None => client_id.as_deref().is_some_and(|id| {
+                        !id.is_empty()
+                            && id.ends_with(".apps.googleusercontent.com")
+                            && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+                    }),
+                };
+                if !valid_client {
                     return Err("Antigravity CLI returned an unexpected OAuth client".into());
                 }
                 return Ok(Some(parsed.to_string()));
@@ -357,13 +391,18 @@ pub async fn refresh_agy_credentials(
     if cred.refresh.trim().is_empty() {
         return Err("Antigravity CLI credential has no refresh_token".into());
     }
-    let client_secret = decode_b64_std(AGY_OAUTH_CLIENT_SECRET_B64)
-        .ok_or_else(|| "Internal OAuth secret decode error".to_owned())?;
+    let client_id = agy_oauth_client_id().ok_or_else(|| {
+        "Antigravity OAuth client id not configured; set SLIM_AGY_OAUTH_CLIENT_ID".to_owned()
+    })?;
+    let client_secret = agy_oauth_client_secret().ok_or_else(|| {
+        "Antigravity OAuth client secret not configured; set SLIM_AGY_OAUTH_CLIENT_SECRET"
+            .to_owned()
+    })?;
     let resp = client
         .post("https://oauth2.googleapis.com/token")
         .timeout(Duration::from_secs(30))
         .form(&[
-            ("client_id", AGY_OAUTH_CLIENT_ID),
+            ("client_id", client_id.as_str()),
             ("client_secret", client_secret.as_str()),
             ("grant_type", "refresh_token"),
             ("refresh_token", cred.refresh.as_str()),

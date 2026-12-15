@@ -899,8 +899,13 @@ mod tests {
     #[test]
     fn auth_url_parser_validates_client_id_and_extracts_code() {
         let mut parser = AgyAuthUrlParser::default();
+        let test_client_id = if AGY_OAUTH_CLIENT_ID.is_empty() {
+            "test-client.apps.googleusercontent.com"
+        } else {
+            AGY_OAUTH_CLIENT_ID
+        };
         let url = format!(
-            "https://accounts.google.com/o/oauth2/v2/auth?client_id={AGY_OAUTH_CLIENT_ID}&scope=openid"
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id={test_client_id}&scope=openid"
         );
         assert_eq!(parser.push("Open this URL:\n", false).unwrap(), None);
         assert_eq!(parser.push(&format!("{url}\n"), false).unwrap(), Some(url));
