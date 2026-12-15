@@ -70,7 +70,14 @@ pub(crate) fn write_file_with_receipt(
     cancellation: Option<&CancellationToken>,
     on_lock_wait: &mut impl FnMut(),
 ) -> Result<WriteReceipt, ToolExecutionError> {
-    write_file_with_receipt_in_workspace(path, None, content, precondition, cancellation, on_lock_wait)
+    write_file_with_receipt_in_workspace(
+        path,
+        None,
+        content,
+        precondition,
+        cancellation,
+        on_lock_wait,
+    )
 }
 
 pub(crate) fn write_file_with_receipt_in_workspace(
@@ -192,7 +199,7 @@ pub(super) fn create_missing_file_under_lock(
             ensure_parent_contained_after_create(parent, workspace_root)?;
         }
     }
-    let (temp, file, after, written_digest) = prepare_replacement(path, content, None)?;
+    let (temp, file, after, written_digest) = prepare_replacement(path, content, None, None)?;
     drop(file);
     if let Err(error) = check_cancellation(cancellation) {
         let _ = fs::remove_file(&temp);
@@ -365,7 +372,7 @@ fn replace_observed_file_with_options(
         None
     };
     let (temp, file, mut after, written_digest) =
-        prepare_replacement(path, content, op_digest_override)
+        prepare_replacement(path, content, op_digest_override, Some(0o600))
             .map_err(|failure| observed_failure(failure.error))?;
     if compat_patch_digest && !unchanged_content {
         // Distinct from bare-hex `digest_bytes` so changed patches always
@@ -476,18 +483,23 @@ fn prepare_replacement(
     path: &Path,
     content: &str,
     op_digest_override: Option<String>,
+    initial_mode: Option<u32>,
 ) -> Result<(PathBuf, File, FastStamp, [u8; 32]), ToolExecutionError> {
     const MAX_TEMP_ATTEMPTS: usize = 8;
     let mut attempt = 0usize;
+    #[cfg(not(unix))]
+    let _ = initial_mode;
     let (temp, mut file) = loop {
         attempt += 1;
         let candidate = temp_path(path);
-        match OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&candidate)
-        {
+        let mut options = OpenOptions::new();
+        options.create_new(true).read(true).write(true);
+        #[cfg(unix)]
+        if let Some(mode) = initial_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        match options.open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(error)
                 if error.kind() == io::ErrorKind::AlreadyExists && attempt < MAX_TEMP_ATTEMPTS =>
@@ -996,7 +1008,18 @@ mod lock_tests {
 
     #[test]
     fn crlf_normalization_in_one_pass_matches_the_two_replacements() {
-        for text in ["", "a", "a\nb", "a\r\nb", "\n", "\r\n", "a\r\r\nb\n\n", "\r", "a\rb\n", "é\n\r\n"] {
+        for text in [
+            "",
+            "a",
+            "a\nb",
+            "a\r\nb",
+            "\n",
+            "\r\n",
+            "a\r\r\nb\n\n",
+            "\r",
+            "a\rb\n",
+            "é\n\r\n",
+        ] {
             assert_eq!(
                 with_crlf_line_endings(text),
                 text.replace("\r\n", "\n").replace('\n', "\r\n"),
@@ -1148,6 +1171,33 @@ mod lock_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn prepare_replacement_uses_initial_mode_and_overwrite_preserves_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let root = publication_workspace();
+        let path = root.join("secret.env");
+        let (temp, file, _, _) =
+            prepare_replacement(&path, "API_KEY=secret\n", None, Some(0o600)).unwrap();
+        drop(file);
+        assert_eq!(mode(&temp), 0o600);
+        fs::remove_file(&temp).unwrap();
+
+        fs::write(&path, "API_KEY=old\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        write_file(
+            &path,
+            "API_KEY=new\n",
+            Some(FilePrecondition::ExactText("API_KEY=old\n".into())),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "API_KEY=new\n");
+        assert_eq!(mode(&path), 0o600);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn mutation_locks_are_per_path_identity() {
         let a = mutation_lock_slot(Path::new("C:/ws/a.rs"));
@@ -1221,7 +1271,10 @@ mod lock_tests {
             while !reader_stop.load(Ordering::Relaxed) {
                 match fs::read_to_string(&reader_path) {
                     Ok(content) => {
-                        assert!(!content.is_empty(), "reader saw empty file during atomic rename");
+                        assert!(
+                            !content.is_empty(),
+                            "reader saw empty file during atomic rename"
+                        );
                         reads += 1;
                     }
                     Err(err) => {

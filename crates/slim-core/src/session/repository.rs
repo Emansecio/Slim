@@ -49,33 +49,6 @@ pub(crate) fn validate_next(records: &[DurableRecord], next_seq: u64) -> io::Res
     Ok(())
 }
 
-/// Validate lifecycle and payload constraints for a parsed durable prefix.
-/// JSONL parsing remains responsible only for syntax/schema/sequence; this
-/// hook is intentionally called before any torn-tail repair or separator write.
-pub(crate) fn validate_durable_records(records: &[DurableRecord]) -> io::Result<()> {
-    validate_durable_records_with_kind(records, io::ErrorKind::InvalidData)
-}
-
-fn validate_durable_records_with_kind(
-    records: &[DurableRecord],
-    error_kind: io::ErrorKind,
-) -> io::Result<()> {
-    note_full_prefix_validation();
-    let _ = operation_lifecycle_from_records(records, error_kind)?;
-
-    AttemptLedger::validate(records).map_err(|error| attempt_error(error_kind, error))?;
-
-    if has_queue_lifecycle(records) {
-        DurableQueue::from_records(records.len().max(1), records)
-            .map_err(|error| queue_error(error_kind, error))?;
-    }
-
-    if has_tool_phase(records) {
-        ToolPhaseLedger::validate(records).map_err(|error| tool_error(error_kind, error))?;
-    }
-    Ok(())
-}
-
 fn note_full_prefix_validation() {
     #[cfg(test)]
     FULL_PREFIX_VALIDATIONS.with(|count| count.set(count.get().saturating_add(1)));

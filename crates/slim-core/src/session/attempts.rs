@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::reducer::restore_records;
+use super::reducer::EntryIndex;
 use super::schema_v2::{
     DurableErrorClass, DurableOperation, DurableOperationKind, DurableOutcome, DurableRecord,
     DurableUsage, RetryPolicy,
@@ -297,8 +297,18 @@ pub struct AttemptLedger {
 
 impl AttemptLedger {
     pub fn from_records(records: &[DurableRecord]) -> Result<Self, AttemptLedgerError> {
-        restore_records(records).map_err(|_| AttemptLedgerError::InvalidRecords)?;
+        let mut entry_index = EntryIndex::default();
+        for record in records {
+            entry_index
+                .apply(record)
+                .map_err(|_| AttemptLedgerError::InvalidRecords)?;
+        }
+        Self::from_validated_records(records)
+    }
 
+    pub(crate) fn from_validated_records(
+        records: &[DurableRecord],
+    ) -> Result<Self, AttemptLedgerError> {
         let mut ledger = Self::default();
         for record in records {
             ledger.ingest(record)?;

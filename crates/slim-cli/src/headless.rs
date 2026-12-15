@@ -9,14 +9,12 @@ use sha2::{Digest, Sha256};
 use slim_core::context::{CompactionHandle, CompactionPolicy};
 use slim_core::provider::{
     claude_context_window, claude_max_output_tokens, clinepass_model, codex_model,
-    command_code_model, devin_model, history_response_cache_scope_for_adapter,
-    open_design_model,
+    command_code_model, devin_model, history_response_cache_scope_for_adapter, open_design_model,
     xai_model, zen_model, AnthropicAdapter, ClinePassAdapter, CommandCodeAdapter, DevinAdapter,
-    DevinCatalogEntry,
-    HttpProviderClient, OpenAiCodexAdapter, OpenAiCompatibleAdapter, OpenCodeGoAdapter,
-    OpenCodeZenAdapter, OpenDesignAdapter, ProviderAdapter, ProviderConfig, ProviderContentBlock,
-    ProviderError, ProviderKind, ProviderPricing, ProviderTimeouts, XaiAdapter,
-    DEFAULT_MAX_OUTPUT_TOKENS,
+    DevinCatalogEntry, HttpProviderClient, OpenAiCodexAdapter, OpenAiCompatibleAdapter,
+    OpenCodeGoAdapter, OpenCodeZenAdapter, OpenDesignAdapter, ProviderAdapter, ProviderConfig,
+    ProviderContentBlock, ProviderError, ProviderKind, ProviderPricing, ProviderTimeouts,
+    XaiAdapter, DEFAULT_MAX_OUTPUT_TOKENS,
 };
 use slim_core::runtime::{
     tool_call_is_read_only, AgentLoopConfig, AgentLoopResult, AgentLoopStop, CancellationToken,
@@ -34,8 +32,8 @@ use slim_core::{
 
 use crate::codex_catalog::{should_fetch_live_codex_catalog, CodexCatalog};
 use crate::command_code_catalog::CommandCodeCatalog;
-use crate::exit_codes::ExitCode;
 use crate::devin_catalog::DevinCatalog;
+use crate::exit_codes::ExitCode;
 use crate::open_design_catalog::OpenDesignCatalog;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -122,7 +120,14 @@ fn executable_stamp_key(path: &Path, meta: &std::fs::Metadata) -> String {
     };
     #[cfg(not(unix))]
     let ino = 0u64;
-    format!("{}\t{}\t{}\t{}\t{}", canonical.display(), meta.len(), secs, nanos, ino)
+    format!(
+        "{}\t{}\t{}\t{}\t{}",
+        canonical.display(),
+        meta.len(),
+        secs,
+        nanos,
+        ino
+    )
 }
 
 fn executable_identity_from_path(path: &Path) -> ExecutableIdentity {
@@ -226,18 +231,13 @@ pub fn shutdown_handles_blocking(
                 pool.shutdown().await;
             });
         }
-        let drain = async {
-            while tasks.join_next().await.is_some() {}
-        };
+        let drain = async { while tasks.join_next().await.is_some() {} };
         if tokio::time::timeout(effective_timeout, drain)
             .await
             .is_err()
         {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                tasks.shutdown(),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_millis(250), tasks.shutdown()).await;
         }
     });
 }
@@ -469,9 +469,8 @@ impl slim_core::mcp::McpConnection for HandlerMcpConnection {
         params: serde_json::Value,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<
-                    Output = Result<serde_json::Value, slim_core::mcp::McpError>,
-                > + Send
+            dyn std::future::Future<Output = Result<serde_json::Value, slim_core::mcp::McpError>>
+                + Send
                 + 'async_trait,
         >,
     >
@@ -1194,15 +1193,8 @@ async fn run_provider_resume_with_preflight_events_inner(
         options.task_facts = session_task_facts(&preflight);
         options.artifact_ids = session_artifact_ids(&preflight);
         options.session_history_archive = Some(preflight.path.clone());
-        return run_manual_compaction(
-            request,
-            options,
-            event_sender,
-            repo,
-            preflight,
-            warnings,
-        )
-        .await;
+        return run_manual_compaction(request, options, event_sender, repo, preflight, warnings)
+            .await;
     }
     // Attach before the first redaction so MCP env/header values are
     // scrubbed from the journal too.
@@ -1289,11 +1281,7 @@ async fn run_provider_resume_with_preflight_events_inner(
     // streams instead of ahead of the first token. Read-only / Plan modes never
     // mutate the workspace, so skip spawning git subprocesses there.
     if request.mode.allows_mutation() {
-        if let Some(workspace_dir) = options
-            .workspace_root
-            .clone()
-            .filter(|p| p.is_dir())
-        {
+        if let Some(workspace_dir) = options.workspace_root.clone().filter(|p| p.is_dir()) {
             let (checkpoint_tx, checkpoint_rx) = std::sync::mpsc::channel();
             if let Ok(mut guard) = journal.lock() {
                 guard.defer_fact(checkpoint_rx);
@@ -1574,11 +1562,21 @@ fn persist_compaction_commits_with_rebuilt(
             .filter(|(message, _)| matches!(message.role.as_str(), "system" | "developer"))
             .map(|(_, entry_id)| entry_id.clone())
             .collect();
-        next_messages.push(slim_core::context::compaction_summary_message(&summary_text));
+        next_messages.push(slim_core::context::compaction_summary_message(
+            &summary_text,
+        ));
         next_entry_ids.push(None);
         let kept_start = next_messages.len();
-        next_messages.extend(persisted.messages[commit.first_kept_index..].iter().cloned());
-        next_entry_ids.extend(persisted.entry_ids[commit.first_kept_index..].iter().cloned());
+        next_messages.extend(
+            persisted.messages[commit.first_kept_index..]
+                .iter()
+                .cloned(),
+        );
+        next_entry_ids.extend(
+            persisted.entry_ids[commit.first_kept_index..]
+                .iter()
+                .cloned(),
+        );
         slim_core::context::rewrite_stale_duplicate_pointers(&mut next_messages[kept_start..]);
         persisted.messages = next_messages;
         persisted.entry_ids = next_entry_ids;
@@ -2008,10 +2006,19 @@ async fn run_bound_agent_loop<A: ProviderAdapter + Send + Sync + 'static>(
     let first_seq = 1;
     Ok(match exec_mode {
         BoundExecMode::Loop { compact_only: true } => {
-            Box::pin(runtime.compact_messages(&client, initial_messages, mode, cwd, first_seq, config))
-                .await
+            Box::pin(runtime.compact_messages(
+                &client,
+                initial_messages,
+                mode,
+                cwd,
+                first_seq,
+                config,
+            ))
+            .await
         }
-        BoundExecMode::Loop { compact_only: false } => {
+        BoundExecMode::Loop {
+            compact_only: false,
+        } => {
             Box::pin(runtime.run_agent_loop_with_messages(
                 &client,
                 initial_messages,
@@ -2034,7 +2041,10 @@ async fn run_bound_agent_loop<A: ProviderAdapter + Send + Sync + 'static>(
             {
                 Ok(spec) => {
                     *speculative_out = spec;
-                    Ok(AgentLoopResult::empty(first_seq, AgentLoopStop::ProviderCompleted))
+                    Ok(AgentLoopResult::empty(
+                        first_seq,
+                        AgentLoopStop::ProviderCompleted,
+                    ))
                 }
                 Err(error) => Err(error),
             }
@@ -2647,8 +2657,9 @@ pub(crate) fn provider_runtime_block_on<T: Send>(
 /// with [`crate::tui::shared_tui_runtime`] so there is only one I/O reactor
 /// thread pool in-process.
 fn shared_provider_runtime() -> Result<&'static tokio::runtime::Runtime, ProviderError> {
-    crate::tui::shared_tui_runtime()
-        .map_err(|error| ProviderError::InvalidResponse { message: format!("runtime: {error}") })
+    crate::tui::shared_tui_runtime().map_err(|error| ProviderError::InvalidResponse {
+        message: format!("runtime: {error}"),
+    })
 }
 
 pub(crate) fn provider_runtime_handle() -> Result<tokio::runtime::Handle, ProviderError> {
@@ -2808,7 +2819,11 @@ pub(crate) async fn execute_provider_turn_async(
     // JWT cache or via GetUserJwt) without opening a competing cold TLS socket.
     let connect_timeout = ProviderTimeouts::production(request.timeout).connect;
     if request.kind == ProviderKind::Devin {
-        slim_core::provider::prewarm_devin_auth(&request.endpoint, &request.api_key, connect_timeout);
+        slim_core::provider::prewarm_devin_auth(
+            &request.endpoint,
+            &request.api_key,
+            connect_timeout,
+        );
     } else if request.kind != ProviderKind::AntigravityCli {
         slim_core::provider::prewarm_connection(&request.endpoint, connect_timeout);
     }
@@ -2879,11 +2894,9 @@ pub(crate) async fn execute_provider_turn_async(
                     });
                 }
             } else {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    catalog.refresh(&request.api_key),
-                )
-                .await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(3), catalog.refresh(&request.api_key))
+                        .await;
             }
         }
     }
@@ -2893,11 +2906,9 @@ pub(crate) async fn execute_provider_turn_async(
         if let Ok(catalog) = DevinCatalog::production() {
             let has_model = catalog.load_or_fallback().find(&request.model).is_some();
             if !has_model {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    catalog.refresh(&request.api_key),
-                )
-                .await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(3), catalog.refresh(&request.api_key))
+                        .await;
             } else if !catalog.cache_is_fresh(DEVIN_CATALOG_BACKGROUND_REFRESH_TTL) {
                 let api_key = request.api_key.clone();
                 tokio::spawn(async move {
@@ -3309,8 +3320,8 @@ async fn dispatch_bound_adapter(
     }
     match provider {
         ProviderKind::OpenAiCompatible => {
-            let mut config =
-                ProviderConfig::openai(endpoint, model, api_key).with_max_output_tokens(max_output_tokens);
+            let mut config = ProviderConfig::openai(endpoint, model, api_key)
+                .with_max_output_tokens(max_output_tokens);
             if let Some(effort) = reasoning_effort {
                 config = config.with_reasoning_effort(effort);
             }
@@ -3324,9 +3335,8 @@ async fn dispatch_bound_adapter(
             let account_id = account_id.ok_or_else(|| ProviderError::InvalidResponse {
                 message: "Codex OAuth account id is required".into(),
             })?;
-            let mut config =
-                ProviderConfig::openai_codex(endpoint, model, api_key, account_id)
-                    .with_max_output_tokens(max_output_tokens);
+            let mut config = ProviderConfig::openai_codex(endpoint, model, api_key, account_id)
+                .with_max_output_tokens(max_output_tokens);
             if let Some(effort) = reasoning_effort {
                 config = config.with_reasoning_effort(effort);
             }
@@ -3490,7 +3500,8 @@ pub(crate) async fn execute_speculative_compaction(
         .artifact_root
         .clone()
         .unwrap_or_else(|| cwd.join(".slim").join("artifacts"));
-    let mut runtime = Runtime::with_artifact_store(&artifact_root).unwrap_or_else(|_| Runtime::new());
+    let mut runtime =
+        Runtime::with_artifact_store(&artifact_root).unwrap_or_else(|_| Runtime::new());
     runtime.set_advertise_ask_question(true);
     if let Some(jobs) = options.shell_jobs.clone() {
         runtime.set_session_shell_jobs(jobs);
@@ -3598,14 +3609,14 @@ pub(crate) async fn run_keep_alive_ping_with_options(
     attach_local_mcp(&mut options);
     let max_output_tokens =
         resolve_max_output_tokens(options.max_output_tokens, request.kind, &request.model)?;
-    let context_window_tokens =
-        context_window_for_request(&request, options.context_window_tokens)
-            .unwrap_or_else(|| AgentLoopConfig::default().context_window_tokens);
+    let context_window_tokens = context_window_for_request(&request, options.context_window_tokens)
+        .unwrap_or_else(|| AgentLoopConfig::default().context_window_tokens);
     let artifact_root = options
         .artifact_root
         .clone()
         .unwrap_or_else(|| cwd.join(".slim").join("artifacts"));
-    let mut runtime = Runtime::with_artifact_store(&artifact_root).unwrap_or_else(|_| Runtime::new());
+    let mut runtime =
+        Runtime::with_artifact_store(&artifact_root).unwrap_or_else(|_| Runtime::new());
     runtime.set_advertise_ask_question(true);
     if let Some(jobs) = options.shell_jobs.clone() {
         runtime.set_session_shell_jobs(jobs);
@@ -3692,7 +3703,10 @@ pub(crate) async fn run_keep_alive_ping_with_options(
         &mut speculative_out,
     )
     .await?;
-    Ok((result.usage.cache_read_tokens, result.usage.cache_write_tokens))
+    Ok((
+        result.usage.cache_read_tokens,
+        result.usage.cache_write_tokens,
+    ))
 }
 
 fn skill_user_message_prefix(skill: &SkillInstructions) -> String {
@@ -3882,8 +3896,7 @@ fn summarize_tool_events(events: &[SessionEvent]) -> Vec<String> {
     let mut processes =
         std::collections::HashMap::<(&str, &str), &slim_core::process::ProcessExecutionFacts>::new(
         );
-    let mut steps =
-        std::collections::HashMap::<(&str, &str), Vec<FinishedStepSummary>>::new();
+    let mut steps = std::collections::HashMap::<(&str, &str), Vec<FinishedStepSummary>>::new();
     for event in events {
         match &event.kind {
             EventKind::ToolOutput {
@@ -4607,11 +4620,13 @@ fn known_model_context_window(
         ProviderKind::Xai => xai_model(model).map(|model| model.context_window),
         ProviderKind::OpenDesign => open_design_context_window(model),
         ProviderKind::Devin => devin_context_window(model).or(Some(200_000)),
-        ProviderKind::AntigravityCli => crate::antigravity_catalog::AntigravityCatalog::production()
-            .ok()
-            .and_then(|c| c.load_or_fallback().find(model).map(|m| m.context_window))
-            .or_else(|| slim_core::provider::antigravity_model(model).map(|m| m.context_window))
-            .or(Some(200_000)),
+        ProviderKind::AntigravityCli => {
+            crate::antigravity_catalog::AntigravityCatalog::production()
+                .ok()
+                .and_then(|c| c.load_or_fallback().find(model).map(|m| m.context_window))
+                .or_else(|| slim_core::provider::antigravity_model(model).map(|m| m.context_window))
+                .or(Some(200_000))
+        }
         ProviderKind::Anthropic => command_code_model(model)
             .map(|model| model.context_window)
             .or_else(|| claude_context_window(model)),
@@ -4740,11 +4755,19 @@ fn known_model_max_output_tokens(kind: ProviderKind, model: &str) -> Option<u32>
         ProviderKind::Xai => xai_model(model).map(|model| model.max_output_tokens),
         ProviderKind::OpenDesign => open_design_max_output_tokens(model),
         ProviderKind::Devin => devin_max_output_tokens(model),
-        ProviderKind::AntigravityCli => crate::antigravity_catalog::AntigravityCatalog::production()
-            .ok()
-            .and_then(|c| c.load_or_fallback().find(model).map(|m| m.max_output_tokens))
-            .or_else(|| slim_core::provider::antigravity_model(model).map(|m| m.max_output_tokens))
-            .or(Some(64_000)),
+        ProviderKind::AntigravityCli => {
+            crate::antigravity_catalog::AntigravityCatalog::production()
+                .ok()
+                .and_then(|c| {
+                    c.load_or_fallback()
+                        .find(model)
+                        .map(|m| m.max_output_tokens)
+                })
+                .or_else(|| {
+                    slim_core::provider::antigravity_model(model).map(|m| m.max_output_tokens)
+                })
+                .or(Some(64_000))
+        }
         // Claude's documented limits; a Command Code model that is not Claude
         // keeps the default.
         ProviderKind::Anthropic | ProviderKind::CommandCode => claude_max_output_tokens(model),
@@ -5221,7 +5244,7 @@ fn provider_failure_details(error: ProviderError) -> (ExitCode, &'static str, St
         ProviderError::Transport { message, .. } => (
             ExitCode::Provider,
             "provider_error",
-            format!("provider transport failed: {message}"),
+            format!("provider transport failed: {}", crate::redact(&message)),
         ),
         ProviderError::MalformedToolCall => (
             ExitCode::Provider,
@@ -5359,8 +5382,8 @@ mod gap_sc2_switch_session_tests {
     };
     use slim_core::provider::ProviderKind;
     use slim_core::session::{
-        preflight_session, DurableEntry, DurableEntryRole, DurableFact, DurableRecord,
-        DurableRepo, DurableSessionHeader, JsonlRepo,
+        preflight_session, DurableEntry, DurableEntryRole, DurableFact, DurableRecord, DurableRepo,
+        DurableSessionHeader, JsonlRepo,
     };
     use slim_core::{OperatingMode, ProviderMessage};
     use std::io::{Read, Write};
@@ -5573,5 +5596,20 @@ mod gap_sc2_switch_session_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_failure_details_redacts_transport_errors() {
+        let (code, stop, message) =
+            super::provider_failure_details(slim_core::ProviderError::Transport {
+                safe_to_retry: true,
+                message: "connect to https://host/v1?api_key=secretkey123 failed; Authorization: Bearer secret1234".into(),
+            });
+        assert_eq!(code, ExitCode::Provider);
+        assert_eq!(stop, "provider_error");
+        assert!(!message.contains("secretkey123"), "{message}");
+        assert!(!message.contains("secret1234"), "{message}");
+        assert!(message.contains("?api_key=[REDACTED]"), "{message}");
+        assert!(message.contains("Authorization: [REDACTED]"), "{message}");
     }
 }

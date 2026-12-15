@@ -664,8 +664,9 @@ impl ManualRunJournal {
     ) -> io::Result<bool> {
         self.check()?;
         self.close_pending()?;
-        let rebuilt = super::rebuild_provider_history(self.repo.records())
-            .map_err(|error| io::Error::other(format!("durable history rebuild failed: {error}")))?;
+        let rebuilt = super::rebuild_provider_history(self.repo.records()).map_err(|error| {
+            io::Error::other(format!("durable history rebuild failed: {error}"))
+        })?;
         let messages = &rebuilt.messages;
         let entry_ids = &rebuilt.entry_ids;
         if messages.len() != entry_ids.len()
@@ -773,6 +774,7 @@ impl ManualRunJournal {
     pub fn fail_attempt(&mut self, error: super::DurableErrorClass) -> io::Result<()> {
         self.check()?;
         self.settle_deferred_fact_unsynced()?;
+        self.close_pending_with(EntrySync::None)?;
         let (outcome, stop) = match &error {
             super::DurableErrorClass::Cancelled => (DurableOutcome::Cancelled, "cancelled"),
             _ => (DurableOutcome::Failed, "provider_error"),
@@ -933,7 +935,11 @@ impl ManualRunJournal {
         self.append_entry_with(message, EntrySync::None)
     }
 
-    fn append_entry_with(&mut self, message: ProviderMessage, sync: EntrySync) -> io::Result<String> {
+    fn append_entry_with(
+        &mut self,
+        message: ProviderMessage,
+        sync: EntrySync,
+    ) -> io::Result<String> {
         self.check()?;
         let thinking_blocks: Vec<crate::provider::ResponsesReasoning> =
             if message.role == "assistant" {
@@ -2077,8 +2083,16 @@ mod tests {
                 &calls,
             )
             .unwrap();
-        assert_eq!(take_append_full_sync_calls(), 0, "nothing to protect: no full sync");
-        assert_eq!(take_append_sync_calls(), 1, "the batch entry is still ordered");
+        assert_eq!(
+            take_append_full_sync_calls(),
+            0,
+            "nothing to protect: no full sync"
+        );
+        assert_eq!(
+            take_append_sync_calls(),
+            1,
+            "the batch entry is still ordered"
+        );
         for id in ["a", "b", "c"] {
             journal.record_event(&output(id, "result")).unwrap();
         }
@@ -2162,18 +2176,25 @@ mod tests {
 
         let report = preflight_session(root.join("session.jsonl")).unwrap();
         let position = |pred: &dyn Fn(&DurableRecord) -> bool| {
-            report.records.iter().position(|record| pred(record)).unwrap()
+            report
+                .records
+                .iter()
+                .position(|record| pred(record))
+                .unwrap()
         };
-        let ro_batch = position(&|record| {
-            matches!(record, DurableRecord::Entry { entry, .. } if entry.content == "readonly-first")
-        });
-        let fact = position(&|record| {
-            matches!(record, DurableRecord::Fact { fact, .. } if fact.namespace == crate::checkpoint::TURN_CHECKPOINT_NAMESPACE)
-        });
-        let mut_batch = position(&|record| {
-            matches!(record, DurableRecord::Entry { entry, .. } if entry.content == "mutate-second")
-        });
-        assert!(ro_batch < fact, "read-only batch did not wait on checkpoint");
+        let ro_batch = position(
+            &|record| matches!(record, DurableRecord::Entry { entry, .. } if entry.content == "readonly-first"),
+        );
+        let fact = position(
+            &|record| matches!(record, DurableRecord::Fact { fact, .. } if fact.namespace == crate::checkpoint::TURN_CHECKPOINT_NAMESPACE),
+        );
+        let mut_batch = position(
+            &|record| matches!(record, DurableRecord::Entry { entry, .. } if entry.content == "mutate-second"),
+        );
+        assert!(
+            ro_batch < fact,
+            "read-only batch did not wait on checkpoint"
+        );
         assert!(
             fact < mut_batch,
             "the checkpoint precedes the first mutating tool batch"
@@ -2211,13 +2232,15 @@ mod tests {
 
     #[test]
     fn tool_finished_and_process_finished_do_not_require_disk_sync() {
-        assert!(!ManualRunJournal::event_reaches_disk(&EventKind::ToolFinished {
-            batch_id: "b".into(),
-            call_id: "c".into(),
-            name: "read".into(),
-            success: true,
-            duration_ms: 1,
-        }));
+        assert!(!ManualRunJournal::event_reaches_disk(
+            &EventKind::ToolFinished {
+                batch_id: "b".into(),
+                call_id: "c".into(),
+                name: "read".into(),
+                success: true,
+                duration_ms: 1,
+            }
+        ));
         assert!(!ManualRunJournal::event_reaches_disk(
             &EventKind::ToolProcessFinished {
                 batch_id: "b".into(),
@@ -2243,9 +2266,8 @@ mod tests {
 
         let (root, mut journal) = fixture();
         let mut assistant = ProviderMessage::assistant("final answer", Vec::new());
-        assistant
-            .responses_reasoning
-            .push(crate::provider::ResponsesReasoning::anthropic_thinking(
+        assistant.responses_reasoning.push(
+            crate::provider::ResponsesReasoning::anthropic_thinking(
                 1,
                 "claude-sonnet-4-6".into(),
                 serde_json::json!({
@@ -2254,7 +2276,8 @@ mod tests {
                     "signature": "sig_123",
                 }),
                 1,
-            ));
+            ),
+        );
         let _ = take_append_sync_calls();
         journal.record_message(assistant).unwrap();
         assert_eq!(
@@ -2292,7 +2315,8 @@ mod tests {
     }
 
     #[test]
-    fn readonly_codemode_todo_and_artifact_read_skip_full_sync_while_mutating_codemode_keeps_full_sync() {
+    fn readonly_codemode_todo_and_artifact_read_skip_full_sync_while_mutating_codemode_keeps_full_sync(
+    ) {
         use crate::session::jsonl_repo::{take_append_full_sync_calls, take_append_sync_calls};
 
         let (root, mut journal) = fixture();
@@ -2456,7 +2480,9 @@ mod tests {
                 size: 128,
             }
         ));
-        journal.finish(ProviderResponse::new("final", None)).unwrap();
+        journal
+            .finish(ProviderResponse::new("final", None))
+            .unwrap();
         assert_eq!(
             take_append_sync_calls(),
             1,
@@ -2623,7 +2649,8 @@ mod tests {
             .unwrap();
 
         let report_before = preflight_session(root.join("session.jsonl")).unwrap();
-        let rebuilt_before = crate::session::rebuild_provider_history(&report_before.records).unwrap();
+        let rebuilt_before =
+            crate::session::rebuild_provider_history(&report_before.records).unwrap();
         assert_eq!(rebuilt_before.messages.len(), 5);
 
         // Anchor targeting a `"tool"` message (index 2) is refused.
@@ -2666,7 +2693,8 @@ mod tests {
         drop(journal);
 
         let report_after = preflight_session(root.join("session.jsonl")).unwrap();
-        let rebuilt_after = crate::session::rebuild_provider_history(&report_after.records).unwrap();
+        let rebuilt_after =
+            crate::session::rebuild_provider_history(&report_after.records).unwrap();
         assert!(rebuilt_after.applied_checkpoint_id.is_some());
         assert_eq!(rebuilt_after.messages.len(), 2);
         assert!(rebuilt_after.messages[0]
@@ -2675,6 +2703,38 @@ mod tests {
         assert!(!rebuilt_after.messages[0].content.contains("first read"));
         assert_eq!(rebuilt_after.messages[1].role, "user");
         assert_eq!(rebuilt_after.messages[1].content, "second step");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fail_attempt_closes_pending_tool_calls_for_resume_transcript() {
+        let (root, mut journal) = fixture();
+        let calls = vec![call("c1"), call("c2")];
+        journal
+            .begin_tools(
+                "batch",
+                ProviderMessage::assistant("", calls.clone()),
+                &calls,
+            )
+            .unwrap();
+        journal.record_event(&output("c1", "first output")).unwrap();
+        journal.fail_attempt(DurableErrorClass::Cancelled).unwrap();
+        drop(journal);
+
+        let report = preflight_session(root.join("session.jsonl")).unwrap();
+        let messages = provider_messages_from_records(&report.records)
+            .expect("fail_attempt must close pending tool calls for transcript rebuild");
+        let call2_msg = messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("c2"))
+            .expect("synthetic closure for call 2");
+        assert_eq!(call2_msg.role, "tool");
+        assert!(
+            call2_msg.content.contains("[Not executed]"),
+            "unexpected closure content: {}",
+            call2_msg.content
+        );
 
         fs::remove_dir_all(root).unwrap();
     }

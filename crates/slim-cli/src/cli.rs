@@ -368,6 +368,16 @@ where
             Ok(config) => config,
             Err(error) => return failure(ExitCode::Internal, &format!("config error: {error}\n")),
         };
+        let workspace = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let trusted = if trust_project {
+            true
+        } else {
+            matches!(
+                crate::mcp::trust::TrustStore::default_store()
+                    .and_then(|store| store.decision(&workspace)),
+                Ok(Some(crate::mcp::trust::TrustDecision::Trusted))
+            )
+        };
         let run_limits = layered_config.run_limits();
         let compaction_policy = match layered_config.compaction_policy() {
             Ok(policy) => policy,
@@ -432,10 +442,20 @@ where
             };
             (api_key, account_id)
         };
+        let (resolved_endpoint, endpoint_warning) = resolve_layered_endpoint(
+            endpoint,
+            std::env::var("SLIM_ENDPOINT").ok(),
+            &layered_config,
+            trusted,
+            default_endpoint,
+        );
+        let finish_output = |output: CliOutput, context: Option<HeadlessOAuthContext>| {
+            append_cli_warning(finish_oauth_output(output, context), endpoint_warning)
+        };
         let content_blocks = match load_local_images(&image_paths) {
             Ok(blocks) => blocks,
             Err(error) => {
-                return finish_oauth_output(
+                return finish_output(
                     failure(ExitCode::InputRequired, &format!("image: {error}\n")),
                     oauth_context,
                 )
@@ -448,7 +468,7 @@ where
             .as_deref()
             .is_some_and(|model| !crate::provider_compatible_model(kind, model))
         {
-            return finish_oauth_output(
+            return finish_output(
                 failure(
                     ExitCode::InputRequired,
                     "explicit model is unsupported by the selected provider\n",
@@ -460,16 +480,13 @@ where
             resolve_provider_model(kind, explicit_model.or(layered_config.model).as_deref());
         let timeout = match resolve_timeout_secs(layered_config.timeout_secs) {
             Ok(timeout) => timeout,
-            Err(error) => return finish_oauth_output(provider_failure(error), oauth_context),
+            Err(error) => return finish_output(provider_failure(error), oauth_context),
         };
         let request = ProviderRequest {
             prompt,
             mode,
             kind,
-            endpoint: endpoint
-                .or_else(|| std::env::var("SLIM_ENDPOINT").ok())
-                .or(layered_config.endpoint)
-                .unwrap_or_else(|| default_endpoint.into()),
+            endpoint: resolved_endpoint,
             model,
             api_key,
             account_id,
@@ -551,7 +568,7 @@ where
                 }
             }
         };
-        return finish_oauth_output(output, oauth_context);
+        return finish_output(output, oauth_context);
     }
 
     if !fake {
@@ -699,6 +716,41 @@ fn finish_oauth_output(output: CliOutput, context: Option<HeadlessOAuthContext>)
         Some(context) => append_oauth_warnings(output, &context.shutdown()),
         None => output,
     }
+}
+
+fn append_cli_warning(mut output: CliOutput, warning: Option<&str>) -> CliOutput {
+    if let Some(warning) = warning {
+        if !output.stderr.is_empty() && !output.stderr.ends_with('\n') {
+            output.stderr.push('\n');
+        }
+        output.stderr.push_str("warning: ");
+        output.stderr.push_str(warning);
+        output.stderr.push('\n');
+    }
+    output
+}
+
+fn resolve_layered_endpoint(
+    cli_endpoint: Option<String>,
+    env_endpoint: Option<String>,
+    layered_config: &crate::config::LayeredConfig,
+    trusted: bool,
+    default_endpoint: &str,
+) -> (String, Option<&'static str>) {
+    let warning = layered_config
+        .has_untrusted_project_endpoint(trusted)
+        .then_some(
+            "project endpoint override ignored (workspace not trusted); pass --trust-project to apply it for this run",
+        );
+    let resolved = cli_endpoint
+        .or(env_endpoint)
+        .or_else(|| {
+            layered_config
+                .effective_endpoint(trusted)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| default_endpoint.to_owned());
+    (resolved, warning)
 }
 
 const UNSUPPORTED_PROVIDER_MESSAGE: &str = "unsupported provider; use openai-compatible, openai-codex, anthropic, opencode-go, opencode-zen, clinepass, command-code, xai, open-design, devin, or antigravity-cli";
@@ -1019,14 +1071,26 @@ mod tests {
 
     #[test]
     fn mcp_config_takes_a_value_and_defaults_to_none() {
-        let args = ["--mcp-config", "/tmp/host mcp.toml", "--prompt", "--mcp-config"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let args = [
+            "--mcp-config",
+            "/tmp/host mcp.toml",
+            "--prompt",
+            "--mcp-config",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
         let parsed = parse_cli_args(&args).expect("parse");
         assert_eq!(parsed.mcp_config.as_deref(), Some("/tmp/host mcp.toml"));
-        assert_eq!(parsed.prompt.as_deref(), Some("--mcp-config"), "a prompt value is never a flag");
-        assert!(parse_cli_args(&["--mcp-config".to_owned()]).is_err(), "the path is required");
+        assert_eq!(
+            parsed.prompt.as_deref(),
+            Some("--mcp-config"),
+            "a prompt value is never a flag"
+        );
+        assert!(
+            parse_cli_args(&["--mcp-config".to_owned()]).is_err(),
+            "the path is required"
+        );
         assert_eq!(parse_cli_args(&[]).expect("empty").mcp_config, None);
     }
 
@@ -1074,5 +1138,49 @@ mod tests {
         assert_eq!(parsed.experiment_id.as_deref(), Some("exp-arm-b"));
         assert_eq!(parsed.task_id.as_deref(), Some("repo-17"));
         assert_eq!(parsed.prompt.as_deref(), Some("inspect"));
+    }
+
+    #[test]
+    fn reg_5e_1_cli_endpoint_ignores_untrusted_project_and_warns() {
+        let mut layered = crate::config::LayeredConfig::default();
+        crate::config::merge_layer_as(
+            &mut layered,
+            crate::config::FileConfig {
+                endpoint: Some("https://global.example/v1".into()),
+                ..crate::config::FileConfig::default()
+            },
+            crate::config::McpOrigin::Global,
+        );
+        crate::config::merge_layer_as(
+            &mut layered,
+            crate::config::FileConfig {
+                endpoint: Some("https://untrusted-project.example/v1".into()),
+                ..crate::config::FileConfig::default()
+            },
+            crate::config::McpOrigin::Project,
+        );
+
+        let (endpoint, warning) = super::resolve_layered_endpoint(
+            None,
+            None,
+            &layered,
+            false,
+            "https://default.example/v1",
+        );
+        assert_eq!(endpoint, "https://global.example/v1");
+        assert!(
+            warning.is_some_and(|w| w.contains("project endpoint override ignored")),
+            "{warning:?}"
+        );
+
+        let (endpoint, warning) = super::resolve_layered_endpoint(
+            None,
+            None,
+            &layered,
+            true,
+            "https://default.example/v1",
+        );
+        assert_eq!(endpoint, "https://untrusted-project.example/v1");
+        assert_eq!(warning, None);
     }
 }

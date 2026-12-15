@@ -45,23 +45,22 @@ pub use clinepass::{
     parse_clinepass_catalog, ClinePassAdapter, ClinePassCatalogEntry, ClinePassModel,
     CLINEPASS_BASE_URL, CLINEPASS_DEFAULT_MODEL, CLINEPASS_MODELS_URL,
 };
-pub use command_code::{
-    command_code_api, command_code_model, command_code_models, is_command_code_model_id,
-    parse_command_code_catalog,
-    CommandCodeAdapter, CommandCodeApi, CommandCodeCatalogEntry, CommandCodeModel,
-    COMMANDCODE_BASE_URL, COMMANDCODE_DEFAULT_MODEL, COMMANDCODE_MODELS_URL,
-};
 pub use codex::{
     codex_model, codex_models, codex_models_url, parse_codex_catalog, parse_codex_catalog_entries,
     resolve_codex_context_window, CodexCatalogEntry, CodexCatalogError, CodexModel,
     OpenAiCodexAdapter, CODEX_BUNDLED_CONTEXT_WINDOW, CODEX_CATALOG_CLIENT_VERSION,
     CODEX_MAX_OUTPUT_TOKENS,
 };
+pub use command_code::{
+    command_code_api, command_code_model, command_code_models, is_command_code_model_id,
+    parse_command_code_catalog, CommandCodeAdapter, CommandCodeApi, CommandCodeCatalogEntry,
+    CommandCodeModel, COMMANDCODE_BASE_URL, COMMANDCODE_DEFAULT_MODEL, COMMANDCODE_MODELS_URL,
+};
 pub use devin::{
     devin_model, devin_models, encode_devin_models_json, fetch_devin_model_configs,
-    is_devin_model_id, is_fusion_devin_model_id,
-    parse_devin_models_json, prewarm_devin_auth, DevinAdapter, DevinCatalogEntry, DevinModel,
-    DEVIN_CHAT_MESSAGE_PATH, DEVIN_DEFAULT_BASE_URL, DEVIN_DEFAULT_MODEL,
+    is_devin_model_id, is_fusion_devin_model_id, parse_devin_models_json, prewarm_devin_auth,
+    DevinAdapter, DevinCatalogEntry, DevinModel, DEVIN_CHAT_MESSAGE_PATH, DEVIN_DEFAULT_BASE_URL,
+    DEVIN_DEFAULT_MODEL,
 };
 pub use open_design::{
     fetch_open_design_catalog, is_open_design_model_id, open_design_model, open_design_models,
@@ -1203,7 +1202,10 @@ pub(crate) fn provider_reasoning_scope_fingerprint(
     let mut identity = String::new();
     canonical_push(&mut identity, "slim-reasoning-scope-v1");
     canonical_push(&mut identity, provider_kind_name(wire_kind));
-    canonical_push(&mut identity, &format!("{:016x}", endpoint_identity(endpoint)));
+    canonical_push(
+        &mut identity,
+        &format!("{:016x}", endpoint_identity(endpoint)),
+    );
     match auth {
         ProviderAuth::ApiKey(key) => {
             canonical_push(&mut identity, "api_key");
@@ -1234,7 +1236,11 @@ pub(crate) fn provider_reasoning_scope_fingerprint(
     let mut bytes = [0_u8; 8];
     bytes.copy_from_slice(&digest[..8]);
     let fp = u64::from_le_bytes(bytes);
-    if fp == 0 { 1 } else { fp }
+    if fp == 0 {
+        1
+    } else {
+        fp
+    }
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -1944,7 +1950,11 @@ impl TurnRouting {
         });
     }
 
-    fn prepare_delta_request(&self, model: &str, request: &PreparedProviderRequest) -> Option<Vec<u8>> {
+    fn prepare_delta_request(
+        &self,
+        model: &str,
+        request: &PreparedProviderRequest,
+    ) -> Option<Vec<u8>> {
         if request_is_zero_data_retention(request) {
             return None;
         }
@@ -1993,7 +2003,9 @@ impl TurnRouting {
             let input_field = fields.iter().find(|field| field.key == "input")?;
             let input_bytes = request.body.get(input_field.start..input_field.end)?;
             let mut delta_start_index = prev_len;
-            while delta_start_index < input_items.len() && input_items[delta_start_index].is_server_echo {
+            while delta_start_index < input_items.len()
+                && input_items[delta_start_index].is_server_echo
+            {
                 delta_start_index += 1;
             }
             if delta_start_index == 0 || delta_start_index >= input_items.len() {
@@ -2013,7 +2025,11 @@ impl TurnRouting {
             let delta_slice_end = delta_meta.last()?.rel_end;
             let delta_raw = input_bytes.get(delta_slice_start..delta_slice_end)?;
             let mut out = Vec::with_capacity(
-                request.body.len().saturating_sub(delta_slice_start).saturating_add(96),
+                request
+                    .body
+                    .len()
+                    .saturating_sub(delta_slice_start)
+                    .saturating_add(96),
             );
             out.push(b'{');
             let mut wrote_any = false;
@@ -2201,14 +2217,11 @@ impl PreparedProviderRequest {
     ) -> Result<Self, ProviderError> {
         let collect_delta_items = adapter.capabilities().supports_previous_response_id;
         let collect_item_hashes = adapter.wire_kind() != ProviderKind::Anthropic;
-        let encoded = encode_request_body_with_options(
-            &body,
-            collect_delta_items,
-            collect_item_hashes,
-        )
-        .map_err(|_| ProviderError::InvalidResponse {
-            message: "provider request body could not be encoded".into(),
-        })?;
+        let encoded =
+            encode_request_body_with_options(&body, collect_delta_items, collect_item_hashes)
+                .map_err(|_| ProviderError::InvalidResponse {
+                    message: "provider request body could not be encoded".into(),
+                })?;
         Ok(Self::assemble(
             url,
             headers,
@@ -2945,7 +2958,11 @@ pub trait ProviderAdapter {
         canonical_push(&mut identity, provider_kind_name(self.wire_kind()));
         canonical_push(&mut identity, self.model());
         let fp = fnv1a64(identity.as_bytes());
-        if fp == 0 { 1 } else { fp }
+        if fp == 0 {
+            1
+        } else {
+            fp
+        }
     }
     fn build_request(&self, prompt: &str) -> HttpRequest;
     fn cache_namespace(&self) -> String {
@@ -3950,8 +3967,7 @@ fn encode_request_body_with_options(
                 let mut delta_items =
                     (is_input && collect_delta_items).then(|| Vec::with_capacity(items.len()));
                 let mut msg_spans = (!is_input).then(|| Vec::with_capacity(items.len()));
-                let should_hash =
-                    collect_item_hashes && (is_input || item_hashes.is_none());
+                let should_hash = collect_item_hashes && (is_input || item_hashes.is_none());
                 let mut hashes = should_hash.then(|| Vec::with_capacity(items.len()));
                 out.push(b'[');
                 for (position, item) in items.iter().enumerate() {
@@ -5040,7 +5056,10 @@ impl RequestCompressionPolicy {
             return None;
         }
         if !self.providers.is_empty()
-            && !self.providers.iter().any(|name| name.eq_ignore_ascii_case(provider))
+            && !self
+                .providers
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(provider))
         {
             return None;
         }
@@ -5216,7 +5235,11 @@ pub(crate) fn note_request_compression_rejected(url: &str) {
 /// whole (`Content-Encoding`); a Connect body must be exactly one uncompressed
 /// envelope, whose payload is compressed and flagged (`Connect-Content-Encoding`).
 /// `None` keeps the identity body (too small, not smaller, or not one envelope).
-fn compress_request_body(body: &[u8], codec: RequestCompression, connect: bool) -> Option<bytes::Bytes> {
+fn compress_request_body(
+    body: &[u8],
+    codec: RequestCompression,
+    connect: bool,
+) -> Option<bytes::Bytes> {
     if body.len() < REQUEST_COMPRESSION_MIN_BYTES {
         return None;
     }
@@ -5570,12 +5593,18 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         let request = self
             .adapter
             .prepare_messages_request_with_tools_checked(messages, &[])?;
-        if matches!(self.adapter.stream_wire(), StreamWire::Connect | StreamWire::Acp) {
+        if matches!(
+            self.adapter.stream_wire(),
+            StreamWire::Connect | StreamWire::Acp
+        ) {
             return Ok(request);
         }
         let anthropic_wire = self.adapter.wire_kind() == ProviderKind::Anthropic;
         let responses_wire = self.adapter.wire_kind() == ProviderKind::OpenAiCodex;
-        let has_explicit_breakpoints = self.adapter.capabilities().supports_explicit_cache_breakpoints;
+        let has_explicit_breakpoints = self
+            .adapter
+            .capabilities()
+            .supports_explicit_cache_breakpoints;
         let low_effort = self.adapter.compaction_low_effort();
         let disable_thinking = self.adapter.supports_serialized_thinking_disable();
         let removed_prompt_cache_key = std::cell::Cell::new(false);
@@ -5586,12 +5615,8 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             // Fast spliced path: edit only small top-level fields without
             // parsing or re-encoding `messages`/`input`.
             let edit = |body: &mut Value| {
-                let mut changed = apply_compaction_effort_and_thinking(
-                    body,
-                    low_effort,
-                    disable_thinking,
-                    false,
-                );
+                let mut changed =
+                    apply_compaction_effort_and_thinking(body, low_effort, disable_thinking, false);
                 if let Some(obj) = body.as_object_mut() {
                     if obj.remove("cache_control").is_some() {
                         changed = true;
@@ -5693,7 +5718,10 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         let request = self
             .adapter
             .prepare_messages_request_with_tools_checked(messages, tools)?;
-        if matches!(self.adapter.stream_wire(), StreamWire::Connect | StreamWire::Acp) {
+        if matches!(
+            self.adapter.stream_wire(),
+            StreamWire::Connect | StreamWire::Acp
+        ) {
             return Ok(request);
         }
         // On the Anthropic wire effort and thinking are part of the cache key:
@@ -5792,7 +5820,10 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         request: PreparedProviderRequest,
         output_cap: u64,
     ) -> Result<PreparedProviderRequest, ProviderError> {
-        if matches!(self.adapter.stream_wire(), StreamWire::Connect | StreamWire::Acp) {
+        if matches!(
+            self.adapter.stream_wire(),
+            StreamWire::Connect | StreamWire::Acp
+        ) {
             return Ok(request);
         }
         let invalid = || ProviderError::InvalidResponse {
@@ -5853,7 +5884,10 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         model_override: Option<&str>,
     ) -> Result<PreparedProviderRequest, ProviderError> {
         let request = self.adapter.prepare_compaction_request_checked(messages)?;
-        if matches!(self.adapter.stream_wire(), StreamWire::Acp | StreamWire::Connect) {
+        if matches!(
+            self.adapter.stream_wire(),
+            StreamWire::Acp | StreamWire::Connect
+        ) {
             if let Some(target_model) =
                 model_override.filter(|m| !m.is_empty() && *m != self.adapter.model())
             {
@@ -5862,8 +5896,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             return Ok(request);
         }
         let anthropic_wire = self.adapter.wire_kind() == ProviderKind::Anthropic;
-        let target_model =
-            model_override.filter(|m| !m.is_empty() && *m != self.adapter.model());
+        let target_model = model_override.filter(|m| !m.is_empty() && *m != self.adapter.model());
         let low_effort = self.adapter.compaction_low_effort();
         let disable_thinking = self.adapter.supports_serialized_thinking_disable();
         let edit = |body: &mut Value| {
@@ -5922,7 +5955,9 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             }
             Err(Some(error)) => return Err(error),
         };
-        if let Some(target_model) = model_override.filter(|m| !m.is_empty() && *m != self.adapter.model()) {
+        if let Some(target_model) =
+            model_override.filter(|m| !m.is_empty() && *m != self.adapter.model())
+        {
             strip_ephemeral_session_headers(&mut updated.headers);
             updated = updated.with_routing_identity(
                 self.adapter.kind(),
@@ -5959,7 +5994,10 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         limit: u64,
         raise: bool,
     ) -> Result<PreparedProviderRequest, ProviderError> {
-        if matches!(self.adapter.stream_wire(), StreamWire::Connect | StreamWire::Acp) {
+        if matches!(
+            self.adapter.stream_wire(),
+            StreamWire::Connect | StreamWire::Acp
+        ) {
             return Ok(request);
         }
         let edit = |body: &mut Value| {
@@ -6548,8 +6586,10 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         };
         if let Some(routing) = delta_routing.as_ref() {
             if result.is_ok() && completed_normally {
-                if let (Some((model, system_fp, tools_fp, synced_prefix_hashes)), Some(response_id)) =
-                    (delta_snapshot, observed_response_id)
+                if let (
+                    Some((model, system_fp, tools_fp, synced_prefix_hashes)),
+                    Some(response_id),
+                ) = (delta_snapshot, observed_response_id)
                 {
                     routing.record_delta_response(
                         response_id,
@@ -6709,9 +6749,10 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         if let (true, Some(codec)) = (connect_wire, compression) {
             // Tells the Connect parser this request may carry a compressed
             // envelope; the send loop sets the header per attempt.
-            request
-                .headers
-                .push((CONNECT_CONTENT_ENCODING.to_owned(), codec.token().to_owned()));
+            request.headers.push((
+                CONNECT_CONTENT_ENCODING.to_owned(),
+                codec.token().to_owned(),
+            ));
         }
         let mut connect_parser = connect_wire
             .then(|| self.adapter.new_connect_parser(&request))
@@ -6729,7 +6770,11 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             PrefixCacheBarrier::MAX_WAIT
         };
         let mut leader_guard = match barrier_key.as_ref() {
-            Some(key) => Some(GLOBAL_PREFIX_BARRIER.acquire_with_wait(key, barrier_wait).await),
+            Some(key) => Some(
+                GLOBAL_PREFIX_BARRIER
+                    .acquire_with_wait(key, barrier_wait)
+                    .await,
+            ),
             None => None,
         };
         let delta_body = if caps.supports_previous_response_id {
@@ -6809,21 +6854,17 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             if is_official_anthropic_endpoint(&request_url) {
                 // Uma conexão morta antes dos headers é reenviada pelo loop; o
                 // prazo cresce 1 s a cada 64 KiB para não cortar um upload lento.
-                headers_wait = headers_wait.min(
-                    HEADERS_TIMEOUT + Duration::from_secs((body_to_send.len() >> 16) as u64),
-                );
+                headers_wait = headers_wait
+                    .min(HEADERS_TIMEOUT + Duration::from_secs((body_to_send.len() >> 16) as u64));
             }
-            let send_result = tokio::time::timeout(
-                headers_wait,
-                builder.body(body_to_send).send(),
-            )
-            .await
-            .map_err(|_| ProviderError::Transport {
-                // The deadline includes upload and response headers. The
-                // provider may already be processing this POST.
-                safe_to_retry: false,
-                message: "provider request timed out before response headers".into(),
-            })?;
+            let send_result = tokio::time::timeout(headers_wait, builder.body(body_to_send).send())
+                .await
+                .map_err(|_| ProviderError::Transport {
+                    // The deadline includes upload and response headers. The
+                    // provider may already be processing this POST.
+                    safe_to_retry: false,
+                    message: "provider request timed out before response headers".into(),
+                })?;
             let response = match send_result {
                 Ok(response) => response,
                 Err(error) if !stale_socket_retried && is_stale_pooled_socket_error(&error) => {
@@ -7083,8 +7124,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                 last_wire_activity = Some(Instant::now());
             } else if !end_of_stream
                 && saw_first_byte
-                && last_wire_activity
-                    .is_none_or(|at| at.elapsed() >= TOOL_PROGRESS_MAX_INTERVAL)
+                && last_wire_activity.is_none_or(|at| at.elapsed() >= TOOL_PROGRESS_MAX_INTERVAL)
             {
                 last_wire_activity = Some(Instant::now());
                 on_event(ProviderEvent::Heartbeat);
@@ -7316,12 +7356,11 @@ fn decompress_connect_frame_payload(
                 message: format!("provider sent an invalid gzip Connect frame: {error}"),
             })?;
     } else {
-        let mut decoder =
-            zstd::stream::read::Decoder::new(payload).map_err(|error| {
-                ProviderError::InvalidResponse {
-                    message: format!("provider sent an invalid zstd Connect frame: {error}"),
-                }
-            })?;
+        let mut decoder = zstd::stream::read::Decoder::new(payload).map_err(|error| {
+            ProviderError::InvalidResponse {
+                message: format!("provider sent an invalid zstd Connect frame: {error}"),
+            }
+        })?;
         let mut limited = (&mut decoder).take(cap as u64);
         limited
             .read_to_end(&mut out)
@@ -7536,7 +7575,10 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for HotObject<T> {
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a JSON object")
             }
-            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
                 T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(HotObject)
             }
         }
@@ -7591,7 +7633,10 @@ fn anthropic_content_block_delta_tag<'de, D: serde::Deserializer<'de>>(
 /// Anthropic `content_block_delta`, the bulk of a Messages stream.
 #[derive(Deserialize)]
 struct AnthropicHotDelta {
-    #[serde(rename = "type", deserialize_with = "anthropic_content_block_delta_tag")]
+    #[serde(
+        rename = "type",
+        deserialize_with = "anthropic_content_block_delta_tag"
+    )]
     _kind: (),
     index: u32,
     #[serde(default)]
@@ -7611,7 +7656,11 @@ struct AnthropicHotDeltaBody {
     #[serde(default)]
     partial_json: Option<String>,
     /// The nested form is rare; the `Value` path resolves its precedence.
-    #[serde(rename = "input_json_delta", default, deserialize_with = "hot_reject_present")]
+    #[serde(
+        rename = "input_json_delta",
+        default,
+        deserialize_with = "hot_reject_present"
+    )]
     _input_json_delta: (),
 }
 
@@ -7630,7 +7679,11 @@ struct ChatHotChunk {
 struct ChatHotChoice {
     #[serde(default)]
     delta: Option<HotObject<ChatHotDelta>>,
-    #[serde(rename = "finish_reason", default, deserialize_with = "hot_reject_present")]
+    #[serde(
+        rename = "finish_reason",
+        default,
+        deserialize_with = "hot_reject_present"
+    )]
     _finish_reason: (),
 }
 
@@ -7658,7 +7711,11 @@ struct ChatHotToolCall {
     kind: Option<String>,
     #[serde(default)]
     function: Option<HotObject<ChatHotToolFn>>,
-    #[serde(rename = "extra_content", default, deserialize_with = "hot_reject_present")]
+    #[serde(
+        rename = "extra_content",
+        default,
+        deserialize_with = "hot_reject_present"
+    )]
     _extra_content: (),
 }
 
@@ -7670,7 +7727,11 @@ struct ChatHotDelta {
     reasoning_content: Option<String>,
     #[serde(default)]
     reasoning: Option<String>,
-    #[serde(rename = "reasoning_details", default, deserialize_with = "hot_reject_present")]
+    #[serde(
+        rename = "reasoning_details",
+        default,
+        deserialize_with = "hot_reject_present"
+    )]
     _reasoning_details: (),
     #[serde(default)]
     tool_calls: Option<Vec<HotObject<ChatHotToolCall>>>,
@@ -8084,6 +8145,8 @@ pub(crate) fn redact_provider_error_values(
     error: ProviderError,
     sensitive_values: &[String],
 ) -> ProviderError {
+    let redact_message =
+        |value: &str| crate::redaction::redact_credentials(&redact_values(value, sensitive_values));
     match error {
         ProviderError::Api {
             mut metadata,
@@ -8097,11 +8160,11 @@ pub(crate) fn redact_provider_error_values(
             .into_iter()
             .flatten()
             {
-                *value = redact_values(value, sensitive_values);
+                *value = redact_message(value);
             }
             ProviderError::Api {
                 metadata,
-                message: redact_values(&message, sensitive_values),
+                message: redact_message(&message),
             }
         }
         ProviderError::Transport {
@@ -8109,13 +8172,13 @@ pub(crate) fn redact_provider_error_values(
             message,
         } => ProviderError::Transport {
             safe_to_retry,
-            message: redact_values(&message, sensitive_values),
+            message: redact_message(&message),
         },
         ProviderError::Remote { message } => ProviderError::Remote {
-            message: redact_values(&message, sensitive_values),
+            message: redact_message(&message),
         },
         ProviderError::TransientRemote { message } => ProviderError::TransientRemote {
-            message: redact_values(&message, sensitive_values),
+            message: redact_message(&message),
         },
         ProviderError::Http {
             status,
@@ -8124,10 +8187,10 @@ pub(crate) fn redact_provider_error_values(
         } => ProviderError::Http {
             status,
             retry_after,
-            message: redact_values(&message, sensitive_values),
+            message: redact_message(&message),
         },
         ProviderError::InvalidResponse { message } => ProviderError::InvalidResponse {
-            message: redact_values(&message, sensitive_values),
+            message: redact_message(&message),
         },
         other => other,
     }
@@ -8419,10 +8482,12 @@ fn prepared_response_cache_key(
 ) -> String {
     let body_hash = request.body_digest.map_or_else(
         || fnv1a64(&request.body),
-        |digest| u64::from_le_bytes([
-            digest[0], digest[1], digest[2], digest[3],
-            digest[4], digest[5], digest[6], digest[7],
-        ]),
+        |digest| {
+            u64::from_le_bytes([
+                digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
+                digest[7],
+            ])
+        },
     );
     format!(
         "slim-cache-v4:{}:{}:{:016x}:{:016x}:{:032x}:{:016x}",
@@ -8859,7 +8924,8 @@ fn flush_pending_tool_images(payload: &mut Vec<Value>, pending: &mut Vec<(String
 
 fn openai_message_content(message: &ProviderMessage) -> Value {
     if message.role == "user" {
-        if let Some((snapshot, user_and_dynamic)) = split_shared_workspace_snapshot(&message.content)
+        if let Some((snapshot, user_and_dynamic)) =
+            split_shared_workspace_snapshot(&message.content)
         {
             let mut content = vec![
                 json!({"type": "text", "text": snapshot}),
@@ -9034,7 +9100,8 @@ pub(super) fn openai_responses_tool_call_id(raw: &str) -> std::borrow::Cow<'_, s
 
 fn anthropic_message_content(message: &ProviderMessage) -> Value {
     if message.role == "user" {
-        if let Some((snapshot, user_and_dynamic)) = split_shared_workspace_snapshot(&message.content)
+        if let Some((snapshot, user_and_dynamic)) =
+            split_shared_workspace_snapshot(&message.content)
         {
             let mut content = vec![
                 json!({"type": "text", "text": snapshot}),
@@ -9455,8 +9522,7 @@ fn compact_provider_event(event: &mut ProviderEvent) {
 }
 
 fn prepare_cached_events(events: Vec<ProviderEvent>) -> Option<Vec<ProviderEvent>> {
-    if events.len() > MAX_CACHED_PROVIDER_EVENTS
-        || events.iter().any(is_uncacheable_response_event)
+    if events.len() > MAX_CACHED_PROVIDER_EVENTS || events.iter().any(is_uncacheable_response_event)
     {
         return None;
     }
@@ -9553,7 +9619,10 @@ fn request_is_zero_data_retention(request: &PreparedProviderRequest) -> bool {
     request.headers.iter().any(|(name, value)| {
         let lower = name.to_ascii_lowercase();
         (lower.contains("zero-data-retention") || lower.contains("zdr"))
-            && matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            && matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
     })
 }
 
@@ -9565,11 +9634,7 @@ fn request_is_zero_data_retention(request: &PreparedProviderRequest) -> bool {
 /// - a one-way SHA-256 tenant fingerprint derived from auth headers (never
 ///   storing raw credentials), and
 /// - full SHA-256 of the canonical request body.
-fn compute_tenant_digest(
-    kind: ProviderKind,
-    url: &str,
-    headers: &[(String, String)],
-) -> [u8; 32] {
+fn compute_tenant_digest(kind: ProviderKind, url: &str, headers: &[(String, String)]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut tenant_hasher = Sha256::new();
     tenant_hasher.update(b"slim-tenant-v5\n");
@@ -10109,7 +10174,10 @@ impl ProviderCache {
     }
 
     pub fn stats(&self) -> ProviderCacheStats {
-        self.inner.lock().map(|inner| inner.stats).unwrap_or_default()
+        self.inner
+            .lock()
+            .map(|inner| inner.stats)
+            .unwrap_or_default()
     }
 }
 
@@ -10152,7 +10220,9 @@ pub fn strip_top_level_combinators(schema: &mut Value) {
         for branch in branches {
             if let Some(Value::Object(properties)) = branch.get("properties") {
                 for (name, property) in properties {
-                    lifted.entry(name.clone()).or_insert_with(|| property.clone());
+                    lifted
+                        .entry(name.clone())
+                        .or_insert_with(|| property.clone());
                 }
             }
         }
@@ -10201,7 +10271,8 @@ fn anthropic_headers(config: &ProviderConfig) -> Vec<(String, String)> {
         headers.extend([
             (
                 "anthropic-beta".into(),
-                "claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14".into(),
+                "claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14"
+                    .into(),
             ),
             ("user-agent".into(), "claude-cli/2.1.325".into()),
             ("x-app".into(), "cli".into()),
@@ -10274,7 +10345,11 @@ pub(super) fn apply_chat_cache_breakpoints(body: &mut Value) {
         .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
     {
         first_non_system_idx = 1;
-        if let Some(text) = sys.get("content").and_then(Value::as_str).map(str::to_owned) {
+        if let Some(text) = sys
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
             if !text.is_empty() {
                 sys["content"] =
                     json!([{"type": "text", "text": text, "cache_control": marker.clone()}]);
@@ -10285,7 +10360,9 @@ pub(super) fn apply_chat_cache_breakpoints(body: &mut Value) {
             .and_then(|blocks| blocks.last_mut())
             .and_then(Value::as_object_mut)
         {
-            block.entry("cache_control").or_insert_with(|| marker.clone());
+            block
+                .entry("cache_control")
+                .or_insert_with(|| marker.clone());
         }
     }
     if let Some(first_blocks) = messages
@@ -10865,11 +10942,10 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
             return None;
         }
         let name = model_name(&self.config.model).to_ascii_lowercase();
-        let eligible = (name.starts_with("gpt-5")
-            || name.starts_with("o3")
-            || name.starts_with("o4"))
-            && !name.contains("-mini")
-            && !name.contains("-nano");
+        let eligible =
+            (name.starts_with("gpt-5") || name.starts_with("o3") || name.starts_with("o4"))
+                && !name.contains("-mini")
+                && !name.contains("-nano");
         eligible.then_some(("gpt-5-mini", 200_000))
     }
 
@@ -11871,8 +11947,7 @@ impl ProviderAdapter for AnthropicAdapter {
     }
 
     fn closing_tool_choice(&self) -> Option<Value> {
-        (is_official_anthropic_endpoint(&self.config.endpoint)
-            || self.supports_closing_tool_choice)
+        (is_official_anthropic_endpoint(&self.config.endpoint) || self.supports_closing_tool_choice)
             .then(|| json!({"type": "none"}))
     }
 
@@ -12825,12 +12900,19 @@ mod finalization_tests {
         let id1 = uses[1]["id"].as_str().unwrap();
         let id2 = uses[2]["id"].as_str().unwrap();
 
-        assert_eq!(id0, "toolu_01Valid-ID_99", "valid Anthropic IDs must stay untouched");
-        assert_ne!(id1, id2, "distinct foreign IDs must not collide after sanitization");
+        assert_eq!(
+            id0, "toolu_01Valid-ID_99",
+            "valid Anthropic IDs must stay untouched"
+        );
+        assert_ne!(
+            id1, id2,
+            "distinct foreign IDs must not collide after sanitization"
+        );
         for id in [id0, id1, id2] {
             assert!(!id.is_empty() && id.len() <= 64, "invalid length: {id}");
             assert!(
-                id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                id.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
                 "ID must match ^[a-zA-Z0-9_-]+$: {id}"
             );
         }
@@ -12847,7 +12929,8 @@ mod finalization_tests {
             "fixture-key",
         ))
         .expect("adapter");
-        let nested = json!({"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]}});
+        let nested =
+            json!({"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]}});
         let tools = [
             json!({"name": "search", "description": "Search.", "input_schema": {
                 "type": "object",
@@ -12869,7 +12952,10 @@ mod finalization_tests {
         for key in ["oneOf", "anyOf", "allOf"] {
             assert!(schema.get(key).is_none(), "{key} stayed at the top level");
         }
-        assert_eq!(schema["properties"]["patterns"], nested, "nested combinators are allowed");
+        assert_eq!(
+            schema["properties"]["patterns"], nested,
+            "nested combinators are allowed"
+        );
         assert_eq!(body["tools"][1]["input_schema"], json!({"type": "object"}));
         assert!(body["tools"][2].get("input_schema").is_none());
         assert_eq!(body["tools"].as_array().map(Vec::len), Some(3));
@@ -12877,7 +12963,8 @@ mod finalization_tests {
 
     #[test]
     fn anthropic_official_enables_eager_input_streaming_and_fast_mode_opt_in() {
-        let tools = [json!({"name": "read", "description": "Read.", "input_schema": {"type": "object"}})];
+        let tools =
+            [json!({"name": "read", "description": "Read.", "input_schema": {"type": "object"}})];
         let official = AnthropicAdapter::new(ProviderConfig::anthropic(
             "https://api.anthropic.com/v1/messages",
             "claude-opus-5-5",
@@ -12891,7 +12978,10 @@ mod finalization_tests {
         )
         .unwrap();
         assert_eq!(body["tools"][0]["eager_input_streaming"], json!(true));
-        assert!(body.get("speed").is_none(), "fast mode must be off by default");
+        assert!(
+            body.get("speed").is_none(),
+            "fast mode must be off by default"
+        );
 
         let official_fast = AnthropicAdapter::new(ProviderConfig::anthropic(
             "https://api.anthropic.com/v1/messages",
@@ -12921,13 +13011,16 @@ mod finalization_tests {
                 .body,
         )
         .unwrap();
-        assert!(body_proxy["tools"][0].get("eager_input_streaming").is_none());
+        assert!(body_proxy["tools"][0]
+            .get("eager_input_streaming")
+            .is_none());
         assert!(body_proxy.get("speed").is_none());
     }
 
     #[test]
     fn anthropic_wire_prefix_cache_is_byte_identical_to_cold_adapter() {
-        let tools = [json!({"name": "read", "description": "Read.", "input_schema": {"type": "object"}})];
+        let tools =
+            [json!({"name": "read", "description": "Read.", "input_schema": {"type": "object"}})];
         let warm = AnthropicAdapter::new(ProviderConfig::anthropic(
             "https://api.anthropic.com/v1/messages",
             "claude-sonnet-4-6",
@@ -12946,8 +13039,10 @@ mod finalization_tests {
         let m3 = ProviderMessage::tool("toolu_1", "read", "contents of a");
         let m4 = ProviderMessage::user("next step");
         let _ = warm.build_messages_request_with_tools(&[m1.clone(), m2.clone()], &tools);
-        let warm_req =
-            warm.build_messages_request_with_tools(&[m1.clone(), m2.clone(), m3.clone(), m4.clone()], &tools);
+        let warm_req = warm.build_messages_request_with_tools(
+            &[m1.clone(), m2.clone(), m3.clone(), m4.clone()],
+            &tools,
+        );
         let cold = AnthropicAdapter::new(ProviderConfig::anthropic(
             "https://api.anthropic.com/v1/messages",
             "claude-sonnet-4-6",
@@ -12971,11 +13066,16 @@ mod finalization_tests {
         });
         strip_top_level_combinators(&mut schema);
         assert!(schema.get("oneOf").is_none() && schema.get("anyOf").is_none());
-        assert_eq!(schema["properties"]["action"], json!({"type": "string", "enum": ["a", "b"]}), "the top keeps its definition");
+        assert_eq!(
+            schema["properties"]["action"],
+            json!({"type": "string", "enum": ["a", "b"]}),
+            "the top keeps its definition"
+        );
         assert_eq!(schema["properties"]["path"], json!({"type": "string"}));
         assert_eq!(schema["properties"]["query"], json!({"type": "string"}));
         // A schema made only of a union (zod style) gets its properties back.
-        let mut union = json!({"anyOf": [{"type": "object", "properties": {"id": {"type": "integer"}}}]});
+        let mut union =
+            json!({"anyOf": [{"type": "object", "properties": {"id": {"type": "integer"}}}]});
         strip_top_level_combinators(&mut union);
         assert_eq!(union, json!({"properties": {"id": {"type": "integer"}}}));
         let mut plain = json!({"type": "object"});
@@ -12992,13 +13092,23 @@ mod finalization_tests {
         }});
         let claude = chat_tool_parameters(&tool, "anthropic/claude-sonnet-5-5");
         assert!(claude.get("anyOf").is_none());
-        assert_eq!(claude["properties"]["args"]["type"], json!(["array", "null"]), "Claude takes type arrays");
+        assert_eq!(
+            claude["properties"]["args"]["type"],
+            json!(["array", "null"]),
+            "Claude takes type arrays"
+        );
         let gemini = chat_tool_parameters(&tool, "google/gemini-3-pro");
         assert_eq!(gemini["properties"]["args"]["type"], "array");
         assert_eq!(gemini["properties"]["args"]["nullable"], true);
         let gpt = chat_tool_parameters(&tool, "gpt-5.6-sol");
-        assert_eq!(gpt, tool["input_schema"], "other families keep the schema as written");
-        assert_eq!(chat_tool_parameters(&json!({"name": "x"}), "gpt-5.6-sol"), json!({"type": "object"}));
+        assert_eq!(
+            gpt, tool["input_schema"],
+            "other families keep the schema as written"
+        );
+        assert_eq!(
+            chat_tool_parameters(&json!({"name": "x"}), "gpt-5.6-sol"),
+            json!({"type": "object"})
+        );
     }
 
     #[test]
@@ -13081,21 +13191,35 @@ mod finalization_tests {
         assert_eq!(claude_reasoning_levels("claude-opus-5-5"), full);
         assert_eq!(claude_reasoning_levels("claude-fable-5-2"), full);
         assert_eq!(claude_reasoning_levels("anthropic/claude-sonnet-4-7"), full);
-        assert_eq!(claude_reasoning_levels("claude-sonnet-4-6"), ["low", "medium", "high", "max"]);
-        assert_eq!(claude_reasoning_levels("claude-opus-4-5-20251101"), ["low", "medium", "high"]);
-        assert!(claude_reasoning_levels("claude-haiku-5-5").is_empty(), "Haiku has no effort knob");
+        assert_eq!(
+            claude_reasoning_levels("claude-sonnet-4-6"),
+            ["low", "medium", "high", "max"]
+        );
+        assert_eq!(
+            claude_reasoning_levels("claude-opus-4-5-20251101"),
+            ["low", "medium", "high"]
+        );
+        assert!(
+            claude_reasoning_levels("claude-haiku-5-5").is_empty(),
+            "Haiku has no effort knob"
+        );
         assert!(claude_reasoning_levels("claude-sonnet-4-5").is_empty());
         assert!(claude_reasoning_levels("claude-3-7-sonnet-20250219").is_empty());
         assert!(claude_reasoning_levels("gpt-5.6-sol").is_empty());
         for model in ["claude-opus-5-5", "claude-sonnet-4-6"] {
             for level in claude_reasoning_levels(model) {
-                let config = ProviderConfig::anthropic("https://api.anthropic.com/v1/messages", model, "k")
-                    .with_reasoning_effort(*level);
+                let config =
+                    ProviderConfig::anthropic("https://api.anthropic.com/v1/messages", model, "k")
+                        .with_reasoning_effort(*level);
                 let adapter = AnthropicAdapter::new(config).expect("adapter");
                 let body = adapter.messages_body(&[ProviderMessage::user("hi")], &[]);
                 assert_eq!(body["output_config"]["effort"], json!(level));
                 if model == "claude-opus-5-5" {
-                    assert_eq!(body["thinking"], json!({"type": "adaptive", "display": "summarized"}), "{model} {level}");
+                    assert_eq!(
+                        body["thinking"],
+                        json!({"type": "adaptive", "display": "summarized"}),
+                        "{model} {level}"
+                    );
                 } else {
                     assert!(body.get("thinking").is_none(), "{model} {level}");
                 }
@@ -13544,6 +13668,44 @@ mod finalization_tests {
             arguments: "x".repeat(1500),
         });
         assert!(progress_of(&complete).is_empty());
+    }
+
+    #[test]
+    fn redact_provider_error_values_scrubs_unregistered_headers_and_query_secrets() {
+        let sensitive = vec!["registered-secret".to_owned()];
+        let transport = redact_provider_error_values(
+            ProviderError::Transport {
+                safe_to_retry: false,
+                message: "POST https://example.com/v1?api_key=unregistered1234 failed with Authorization: Bearer unregistered-tok and registered-secret".into(),
+            },
+            &sensitive,
+        );
+        let ProviderError::Transport { message, .. } = transport else {
+            panic!("expected transport error");
+        };
+        assert!(!message.contains("unregistered1234"), "{message}");
+        assert!(!message.contains("unregistered-tok"), "{message}");
+        assert!(!message.contains("registered-secret"), "{message}");
+        assert!(message.contains("?api_key=[REDACTED]"), "{message}");
+        assert!(message.contains("Authorization: [REDACTED]"), "{message}");
+
+        let api = redact_provider_error_values(
+            ProviderError::Api {
+                metadata: Box::new(ProviderErrorMetadata {
+                    status: Some(401),
+                    code: None,
+                    error_type: None,
+                    detail_code: None,
+                    retry_after: None,
+                }),
+                message: "Authorization: Bearer unregistered-api-token".into(),
+            },
+            &[],
+        );
+        let ProviderError::Api { message, .. } = api else {
+            panic!("expected api error");
+        };
+        assert_eq!(message, "Authorization: [REDACTED]");
     }
 
     #[test]
@@ -14400,7 +14562,11 @@ mod continuation_scope_tests {
                 .prepare_messages_request_with_tools_checked(&messages, &tools)
                 .expect("real"),
         );
-        let ping = body(client.prepare_keep_alive_ping(&messages, &tools).expect("ping"));
+        let ping = body(
+            client
+                .prepare_keep_alive_ping(&messages, &tools)
+                .expect("ping"),
+        );
         assert_eq!(ping["max_tokens"], 16);
         for key in ["output_config", "thinking", "system", "tools", "messages"] {
             assert_eq!(ping[key], real[key], "{key}");
@@ -14453,13 +14619,9 @@ mod continuation_scope_tests {
             "ant-key",
         ))
         .unwrap();
-        let command_code = CommandCodeAdapter::new(
-            COMMANDCODE_BASE_URL,
-            "claude-opus-4-7",
-            "cc-key",
-            None,
-        )
-        .unwrap();
+        let command_code =
+            CommandCodeAdapter::new(COMMANDCODE_BASE_URL, "claude-opus-4-7", "cc-key", None)
+                .unwrap();
         let scope = anthropic.response_cache_scope_id().unwrap();
         let mut assistant = ProviderMessage::assistant("answer", vec![]);
         assistant.responses_reasoning = vec![ResponsesReasoning::anthropic_thinking(
@@ -14594,7 +14756,9 @@ mod continuation_scope_tests {
         let codex_body = codex.request_body(&messages, &[]);
         let input = codex_body["input"].as_array().unwrap();
         // No spurious empty assistant `output_text: ""` item before function_call.
-        assert!(!input.iter().any(|item| item.get("role") == Some(&json!("assistant"))));
+        assert!(!input
+            .iter()
+            .any(|item| item.get("role") == Some(&json!("assistant"))));
         let fn_call_id = input
             .iter()
             .find(|item| item.get("type") == Some(&json!("function_call")))
@@ -14708,7 +14872,8 @@ mod continuation_scope_tests {
             .unwrap()
             .with_session_id("session-xai-very-long-identifier-1234567890");
         let mut xai_body = serde_json::from_str::<Value>(
-            &xai.build_messages_request(&[ProviderMessage::user("hi")]).body,
+            &xai.build_messages_request(&[ProviderMessage::user("hi")])
+                .body,
         )
         .unwrap();
         let before = xai_body["prompt_cache_key"].as_str().unwrap().to_owned();
@@ -14798,12 +14963,8 @@ mod continuation_scope_tests {
 
         // 2. OpenAI-compatible & Codex: low reasoning effort and tool_choice="none".
         let openai = OpenAiCompatibleAdapter::new(
-            ProviderConfig::openai(
-                "https://api.openai.com/v1/chat/completions",
-                "gpt-5.4",
-                "k",
-            )
-            .with_reasoning_effort("high"),
+            ProviderConfig::openai("https://api.openai.com/v1/chat/completions", "gpt-5.4", "k")
+                .with_reasoning_effort("high"),
         )
         .unwrap();
         let openai_client =
@@ -14823,13 +14984,8 @@ mod continuation_scope_tests {
         assert_eq!(openai_body["tool_choice"], "none");
 
         let codex = OpenAiCodexAdapter::new(
-            ProviderConfig::openai_codex(
-                CODEX_BACKEND_ENDPOINT,
-                "gpt-5.6-luna",
-                "tok",
-                "acct",
-            )
-            .with_reasoning_effort("high"),
+            ProviderConfig::openai_codex(CODEX_BACKEND_ENDPOINT, "gpt-5.6-luna", "tok", "acct")
+                .with_reasoning_effort("high"),
         )
         .unwrap();
         let codex_client = HttpProviderClient::new(codex, Duration::from_secs(1)).expect("client");
@@ -14861,7 +15017,9 @@ mod continuation_scope_tests {
             .unwrap();
         let haiku_body: Value = serde_json::from_slice(haiku_req.body()).unwrap();
         assert_eq!(haiku_body["model"], "claude-haiku-4-5-20251001");
-        assert!(haiku_req.prompt_cache_routing_key.contains("claude-haiku-4-5-20251001"));
+        assert!(haiku_req
+            .prompt_cache_routing_key
+            .contains("claude-haiku-4-5-20251001"));
         assert!(haiku_body.get("output_config").is_none());
         assert!(haiku_body.get("thinking").is_none());
 
@@ -14881,7 +15039,8 @@ mod continuation_scope_tests {
     }
 
     #[test]
-    fn openai_compatible_scopes_prompt_cache_key_per_session_and_anthropic_hash_matches_reference() {
+    fn openai_compatible_scopes_prompt_cache_key_per_session_and_anthropic_hash_matches_reference()
+    {
         let a = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
             "https://api.openai.com/v1/chat/completions",
             "gpt-5.4",
@@ -14920,9 +15079,7 @@ mod continuation_scope_tests {
         let full = client
             .prepare_messages_with_tools(&[ProviderMessage::user("hi")], &[])
             .unwrap();
-        let lowered = client
-            .adapter()
-            .with_adaptive_reasoning_effort(full, "low");
+        let lowered = client.adapter().with_adaptive_reasoning_effort(full, "low");
         let lowered_body: Value = serde_json::from_slice(lowered.body()).unwrap();
         // Anthropic wire keeps top-level effort constant to avoid busting the
         // conversation prompt cache.
@@ -15076,7 +15233,10 @@ mod continuation_scope_tests {
             .cache_write_penalty_multiplier(),
             3
         );
-        assert_eq!(ProviderCapabilities::default().cache_write_penalty_multiplier(), 1);
+        assert_eq!(
+            ProviderCapabilities::default().cache_write_penalty_multiplier(),
+            1
+        );
 
         let official_ant = AnthropicAdapter::new(ProviderConfig::anthropic(
             "https://api.anthropic.com/v1/messages",
@@ -15101,7 +15261,10 @@ mod continuation_scope_tests {
             system: 10,
             tools: 20,
         };
-        assert_eq!(routing.diagnose_prefix_change(p0, &[1, 2]), "initial_request");
+        assert_eq!(
+            routing.diagnose_prefix_change(p0, &[1, 2]),
+            "initial_request"
+        );
         assert_eq!(
             routing.diagnose_prefix_change(p0, &[1, 2, 3]),
             "provider_eviction_or_ttl_expired"
@@ -15161,7 +15324,9 @@ mod continuation_scope_tests {
         assert_eq!(ant_body["model"], "claude-haiku-4-5-20251001");
         assert!(ant_body.get("thinking").is_none());
         assert!(ant_body.get("output_config").is_none());
-        assert!(overridden.prompt_cache_routing_key().contains("claude-haiku-4-5-20251001"));
+        assert!(overridden
+            .prompt_cache_routing_key()
+            .contains("claude-haiku-4-5-20251001"));
         assert_ne!(overridden.prompt_cache_routing_key(), orig_key);
 
         let oai = HttpProviderClient::new(
@@ -15259,9 +15424,9 @@ mod continuation_scope_tests {
             .unwrap();
         assert!(completed_events.contains(&ProviderEvent::ResponseId("resp_ok_1".to_owned())));
         // ResponseId must be ignored by provider_events_have_semantic_output and stripped from cache.
-        assert!(!provider_events_have_semantic_output(&[ProviderEvent::ResponseId(
-            "resp_ok_1".to_owned()
-        )]));
+        assert!(!provider_events_have_semantic_output(&[
+            ProviderEvent::ResponseId("resp_ok_1".to_owned())
+        ]));
         let cached = prepare_cached_events(completed_events).unwrap();
         assert!(!cached
             .iter()
@@ -15545,7 +15710,8 @@ mod continuation_scope_tests {
             let hashes = request.input_item_hashes.clone();
             for prev_len in 0..=hashes.len() {
                 for expected in expected_sets {
-                    let expected: Vec<String> = expected.iter().map(|id| (*id).to_owned()).collect();
+                    let expected: Vec<String> =
+                        expected.iter().map(|id| (*id).to_owned()).collect();
                     let routing = TurnRouting::default();
                     routing.record_delta_response(
                         "resp_prev".to_owned(),
@@ -15561,7 +15727,10 @@ mod continuation_scope_tests {
                     let reference = (prev_len < hashes.len())
                         .then(|| reference_delta_body("resp_prev", prev_len, &expected, &request))
                         .flatten();
-                    assert_eq!(actual, reference, "end={end} prev_len={prev_len} expected={expected:?}");
+                    assert_eq!(
+                        actual, reference,
+                        "end={end} prev_len={prev_len} expected={expected:?}"
+                    );
                     deltas += usize::from(actual.is_some());
                 }
             }
@@ -15600,7 +15769,10 @@ mod continuation_scope_tests {
         // The Leader's sender is gone once it released, so read the value.
         assert_eq!(*follower.borrow_and_update(), BarrierState::Warm);
         release_prefix_leader_on_first_event(&mut leader);
-        assert!(barrier.acquire(&key).await.key.is_none(), "the prefix is warm");
+        assert!(
+            barrier.acquire(&key).await.key.is_none(),
+            "the prefix is warm"
+        );
 
         // A failed status releases at the headers without warming the prefix.
         let key = barrier_key(2);
@@ -15611,7 +15783,10 @@ mod continuation_scope_tests {
         release_prefix_leader_on_headers(&mut leader, false);
         assert!(leader.is_none());
         assert_eq!(*follower.borrow_and_update(), BarrierState::Released);
-        assert!(barrier.acquire(&key).await.key.is_some(), "a cold prefix gets a new Leader");
+        assert!(
+            barrier.acquire(&key).await.key.is_some(),
+            "a cold prefix gets a new Leader"
+        );
 
         // An error or cancellation before any event drops the guard: released.
         let key = barrier_key(3);
@@ -15704,15 +15879,22 @@ mod response_cache_and_sse_perf_tests {
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#;
         let mut data = String::new();
         let mut events = Vec::new();
-        accumulate_sse_line(&adapter, &format!("data: {payload}"), &mut data, &mut |event| {
-            events.push(event)
-        })
+        accumulate_sse_line(
+            &adapter,
+            &format!("data: {payload}"),
+            &mut data,
+            &mut |event| events.push(event),
+        )
         .unwrap();
         let capacity = data.capacity();
         assert!(capacity > 0);
         assert!(!dispatch_sse_data(&adapter, &mut data, &mut |event| events.push(event)).unwrap());
         assert!(data.is_empty());
-        assert_eq!(data.capacity(), capacity, "the buffer is reused, not reallocated");
+        assert_eq!(
+            data.capacity(),
+            capacity,
+            "the buffer is reused, not reallocated"
+        );
         let direct = adapter
             .parse_event(&serde_json::from_str(payload).unwrap())
             .unwrap();
@@ -15743,7 +15925,9 @@ mod response_cache_and_sse_perf_tests {
         assert_eq!(hot.is_some(), expect_hot, "hot path coverage for {payload}");
         if let Some(hot) = hot {
             let value: Value = serde_json::from_str(payload).expect("hot payload is valid JSON");
-            let slow = adapter.parse_event(&value).expect("hot payload parses on the Value path");
+            let slow = adapter
+                .parse_event(&value)
+                .expect("hot payload parses on the Value path");
             assert_eq!(hot, slow, "hot path diverged for {payload}");
         }
     }
@@ -15960,7 +16144,9 @@ mod response_cache_and_sse_perf_tests {
             assert!(is_uncacheable_response_event(&event));
             assert_eq!(prepare_cached_events(vec![event]), None);
         }
-        assert!(!is_uncacheable_response_event(&ProviderEvent::TextDelta("x".into())));
+        assert!(!is_uncacheable_response_event(&ProviderEvent::TextDelta(
+            "x".into()
+        )));
     }
 
     #[test]
@@ -15976,9 +16162,15 @@ mod response_cache_and_sse_perf_tests {
             .filter(|_| cache.should_probe_persistent(shape, false))
             .count();
         assert_eq!(probes, 2, "one probe per window while the streak lasts");
-        assert!(cache.should_probe_persistent(7, false), "other shapes are unaffected");
+        assert!(
+            cache.should_probe_persistent(7, false),
+            "other shapes are unaffected"
+        );
         cache.record_cacheable_outcome(shape, true);
-        assert!(cache.should_probe_persistent(shape, false), "a cacheable answer resets");
+        assert!(
+            cache.should_probe_persistent(shape, false),
+            "a cacheable answer resets"
+        );
 
         cache.record_cacheable_outcome(9, false);
         assert!(
@@ -16030,12 +16222,19 @@ mod response_cache_and_sse_perf_tests {
         let hit = runtime.block_on(reader.lookup_with_persistent("ram-other", Some("pkey-1")));
         assert_eq!(hit, writer.get("ram-1"));
         assert!(hit.is_some());
-        assert_eq!(reader.get("ram-other"), hit, "a persistent hit warms the RAM tier");
+        assert_eq!(
+            reader.get("ram-other"),
+            hit,
+            "a persistent hit warms the RAM tier"
+        );
         assert_eq!(
             runtime.block_on(reader.lookup_with_persistent("none", Some("missing"))),
             None
         );
-        assert_eq!(runtime.block_on(reader.lookup_with_persistent("none", None)), None);
+        assert_eq!(
+            runtime.block_on(reader.lookup_with_persistent("none", None)),
+            None
+        );
 
         // Inside a runtime the SQLite write is detached but still lands, and
         // the RAM entry is there immediately.
@@ -16093,377 +16292,396 @@ mod prepare_equivalence_tests {
         ))
     }
 
-fn reference_adjust_request_reasoning_effort<A: ProviderAdapter + ?Sized>(
-    adapter: &A,
-    request: PreparedProviderRequest,
-    target_effort: &str,
-    lower: bool,
-) -> PreparedProviderRequest {
-    if adapter.stream_wire() == StreamWire::Connect {
-        return request;
-    }
-    let Some(target_rank) = effort_rank(target_effort) else {
-        return request;
-    };
-    let Ok(mut body) = serde_json::from_slice::<Value>(&request.body) else {
-        return request;
-    };
-    let should_adjust = |current: &str| {
-        effort_rank(current).is_some_and(|rank| {
-            if lower {
-                rank > target_rank
-            } else {
-                rank < target_rank
-            }
-        })
-    };
-    let mut changed = false;
-    if let Some(current) = body
-        .get("reasoning")
-        .and_then(|reasoning| reasoning.get("effort"))
-        .and_then(Value::as_str)
-    {
-        if should_adjust(current) {
-            body["reasoning"]["effort"] = Value::String(target_effort.into());
-            changed = true;
+    fn reference_adjust_request_reasoning_effort<A: ProviderAdapter + ?Sized>(
+        adapter: &A,
+        request: PreparedProviderRequest,
+        target_effort: &str,
+        lower: bool,
+    ) -> PreparedProviderRequest {
+        if adapter.stream_wire() == StreamWire::Connect {
+            return request;
         }
-    } else if let Some(current) = body.get("reasoning_effort").and_then(Value::as_str) {
-        if should_adjust(current) {
-            body["reasoning_effort"] = Value::String(target_effort.into());
-            changed = true;
-        }
-    } else if adapter.wire_kind() == ProviderKind::Anthropic
-        && claude_reasoning_levels(adapter.model()).contains(&target_effort)
-    {
+        let Some(target_rank) = effort_rank(target_effort) else {
+            return request;
+        };
+        let Ok(mut body) = serde_json::from_slice::<Value>(&request.body) else {
+            return request;
+        };
+        let should_adjust = |current: &str| {
+            effort_rank(current).is_some_and(|rank| {
+                if lower {
+                    rank > target_rank
+                } else {
+                    rank < target_rank
+                }
+            })
+        };
+        let mut changed = false;
         if let Some(current) = body
-            .get("output_config")
-            .and_then(|cfg| cfg.get("effort"))
+            .get("reasoning")
+            .and_then(|reasoning| reasoning.get("effort"))
             .and_then(Value::as_str)
         {
             if should_adjust(current) {
-                body["output_config"]["effort"] = Value::String(target_effort.into());
+                body["reasoning"]["effort"] = Value::String(target_effort.into());
                 changed = true;
             }
-        } else {
-            body["output_config"] = json!({"effort": target_effort});
-            changed = true;
-        }
-    }
-    if !changed {
-        return request;
-    }
-    let Ok(encoded) = serde_json::to_string(&body) else {
-        return request;
-    };
-    let had_cache_key = request.response_cache_key.is_some();
-    let estimated_tokens = request.estimated_tokens;
-    let turn_routing = request.turn_routing.clone();
-    let mut rebuilt = PreparedProviderRequest::from_http_request_and_value(
-        HttpRequest {
-            url: request.url,
-            headers: request.headers,
-            body: encoded,
-        },
-        Some(&body),
-        adapter,
-        Some(request.stable_prefixes),
-    );
-    rebuilt.estimated_tokens = estimated_tokens;
-    rebuilt.turn_routing = turn_routing;
-    if had_cache_key {
-        rebuilt.set_response_cache_key(adapter.cache_key_for_prepared(&rebuilt));
-    }
-    rebuilt
-}
-
-fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
-    adapter: &A,
-    request: PreparedProviderRequest,
-    target_model: &str,
-) -> PreparedProviderRequest {
-    if adapter.stream_wire() == StreamWire::Connect
-        || target_model.is_empty()
-        || target_model == adapter.model()
-    {
-        return request;
-    }
-    let Ok(mut body) = serde_json::from_slice::<Value>(&request.body) else {
-        return request;
-    };
-    body["model"] = Value::String(target_model.to_owned());
-    if adapter.wire_kind() == ProviderKind::Anthropic
-        && claude_reasoning_levels(target_model).is_empty()
-    {
-        if let Some(obj) = body.as_object_mut() {
-            obj.remove("output_config");
-            obj.remove("thinking");
-        }
-    }
-    if let Some(obj) = body.as_object_mut() {
-        obj.remove("prompt_cache_key");
-    }
-    let Ok(encoded) = serde_json::to_string(&body) else {
-        return request;
-    };
-    let had_cache_key = request.response_cache_key.is_some();
-    let estimated_tokens = request.estimated_tokens;
-    let turn_routing = request.turn_routing.clone();
-    let mut headers = request.headers;
-    strip_ephemeral_session_headers(&mut headers);
-    let mut rebuilt = PreparedProviderRequest::from_http_request_and_value(
-        HttpRequest {
-            url: request.url,
-            headers,
-            body: encoded,
-        },
-        Some(&body),
-        adapter,
-        Some(request.stable_prefixes),
-    )
-    .with_routing_identity(adapter.kind(), adapter.wire_kind(), target_model);
-    rebuilt.estimated_tokens = estimated_tokens;
-    rebuilt.turn_routing = turn_routing;
-    if had_cache_key {
-        rebuilt.set_response_cache_key(adapter.cache_key_for_prepared(&rebuilt));
-    }
-    rebuilt
-}
-
-
-    impl<A: ProviderAdapter> HttpProviderClient<A> {
-    fn reference_prepare_keep_alive_ping(
-        &self,
-        messages: &[ProviderMessage],
-        tools: &[Value],
-    ) -> Result<PreparedProviderRequest, ProviderError> {
-        let request = self
-            .adapter
-            .prepare_messages_request_with_tools_checked(messages, tools)?;
-        if matches!(self.adapter.stream_wire(), StreamWire::Connect | StreamWire::Acp) {
-            return Ok(request);
-        }
-        let mut body: Value =
-            serde_json::from_slice(&request.body).map_err(|_| ProviderError::InvalidResponse {
-                message: "keep-alive request body is invalid JSON".into(),
-            })?;
-        let mut changed = rewrite_output_limits(&mut body, |current| (current > 16).then_some(16));
-        let anthropic_wire = self.adapter.wire_kind() == ProviderKind::Anthropic;
-        let responses_wire = self.adapter.wire_kind() == ProviderKind::OpenAiCodex;
-        if responses_wire {
-            if let Some(obj) = body.as_object_mut() {
-                if !obj.contains_key("max_output_tokens") {
-                    obj.insert("max_output_tokens".into(), Value::from(16));
+        } else if let Some(current) = body.get("reasoning_effort").and_then(Value::as_str) {
+            if should_adjust(current) {
+                body["reasoning_effort"] = Value::String(target_effort.into());
+                changed = true;
+            }
+        } else if adapter.wire_kind() == ProviderKind::Anthropic
+            && claude_reasoning_levels(adapter.model()).contains(&target_effort)
+        {
+            if let Some(current) = body
+                .get("output_config")
+                .and_then(|cfg| cfg.get("effort"))
+                .and_then(Value::as_str)
+            {
+                if should_adjust(current) {
+                    body["output_config"]["effort"] = Value::String(target_effort.into());
                     changed = true;
                 }
-                if obj.get("store").and_then(Value::as_bool) != Some(false) {
-                    obj.insert("store".into(), Value::Bool(false));
-                    changed = true;
-                }
+            } else {
+                body["output_config"] = json!({"effort": target_effort});
+                changed = true;
             }
         }
-        if anthropic_wire {
-            if let Some(obj) = body.as_object_mut() {
-                if obj.remove("cache_control").is_some() {
-                    changed = true;
-                }
-            }
-        }
-        // On the Anthropic wire effort and thinking are part of the cache key:
-        // a ping that lowered them would write an entry real traffic never
-        // reads, at the price of the whole prefix.
-        if !anthropic_wire {
-            changed |= apply_compaction_effort_and_thinking(
-                &mut body,
-                self.adapter.compaction_low_effort(),
-                false,
-                false,
-            );
-        }
-        // Keep-alive pings must always reach the remote provider to renew KV-cache TTL
-        // and must never short-circuit through the local response cache.
         if !changed {
-            return Ok(request);
+            return request;
         }
-        reference_from_http_body_with_prefixes(
-            request.url,
-            request.headers,
-            body,
-            self.adapter(),
+        let Ok(encoded) = serde_json::to_string(&body) else {
+            return request;
+        };
+        let had_cache_key = request.response_cache_key.is_some();
+        let estimated_tokens = request.estimated_tokens;
+        let turn_routing = request.turn_routing.clone();
+        let mut rebuilt = PreparedProviderRequest::from_http_request_and_value(
+            HttpRequest {
+                url: request.url,
+                headers: request.headers,
+                body: encoded,
+            },
+            Some(&body),
+            adapter,
+            Some(request.stable_prefixes),
+        );
+        rebuilt.estimated_tokens = estimated_tokens;
+        rebuilt.turn_routing = turn_routing;
+        if had_cache_key {
+            rebuilt.set_response_cache_key(adapter.cache_key_for_prepared(&rebuilt));
+        }
+        rebuilt
+    }
+
+    fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
+        adapter: &A,
+        request: PreparedProviderRequest,
+        target_model: &str,
+    ) -> PreparedProviderRequest {
+        if adapter.stream_wire() == StreamWire::Connect
+            || target_model.is_empty()
+            || target_model == adapter.model()
+        {
+            return request;
+        }
+        let Ok(mut body) = serde_json::from_slice::<Value>(&request.body) else {
+            return request;
+        };
+        body["model"] = Value::String(target_model.to_owned());
+        if adapter.wire_kind() == ProviderKind::Anthropic
+            && claude_reasoning_levels(target_model).is_empty()
+        {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("output_config");
+                obj.remove("thinking");
+            }
+        }
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("prompt_cache_key");
+        }
+        let Ok(encoded) = serde_json::to_string(&body) else {
+            return request;
+        };
+        let had_cache_key = request.response_cache_key.is_some();
+        let estimated_tokens = request.estimated_tokens;
+        let turn_routing = request.turn_routing.clone();
+        let mut headers = request.headers;
+        strip_ephemeral_session_headers(&mut headers);
+        let mut rebuilt = PreparedProviderRequest::from_http_request_and_value(
+            HttpRequest {
+                url: request.url,
+                headers,
+                body: encoded,
+            },
+            Some(&body),
+            adapter,
             Some(request.stable_prefixes),
         )
+        .with_routing_identity(adapter.kind(), adapter.wire_kind(), target_model);
+        rebuilt.estimated_tokens = estimated_tokens;
+        rebuilt.turn_routing = turn_routing;
+        if had_cache_key {
+            rebuilt.set_response_cache_key(adapter.cache_key_for_prepared(&rebuilt));
+        }
+        rebuilt
     }
 
-    fn reference_prepare_in_place_compaction(
-        &self,
-        request: PreparedProviderRequest,
-        output_cap: u64,
-    ) -> Result<PreparedProviderRequest, ProviderError> {
-        if matches!(self.adapter.stream_wire(), StreamWire::Connect | StreamWire::Acp) {
-            return Ok(request);
-        }
-        let mut body: Value =
-            serde_json::from_slice(&request.body).map_err(|_| ProviderError::InvalidResponse {
-                message: "in-place compaction request body is invalid JSON".into(),
+    impl<A: ProviderAdapter> HttpProviderClient<A> {
+        fn reference_prepare_keep_alive_ping(
+            &self,
+            messages: &[ProviderMessage],
+            tools: &[Value],
+        ) -> Result<PreparedProviderRequest, ProviderError> {
+            let request = self
+                .adapter
+                .prepare_messages_request_with_tools_checked(messages, tools)?;
+            if matches!(
+                self.adapter.stream_wire(),
+                StreamWire::Connect | StreamWire::Acp
+            ) {
+                return Ok(request);
+            }
+            let mut body: Value = serde_json::from_slice(&request.body).map_err(|_| {
+                ProviderError::InvalidResponse {
+                    message: "keep-alive request body is invalid JSON".into(),
+                }
             })?;
-        let mut changed = false;
-        if output_cap > 0 {
-            changed |= rewrite_output_limits(&mut body, |current| {
-                (current > output_cap).then_some(output_cap)
-            });
-        }
-        let anthropic_wire = self.adapter.wire_kind() == ProviderKind::Anthropic;
-        if !anthropic_wire {
-            if let Some(choice) = self.adapter.closing_tool_choice() {
-                if body.get("tools").is_some_and(|tools| {
-                    tools.as_array().is_some_and(|items| !items.is_empty())
-                }) {
-                    body["tool_choice"] = choice;
-                    changed = true;
+            let mut changed =
+                rewrite_output_limits(&mut body, |current| (current > 16).then_some(16));
+            let anthropic_wire = self.adapter.wire_kind() == ProviderKind::Anthropic;
+            let responses_wire = self.adapter.wire_kind() == ProviderKind::OpenAiCodex;
+            if responses_wire {
+                if let Some(obj) = body.as_object_mut() {
+                    if !obj.contains_key("max_output_tokens") {
+                        obj.insert("max_output_tokens".into(), Value::from(16));
+                        changed = true;
+                    }
+                    if obj.get("store").and_then(Value::as_bool) != Some(false) {
+                        obj.insert("store".into(), Value::Bool(false));
+                        changed = true;
+                    }
                 }
             }
-            changed |= apply_compaction_effort_and_thinking(
-                &mut body,
-                self.adapter.compaction_low_effort(),
-                false,
-                anthropic_wire,
-            );
-        }
-        if anthropic_wire {
-            if let Some(object) = body.as_object_mut() {
-                if object.remove("cache_control").is_some() {
-                    changed = true;
+            if anthropic_wire {
+                if let Some(obj) = body.as_object_mut() {
+                    if obj.remove("cache_control").is_some() {
+                        changed = true;
+                    }
                 }
             }
-        }
-        let mut prepared = if !changed {
-            request
-        } else {
+            // On the Anthropic wire effort and thinking are part of the cache key:
+            // a ping that lowered them would write an entry real traffic never
+            // reads, at the price of the whole prefix.
+            if !anthropic_wire {
+                changed |= apply_compaction_effort_and_thinking(
+                    &mut body,
+                    self.adapter.compaction_low_effort(),
+                    false,
+                    false,
+                );
+            }
+            // Keep-alive pings must always reach the remote provider to renew KV-cache TTL
+            // and must never short-circuit through the local response cache.
+            if !changed {
+                return Ok(request);
+            }
             reference_from_http_body_with_prefixes(
                 request.url,
                 request.headers,
                 body,
                 self.adapter(),
                 Some(request.stable_prefixes),
-            )?
-        };
-        if self.cache.is_some() {
-            let cache_key = self.adapter.cache_key_for_prepared(&prepared);
-            prepared.set_response_cache_key(cache_key);
+            )
         }
-        Ok(prepared)
-    }
 
-    fn reference_prepare_compaction_with_limit_and_model(
-        &self,
-        messages: &[ProviderMessage],
-        output_tokens: u64,
-        raise: bool,
-        model_override: Option<&str>,
-    ) -> Result<PreparedProviderRequest, ProviderError> {
-        let request = self.adapter.prepare_compaction_request_checked(messages)?;
-        if matches!(self.adapter.stream_wire(), StreamWire::Connect | StreamWire::Acp) {
-            return Ok(request);
-        }
-        let mut body: Value =
-            serde_json::from_slice(&request.body).map_err(|_| ProviderError::InvalidResponse {
-                message: "provider compaction request body is invalid JSON".into(),
-            })?;
-        let mut changed = false;
-        if output_tokens > 0 {
-            changed |= rewrite_output_limits(&mut body, |current| {
-                let replace = if raise {
-                    current < output_tokens
-                } else {
-                    current > output_tokens
-                };
-                replace.then_some(output_tokens)
-            });
-        }
-        let anthropic_wire = self.adapter.wire_kind() == ProviderKind::Anthropic;
-        if let Some(target_model) = model_override.filter(|m| !m.is_empty() && *m != self.adapter.model()) {
-            body["model"] = Value::String(target_model.to_owned());
-            if anthropic_wire && claude_reasoning_levels(target_model).is_empty() {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("output_config");
-                    obj.remove("thinking");
+        fn reference_prepare_in_place_compaction(
+            &self,
+            request: PreparedProviderRequest,
+            output_cap: u64,
+        ) -> Result<PreparedProviderRequest, ProviderError> {
+            if matches!(
+                self.adapter.stream_wire(),
+                StreamWire::Connect | StreamWire::Acp
+            ) {
+                return Ok(request);
+            }
+            let mut body: Value = serde_json::from_slice(&request.body).map_err(|_| {
+                ProviderError::InvalidResponse {
+                    message: "in-place compaction request body is invalid JSON".into(),
                 }
-            } else {
-                apply_compaction_effort_and_thinking(
+            })?;
+            let mut changed = false;
+            if output_cap > 0 {
+                changed |= rewrite_output_limits(&mut body, |current| {
+                    (current > output_cap).then_some(output_cap)
+                });
+            }
+            let anthropic_wire = self.adapter.wire_kind() == ProviderKind::Anthropic;
+            if !anthropic_wire {
+                if let Some(choice) = self.adapter.closing_tool_choice() {
+                    if body.get("tools").is_some_and(|tools| {
+                        tools.as_array().is_some_and(|items| !items.is_empty())
+                    }) {
+                        body["tool_choice"] = choice;
+                        changed = true;
+                    }
+                }
+                changed |= apply_compaction_effort_and_thinking(
                     &mut body,
-                    Some("low"),
-                    anthropic_wire,
+                    self.adapter.compaction_low_effort(),
+                    false,
                     anthropic_wire,
                 );
             }
-            if let Some(obj) = body.as_object_mut() {
-                obj.remove("prompt_cache_key");
+            if anthropic_wire {
+                if let Some(object) = body.as_object_mut() {
+                    if object.remove("cache_control").is_some() {
+                        changed = true;
+                    }
+                }
             }
-            changed = true;
-        } else {
-            changed |= apply_compaction_effort_and_thinking(
-                &mut body,
-                self.adapter.compaction_low_effort(),
-                self.adapter.supports_serialized_thinking_disable(),
-                anthropic_wire,
-            );
-        }
-        if !changed {
-            return Ok(request);
-        }
-        let mut updated = reference_from_http_body_with_prefixes(
-            request.url,
-            request.headers,
-            body,
-            self.adapter(),
-            Some(request.stable_prefixes),
-        )?;
-        if let Some(target_model) = model_override.filter(|m| !m.is_empty() && *m != self.adapter.model()) {
-            strip_ephemeral_session_headers(&mut updated.headers);
-            updated = updated.with_routing_identity(
-                self.adapter.kind(),
-                self.adapter.wire_kind(),
-                target_model,
-            );
-        }
-        Ok(updated)
-    }
-
-    fn reference_with_output_limit(
-        &self,
-        request: PreparedProviderRequest,
-        limit: u64,
-        raise: bool,
-    ) -> Result<PreparedProviderRequest, ProviderError> {
-        if matches!(self.adapter.stream_wire(), StreamWire::Connect | StreamWire::Acp) {
-            return Ok(request);
-        }
-        let mut body: Value =
-            serde_json::from_slice(&request.body).map_err(|_| ProviderError::InvalidResponse {
-                message: "recovery request body is invalid JSON".into(),
-            })?;
-        if !rewrite_output_limits(&mut body, |current| {
-            let replace = if raise {
-                current < limit
+            let mut prepared = if !changed {
+                request
             } else {
-                current > limit
+                reference_from_http_body_with_prefixes(
+                    request.url,
+                    request.headers,
+                    body,
+                    self.adapter(),
+                    Some(request.stable_prefixes),
+                )?
             };
-            replace.then_some(limit)
-        }) {
-            return Ok(request);
+            if self.cache.is_some() {
+                let cache_key = self.adapter.cache_key_for_prepared(&prepared);
+                prepared.set_response_cache_key(cache_key);
+            }
+            Ok(prepared)
         }
-        let mut request = reference_from_http_body_with_prefixes(
-            request.url,
-            request.headers,
-            body,
-            self.adapter(),
-            Some(request.stable_prefixes),
-        )?;
-        if self.cache.is_some() {
-            request.set_response_cache_key(self.adapter.cache_key_for_prepared(&request));
-        }
-        Ok(request)
-    }
 
+        fn reference_prepare_compaction_with_limit_and_model(
+            &self,
+            messages: &[ProviderMessage],
+            output_tokens: u64,
+            raise: bool,
+            model_override: Option<&str>,
+        ) -> Result<PreparedProviderRequest, ProviderError> {
+            let request = self.adapter.prepare_compaction_request_checked(messages)?;
+            if matches!(
+                self.adapter.stream_wire(),
+                StreamWire::Connect | StreamWire::Acp
+            ) {
+                return Ok(request);
+            }
+            let mut body: Value = serde_json::from_slice(&request.body).map_err(|_| {
+                ProviderError::InvalidResponse {
+                    message: "provider compaction request body is invalid JSON".into(),
+                }
+            })?;
+            let mut changed = false;
+            if output_tokens > 0 {
+                changed |= rewrite_output_limits(&mut body, |current| {
+                    let replace = if raise {
+                        current < output_tokens
+                    } else {
+                        current > output_tokens
+                    };
+                    replace.then_some(output_tokens)
+                });
+            }
+            let anthropic_wire = self.adapter.wire_kind() == ProviderKind::Anthropic;
+            if let Some(target_model) =
+                model_override.filter(|m| !m.is_empty() && *m != self.adapter.model())
+            {
+                body["model"] = Value::String(target_model.to_owned());
+                if anthropic_wire && claude_reasoning_levels(target_model).is_empty() {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("output_config");
+                        obj.remove("thinking");
+                    }
+                } else {
+                    apply_compaction_effort_and_thinking(
+                        &mut body,
+                        Some("low"),
+                        anthropic_wire,
+                        anthropic_wire,
+                    );
+                }
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("prompt_cache_key");
+                }
+                changed = true;
+            } else {
+                changed |= apply_compaction_effort_and_thinking(
+                    &mut body,
+                    self.adapter.compaction_low_effort(),
+                    self.adapter.supports_serialized_thinking_disable(),
+                    anthropic_wire,
+                );
+            }
+            if !changed {
+                return Ok(request);
+            }
+            let mut updated = reference_from_http_body_with_prefixes(
+                request.url,
+                request.headers,
+                body,
+                self.adapter(),
+                Some(request.stable_prefixes),
+            )?;
+            if let Some(target_model) =
+                model_override.filter(|m| !m.is_empty() && *m != self.adapter.model())
+            {
+                strip_ephemeral_session_headers(&mut updated.headers);
+                updated = updated.with_routing_identity(
+                    self.adapter.kind(),
+                    self.adapter.wire_kind(),
+                    target_model,
+                );
+            }
+            Ok(updated)
+        }
+
+        fn reference_with_output_limit(
+            &self,
+            request: PreparedProviderRequest,
+            limit: u64,
+            raise: bool,
+        ) -> Result<PreparedProviderRequest, ProviderError> {
+            if matches!(
+                self.adapter.stream_wire(),
+                StreamWire::Connect | StreamWire::Acp
+            ) {
+                return Ok(request);
+            }
+            let mut body: Value = serde_json::from_slice(&request.body).map_err(|_| {
+                ProviderError::InvalidResponse {
+                    message: "recovery request body is invalid JSON".into(),
+                }
+            })?;
+            if !rewrite_output_limits(&mut body, |current| {
+                let replace = if raise {
+                    current < limit
+                } else {
+                    current > limit
+                };
+                replace.then_some(limit)
+            }) {
+                return Ok(request);
+            }
+            let mut request = reference_from_http_body_with_prefixes(
+                request.url,
+                request.headers,
+                body,
+                self.adapter(),
+                Some(request.stable_prefixes),
+            )?;
+            if self.cache.is_some() {
+                request.set_response_cache_key(self.adapter.cache_key_for_prepared(&request));
+            }
+            Ok(request)
+        }
     }
 
     /// Everything a prepared request exposes, but the private layout.
@@ -16539,7 +16757,11 @@ fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
         }
     }
 
-    fn assert_same(label: &str, new: &PreparedProviderRequest, reference: &PreparedProviderRequest) {
+    fn assert_same(
+        label: &str,
+        new: &PreparedProviderRequest,
+        reference: &PreparedProviderRequest,
+    ) {
         assert_eq!(observable(new), observable(reference), "{label}");
     }
 
@@ -16591,12 +16813,17 @@ fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
     }
 
     fn cached<A: ProviderAdapter>(adapter: A) -> HttpProviderClient<A> {
-        HttpProviderClient::with_cache(adapter, Duration::from_secs(5), ProviderCache::with_capacity(8))
-            .unwrap()
+        HttpProviderClient::with_cache(
+            adapter,
+            Duration::from_secs(5),
+            ProviderCache::with_capacity(8),
+        )
+        .unwrap()
     }
 
     fn anthropic(model: &str, effort: Option<&str>) -> HttpProviderClient<AnthropicAdapter> {
-        let config = ProviderConfig::anthropic("https://api.anthropic.com/v1/messages", model, "secret-key");
+        let config =
+            ProviderConfig::anthropic("https://api.anthropic.com/v1/messages", model, "secret-key");
         let config = match effort {
             Some(effort) => config.with_reasoning_effort(effort),
             None => config,
@@ -16636,7 +16863,10 @@ fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
     /// Runs `check` on a client of every wire family.
     macro_rules! for_each_client {
         ($check:ident) => {
-            $check("anthropic-thinking", &anthropic("claude-opus-5-5", Some("medium")));
+            $check(
+                "anthropic-thinking",
+                &anthropic("claude-opus-5-5", Some("medium")),
+            );
             $check("anthropic-plain", &anthropic("claude-sonnet-4-6", None));
             $check("openai-chat", &openai_chat());
             $check("openai-responses", &openai_responses());
@@ -16713,13 +16943,17 @@ fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
             assert_eq!(new.layout.is_some(), body.is_object());
             // A small-field edit of a body with thinking blocks keeps the
             // binding and item hashes the full rebuild computes.
-            let edit = |body: &mut Value| rewrite_output_limits(body, |_| Some(5)) || body.is_object() && {
-                body["temperature"] = json!(0.25);
-                true
+            let edit = |body: &mut Value| {
+                rewrite_output_limits(body, |_| Some(5))
+                    || body.is_object() && {
+                        body["temperature"] = json!(0.25);
+                        true
+                    }
             };
-            if let (Ok(Some(edited)), Some(mut full)) =
-                (new.edited_body(adapter, &edit), body.is_object().then(|| body.clone()))
-            {
+            if let (Ok(Some(edited)), Some(mut full)) = (
+                new.edited_body(adapter, &edit),
+                body.is_object().then(|| body.clone()),
+            ) {
                 assert!(edit(&mut full));
                 let reference = reference_from_http_body_with_prefixes(
                     new.url.clone(),
@@ -16739,7 +16973,9 @@ fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
         fn check<A: ProviderAdapter>(label: &str, client: &HttpProviderClient<A>) {
             let history = rich_history();
             let tools = tools();
-            let new = client.prepare_messages_with_tools(&history, &tools).unwrap();
+            let new = client
+                .prepare_messages_with_tools(&history, &tools)
+                .unwrap();
             assert!(new.layout.is_some(), "{label}: built from a JSON value");
             let body: Value = serde_json::from_slice(&new.body).unwrap();
             let mut reference = reference_from_http_body_with_prefixes(
@@ -16762,7 +16998,9 @@ fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
             let history = rich_history();
             let tools = tools();
             let adapter = client.adapter();
-            let base = client.prepare_messages_with_tools(&history, &tools).unwrap();
+            let base = client
+                .prepare_messages_with_tools(&history, &tools)
+                .unwrap();
             let spliced_before = SPLICED_EDITS.with(std::cell::Cell::get);
             let mut with_routing = duplicate(&base);
             with_routing.estimated_tokens = 1234;
@@ -16775,44 +17013,83 @@ fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
                 ("medium", true),
                 ("bogus", true),
             ] {
-                let new = adjust_request_reasoning_effort(adapter, duplicate(&with_routing), effort, lower);
+                let new = adjust_request_reasoning_effort(
+                    adapter,
+                    duplicate(&with_routing),
+                    effort,
+                    lower,
+                );
                 let reference = reference_adjust_request_reasoning_effort(
                     adapter,
                     duplicate(&with_routing),
                     effort,
                     lower,
                 );
-                assert_same(&format!("{label} effort {effort} lower={lower}"), &new, &reference);
+                assert_same(
+                    &format!("{label} effort {effort} lower={lower}"),
+                    &new,
+                    &reference,
+                );
                 // Edits chain: a spliced body is spliced again.
                 let new = override_request_model(adapter, new, "claude-haiku-4-5-20251001");
-                let reference =
-                    reference_override_request_model(adapter, reference, "claude-haiku-4-5-20251001");
-                assert_same(&format!("{label} effort {effort} then override"), &new, &reference);
+                let reference = reference_override_request_model(
+                    adapter,
+                    reference,
+                    "claude-haiku-4-5-20251001",
+                );
+                assert_same(
+                    &format!("{label} effort {effort} then override"),
+                    &new,
+                    &reference,
+                );
             }
-            for model in ["claude-haiku-4-5-20251001", "claude-opus-5-5", "gpt-5-mini", ""] {
+            for model in [
+                "claude-haiku-4-5-20251001",
+                "claude-opus-5-5",
+                "gpt-5-mini",
+                "",
+            ] {
                 let new = override_request_model(adapter, duplicate(&base), model);
                 let reference = reference_override_request_model(adapter, duplicate(&base), model);
                 assert_same(&format!("{label} override {model}"), &new, &reference);
             }
             for limit in [1_u64, 16, 2_048, 1_000_000] {
-                let new = client.with_output_limit(duplicate(&base), limit, false).unwrap();
-                let reference = client.reference_with_output_limit(duplicate(&base), limit, false).unwrap();
+                let new = client
+                    .with_output_limit(duplicate(&base), limit, false)
+                    .unwrap();
+                let reference = client
+                    .reference_with_output_limit(duplicate(&base), limit, false)
+                    .unwrap();
                 assert_same(&format!("{label} ceiling {limit}"), &new, &reference);
-                let new = client.with_output_limit(new, limit.saturating_mul(4), true).unwrap();
+                let new = client
+                    .with_output_limit(new, limit.saturating_mul(4), true)
+                    .unwrap();
                 let reference = client
                     .reference_with_output_limit(reference, limit.saturating_mul(4), true)
                     .unwrap();
-                assert_same(&format!("{label} ceiling {limit} then recovery"), &new, &reference);
+                assert_same(
+                    &format!("{label} ceiling {limit} then recovery"),
+                    &new,
+                    &reference,
+                );
             }
             let new = client.prepare_keep_alive_ping(&history, &tools).unwrap();
-            let reference = client.reference_prepare_keep_alive_ping(&history, &tools).unwrap();
+            let reference = client
+                .reference_prepare_keep_alive_ping(&history, &tools)
+                .unwrap();
             assert_same(&format!("{label} keep-alive"), &new, &reference);
             for cap in [0_u64, 64, 1_000_000] {
-                let new = client.prepare_in_place_compaction(duplicate(&base), cap).unwrap();
+                let new = client
+                    .prepare_in_place_compaction(duplicate(&base), cap)
+                    .unwrap();
                 let reference = client
                     .reference_prepare_in_place_compaction(duplicate(&base), cap)
                     .unwrap();
-                assert_same(&format!("{label} in-place compaction {cap}"), &new, &reference);
+                assert_same(
+                    &format!("{label} in-place compaction {cap}"),
+                    &new,
+                    &reference,
+                );
             }
             for (tokens, raise, model) in [
                 (0_u64, false, None),
@@ -16825,9 +17102,15 @@ fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
                     .prepare_compaction_with_limit_and_model(&history, tokens, raise, model)
                     .unwrap();
                 let reference = client
-                    .reference_prepare_compaction_with_limit_and_model(&history, tokens, raise, model)
+                    .reference_prepare_compaction_with_limit_and_model(
+                        &history, tokens, raise, model,
+                    )
                     .unwrap();
-                assert_same(&format!("{label} compaction {tokens} {raise} {model:?}"), &new, &reference);
+                assert_same(
+                    &format!("{label} compaction {tokens} {raise} {model:?}"),
+                    &new,
+                    &reference,
+                );
             }
             assert!(
                 SPLICED_EDITS.with(std::cell::Cell::get) - spliced_before >= 10,
@@ -16841,7 +17124,9 @@ fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
     fn an_edit_of_a_conversation_field_or_an_unlaid_body_takes_the_full_rebuild() {
         let client = anthropic("claude-opus-5-5", Some("medium"));
         let adapter = client.adapter();
-        let base = client.prepare_messages_with_tools(&rich_history(), &tools()).unwrap();
+        let base = client
+            .prepare_messages_with_tools(&rich_history(), &tools())
+            .unwrap();
         // The edit sees the conversation as a placeholder, so writing it
         // falls back to editing the parsed body.
         let edit = |body: &mut Value| {
@@ -16879,7 +17164,10 @@ fn reference_override_request_model<A: ProviderAdapter + ?Sized>(
         let new = raw.edited_body(adapter, &limit).unwrap().unwrap();
         assert_eq!(new.body, br#"{"max_tokens":3,"messages":[],"model":"m"}"#);
         assert!(new.layout.is_some());
-        assert!(raw.edited_body(adapter, &|_: &mut Value| false).unwrap().is_none());
+        assert!(raw
+            .edited_body(adapter, &|_: &mut Value| false)
+            .unwrap()
+            .is_none());
     }
 }
 
@@ -16907,17 +17195,35 @@ mod request_compression_tests {
 
     #[test]
     fn policy_is_off_unless_opted_in_and_honours_the_provider_list() {
-        assert_eq!(RequestCompressionPolicy::parse(""), RequestCompressionPolicy::disabled());
-        assert_eq!(RequestCompressionPolicy::parse("0"), RequestCompressionPolicy::disabled());
-        assert_eq!(RequestCompressionPolicy::parse("brotli"), RequestCompressionPolicy::disabled());
+        assert_eq!(
+            RequestCompressionPolicy::parse(""),
+            RequestCompressionPolicy::disabled()
+        );
+        assert_eq!(
+            RequestCompressionPolicy::parse("0"),
+            RequestCompressionPolicy::disabled()
+        );
+        assert_eq!(
+            RequestCompressionPolicy::parse("brotli"),
+            RequestCompressionPolicy::disabled()
+        );
         let url = "https://compression-policy.test/v1/messages";
-        assert_eq!(RequestCompressionPolicy::disabled().codec_for("anthropic", url), None);
+        assert_eq!(
+            RequestCompressionPolicy::disabled().codec_for("anthropic", url),
+            None
+        );
         let all = RequestCompressionPolicy::parse(" GZIP ");
         assert_eq!(all, RequestCompressionPolicy::all(RequestCompression::Gzip));
         assert_eq!(all.codec_for("devin", url), Some(RequestCompression::Gzip));
         let listed = RequestCompressionPolicy::parse("zstd:Anthropic, devin");
-        assert_eq!(listed.codec_for("anthropic", url), Some(RequestCompression::Zstd));
-        assert_eq!(listed.codec_for("devin", url), Some(RequestCompression::Zstd));
+        assert_eq!(
+            listed.codec_for("anthropic", url),
+            Some(RequestCompression::Zstd)
+        );
+        assert_eq!(
+            listed.codec_for("devin", url),
+            Some(RequestCompression::Zstd)
+        );
         assert_eq!(listed.codec_for("openai", url), None);
         // A refusal is remembered per origin, not per path.
         note_request_compression_rejected("https://compression-policy.test/other");
@@ -17094,10 +17400,7 @@ mod request_compression_tests {
             snap_body["messages"][0]["content"][0]["cache_control"],
             json!({"type": "ephemeral", "ttl": "1h"})
         );
-        assert_eq!(
-            snap_body["messages"][0]["content"][1]["text"],
-            "fix auth"
-        );
+        assert_eq!(snap_body["messages"][0]["content"][1]["text"], "fix auth");
 
         let proxy = AnthropicAdapter::new(
             ProviderConfig::anthropic("https://proxy.example.test", "claude-opus-4-6", "k")
@@ -17351,7 +17654,14 @@ mod request_compression_tests {
         assert!(anth.fork_conversation().is_some());
         let anth_client = HttpProviderClient::new(anth, Duration::from_secs(1)).unwrap();
         let anth_ka = anth_client
-            .prepare_keep_alive_ping(&[ProviderMessage::user("hello"), ProviderMessage::assistant("ok", vec![]), ProviderMessage::user(".")], &[])
+            .prepare_keep_alive_ping(
+                &[
+                    ProviderMessage::user("hello"),
+                    ProviderMessage::assistant("ok", vec![]),
+                    ProviderMessage::user("."),
+                ],
+                &[],
+            )
             .unwrap();
         let anth_ka_body: Value = serde_json::from_slice(&anth_ka.body).unwrap();
         assert!(anth_ka_body.get("cache_control").is_none());
@@ -17403,7 +17713,10 @@ mod request_compression_tests {
         )
         .unwrap();
         assert!(cc.fork_conversation().is_some());
-        assert_eq!(cc.fast_compaction_model().map(|(m, _)| m), Some("claude-haiku-4-5-20251001"));
+        assert_eq!(
+            cc.fast_compaction_model().map(|(m, _)| m),
+            Some("claude-haiku-4-5-20251001")
+        );
         assert!(cc.supports_serialized_thinking_disable());
         let cc_req = cc
             .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &[])
@@ -17421,12 +17734,19 @@ mod request_compression_tests {
         assert!(od.capabilities().supports_explicit_cache_breakpoints);
         let od_req = od
             .prepare_messages_request_with_tools_checked(
-                &[ProviderMessage::user("hi"), ProviderMessage::assistant("ok", vec![]), ProviderMessage::user("next")],
+                &[
+                    ProviderMessage::user("hi"),
+                    ProviderMessage::assistant("ok", vec![]),
+                    ProviderMessage::user("next"),
+                ],
                 &[],
             )
             .unwrap();
         let od_body: Value = serde_json::from_slice(&od_req.body).unwrap();
-        assert_eq!(od_body["messages"][0]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            od_body["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
 
         let cp = ClinePassAdapter::new(
             clinepass::CLINEPASS_BASE_URL,
@@ -17436,7 +17756,10 @@ mod request_compression_tests {
         )
         .unwrap();
         assert!(cp.fork_conversation().is_some());
-        assert_eq!(cp.fast_compaction_model().map(|(m, _)| m), Some("cline-pass/deepseek-v4-flash"));
+        assert_eq!(
+            cp.fast_compaction_model().map(|(m, _)| m),
+            Some("cline-pass/deepseek-v4-flash")
+        );
 
         let oc_go = OpenCodeGoAdapter::new(
             opencode_go::OPENCODE_GO_BASE_URL,
@@ -17446,18 +17769,18 @@ mod request_compression_tests {
         )
         .unwrap();
         assert!(oc_go.fork_conversation().is_some());
-        assert_eq!(oc_go.fast_compaction_model().map(|(m, _)| m), Some("deepseek-v4.1-flash"));
+        assert_eq!(
+            oc_go.fast_compaction_model().map(|(m, _)| m),
+            Some("deepseek-v4.1-flash")
+        );
 
-        let devin = DevinAdapter::new(
-            devin::DEVIN_DEFAULT_BASE_URL,
-            "swe-1-6",
-            "k",
-            None,
-        )
-        .unwrap();
+        let devin = DevinAdapter::new(devin::DEVIN_DEFAULT_BASE_URL, "swe-1-6", "k", None).unwrap();
         assert!(!devin.supports_keep_alive_ping());
         assert_eq!(devin.cache_write_penalty_multiplier(), 4);
-        assert_eq!(devin.fast_compaction_model().map(|(m, _)| m), Some("swe-1-6-fast"));
+        assert_eq!(
+            devin.fast_compaction_model().map(|(m, _)| m),
+            Some("swe-1-6-fast")
+        );
 
         let agy_cred = antigravity::AntigravityCliAdapter::credential_from_api_key("tok").unwrap();
         let agy = antigravity::AntigravityCliAdapter::new(
@@ -17740,12 +18063,8 @@ mod request_compression_tests {
     #[test]
     fn track1_prepare_ephemeral_messages_uses_spliced_fast_path() {
         let adapter = OpenAiCompatibleAdapter::new(
-            ProviderConfig::openai(
-                "https://api.openai.com/v1/chat/completions",
-                "gpt-5.6",
-                "k",
-            )
-            .with_reasoning_effort("high"),
+            ProviderConfig::openai("https://api.openai.com/v1/chat/completions", "gpt-5.6", "k")
+                .with_reasoning_effort("high"),
         )
         .unwrap();
         let client = HttpProviderClient::new(adapter, Duration::from_secs(2)).unwrap();
@@ -17754,7 +18073,10 @@ mod request_compression_tests {
             .prepare_ephemeral_messages(&[ProviderMessage::user("make title")])
             .unwrap();
         let after = SPLICED_EDITS.with(std::cell::Cell::get);
-        assert!(after > before, "ephemeral messages must hit spliced fast path");
+        assert!(
+            after > before,
+            "ephemeral messages must hit spliced fast path"
+        );
         let body: Value = serde_json::from_slice(req.body()).unwrap();
         assert_eq!(body["reasoning_effort"], "low");
         assert!(body.get("prompt_cache_key").is_none());
@@ -17785,9 +18107,13 @@ mod request_compression_tests {
             "acct",
         ))
         .unwrap();
-        let codex_body: Value =
-            serde_json::from_slice(codex.prepare_messages_request_with_tools_checked(&messages, &tools).unwrap().body())
-                .unwrap();
+        let codex_body: Value = serde_json::from_slice(
+            codex
+                .prepare_messages_request_with_tools_checked(&messages, &tools)
+                .unwrap()
+                .body(),
+        )
+        .unwrap();
         assert_eq!(codex_body["text"]["verbosity"], "low");
         let first_content = codex_body["input"][0]["content"].as_array().unwrap();
         assert_eq!(first_content.len(), 2);
@@ -17805,7 +18131,10 @@ mod request_compression_tests {
             None,
         )
         .unwrap();
-        assert_eq!(cc_claude.closing_tool_choice(), Some(json!({"type": "none"})));
+        assert_eq!(
+            cc_claude.closing_tool_choice(),
+            Some(json!({"type": "none"}))
+        );
         assert_eq!(cc_claude.soft_compaction_window_cap(), Some(185_000));
         let cc_claude_body: Value = serde_json::from_slice(
             cc_claude
@@ -17814,7 +18143,10 @@ mod request_compression_tests {
                 .body(),
         )
         .unwrap();
-        assert_eq!(cc_claude_body["tools"][0]["eager_input_streaming"], json!(true));
+        assert_eq!(
+            cc_claude_body["tools"][0]["eager_input_streaming"],
+            json!(true)
+        );
 
         // 3. CommandCode Chat (Gemini): closing_tool_choice, shared chat cache breakpoints (system + snapshot block0 + tail)
         let cc_gemini = CommandCodeAdapter::new(
@@ -17855,7 +18187,10 @@ mod request_compression_tests {
         )
         .unwrap();
         assert_eq!(oc_claude.soft_compaction_window_cap(), Some(185_000));
-        assert_eq!(oc_claude.closing_tool_choice(), Some(json!({"type": "none"})));
+        assert_eq!(
+            oc_claude.closing_tool_choice(),
+            Some(json!({"type": "none"}))
+        );
         let oc_claude_body: Value = serde_json::from_slice(
             oc_claude
                 .prepare_messages_request_with_tools_checked(&messages, &tools)
@@ -17863,15 +18198,14 @@ mod request_compression_tests {
                 .body(),
         )
         .unwrap();
-        assert_eq!(oc_claude_body["tools"][0]["eager_input_streaming"], json!(true));
+        assert_eq!(
+            oc_claude_body["tools"][0]["eager_input_streaming"],
+            json!(true)
+        );
 
-        let oc_minimax = OpenCodeGoAdapter::new(
-            opencode_go::OPENCODE_GO_BASE_URL,
-            "minimax-m3",
-            "k",
-            None,
-        )
-        .unwrap();
+        let oc_minimax =
+            OpenCodeGoAdapter::new(opencode_go::OPENCODE_GO_BASE_URL, "minimax-m3", "k", None)
+                .unwrap();
         assert_eq!(oc_minimax.soft_compaction_window_cap(), None);
         let oc_minimax_body: Value = serde_json::from_slice(
             oc_minimax
@@ -17880,7 +18214,9 @@ mod request_compression_tests {
                 .body(),
         )
         .unwrap();
-        assert!(oc_minimax_body["tools"][0].get("eager_input_streaming").is_none());
+        assert!(oc_minimax_body["tools"][0]
+            .get("eager_input_streaming")
+            .is_none());
 
         let oc_chat = OpenCodeGoAdapter::new(
             opencode_go::OPENCODE_GO_BASE_URL,
@@ -17907,19 +18243,18 @@ mod request_compression_tests {
         .unwrap();
         assert_eq!(cp.closing_tool_choice(), Some(json!("none")));
 
-        let od_gpt = OpenDesignAdapter::new(
-            open_design::OPEN_DESIGN_BASE_URL,
-            "gpt-6-luna",
-            "k",
-            None,
-        )
-        .unwrap()
-        .with_session_id("od-sess");
+        let od_gpt =
+            OpenDesignAdapter::new(open_design::OPEN_DESIGN_BASE_URL, "gpt-6-luna", "k", None)
+                .unwrap()
+                .with_session_id("od-sess");
         assert_eq!(od_gpt.closing_tool_choice(), Some(json!("none")));
         assert!(od_gpt.capabilities().supports_prompt_cache_key);
 
         let xai_45 = XaiAdapter::new(xai::XAI_BASE_URL, "grok-4.5", "k", None).unwrap();
-        assert_eq!(xai_45.fast_compaction_model(), Some(("grok-4.3", 1_000_000)));
+        assert_eq!(
+            xai_45.fast_compaction_model(),
+            Some(("grok-4.3", 1_000_000))
+        );
         let xai_43 = XaiAdapter::new(xai::XAI_BASE_URL, "grok-4.3", "k", None).unwrap();
         assert_eq!(xai_43.fast_compaction_model(), None);
     }
@@ -18033,13 +18368,17 @@ mod request_compression_tests {
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"  read  ","arguments":"{}"}}]}}]}"#,
             r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"read","arguments":"{}"}}]}}]}"#,
         ] {
-            let hot = chat.parse_hot_event(payload).expect("hot path must handle payload");
+            let hot = chat
+                .parse_hot_event(payload)
+                .expect("hot path must handle payload");
             let value: Value = serde_json::from_str(payload).unwrap();
             let slow = chat.parse_event(&value).unwrap();
             assert_eq!(hot, slow, "hot path diverged for {payload}");
         }
         let evs = chat
-            .parse_hot_event(r#"{"choices":[{"delta":{"reasoning_content":"","reasoning":"think-empty"}}]}"#)
+            .parse_hot_event(
+                r#"{"choices":[{"delta":{"reasoning_content":"","reasoning":"think-empty"}}]}"#,
+            )
             .unwrap();
         assert!(evs.contains(&ProviderEvent::ReasoningDelta("think-empty".into())));
     }
@@ -18055,7 +18394,9 @@ mod request_compression_tests {
             .unwrap()
             .with_fast_mode(true);
         let client = HttpProviderClient::new(
-            AnthropicAdapter::new(opus_cfg).unwrap().with_fast_mode(true),
+            AnthropicAdapter::new(opus_cfg)
+                .unwrap()
+                .with_fast_mode(true),
             Duration::from_secs(5),
         )
         .unwrap();
@@ -18093,14 +18434,18 @@ mod request_compression_tests {
         let mut req_a = adapter
             .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &[])
             .unwrap();
-        req_a.headers.push(("x-goog-api-key".into(), "secret-a".into()));
+        req_a
+            .headers
+            .push(("x-goog-api-key".into(), "secret-a".into()));
         req_a.tenant_digest = None;
         let key_a = persistent_response_cache_key_v5(adapter.kind(), adapter.model(), &req_a);
 
         let mut req_b = adapter
             .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &[])
             .unwrap();
-        req_b.headers.push(("X-Goog-Api-Key".into(), "secret-b".into()));
+        req_b
+            .headers
+            .push(("X-Goog-Api-Key".into(), "secret-b".into()));
         req_b.tenant_digest = None;
         let key_b = persistent_response_cache_key_v5(adapter.kind(), adapter.model(), &req_b);
         assert_ne!(key_a, key_b);
@@ -18142,10 +18487,14 @@ mod request_compression_tests {
         );
 
         let cold_sync = ProviderCache::with_sqlite(8, Arc::clone(&db));
-        assert!(cold_sync.get_with_persistent("ram-k", Some("persist-k")).is_some());
+        assert!(cold_sync
+            .get_with_persistent("ram-k", Some("persist-k"))
+            .is_some());
         assert_eq!(cold_sync.stats().hits, 1);
         assert_eq!(cold_sync.stats().misses, 0);
-        assert!(cold_sync.get_with_persistent("ram-miss", Some("persist-miss")).is_none());
+        assert!(cold_sync
+            .get_with_persistent("ram-miss", Some("persist-miss"))
+            .is_none());
         assert_eq!(cold_sync.stats().misses, 1);
 
         let cold_async = ProviderCache::with_sqlite(8, db);

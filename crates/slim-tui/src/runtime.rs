@@ -443,8 +443,7 @@ fn run_loop(
                     }
                     for decoded in paste_decoder.feed(event, input_pending) {
                         if !state.terminal_focused && implies_terminal_focus(&decoded) {
-                            let effects =
-                                queue.reduce(&mut state, Action::TerminalFocus(true))?;
+                            let effects = queue.reduce(&mut state, Action::TerminalFocus(true))?;
                             run_effects(channels, &clipboard_tx, effects)?;
                         }
                         let action = match decoded {
@@ -1141,10 +1140,51 @@ fn workspace_regions(state: &AppState, scrollback: ratatui::layout::Rect) -> Wor
     }
 }
 
+fn collapsed_span_end(blocks: &[Block], index: usize) -> Option<usize> {
+    let block = &blocks[index];
+    if matches!(block.kind(), BlockKind::Work(_)) && block.fold != FoldState::Expanded {
+        return Some(crate::work::span_end(blocks, index));
+    }
+    if crate::block::is_settled_tool(block) {
+        if let Some((start, end)) = crate::block::consecutive_settled_tool_span(blocks, index) {
+            if crate::block::is_tool_group(blocks, start, end)
+                && start == index
+                && !block.group_expanded
+            {
+                return Some(end);
+            }
+        }
+    }
+    if crate::block::is_failed_tool(block) {
+        if let Some((start, end)) =
+            crate::block::consecutive_identical_failed_tool_span(blocks, index)
+        {
+            if end.saturating_sub(start) > 1 && start == index && !block.group_expanded {
+                return Some(end);
+            }
+        }
+    }
+    if crate::block::is_complete_thinking(block) {
+        if let Some((start, end)) = crate::block::consecutive_complete_thinking_span(blocks, index)
+        {
+            if end.saturating_sub(start) > 1 && start == index && block.fold != FoldState::Expanded
+            {
+                return Some(end);
+            }
+        }
+    }
+    if let Some((start, end)) = crate::block::consecutive_queued_user_span(blocks, index) {
+        if start == index && block.fold != FoldState::Expanded {
+            return Some(end);
+        }
+    }
+    None
+}
+
 /// Whether the transcript certainly needs a scrollbar: a lower bound of the
 /// rows it presents already exceeds the viewport. Blocks folded under a
-/// collapsed work row present nothing of their own, so the row stands for all
-/// of them.
+/// collapsed work row or collapsed group present nothing of their own, so the
+/// header row stands for all of them.
 fn scrollbar_is_guaranteed(blocks: &[Block], viewport: u64) -> bool {
     if viewport == 0 {
         return false;
@@ -1153,23 +1193,24 @@ fn scrollbar_is_guaranteed(blocks: &[Block], viewport: u64) -> bool {
     let mut min_rows = 0usize;
     let mut index = 0;
     while index < blocks.len() {
+        let span_end = collapsed_span_end(blocks, index);
         let block = &blocks[index];
         let base = match block.kind() {
             BlockKind::User(_) => 2,
+            BlockKind::InteractionRequest(request) if request.acknowledgement.is_none() => 0,
             _ => 1,
         };
-        min_rows = min_rows.saturating_add(
-            base + usize::from(block.turn_boundary_before())
-                + crate::block::leading_rows(blocks, index),
-        );
+        let boundary = if span_end.is_some() {
+            0
+        } else {
+            usize::from(block.turn_boundary_before())
+        };
+        min_rows =
+            min_rows.saturating_add(base + boundary + crate::block::leading_rows(blocks, index));
         if min_rows > vp {
             return true;
         }
-        index = if matches!(block.kind(), BlockKind::Work(_)) && block.fold != FoldState::Expanded {
-            crate::work::span_end(blocks, index)
-        } else {
-            index + 1
-        };
+        index = span_end.unwrap_or(index + 1);
     }
     false
 }
@@ -1198,7 +1239,18 @@ fn scrollback_index<'a>(
             dirty_from,
             dirty_base,
         );
-        return (index, content_width, true);
+        if viewport > 0 && index.total_rows > viewport {
+            return (index, content_width, true);
+        }
+        let full_index = cache.height_index(
+            state.blocks(),
+            content_rev,
+            fold_rev,
+            width,
+            dirty_from,
+            dirty_base,
+        );
+        return (full_index, width, false);
     }
     let index = cache.height_index(
         state.blocks(),
@@ -2102,6 +2154,9 @@ fn render_scrollback(
     notice_highlight_enabled: bool,
     search_matches: &[usize],
 ) -> PaintedPhase {
+    if area.width == 0 || area.height == 0 {
+        return PaintedPhase::default();
+    }
     frame.render_widget(
         ratatui::widgets::Block::default().style(palette.surface),
         area,
@@ -2345,13 +2400,8 @@ fn render_scrollback(
                     " ".repeat(crate::render::ASSISTANT_PREFIX_COLS as usize),
                     palette.surface,
                 );
-                let (prefix_arc, gap, mut tail) = cache.streaming_body_parts(
-                    block,
-                    text,
-                    text_width,
-                    styles,
-                    indent.clone(),
-                );
+                let (prefix_arc, gap, mut tail) =
+                    cache.streaming_body_parts(block, text, text_width, styles, indent.clone());
                 let reserved = Span::styled(" ", palette.assistant);
                 let mut prefix_len = prefix_arc.as_ref().map_or(0, |arc| arc.len());
                 let mut prefix_last_override: Option<Line<'static>> = None;
@@ -2517,45 +2567,47 @@ fn render_scrollback(
                 }
             }
         }
-        if let Some(tone) = rail_tone(block, palette) {
-            // The turn's edge: one cell of tone down the gutter of every row
-            // the block painted, over the surfaces already there (the prompt
-            // band, a diff, a code block). The breathing rows between blocks
-            // keep their own row.
-            let rail = glyph(capabilities, '\u{258f}', '|');
-            let header_rows = response_header.map_or(0, crate::block::ResponseHeader::rows);
-            // The rail starts at the label that opens the turn: the blank row
-            // above it and the breathing rows between blocks keep their own
-            // row.
-            let lead_blank = response_header.map_or(0, |header| usize::from(header.lead_blank));
-            // A prompt still waiting for the agent ends with the agent's header:
-            // its label is the last row of the block.
-            let pending_label = thinking_header_present;
-            // The `● Slim` label is the agent's, whichever block carries it.
-            let label_row = response_header.map(|_| lead_blank).or(pending_label);
-            let gap_row = transition_gap.then_some(header_rows);
-            let boundary_row = block
-                .turn_boundary_before()
-                .then_some(header_rows + usize::from(transition_gap));
-            for (offset, row) in (block_start_y..y).enumerate() {
-                let index = skip + offset;
-                if index < lead_blank || Some(index) == gap_row || Some(index) == boundary_row {
-                    continue;
-                }
-                // A row under the keyboard cursor keeps its marker where the
-                // rail would stand: the cursor is the reader's own position.
-                if buf[(text_area.x, row)].symbol() == ">" {
-                    continue;
-                }
-                let cell = &mut buf[(text_area.x, row)];
-                cell.set_char(rail);
-                let fg = if Some(index) == label_row {
-                    palette.assistant.fg
-                } else {
-                    tone.fg
-                };
-                if let Some(fg) = fg {
-                    cell.set_fg(fg);
+        if text_area.width > 0 {
+            if let Some(tone) = rail_tone(block, palette) {
+                // The turn's edge: one cell of tone down the gutter of every row
+                // the block painted, over the surfaces already there (the prompt
+                // band, a diff, a code block). The breathing rows between blocks
+                // keep their own row.
+                let rail = glyph(capabilities, '\u{258f}', '|');
+                let header_rows = response_header.map_or(0, crate::block::ResponseHeader::rows);
+                // The rail starts at the label that opens the turn: the blank row
+                // above it and the breathing rows between blocks keep their own
+                // row.
+                let lead_blank = response_header.map_or(0, |header| usize::from(header.lead_blank));
+                // A prompt still waiting for the agent ends with the agent's header:
+                // its label is the last row of the block.
+                let pending_label = thinking_header_present;
+                // The `● Slim` label is the agent's, whichever block carries it.
+                let label_row = response_header.map(|_| lead_blank).or(pending_label);
+                let gap_row = transition_gap.then_some(header_rows);
+                let boundary_row = block
+                    .turn_boundary_before()
+                    .then_some(header_rows + usize::from(transition_gap));
+                for (offset, row) in (block_start_y..y).enumerate() {
+                    let index = skip + offset;
+                    if index < lead_blank || Some(index) == gap_row || Some(index) == boundary_row {
+                        continue;
+                    }
+                    // A row under the keyboard cursor keeps its marker where the
+                    // rail would stand: the cursor is the reader's own position.
+                    if buf[(text_area.x, row)].symbol() == ">" {
+                        continue;
+                    }
+                    let cell = &mut buf[(text_area.x, row)];
+                    cell.set_char(rail);
+                    let fg = if Some(index) == label_row {
+                        palette.assistant.fg
+                    } else {
+                        tone.fg
+                    };
+                    if let Some(fg) = fg {
+                        cell.set_fg(fg);
+                    }
                 }
             }
         }
@@ -3388,10 +3440,7 @@ fn grouped_tool_lines(
         crate::block::group_failures(members)
     };
     // Refused calls a later success made moot: counted here, listed on Enter.
-    let duration = format!(
-        "{duration}{}",
-        rejection_tally(failures.folded_rejections)
-    );
+    let duration = format!("{duration}{}", rejection_tally(failures.folded_rejections));
     let marker = if ctx.selected { "> " } else { "  " };
     // An open group points down, like an open thought; closed it keeps the
     // check that says its calls settled.
@@ -3644,8 +3693,8 @@ fn short_failure_line(
     let name = sanitize_terminal_text(&tool.name);
     let target = first_tool_segment(&sanitize_terminal_text(&tool.arguments_summary))
         .map(|segment| tool_target(&segment));
-    let command_row = target.as_deref().is_some_and(is_command_target)
-        || (!row.same_call && name == "shell");
+    let command_row =
+        target.as_deref().is_some_and(is_command_target) || (!row.same_call && name == "shell");
     let title = match target.as_deref() {
         Some(target) if is_command_target(target) => target[..1].to_owned(),
         _ if command_row => "$".to_owned(),
@@ -3755,10 +3804,7 @@ fn thinking_body_lines(text: &str, width: u16, palette: &Palette) -> Vec<Line<'s
     thinking_body_lines_from_rows(&rows, palette)
 }
 
-fn thinking_body_lines_from_rows(
-    rows: &[(String, bool)],
-    palette: &Palette,
-) -> Vec<Line<'static>> {
+fn thinking_body_lines_from_rows(rows: &[(String, bool)], palette: &Palette) -> Vec<Line<'static>> {
     let prose = palette.reasoning.add_modifier(Modifier::ITALIC);
     let title = palette.reasoning.add_modifier(Modifier::BOLD);
     rows.iter()
@@ -7405,7 +7451,8 @@ fn model_group_title(index: usize) -> &'static str {
         2 => "ClinePass",
         3 => "Command Code",
         4 => "OpenCode Zen",
-        _ => "Open Design",
+        5 => "Open Design",
+        _ => "Devin",
     }
 }
 
@@ -9222,3 +9269,80 @@ mod mcp_view;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod s3_tests {
+    use super::*;
+    use crate::api::{ToolBatchId, ToolCallId, UiEvent};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn test_caps() -> Capabilities {
+        Capabilities {
+            color_depth: ColorDepth::TrueColor,
+            mouse: false,
+            clipboard: false,
+            images: false,
+            reduced_motion: false,
+        }
+    }
+
+    #[test]
+    fn zero_width_render_frame_with_user_and_assistant_does_not_panic() {
+        let mut state = AppState::new();
+        state.apply_event(UiEvent::UserMessageAdded {
+            text: "hello".into(),
+        });
+        state.apply_event(UiEvent::AssistantDelta {
+            text: "world".into(),
+        });
+        state.apply_event(UiEvent::AssistantEnded);
+
+        let mut cache = WrapCache::default();
+        let mut terminal = Terminal::new(TestBackend::new(0, 12)).expect("terminal");
+        terminal
+            .draw(|frame| render_frame(frame, &state, test_caps(), &mut cache))
+            .expect("zero-width draw");
+    }
+
+    #[test]
+    fn model_group_title_covers_open_design_and_devin() {
+        assert_eq!(
+            model_group_title(model_group_of(LoginProvider::OpenDesign)),
+            "Open Design"
+        );
+        assert_eq!(
+            model_group_title(model_group_of(LoginProvider::Devin)),
+            "Devin"
+        );
+    }
+
+    #[test]
+    fn collapsed_tool_group_does_not_reserve_scrollbar_without_overflow() {
+        let mut state = AppState::new();
+        state.apply_event(UiEvent::UserMessageAdded {
+            text: "run tools".into(),
+        });
+        for i in 0..25 {
+            let batch_id = ToolBatchId(format!("b{i}").into());
+            let call_id = ToolCallId(format!("c{i}").into());
+            state.apply_event(UiEvent::ToolStarted {
+                batch_id: batch_id.clone(),
+                call_id: call_id.clone(),
+                name: "read".into(),
+                arguments_summary: format!("file_{i}.rs"),
+            });
+            state.apply_event(UiEvent::ToolEnded {
+                batch_id,
+                call_id,
+                name: "read".into(),
+                success: true,
+                duration_ms: 5,
+            });
+        }
+        let mut cache = WrapCache::default();
+        let (_index, content_width, scrollbar) = scrollback_index(&state, 80, 20, &mut cache);
+        assert!(!scrollbar);
+        assert_eq!(content_width, 80);
+    }
+}

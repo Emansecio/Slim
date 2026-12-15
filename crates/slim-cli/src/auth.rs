@@ -123,11 +123,7 @@ struct AuthProviders {
         skip_serializing_if = "Option::is_none"
     )]
     open_design: Option<AuthProvider>,
-    #[serde(
-        rename = "devin",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "devin", default, skip_serializing_if = "Option::is_none")]
     devin: Option<AuthProvider>,
     #[serde(
         rename = "antigravity-cli",
@@ -235,11 +231,22 @@ mod secret_debug_contract {
 ///
 /// Environment variables and `api_key` in `auth.json` are not OAuth.
 /// TUI `/login` persists `providers.<kind>.oauth`; that path sets `oauth`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ProviderCredential {
     pub access: String,
     pub account_id: Option<String>,
     pub oauth: bool,
+}
+
+impl fmt::Debug for ProviderCredential {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProviderCredential")
+            .field("access", &"[REDACTED]")
+            .field("account_id", &self.account_id)
+            .field("oauth", &self.oauth)
+            .finish()
+    }
 }
 
 /// Resolve a provider key using environment variables first, then auth.json.
@@ -363,7 +370,8 @@ impl AuthSnapshot {
 
     pub(crate) fn active_oauth(
         &self,
-    ) -> Result<Option<(crate::oauth::OAuthProvider, crate::oauth::OAuthCredential)>, AuthError> {
+    ) -> Result<Option<(crate::oauth::OAuthProvider, crate::oauth::OAuthCredential)>, AuthError>
+    {
         let provider = match self.active_provider_key() {
             Some("anthropic") => crate::oauth::OAuthProvider::Anthropic,
             Some("openai-codex") => crate::oauth::OAuthProvider::OpenAiCodex,
@@ -414,10 +422,12 @@ fn provider_credential_from_entry(
     match provider.preferred_method.as_option() {
         Some(PreferredAuthMethod::OAuth) => auth_oauth_credential(provider.oauth.clone()),
         Some(PreferredAuthMethod::ApiKey) => auth_api_key_credential(provider.api_key.clone()),
-        None => auth_oauth_credential(provider.oauth.clone()).and_then(|credential| match credential {
-            Some(credential) => Ok(Some(credential)),
-            None => auth_api_key_credential(provider.api_key.clone()),
-        }),
+        None => {
+            auth_oauth_credential(provider.oauth.clone()).and_then(|credential| match credential {
+                Some(credential) => Ok(Some(credential)),
+                None => auth_api_key_credential(provider.api_key.clone()),
+            })
+        }
     }
 }
 
@@ -1680,7 +1690,11 @@ mod tests {
             let lock = oauth_refresh_lock_path(&auth_file, provider.key())
                 .unwrap_or_else(|error| panic!("{}: {error}", provider.key()));
             assert_eq!(lock.parent(), fs::canonicalize(&dir).ok().as_deref());
-            assert!(locks.insert(lock), "{} shares a refresh lock", provider.key());
+            assert!(
+                locks.insert(lock),
+                "{} shares a refresh lock",
+                provider.key()
+            );
         }
         assert_eq!(
             oauth_refresh_lock_path(&auth_file, "../escape"),
@@ -1736,10 +1750,8 @@ mod tests {
 
     #[test]
     fn auth_snapshot_resolves_multiple_providers_and_active_from_one_read() {
-        let dir = std::env::temp_dir().join(format!(
-            "slim-auth-snapshot-plb4-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("slim-auth-snapshot-plb4-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let auth_path = dir.join("auth.json");
@@ -1770,5 +1782,21 @@ mod tests {
             None
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reg_5e_10_provider_credential_debug_redacts_access() {
+        let cred = ProviderCredential {
+            access: "sk-sentinel-secret-access-token".into(),
+            account_id: Some("acct-visible".into()),
+            oauth: true,
+        };
+        let formatted = format!("{cred:?}");
+        assert!(
+            !formatted.contains("sk-sentinel-secret-access-token"),
+            "{formatted}"
+        );
+        assert!(formatted.contains("[REDACTED]"), "{formatted}");
+        assert!(formatted.contains("acct-visible"), "{formatted}");
     }
 }

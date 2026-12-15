@@ -11,12 +11,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use slim_core::mcp::{McpManager, McpServerStatus};
 use slim_core::provider::{
     clinepass_model, fetch_clinepass_catalog, is_clinepass_model_id, is_command_code_model_id,
-    is_devin_model_id, is_open_design_model_id, is_xai_model_id, zen_model,
-    ProviderKind, CLINEPASS_BASE_URL, CLINEPASS_DEFAULT_MODEL, COMMANDCODE_BASE_URL,
-    COMMANDCODE_DEFAULT_MODEL, DEVIN_DEFAULT_BASE_URL, DEVIN_DEFAULT_MODEL,
-    OPENCODE_GO_BASE_URL, OPENCODE_GO_DEFAULT_MODEL, OPENCODE_ZEN_BASE_URL,
-    OPENCODE_ZEN_DEFAULT_MODEL, OPENCODE_ZEN_PUBLIC_KEY, OPEN_DESIGN_BASE_URL,
-    OPEN_DESIGN_DEFAULT_MODEL, XAI_BASE_URL, XAI_DEFAULT_MODEL,
+    is_devin_model_id, is_open_design_model_id, is_xai_model_id, zen_model, ProviderKind,
+    CLINEPASS_BASE_URL, CLINEPASS_DEFAULT_MODEL, COMMANDCODE_BASE_URL, COMMANDCODE_DEFAULT_MODEL,
+    DEVIN_DEFAULT_BASE_URL, DEVIN_DEFAULT_MODEL, OPENCODE_GO_BASE_URL, OPENCODE_GO_DEFAULT_MODEL,
+    OPENCODE_ZEN_BASE_URL, OPENCODE_ZEN_DEFAULT_MODEL, OPENCODE_ZEN_PUBLIC_KEY,
+    OPEN_DESIGN_BASE_URL, OPEN_DESIGN_DEFAULT_MODEL, XAI_BASE_URL, XAI_DEFAULT_MODEL,
 };
 use slim_core::runtime::CancellationToken;
 use slim_core::session::{DurableSessionHeader, JsonlRepo, SessionFormat, SessionPreflight};
@@ -26,10 +25,11 @@ use slim_core::{
 };
 use slim_tui::api::{
     ClinePassCatalogSource, CodexCatalogSource, CommandCodeCatalogSource, ContentHandle,
-    ContentRequestId, DevinCatalogSource, InteractionRequestId, LoginProvider, McpServerView, McpStatusView,
-    ModelAlias, OpenCodeCatalogSource, OpenCodeModelView, OpenDesignCatalogSource, PageCursor,
-    PromptAdmission, ReasoningEffort, ToolBatchId, ToolCallId, TranscriptMessage, TranscriptRole,
-    UiChannels, UiCommand, UiEvent, WakeSignal, ZenCatalogSource, STREAM_EVENT_CAPACITY,
+    ContentRequestId, DevinCatalogSource, InteractionRequestId, LoginProvider, McpServerView,
+    McpStatusView, ModelAlias, OpenCodeCatalogSource, OpenCodeModelView, OpenDesignCatalogSource,
+    PageCursor, PromptAdmission, ReasoningEffort, ToolBatchId, ToolCallId, TranscriptMessage,
+    TranscriptRole, UiChannels, UiCommand, UiEvent, WakeSignal, ZenCatalogSource,
+    STREAM_EVENT_CAPACITY,
 };
 
 use crate::cli::parse_cli_args;
@@ -147,8 +147,10 @@ struct TuiStartup {
     timeout: Duration,
     layered_config: Option<crate::config::LayeredConfig>,
     lsp_trust_notice: Option<String>,
-    cached_project_trust:
-        Option<(PathBuf, Result<Option<crate::mcp::trust::TrustDecision>, String>)>,
+    cached_project_trust: Option<(
+        PathBuf,
+        Result<Option<crate::mcp::trust::TrustDecision>, String>,
+    )>,
     queue_bridge: Option<slim_tui::QueueJournalBridge>,
 }
 
@@ -194,7 +196,11 @@ fn sync_turn_routing_options(
 }
 
 fn sync_turn_routing(startup: &mut TuiStartup, request: &ProviderRequest) {
-    sync_turn_routing_options(&mut startup.options, startup.resume_path.as_deref(), request);
+    sync_turn_routing_options(
+        &mut startup.options,
+        startup.resume_path.as_deref(),
+        request,
+    );
 }
 
 fn is_official_anthropic_endpoint_url(endpoint: &str) -> bool {
@@ -637,7 +643,7 @@ fn system_time_nanos(time: SystemTime) -> u128 {
 fn validate_resume_preflight(preflight: &SessionPreflight, label: &str) -> Result<(), String> {
     super::headless::ensure_resume_preflight(preflight)
         .map_err(|error| format!("{label}: {error}"))?;
-    slim_core::session::resume_plan_from_preflight(preflight)
+    slim_core::session::validate_resume_plan_from_preflight(preflight)
         .map_err(|error| format!("{label}: {error}"))?;
     Ok(())
 }
@@ -702,12 +708,20 @@ fn select_previous_tui_session(
 /// read is capped so a hostile or corrupt .jsonl in the sessions directory
 /// cannot be loaded into memory whole.
 fn read_session_header(path: &Path) -> Option<DurableSessionHeader> {
+    read_session_header_and_metadata(path).map(|(header, _)| header)
+}
+
+fn read_session_header_and_metadata(
+    path: &Path,
+) -> Option<(DurableSessionHeader, Option<fs::Metadata>)> {
     const MAX_HEADER_LINE_BYTES: u64 = 64 * 1024;
     let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok();
     let mut reader = std::io::BufReader::new(std::io::Read::take(file, MAX_HEADER_LINE_BYTES));
     let mut first_line = Vec::new();
     std::io::BufRead::read_until(&mut reader, b'\n', &mut first_line).ok()?;
-    serde_json::from_slice(&first_line).ok()
+    let header = serde_json::from_slice(&first_line).ok()?;
+    Some((header, metadata))
 }
 
 #[derive(Default)]
@@ -884,8 +898,7 @@ fn transcript_messages_with_steps(
                             .and_then(std::collections::VecDeque::pop_front)
                         {
                             for step in steps {
-                                let name =
-                                    slim_tui::api::codemode_step_tool(&step.name).to_owned();
+                                let name = slim_tui::api::codemode_step_tool(&step.name).to_owned();
                                 let arguments = match step.name.strip_prefix("mcp.") {
                                     Some(target) if step.arguments.is_empty() => target.to_owned(),
                                     Some(target) => format!("{target} {}", step.arguments),
@@ -1167,12 +1180,9 @@ pub fn run_tui(args: Vec<String>) -> Result<(), TuiError> {
     let queue_bridge = slim_tui::QueueJournalBridge::new();
     startup.queue_bridge = Some(queue_bridge.clone());
     let (runtime, channels) = spawn_tui_session(startup, oauth).map_err(tui_provider_error)?;
-    let result = slim_tui::run_app_with_initial_prompt_and_bridge(
-        channels,
-        initial_prompt,
-        queue_bridge,
-    )
-    .map_err(|error| TuiError::new(ExitCode::Internal, error.to_string()));
+    let result =
+        slim_tui::run_app_with_initial_prompt_and_bridge(channels, initial_prompt, queue_bridge)
+            .map_err(|error| TuiError::new(ExitCode::Internal, error.to_string()));
     let worker_result = runtime.finish();
     if let Ok(warnings) = &worker_result {
         for warning in warnings {
@@ -1265,6 +1275,17 @@ fn prepare_tui_in_with(
         parsed.trust_project,
         &mut cached_trust,
     );
+    let trust_notice = match (
+        lsp_trust.notice,
+        layered_config
+            .has_untrusted_project_endpoint(lsp_trust.trusted)
+            .then_some("project endpoint override ignored (workspace not trusted)"),
+    ) {
+        (Some(lsp), Some(ep)) => Some(format!("{lsp}; {ep}")),
+        (Some(lsp), None) => Some(lsp),
+        (None, Some(ep)) => Some(ep.to_owned()),
+        (None, None) => None,
+    };
     let application_code_intelligence = build_code_intelligence
         .then(|| crate::code_intel::build_code_intelligence(&layered_config.lsp, lsp_trust.trusted))
         .flatten();
@@ -1284,7 +1305,11 @@ fn prepare_tui_in_with(
     let endpoint_override = parsed
         .endpoint
         .or_else(|| std::env::var("SLIM_ENDPOINT").ok())
-        .or_else(|| layered_config.endpoint.clone());
+        .or_else(|| {
+            layered_config
+                .effective_endpoint(lsp_trust.trusted)
+                .map(str::to_owned)
+        });
     let explicit_model = parsed.model.or_else(|| std::env::var("SLIM_MODEL").ok());
     let model_override = explicit_model
         .clone()
@@ -1511,7 +1536,7 @@ fn prepare_tui_in_with(
         model_override,
         timeout,
         layered_config: Some(layered_config),
-        lsp_trust_notice: lsp_trust.notice,
+        lsp_trust_notice: trust_notice,
         cached_project_trust: cached_trust.map(|decision| (trust_workspace, decision)),
         queue_bridge: None,
     })
@@ -1776,7 +1801,10 @@ fn model_switch_rejection(
         ProviderKind::OpenCodeGo => (!crate::opencode_go_catalog::resolve_model(model)
             .is_some_and(|model| {
                 model.reasoning_levels.is_empty()
-                    || model.reasoning_levels.iter().any(|level| level == effort.id())
+                    || model
+                        .reasoning_levels
+                        .iter()
+                        .any(|level| level == effort.id())
             }))
         .then(|| format!("Unsupported {} model or reasoning effort", spec.label)),
         // Models without reasoning levels take any effort (none is sent).
@@ -1892,9 +1920,8 @@ fn switch_api_key_model(
     if let Some(effort) = effort {
         startup.effort = effort;
     }
-    startup.options.reasoning_effort = effort.and_then(|effort| {
-        switched_reasoning_effort(spec, &model, effort)
-    });
+    startup.options.reasoning_effort =
+        effort.and_then(|effort| switched_reasoning_effort(spec, &model, effort));
     startup.options.context_window_tokens = None;
     let _ = sink.send(UiEvent::Notification {
         message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
@@ -2121,8 +2148,8 @@ impl<'a> StartupAuthResolver<'a> {
         if let Some(request) = self.api_key_request(kind, mode, endpoint, model)? {
             return Ok((Some(request), None));
         }
-        let Some((provider, credential)) = active_oauth(self)?
-            .filter(|(provider, _)| provider_kind_for_oauth(*provider) == kind)
+        let Some((provider, credential)) =
+            active_oauth(self)?.filter(|(provider, _)| provider_kind_for_oauth(*provider) == kind)
         else {
             return Ok((None, None));
         };
@@ -2140,8 +2167,7 @@ fn oauth_session_for_kind(
     active: Option<OAuthSession>,
     stored: impl FnOnce(OAuthProvider) -> Result<Option<OAuthCredential>, TuiError>,
 ) -> Result<Option<OAuthSession>, TuiError> {
-    if let Some(session) =
-        active.filter(|(provider, _)| provider_kind_for_oauth(*provider) == kind)
+    if let Some(session) = active.filter(|(provider, _)| provider_kind_for_oauth(*provider) == kind)
     {
         return Ok(Some(session));
     }
@@ -2825,6 +2851,7 @@ struct ActiveRun {
     run_id: u64,
     admission: Option<PromptAdmission>,
     cancellation_from_preparation: bool,
+    ignored_prep_cancel: bool,
     task: tokio::task::JoinHandle<Result<ProviderExecution, ProviderError>>,
     projector: thread::JoinHandle<()>,
     projector_done: Arc<tokio::sync::Notify>,
@@ -3117,9 +3144,7 @@ async fn receive_tui_command(
 ) -> Option<UiCommand> {
     let jobs_handle = startup.options.shell_jobs.clone();
     loop {
-        if idle
-            && persist_at.is_none()
-            && jobs_handle.as_ref().is_some_and(|jobs| jobs.is_dirty())
+        if idle && persist_at.is_none() && jobs_handle.as_ref().is_some_and(|jobs| jobs.is_dirty())
         {
             *persist_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
         }
@@ -3522,8 +3547,11 @@ impl ContentStore {
         }
         let half = max_bytes / 2;
         let head_end = utf8_boundary_at_or_before(text, half);
-        let tail_start = utf8_boundary_at_or_after(text, text.len().saturating_sub(half)).max(head_end);
-        let omitted = text.len().saturating_sub(head_end + (text.len() - tail_start));
+        let tail_start =
+            utf8_boundary_at_or_after(text, text.len().saturating_sub(half)).max(head_end);
+        let omitted = text
+            .len()
+            .saturating_sub(head_end + (text.len() - tail_start));
         Ok(format!(
             "{}\n… ({omitted} caracteres omitidos) …\n{}",
             &text[..head_end],
@@ -3807,15 +3835,7 @@ pub fn prewarm_provider_with_mode(
     mode: slim_core::OperatingMode,
 ) {
     prewarm_provider_with_flags(
-        provider,
-        endpoint,
-        cwd,
-        session_id,
-        model,
-        effort,
-        mode,
-        true,
-        false,
+        provider, endpoint, cwd, session_id, model, effort, mode, true, false,
     );
 }
 
@@ -3848,7 +3868,10 @@ pub fn prewarm_provider_with_flags(
             slim_core::runtime::prewarm_workspace_context(&ws_cwd);
         });
     }
-    if matches!(mode, slim_core::OperatingMode::Code | slim_core::OperatingMode::Auto) {
+    if matches!(
+        mode,
+        slim_core::OperatingMode::Code | slim_core::OperatingMode::Auto
+    ) {
         let subagents_enabled = mode == slim_core::OperatingMode::Code;
         slim_core::runtime::prewarm_codemode_with_flags(code_intel_enabled, subagents_enabled);
     }
@@ -4183,7 +4206,6 @@ fn run_worker(
         let mut user_shell: Option<UserShellRun> = None;
         let user_shell_context = UserShellContext::default();
         let mut preparing: Option<ActivePromptPreparation> = None;
-        let mut ignored_prep_cancel = false;
         let mut pending: Option<PendingRun> = None;
         let mut last_undo_checkpoint: Option<slim_core::checkpoint::TurnCheckpoint> = None;
         let mut last_esc_at: Option<Instant> = None;
@@ -4762,32 +4784,22 @@ fn run_worker(
                         break;
                     }
                     ActiveEvent::Command(Some(UiCommand::CancelPromptPreparation { admission })) => {
-                        if let Some(run) = active.as_mut().filter(|run| {
-                            run.admission == Some(admission)
-                        }) {
-                            if !run.cancellation_from_preparation {
-                                run.cancellation_from_preparation = true;
-                                run.cancellation.cancel();
-                                let now = Instant::now();
-                                last_esc_at = Some(now);
-                                let run_id = run.run_id;
-                                let _ = sink.send_control(UiEvent::CancellationRequested { run_id });
-                                let _ = sink.send_control(UiEvent::CancellationStarted { run_id });
-                            }
-                            ignored_prep_cancel = true;
-                        } else {
-                            let _ = sink.send(UiEvent::Notification {
-                                message: "No matching prompt preparation is active".into(),
-                            });
-                        }
+                        handle_active_cancel_prompt_preparation(
+                            &mut active,
+                            admission,
+                            &mut last_esc_at,
+                            Instant::now(),
+                            &sink,
+                        );
                     }
                     ActiveEvent::Command(Some(UiCommand::CancelRun)) => {
-                        if ignored_prep_cancel {
-                            ignored_prep_cancel = false;
-                            continue;
-                        }
-                        let now = Instant::now();
-                        if esc_forces_quit(last_esc_at, now) {
+                        if handle_active_cancel_run(
+                            &mut active,
+                            &mut last_esc_at,
+                            Instant::now(),
+                            &sink,
+                        ) == ActiveCancelOutcome::ForceAbort
+                        {
                             pending = abort_active_with_grace(
                                 &mut active,
                                 &startup.options,
@@ -4796,20 +4808,6 @@ fn run_worker(
                             )
                             .await;
                             last_esc_at = None;
-                        } else if let Some(run) = active.as_mut() {
-                            let run_id = run.run_id;
-                            run.cancellation.cancel();
-                            last_esc_at = Some(now);
-                            let _ = sink.send_control(UiEvent::CancellationRequested { run_id });
-                            // The host has accepted the cancellation token and
-                            // started unwinding the active run. RunCancelled
-                            // remains the terminal confirmation.
-                            let _ = sink.send_control(UiEvent::CancellationStarted { run_id });
-                            // Hint only: try_send so a full lane (backpressure)
-                            // can never wedge the cancel path itself.
-                            let _ = sink.try_send(UiEvent::Notification {
-                                message: "Interrupção solicitada para a execução atual".into(),
-                            });
                         }
                     }
                     ActiveEvent::CancelTimeout => {
@@ -5021,7 +5019,6 @@ fn run_worker(
                             if let Some(handle) = &run.idle_compaction {
                                 handle.clear_manual();
                             }
-                            ignored_prep_cancel = false;
                             pending = Some(PendingRun {
                                 run_id: run.run_id,
                                 admission: run.admission,
@@ -7394,15 +7391,9 @@ fn service_pending_command(
             mcp_logins,
             startup,
         ),
-        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => dispatch_pending_command(
-            run,
-            None,
-            sink,
-            mcp_watch,
-            mcp_manager,
-            mcp_logins,
-            startup,
-        ),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+            dispatch_pending_command(run, None, sink, mcp_watch, mcp_manager, mcp_logins, startup)
+        }
         Err(tokio::sync::mpsc::error::TryRecvError::Empty) => false,
     }
 }
@@ -7628,9 +7619,7 @@ fn open_design_catalog_event(
     UiEvent::OpenDesignCatalogLoaded { models, source }
 }
 
-fn devin_catalog_event(
-    snapshot: crate::devin_catalog::DevinCatalogSnapshot,
-) -> UiEvent {
+fn devin_catalog_event(snapshot: crate::devin_catalog::DevinCatalogSnapshot) -> UiEvent {
     let models = snapshot
         .models
         .into_iter()
@@ -8327,7 +8316,12 @@ fn project_codemode_source(event: &SessionEvent) -> Option<UiEvent> {
     }
     let code = serde_json::from_str::<serde_json::Value>(arguments)
         .ok()
-        .and_then(|value| value.get("code").and_then(serde_json::Value::as_str).map(str::to_owned))?;
+        .and_then(|value| {
+            value
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })?;
     if code.trim().is_empty() {
         return None;
     }
@@ -8480,10 +8474,7 @@ fn adopt_speculative_preflight_from_slot(
     }
 }
 
-async fn cancel_and_adopt_speculative(
-    startup: &mut TuiStartup,
-    job: &mut Option<SpeculativeJob>,
-) {
+async fn cancel_and_adopt_speculative(startup: &mut TuiStartup, job: &mut Option<SpeculativeJob>) {
     let Some(current) = job.take() else {
         return;
     };
@@ -8553,9 +8544,10 @@ fn maybe_spawn_speculative(
     if !policy.enabled || !policy.speculative || history.len() < 4 {
         return;
     }
-    let already_compacted = history.last().is_some_and(|message| {
-        slim_core::context::compaction_summary_text(message).is_some()
-    }) || handle.is_already_compacted(history);
+    let already_compacted = history
+        .last()
+        .is_some_and(|message| slim_core::context::compaction_summary_text(message).is_some())
+        || handle.is_already_compacted(history);
     if already_compacted {
         return;
     }
@@ -8598,8 +8590,7 @@ fn maybe_spawn_speculative(
     {
         return;
     }
-    let Some(prep) =
-        slim_core::context::prepare_compaction(history, &effective_settings, usage)
+    let Some(prep) = slim_core::context::prepare_compaction(history, &effective_settings, usage)
     else {
         return;
     };
@@ -8615,7 +8606,10 @@ fn maybe_spawn_speculative(
     options.steer_inbox = None;
     let job_cancel = cancel.clone();
     let task_sink = sink.clone();
-    let persist_path = startup.persist_sessions.then(|| startup.resume_path.clone()).flatten();
+    let persist_path = startup
+        .persist_sessions
+        .then(|| startup.resume_path.clone())
+        .flatten();
     let updated_preflight: Arc<std::sync::Mutex<Option<SessionPreflight>>> =
         Arc::new(std::sync::Mutex::new(None));
     let updated_preflight_tx = Arc::clone(&updated_preflight);
@@ -8625,7 +8619,8 @@ fn maybe_spawn_speculative(
     let write_done_task = Arc::clone(&write_done);
     let task = tokio::spawn(async move {
         if let Ok(Some(spec)) =
-            crate::headless::execute_speculative_compaction(request, options, job_cancel.clone()).await
+            crate::headless::execute_speculative_compaction(request, options, job_cancel.clone())
+                .await
         {
             let spec_for_disk = persist_path.as_ref().map(|_| spec.clone());
             handle.store_speculative(spec);
@@ -9091,6 +9086,7 @@ fn start_active_run(
         run_id,
         admission,
         cancellation_from_preparation: false,
+        ignored_prep_cancel: false,
         task,
         projector,
         projector_done,
@@ -9105,17 +9101,86 @@ fn start_active_run(
     })
 }
 
-/// Esc escalation window while a run is active (Claude Code / OpenCode parity):
-/// first Esc asks via the cancellation token (graceful, partial work kept), a
-/// second Esc inside the window forces (`task.abort()`, no grace period) for
-/// hung tool calls that ignore the token.
-const ESC_FORCE_WINDOW: Duration = Duration::from_secs(1);
 /// Grace after the first Esc for the run to observe the cancellation token
 /// before the worker forces the abort (also the backstop for the L2 path).
 const ESC_GRACE_PERIOD: Duration = Duration::from_secs(2);
+/// Esc escalation window while a run is active (Claude Code / OpenCode parity):
+/// first Esc asks via the cancellation token (graceful, partial work kept), a
+/// second Esc inside the grace period forces (`task.abort()`, no grace period)
+/// for hung tool calls that ignore the token, with no dead zone before timeout.
+const ESC_FORCE_WINDOW: Duration = ESC_GRACE_PERIOD;
 
 fn esc_forces_quit(last_esc_at: Option<Instant>, now: Instant) -> bool {
     last_esc_at.is_some_and(|at| now.duration_since(at) <= ESC_FORCE_WINDOW)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActiveCancelOutcome {
+    IgnoredPrepFollowup,
+    GracefulRequested,
+    ForceAbort,
+    NoActiveRun,
+}
+
+fn handle_active_cancel_prompt_preparation(
+    active: &mut Option<ActiveRun>,
+    admission: PromptAdmission,
+    last_esc_at: &mut Option<Instant>,
+    now: Instant,
+    sink: &EventSink,
+) {
+    if let Some(run) = active
+        .as_mut()
+        .filter(|run| run.admission == Some(admission))
+    {
+        if !run.cancellation_from_preparation {
+            run.cancellation_from_preparation = true;
+            run.cancellation.cancel();
+            last_esc_at.get_or_insert(now);
+            let run_id = run.run_id;
+            let _ = sink.send_control(UiEvent::CancellationRequested { run_id });
+            let _ = sink.send_control(UiEvent::CancellationStarted { run_id });
+        }
+        run.ignored_prep_cancel = true;
+    } else {
+        let _ = sink.send(UiEvent::Notification {
+            message: "No matching prompt preparation is active".into(),
+        });
+    }
+}
+
+fn handle_active_cancel_run(
+    active: &mut Option<ActiveRun>,
+    last_esc_at: &mut Option<Instant>,
+    now: Instant,
+    sink: &EventSink,
+) -> ActiveCancelOutcome {
+    if active
+        .as_mut()
+        .is_some_and(|run| std::mem::take(&mut run.ignored_prep_cancel))
+    {
+        return ActiveCancelOutcome::IgnoredPrepFollowup;
+    }
+    if esc_forces_quit(*last_esc_at, now) || last_esc_at.is_some() {
+        return ActiveCancelOutcome::ForceAbort;
+    }
+    if let Some(run) = active.as_mut() {
+        let run_id = run.run_id;
+        run.cancellation.cancel();
+        last_esc_at.get_or_insert(now);
+        let _ = sink.send_control(UiEvent::CancellationRequested { run_id });
+        // The host has accepted the cancellation token and
+        // started unwinding the active run. RunCancelled
+        // remains the terminal confirmation.
+        let _ = sink.send_control(UiEvent::CancellationStarted { run_id });
+        // Hint only: try_send so a full lane (backpressure)
+        // can never wedge the cancel path itself.
+        let _ = sink.try_send(UiEvent::Notification {
+            message: "Interrupção solicitada para a execução atual".into(),
+        });
+        return ActiveCancelOutcome::GracefulRequested;
+    }
+    ActiveCancelOutcome::NoActiveRun
 }
 
 async fn abort_active(
@@ -9467,11 +9532,7 @@ mod context_telemetry_tests {
 mod idle_compaction_tests {
     use super::*;
 
-    fn test_sink() -> (
-        EventSink,
-        mpsc::Receiver<UiEvent>,
-        mpsc::Receiver<UiEvent>,
-    ) {
+    fn test_sink() -> (EventSink, mpsc::Receiver<UiEvent>, mpsc::Receiver<UiEvent>) {
         let (control_tx, control_rx) = mpsc::sync_channel::<UiEvent>(64);
         let (data_tx, data_rx) = mpsc::sync_channel::<UiEvent>(64);
         let sink = EventSink {

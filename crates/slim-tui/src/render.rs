@@ -607,82 +607,78 @@ impl<'a> HeightIndex<'a> {
         prev_memo: Option<Arc<HeightIndexMemo>>,
         dirty_from: usize,
     ) -> Self {
-        let resume = prev_memo
-            .filter(|_| dirty_from > 0)
-            .and_then(|prev| {
-                if prev.spans.is_empty()
-                    || dirty_from > prev.block_count
-                    || prev.block_count > blocks.len()
-                {
-                    return None;
-                }
-                let span_idx = prev
-                    .spans
-                    .partition_point(|&(_, _, _, end)| end <= dirty_from);
-                let mut resume_span_idx = span_idx.saturating_sub(1);
-                let is_groupable_span = |idx: usize| -> bool {
-                    let (_, _, start, end) = prev.spans[idx];
-                    blocks.get(start..end).is_some_and(|slice| {
-                        slice.iter().all(|block| {
-                            matches!(
-                                block.kind(),
-                                BlockKind::Tool(_)
-                                    | BlockKind::Thinking(_)
-                                    | BlockKind::QueuedUser(_)
-                            )
-                        })
-                    })
-                };
-                // Step back across contiguous spans that can group or bridge with
-                // blocks at or after `dirty_from` (e.g. Tool -> Thinking -> Tool).
-                while resume_span_idx > 0 && is_groupable_span(resume_span_idx) {
-                    resume_span_idx -= 1;
-                }
-                if resume_span_idx == 0 {
-                    return None;
-                }
-                let (resume_prefix, _, resume_block_idx, _) = prev.spans[resume_span_idx];
-                if resume_block_idx == 0 || resume_block_idx > blocks.len() {
-                    return None;
-                }
-                Some((prev, resume_span_idx, resume_prefix, resume_block_idx))
-            });
-
-        let (mut block_rows, mut spans, mut prefix, mut index) = if let Some((
-            prev,
-            resume_span_idx,
-            resume_prefix,
-            resume_block_idx,
-        )) = resume
-        {
-            // Mutate the prior memo in-place when uniquely owned (99.9% of
-            // streaming frames), avoiding O(N) HashMap clones & Vec reallocs.
-            match Arc::try_unwrap(prev) {
-                Ok(mut owned) => {
-                    for block in &blocks[resume_block_idx..] {
-                        owned.block_rows.remove(&block.id);
-                    }
-                    owned.spans.truncate(resume_span_idx);
-                    (owned.block_rows, owned.spans, resume_prefix, resume_block_idx)
-                }
-                Err(shared) => {
-                    let mut block_rows = shared.block_rows.clone();
-                    for block in &blocks[resume_block_idx..] {
-                        block_rows.remove(&block.id);
-                    }
-                    let mut spans = Vec::with_capacity(blocks.len());
-                    spans.extend_from_slice(&shared.spans[..resume_span_idx]);
-                    (block_rows, spans, resume_prefix, resume_block_idx)
-                }
+        let resume = prev_memo.filter(|_| dirty_from > 0).and_then(|prev| {
+            if prev.spans.is_empty()
+                || dirty_from > prev.block_count
+                || prev.block_count > blocks.len()
+            {
+                return None;
             }
-        } else {
-            (
-                HashMap::with_capacity(blocks.len()),
-                Vec::with_capacity(blocks.len()),
-                0u64,
-                0usize,
-            )
-        };
+            let span_idx = prev
+                .spans
+                .partition_point(|&(_, _, _, end)| end <= dirty_from);
+            let mut resume_span_idx = span_idx.saturating_sub(1);
+            let is_groupable_span = |idx: usize| -> bool {
+                let (_, _, start, end) = prev.spans[idx];
+                blocks.get(start..end).is_some_and(|slice| {
+                    slice.iter().all(|block| {
+                        matches!(
+                            block.kind(),
+                            BlockKind::Tool(_) | BlockKind::Thinking(_) | BlockKind::QueuedUser(_)
+                        )
+                    })
+                })
+            };
+            // Step back across contiguous spans that can group or bridge with
+            // blocks at or after `dirty_from` (e.g. Tool -> Thinking -> Tool).
+            while resume_span_idx > 0 && is_groupable_span(resume_span_idx) {
+                resume_span_idx -= 1;
+            }
+            if resume_span_idx == 0 {
+                return None;
+            }
+            let (resume_prefix, _, resume_block_idx, _) = prev.spans[resume_span_idx];
+            if resume_block_idx == 0 || resume_block_idx > blocks.len() {
+                return None;
+            }
+            Some((prev, resume_span_idx, resume_prefix, resume_block_idx))
+        });
+
+        let (mut block_rows, mut spans, mut prefix, mut index) =
+            if let Some((prev, resume_span_idx, resume_prefix, resume_block_idx)) = resume {
+                // Mutate the prior memo in-place when uniquely owned (99.9% of
+                // streaming frames), avoiding O(N) HashMap clones & Vec reallocs.
+                match Arc::try_unwrap(prev) {
+                    Ok(mut owned) => {
+                        for block in &blocks[resume_block_idx..] {
+                            owned.block_rows.remove(&block.id);
+                        }
+                        owned.spans.truncate(resume_span_idx);
+                        (
+                            owned.block_rows,
+                            owned.spans,
+                            resume_prefix,
+                            resume_block_idx,
+                        )
+                    }
+                    Err(shared) => {
+                        let mut block_rows = shared.block_rows.clone();
+                        for block in &blocks[resume_block_idx..] {
+                            block_rows.remove(&block.id);
+                        }
+                        let mut spans = Vec::with_capacity(blocks.len());
+                        spans.extend_from_slice(&shared.spans[..resume_span_idx]);
+                        (block_rows, spans, resume_prefix, resume_block_idx)
+                    }
+                }
+            } else {
+                (
+                    HashMap::with_capacity(blocks.len()),
+                    Vec::with_capacity(blocks.len()),
+                    0u64,
+                    0usize,
+                )
+            };
         let mut pending_heights = Vec::new();
         while index < blocks.len() {
             let block = &blocks[index];
@@ -1214,8 +1210,9 @@ pub struct WrapCache {
     /// one pulldown-cmark parse feeds both row counting and body rendering.
     #[allow(clippy::type_complexity)]
     projections: Vec<((u64, u64, u16, u8), Arc<Vec<LogicalLine>>)>,
-    /// The projected stable prefix of the body being streamed.
-    streaming_prefix: Option<StreamingPrefix>,
+    /// The projected stable prefixes of the body being streamed (capped at 2
+    /// slots so alternating between `width` and `width - 1` keeps both warm).
+    streaming_prefixes: Vec<StreamingPrefix>,
     /// Built height indexes keyed by (content rev, fold rev, width).
     height_indexes: HashMap<(u64, u64, u16), Arc<HeightIndexMemo>>,
     /// Transcript search results keyed by (query, filter, content rev).
@@ -1412,13 +1409,7 @@ impl WrapCache {
         // (same width, older content_rev), allowing `build_incremental` to mutate
         // its HashMap and Vec in place via `Arc::try_unwrap`.
         let prev_memo = prev_key.and_then(|k| self.height_indexes.remove(&k));
-        let index = HeightIndex::build_incremental(
-            blocks,
-            width,
-            self,
-            prev_memo,
-            dirty_from,
-        );
+        let index = HeightIndex::build_incremental(blocks, width, self, prev_memo, dirty_from);
         self.height_indexes.retain(|(c, f, w), _| {
             *f == fold_rev && (*c == content_rev || (*c >= dirty_base_content_rev && *w != width))
         });
@@ -1541,9 +1532,9 @@ impl WrapCache {
         }
         // The prefix keeps its row count; only the tail is counted again.
         let (prefix_rows, gap) = self
-            .streaming_prefix
-            .as_ref()
-            .filter(|prefix| prefix.identity == block.cache_identity() && prefix.width == width)
+            .streaming_prefixes
+            .iter()
+            .find(|prefix| prefix.identity == block.cache_identity() && prefix.width == width)
             .map_or((0, 0), |prefix| {
                 let gap = usize::from(
                     prefix.open_fence.is_none()
@@ -1582,9 +1573,9 @@ impl WrapCache {
                 .collect()
         };
         let Some(prefix) = self
-            .streaming_prefix
-            .as_mut()
-            .filter(|prefix| prefix.identity == block.cache_identity() && prefix.width == width)
+            .streaming_prefixes
+            .iter_mut()
+            .find(|prefix| prefix.identity == block.cache_identity() && prefix.width == width)
             .filter(|prefix| !prefix.lines.is_empty())
         else {
             return (
@@ -1629,8 +1620,8 @@ impl WrapCache {
         if tail.is_empty() {
             return (prefix_arc, false, Vec::new());
         }
-        let gap = prefix.open_fence.is_none()
-            && crate::markdown::needs_gap_between(&prefix.lines, &tail);
+        let gap =
+            prefix.open_fence.is_none() && crate::markdown::needs_gap_between(&prefix.lines, &tail);
         let tail_lines = indent_rows(crate::markdown::render_projected(&tail, width, styles));
         (prefix_arc, gap, tail_lines)
     }
@@ -1694,18 +1685,36 @@ impl WrapCache {
     /// reply costs its tail per frame, not its whole length. Open fenced code
     /// blocks advance line-by-line and are replaced with a full parse once
     /// closed.
+    fn store_streaming_prefix(&mut self, prefix: StreamingPrefix) {
+        if let Some(pos) = self
+            .streaming_prefixes
+            .iter()
+            .position(|stored| stored.identity == prefix.identity && stored.width == prefix.width)
+        {
+            self.streaming_prefixes.remove(pos);
+        }
+        if self.streaming_prefixes.len() >= 2 {
+            self.streaming_prefixes.remove(0);
+        }
+        self.streaming_prefixes.push(prefix);
+    }
+
     fn streaming_projection(&mut self, identity: u64, text: &str, width: u16) -> Vec<LogicalLine> {
-        let kept = self.streaming_prefix.take().filter(|prefix| {
-            prefix.identity == identity
-                && prefix.width == width
-                && prefix.len <= text.len()
-                && text.is_char_boundary(prefix.len)
-                && prefix.open_fence.as_ref().is_none_or(|fence| {
-                    fence.start == prefix.len
-                        && fence.projected_end <= text.len()
-                        && text.is_char_boundary(fence.projected_end)
-                })
-        });
+        let existing_idx = self
+            .streaming_prefixes
+            .iter()
+            .position(|prefix| prefix.identity == identity && prefix.width == width);
+        let kept = existing_idx
+            .map(|idx| self.streaming_prefixes.remove(idx))
+            .filter(|prefix| {
+                prefix.len <= text.len()
+                    && text.is_char_boundary(prefix.len)
+                    && prefix.open_fence.as_ref().is_none_or(|fence| {
+                        fence.start == prefix.len
+                            && fence.projected_end <= text.len()
+                            && text.is_char_boundary(fence.projected_end)
+                    })
+            });
         let mut prefix = kept.unwrap_or_else(|| StreamingPrefix {
             identity,
             width,
@@ -1753,7 +1762,7 @@ impl WrapCache {
                     fence.marker,
                 );
                 prefix.open_fence = Some(fence);
-                self.streaming_prefix = Some(prefix);
+                self.store_streaming_prefix(prefix);
                 return tail;
             }
         }
@@ -1813,13 +1822,13 @@ impl WrapCache {
                     start_info.diff,
                     start_info.marker,
                 );
-                self.streaming_prefix = Some(prefix);
+                self.store_streaming_prefix(prefix);
                 return tail;
             }
         }
 
         let tail = crate::markdown::project_markdown(&text[prefix.len..], width);
-        self.streaming_prefix = Some(prefix);
+        self.store_streaming_prefix(prefix);
         tail
     }
 
@@ -2366,7 +2375,7 @@ impl Default for WrapCache {
             scratch_bodies: Vec::new(),
             scratch_raw_bodies: Vec::new(),
             projections: Vec::new(),
-            streaming_prefix: None,
+            streaming_prefixes: Vec::new(),
             height_indexes: HashMap::new(),
             search_memo: None,
             selected_memo: None,
@@ -2737,9 +2746,7 @@ mod height_cache_tests {
             text: "última".into(),
         });
         for chunk in ["linha 1\n", "linha 2\n", "linha 3"] {
-            state.apply_event(crate::api::UiEvent::AssistantDelta {
-                text: chunk.into(),
-            });
+            state.apply_event(crate::api::UiEvent::AssistantDelta { text: chunk.into() });
             let inc = inc_cache.height_index(
                 state.blocks(),
                 state.revisions.content,
@@ -2756,7 +2763,10 @@ mod height_cache_tests {
                 assert_eq!(inc.entry_start(span_idx), full.entry_start(span_idx));
             }
             for block in state.blocks() {
-                assert_eq!(inc.prefix_for_block(&block.id), full.prefix_for_block(&block.id));
+                assert_eq!(
+                    inc.prefix_for_block(&block.id),
+                    full.prefix_for_block(&block.id)
+                );
             }
             state.clear_dirty_from_block();
         }
@@ -2815,9 +2825,7 @@ mod height_cache_tests {
         });
         state.apply_event(crate::api::UiEvent::AssistantEnded);
 
-        state.apply_event(crate::api::UiEvent::UserMessageAdded {
-            text: "hi".into(),
-        });
+        state.apply_event(crate::api::UiEvent::UserMessageAdded { text: "hi".into() });
         let b1 = crate::api::ToolBatchId("b1".into());
         let c1 = crate::api::ToolCallId("c1".into());
         state.apply_event(crate::api::UiEvent::ToolStarted {
@@ -2881,5 +2889,114 @@ mod height_cache_tests {
         assert_eq!(inc.total_rows, full.total_rows);
         // [User(0), Assistant(1), User(2), grouped Tool(3)..Tool(5)]
         assert_eq!(inc.len(), 4);
+    }
+
+    #[test]
+    fn streaming_prefix_stays_warm_across_width_alternation() {
+        use ratatui::style::Style;
+        use ratatui::text::Span;
+
+        let mut state = AppState::new();
+        state.apply_event(crate::api::UiEvent::UserMessageAdded {
+            text: "pergunta".into(),
+        });
+
+        let mut cache = WrapCache::default();
+        let w = 40u16;
+        let styles = MarkdownStyles {
+            text: Style::default(),
+            h1: Style::default(),
+            h2: Style::default(),
+            h3: Style::default(),
+            link: Style::default(),
+            code: Style::default(),
+            code_block: Style::default(),
+            code_rail: Style::default(),
+            code_label: Style::default(),
+            diff_add: Style::default(),
+            diff_remove: Style::default(),
+            diff_add_bg: Style::default(),
+            diff_remove_bg: Style::default(),
+            quote: Style::default(),
+        };
+        let indent = Span::styled("    ", Style::default());
+
+        let mut crossed_viewport = false;
+        let mut prev_len_w = 0usize;
+        let mut prev_len_w_minus_1 = 0usize;
+        let mut alternations = 0usize;
+
+        for i in 0..30 {
+            state.apply_event(crate::api::UiEvent::AssistantDelta {
+                text: format!("Parágrafo {i} com texto suficiente para quebrar e avançar.\n\n"),
+            });
+            let idx_w = cache.height_index(
+                state.blocks(),
+                state.revisions.content,
+                state.revisions.fold,
+                w,
+                state.dirty_from_block(),
+                state.dirty_base_content_rev(),
+            );
+            if idx_w.total_rows > 20 {
+                crossed_viewport = true;
+                let _ = cache.height_index(
+                    state.blocks(),
+                    state.revisions.content,
+                    state.revisions.fold,
+                    w - 1,
+                    state.dirty_from_block(),
+                    state.dirty_base_content_rev(),
+                );
+                let assistant = state.blocks().last().expect("assistant block");
+                let text = match assistant.kind() {
+                    BlockKind::Assistant(text) => text.as_str(),
+                    _ => unreachable!(),
+                };
+                let (prefix_arc, gap, tail) = cache.streaming_body_parts(
+                    assistant,
+                    text,
+                    super::assistant_text_width(w - 1),
+                    styles,
+                    indent.clone(),
+                );
+                let parts_rows =
+                    prefix_arc.as_ref().map_or(0, |arc| arc.len()) + usize::from(gap) + tail.len();
+                let measured_rows =
+                    cache.markdown_rows(assistant, text, super::assistant_text_width(w - 1));
+                assert_eq!(parts_rows, measured_rows);
+
+                let id = assistant.cache_identity();
+                let body_w = super::assistant_text_width(w);
+                let body_w1 = super::assistant_text_width(w - 1);
+                let len_w = cache
+                    .streaming_prefixes
+                    .iter()
+                    .find(|p| p.identity == id && p.width == body_w)
+                    .map_or(0, |p| p.len);
+                let len_w1 = cache
+                    .streaming_prefixes
+                    .iter()
+                    .find(|p| p.identity == id && p.width == body_w1)
+                    .map_or(0, |p| p.len);
+                assert!(len_w > 0, "prefix at width {body_w} should stay warm");
+                assert!(len_w1 > 0, "prefix at width {body_w1} should stay warm");
+                assert!(
+                    len_w >= prev_len_w,
+                    "prefix at width {body_w} reset from {prev_len_w} to {len_w}"
+                );
+                assert!(
+                    len_w1 >= prev_len_w_minus_1,
+                    "prefix at width {body_w1} reset from {prev_len_w_minus_1} to {len_w1}"
+                );
+                prev_len_w = len_w;
+                prev_len_w_minus_1 = len_w1;
+                alternations += 1;
+            }
+            state.clear_dirty_from_block();
+        }
+        assert!(crossed_viewport);
+        assert!(alternations >= 5);
+        assert_eq!(cache.streaming_prefixes.len(), 2);
     }
 }

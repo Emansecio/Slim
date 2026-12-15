@@ -247,16 +247,38 @@ impl ToolPhaseLedger {
             return Err(ToolPhaseError::LegacyToolPhase);
         }
         AttemptLedger::validate(records).map_err(|_| ToolPhaseError::InvalidRecords)?;
-        let mut ledger = Self::default();
-        for record in records {
-            ledger.apply(record)?;
-        }
+        Self::from_validated_records(records)
+    }
+
+    pub(crate) fn from_validated_records(
+        records: &[DurableRecord],
+    ) -> Result<Self, ToolPhaseError> {
+        let mut ledger = Self::build_validated(records)?;
         ledger.records = records.to_vec();
         Ok(ledger)
     }
 
     pub fn validate(records: &[DurableRecord]) -> Result<(), ToolPhaseError> {
-        Self::from_records(records).map(|_| ())
+        if records.iter().any(is_legacy_tool_phase) {
+            return Err(ToolPhaseError::LegacyToolPhase);
+        }
+        AttemptLedger::validate(records).map_err(|_| ToolPhaseError::InvalidRecords)?;
+        Self::validate_after_attempts(records)
+    }
+
+    pub(crate) fn validate_after_attempts(records: &[DurableRecord]) -> Result<(), ToolPhaseError> {
+        Self::build_validated(records).map(|_| ())
+    }
+
+    fn build_validated(records: &[DurableRecord]) -> Result<Self, ToolPhaseError> {
+        if records.iter().any(is_legacy_tool_phase) {
+            return Err(ToolPhaseError::LegacyToolPhase);
+        }
+        let mut ledger = Self::default();
+        for record in records {
+            ledger.apply(record)?;
+        }
+        Ok(ledger)
     }
 
     pub(crate) fn apply_record(&mut self, record: &DurableRecord) -> Result<(), ToolPhaseError> {

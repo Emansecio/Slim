@@ -54,6 +54,13 @@ pub use tui::{
     EmbeddedRuntimeExtras, TuiError, TuiRuntimeHandle,
 };
 
+pub fn is_workspace_trusted(workspace: &std::path::Path) -> bool {
+    crate::mcp::trust::TrustStore::default_store()
+        .ok()
+        .and_then(|store| store.decision(workspace).ok().flatten())
+        == Some(crate::mcp::trust::TrustDecision::Trusted)
+}
+
 pub(crate) fn canonical_provider_model(
     kind: slim_core::provider::ProviderKind,
     model: &str,

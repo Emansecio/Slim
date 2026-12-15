@@ -131,6 +131,7 @@ pub enum DecodedEvent {
 #[derive(Clone, Debug, Default)]
 pub struct PasteStreamDecoder {
     pasting: bool,
+    capped: bool,
     /// Progress (1..=5 matched so far) through the marker being tracked:
     /// `\x1b[200~` outside a paste, `\x1b[201~` inside one.
     marker_progress: usize,
@@ -219,10 +220,12 @@ impl PasteStreamDecoder {
                 self.pending.clear();
                 if self.pasting {
                     self.pasting = false;
+                    self.capped = false;
                     self.payload_chars = 0;
                     return vec![DecodedEvent::Paste(std::mem::take(&mut self.payload))];
                 }
                 self.pasting = true;
+                self.capped = false;
                 self.payload.clear();
                 self.payload_chars = 0;
             }
@@ -232,10 +235,10 @@ impl PasteStreamDecoder {
         // is re-evaluated (it may itself open a new marker).
         let mut flushed = Vec::new();
         if self.pasting {
-            for held in self.pending.drain(..) {
+            let pending = std::mem::take(&mut self.pending);
+            for held in pending {
                 if let Some(character) = paste_char(held.code) {
-                    self.payload.push(character);
-                    self.payload_chars += 1;
+                    self.push_paste_char(character);
                 }
             }
         } else {
@@ -250,6 +253,19 @@ impl PasteStreamDecoder {
         flushed
     }
 
+    fn push_paste_char(&mut self, character: char) {
+        if self.capped {
+            return;
+        }
+        if self.payload_chars < crate::composer::MAX_DRAFT_CHARS {
+            self.payload.push(character);
+            self.payload_chars += 1;
+        }
+        if self.payload_chars >= crate::composer::MAX_DRAFT_CHARS {
+            self.capped = true;
+        }
+    }
+
     fn feed_paste(&mut self, key: KeyEvent) -> Vec<DecodedEvent> {
         if is_marker_key(key, 0, self.pasting) {
             self.pending.push(key);
@@ -258,13 +274,7 @@ impl PasteStreamDecoder {
         }
         match paste_char(key.code) {
             Some(character) => {
-                self.payload.push(character);
-                self.payload_chars += 1;
-                if self.payload_chars >= crate::composer::MAX_DRAFT_CHARS {
-                    self.pasting = false;
-                    self.payload_chars = 0;
-                    return vec![DecodedEvent::Paste(std::mem::take(&mut self.payload))];
-                }
+                self.push_paste_char(character);
                 Vec::new()
             }
             None => vec![DecodedEvent::Event(Event::Key(key))],
@@ -406,7 +416,25 @@ mod tests {
                 }
             }
         }
-        let payload = emitted.expect("draft-size cap flushes the paste");
+        assert!(
+            emitted.is_none(),
+            "capped paste stays open until closing marker"
+        );
+        for code in [
+            KeyCode::Esc,
+            KeyCode::Char('['),
+            KeyCode::Char('2'),
+            KeyCode::Char('0'),
+            KeyCode::Char('1'),
+            KeyCode::Char('~'),
+        ] {
+            for decoded in decoder.feed(Event::Key(key(code)), false) {
+                if let DecodedEvent::Paste(payload) = decoded {
+                    emitted = Some(payload);
+                }
+            }
+        }
+        let payload = emitted.expect("closing marker flushes the capped paste");
         assert_eq!(
             payload.chars().count(),
             crate::composer::MAX_DRAFT_CHARS,
@@ -417,6 +445,65 @@ mod tests {
         assert_eq!(
             decoder.feed(press.clone(), false),
             vec![DecodedEvent::Event(press)]
+        );
+    }
+
+    #[test]
+    fn key_paste_cap_discards_overflow_including_newlines_until_closing_marker() {
+        let mut decoder = PasteStreamDecoder::default();
+        let mut events = Vec::new();
+        for code in [
+            KeyCode::Esc,
+            KeyCode::Char('['),
+            KeyCode::Char('2'),
+            KeyCode::Char('0'),
+            KeyCode::Char('0'),
+            KeyCode::Char('~'),
+        ] {
+            events.extend(decoder.feed(Event::Key(key(code)), false));
+        }
+        for _ in 0..crate::composer::MAX_DRAFT_CHARS {
+            events.extend(decoder.feed(Event::Key(key(KeyCode::Char('a'))), false));
+        }
+        // Feed 10 overflow chars including Enter and a mismatched Esc prefix.
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Char('b'),
+            KeyCode::Char('c'),
+            KeyCode::Enter,
+            KeyCode::Char('d'),
+            KeyCode::Char('e'),
+            KeyCode::Char('f'),
+            KeyCode::Char('g'),
+            KeyCode::Char('h'),
+        ] {
+            events.extend(decoder.feed(Event::Key(key(code)), true));
+        }
+        for code in [
+            KeyCode::Esc,
+            KeyCode::Char('['),
+            KeyCode::Char('2'),
+            KeyCode::Char('0'),
+            KeyCode::Char('1'),
+            KeyCode::Char('~'),
+        ] {
+            events.extend(decoder.feed(Event::Key(key(code)), false));
+        }
+
+        let mut pastes = Vec::new();
+        let mut key_events = Vec::new();
+        for decoded in events {
+            match decoded {
+                DecodedEvent::Paste(payload) => pastes.push(payload),
+                DecodedEvent::Event(event) => key_events.push(event),
+            }
+        }
+        assert_eq!(pastes.len(), 1);
+        assert_eq!(pastes[0].chars().count(), crate::composer::MAX_DRAFT_CHARS);
+        assert!(
+            key_events.is_empty(),
+            "overflow paste must emit 0 Enter/Esc key events, got {key_events:?}"
         );
     }
 }

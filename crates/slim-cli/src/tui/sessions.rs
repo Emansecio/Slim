@@ -3,6 +3,7 @@
 //! read (headers, heads); the sidecar and the rewind child are the only files
 //! written, both inside the directory of the session they belong to.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,8 +19,9 @@ use slim_core::session::{
 use slim_tui::api::{SessionListItem, TurnListItem, UiCommand, UiEvent};
 
 use super::{
-    read_session_header, selected_from_preflight, switch_session, system_time_nanos,
-    tui_session_id, workspace_sessions_dir, EventSink, SkillNameMemo, TuiStartup, UserShellContext,
+    read_session_header, read_session_header_and_metadata, selected_from_preflight, switch_session,
+    system_time_nanos, tui_session_id, workspace_sessions_dir, EventSink, SkillNameMemo,
+    TuiStartup, UserShellContext,
 };
 
 /// Terminal cells a session title may take (the rail and picker show it on one line).
@@ -72,6 +74,7 @@ pub(super) fn scan_tui_sessions(workspace_root: &Path) -> Result<Vec<SessionCand
         return Ok(Vec::new());
     };
     let mut candidates = Vec::new();
+    let mut cwd_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
 
     for entry in fs::read_dir(&sessions).map_err(|error| format!("read sessions: {error}"))? {
         let entry = entry.map_err(|error| format!("read session entry: {error}"))?;
@@ -89,7 +92,7 @@ pub(super) fn scan_tui_sessions(workspace_root: &Path) -> Result<Vec<SessionCand
             Ok(path) if path.starts_with(&sessions) => path,
             _ => continue,
         };
-        let Some(header) = read_session_header(&canonical_path) else {
+        let Some((header, metadata)) = read_session_header_and_metadata(&canonical_path) else {
             continue;
         };
         if !header.id.starts_with("tui-")
@@ -97,15 +100,13 @@ pub(super) fn scan_tui_sessions(workspace_root: &Path) -> Result<Vec<SessionCand
         {
             continue;
         }
-        let header_cwd = match fs::canonicalize(&header.cwd) {
-            Ok(cwd) => cwd,
-            Err(_) => continue,
-        };
-        if header_cwd != canonical_workspace {
+        let header_cwd = cwd_cache
+            .entry(header.cwd.clone())
+            .or_insert_with(|| fs::canonicalize(&header.cwd).ok());
+        if header_cwd.as_ref() != Some(&canonical_workspace) {
             continue;
         }
         let created = header.timestamp.parse::<u128>().unwrap_or(0);
-        let metadata = fs::metadata(&canonical_path).ok();
         let modified = metadata
             .as_ref()
             .and_then(|metadata| metadata.modified().ok())
@@ -134,14 +135,30 @@ pub(super) fn valid_tui_session_id(id: &str) -> bool {
         })
 }
 
+fn session_lock_path(path: &Path) -> PathBuf {
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    PathBuf::from(lock_os)
+}
+
 /// True when another process holds the session's write lock. Probes the
 /// existing `<file>.lock` without creating it, and releases at once, so
 /// nothing is stolen, kept or left behind. Concurrent probes do not exclude
 /// each other (shared lock, shared access), unlike the writer's exclusive one.
 pub(super) fn session_in_use(path: &Path) -> bool {
-    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let lock_path = session_lock_path(path);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
+            return true;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    }
     let mut options = fs::OpenOptions::new();
     options.write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0x1 | 0x2);
     match options.open(&lock_path) {
@@ -366,9 +383,7 @@ pub(super) fn fork_rewind_child(
     for _ in 0..16 {
         let child_id = tui_session_id(timestamp);
         match slim_core::session::fork_session_before_turn_from_preflight(
-            preflight,
-            turn.index,
-            &child_id,
+            preflight, turn.index, &child_id,
         ) {
             Ok((child, child_preflight)) => {
                 return Ok(RewoundSession {
@@ -567,10 +582,47 @@ pub(super) fn serve_turn_list(startup: &TuiStartup, sink: &EventSink, request_id
     );
 }
 
+fn resolve_session_by_id(workspace_root: &Path, id: &str) -> Result<Option<PathBuf>, String> {
+    if !valid_tui_session_id(id) {
+        return Ok(None);
+    }
+    let canonical_workspace =
+        fs::canonicalize(workspace_root).map_err(|error| format!("workspace path: {error}"))?;
+    let Some(sessions) = workspace_sessions_dir(&canonical_workspace, false)? else {
+        return Ok(None);
+    };
+    let path = sessions.join(format!("{id}.jsonl"));
+    let Ok(metadata) = fs::symlink_metadata(&path) else {
+        return Ok(None);
+    };
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return Ok(None);
+    }
+    let Ok(canonical_path) = fs::canonicalize(&path) else {
+        return Ok(None);
+    };
+    if !canonical_path.starts_with(&sessions) {
+        return Ok(None);
+    }
+    let Some(header) = read_session_header(&canonical_path) else {
+        return Ok(None);
+    };
+    if header.id != id {
+        return Ok(None);
+    }
+    let Ok(header_cwd) = fs::canonicalize(&header.cwd) else {
+        return Ok(None);
+    };
+    if header_cwd != canonical_workspace {
+        return Ok(None);
+    }
+    Ok(Some(canonical_path))
+}
+
 /// `ResumeSession`: switches to the workspace session named `id`. The id is
-/// checked before it can name a path and must then be one of the scanner's
-/// candidates, so header, stem and workspace checks apply exactly as they do
-/// for automatic resume.
+/// checked before it can name a path and resolved directly to
+/// `<sessions>/<id>.jsonl` while enforcing the same symlink, containment,
+/// header, and workspace checks as the scanner.
 pub(super) async fn resume_session_by_id(
     startup: &mut TuiStartup,
     sink: &EventSink,
@@ -587,33 +639,30 @@ pub(super) async fn resume_session_by_id(
         .workspace_root
         .clone()
         .expect("workspace root initialized");
-    let candidates = match scan_tui_sessions(&workspace) {
-        Ok(candidates) => candidates,
+    let candidate_path = match resolve_session_by_id(&workspace, id) {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            notify(sink, "Sessão não encontrada neste diretório");
+            return;
+        }
         Err(message) => {
             notify(sink, message);
             return;
         }
     };
-    let Some(candidate) = candidates
-        .into_iter()
-        .find(|candidate| candidate.header.id == id)
-    else {
-        notify(sink, "Sessão não encontrada neste diretório");
-        return;
-    };
     let current = startup
         .resume_path
         .as_deref()
         .and_then(|path| fs::canonicalize(path).ok());
-    if current.as_deref() == Some(candidate.path.as_path()) {
+    if current.as_deref() == Some(candidate_path.as_path()) {
         notify(sink, "Esta já é a sessão atual");
         return;
     }
-    if session_in_use(&candidate.path) {
+    if session_in_use(&candidate_path) {
         notify(sink, "A sessão está em uso por outro processo");
         return;
     }
-    let selected = match preflight_session(&candidate.path)
+    let selected = match preflight_session(&candidate_path)
         .map_err(|error| format!("{REFUSED}: {error}"))
         .and_then(|preflight| selected_from_preflight(preflight, REFUSED))
     {
@@ -795,3 +844,113 @@ pub(super) async fn undo_last_rewind(
 }
 
 const REFUSED: &str = "Sessão não pode ser retomada";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slim_core::session::{DurableSessionHeader, JsonlRepo};
+
+    fn temp_workspace(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-sessions-5c9-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_header_session(path: &Path, id: &str, cwd: &Path) {
+        let header = DurableSessionHeader::new(
+            id,
+            "100",
+            cwd.to_string_lossy().into_owned(),
+            None,
+            None,
+        );
+        let _ = JsonlRepo::create(path, header).expect("create session");
+    }
+
+    #[test]
+    fn reg_5c_9_resolve_session_by_id_direct_and_rejects_symlink_or_wrong_cwd() {
+        let ws = temp_workspace("resolve");
+        let other_ws = temp_workspace("other");
+        let canonical_ws = fs::canonicalize(&ws).unwrap();
+        let sessions = workspace_sessions_dir(&canonical_ws, true)
+            .unwrap()
+            .unwrap();
+
+        let valid_path = sessions.join("tui-direct-1.jsonl");
+        write_header_session(&valid_path, "tui-direct-1", &canonical_ws);
+        assert_eq!(
+            resolve_session_by_id(&ws, "tui-direct-1").unwrap(),
+            Some(fs::canonicalize(&valid_path).unwrap())
+        );
+
+        let wrong_cwd_path = sessions.join("tui-wrong-cwd.jsonl");
+        write_header_session(&wrong_cwd_path, "tui-wrong-cwd", &other_ws);
+        assert_eq!(resolve_session_by_id(&ws, "tui-wrong-cwd").unwrap(), None);
+
+        let wrong_id_path = sessions.join("tui-wrong-id.jsonl");
+        write_header_session(&wrong_id_path, "tui-something-else", &canonical_ws);
+        assert_eq!(resolve_session_by_id(&ws, "tui-wrong-id").unwrap(), None);
+
+        #[cfg(unix)]
+        {
+            let target = other_ws.join("external.jsonl");
+            write_header_session(&target, "tui-symlink-1", &canonical_ws);
+            let link = sessions.join("tui-symlink-1.jsonl");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(resolve_session_by_id(&ws, "tui-symlink-1").unwrap(), None);
+        }
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&other_ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reg_5c_9_session_in_use_handles_non_utf8_paths_and_rejects_symlink_lock() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let ws = temp_workspace("non-utf8");
+        let raw_name = OsString::from_vec(b"tui-\xff-session.jsonl".to_vec());
+        let non_utf8_path = ws.join(&raw_name);
+        let lock_path = session_lock_path(&non_utf8_path);
+        let mut expected_lock = non_utf8_path.as_os_str().as_bytes().to_vec();
+        expected_lock.extend_from_slice(b".lock");
+        assert_eq!(lock_path.as_os_str().as_bytes(), expected_lock.as_slice());
+        assert_ne!(
+            PathBuf::from(format!("{}.lock", non_utf8_path.display())).as_os_str(),
+            lock_path.as_os_str()
+        );
+
+        // On filesystems that allow raw non-UTF-8 bytes (e.g. Linux), also verify lock probing.
+        let header = DurableSessionHeader::new(
+            "tui-nonutf8",
+            "100",
+            ws.to_string_lossy().into_owned(),
+            None,
+            None,
+        );
+        if let Ok(repo) = JsonlRepo::create(&non_utf8_path, header) {
+            assert!(session_in_use(&non_utf8_path));
+            drop(repo);
+            assert!(!session_in_use(&non_utf8_path));
+        }
+
+        // Symlinked .lock files must be treated as unsafe/in-use without following.
+        let normal_session = ws.join("tui-sym-lock.jsonl");
+        write_header_session(&normal_session, "tui-sym-lock", &ws);
+        let target = ws.join("unrelated.txt");
+        fs::write(&target, b"target").unwrap();
+        let sym_lock = session_lock_path(&normal_session);
+        let _ = fs::remove_file(&sym_lock);
+        std::os::unix::fs::symlink(&target, &sym_lock).unwrap();
+        assert!(session_in_use(&normal_session));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+}

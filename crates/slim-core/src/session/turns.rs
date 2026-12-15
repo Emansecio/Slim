@@ -267,7 +267,7 @@ pub fn peek_session(path: &Path, max_head_bytes: usize) -> io::Result<SessionPee
     } else {
         head.len()
     };
-    let first_prompt = head[..complete_end]
+    let mut first_prompt = head[..complete_end]
         .split(|byte| *byte == b'\n')
         .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
         .filter(|value| value.get("type").and_then(serde_json::Value::as_str) == Some("entry"))
@@ -279,6 +279,9 @@ pub fn peek_session(path: &Path, max_head_bytes: usize) -> io::Result<SessionPee
             prompt_preview(entry.get("content")?.as_str()?)
         })
         .next();
+    if first_prompt.is_none() && window_cut {
+        first_prompt = extract_truncated_user_prompt(&head[complete_end..]);
+    }
     Ok(SessionPeek {
         first_prompt,
         turns_hint: None,
@@ -386,4 +389,506 @@ fn prompt_preview(content: &str) -> Option<String> {
     let mut preview: String = line.chars().take(PROMPT_PREVIEW_CHARS - 1).collect();
     preview.push('…');
     Some(preview)
+}
+
+/// Safely extracts the first user prompt from a truncated JSONL line prefix
+/// when the record exceeds `max_head_bytes` (for example, due to a large
+/// `content_blocks` image payload or a long prompt).
+fn extract_truncated_user_prompt(prefix: &[u8]) -> Option<String> {
+    let mut cursor = JsonPrefixCursor::new(prefix);
+    cursor.skip_ws();
+    if !cursor.consume_byte(b'{') {
+        return None;
+    }
+
+    let mut is_entry: Option<bool> = None;
+    let mut is_user: Option<bool> = None;
+    let mut content_candidate: Option<String> = None;
+
+    loop {
+        cursor.skip_ws();
+        if cursor.peek() == Some(b'}') {
+            break;
+        }
+        let key = cursor.read_json_string_full()?;
+        cursor.skip_ws();
+        if !cursor.consume_byte(b':') {
+            return None;
+        }
+        cursor.skip_ws();
+        match key.as_str() {
+            "type" => {
+                let record_type = cursor.read_json_string_full()?;
+                if record_type != "entry" {
+                    return None;
+                }
+                is_entry = Some(true);
+            }
+            "entry" => {
+                if !cursor.consume_byte(b'{') {
+                    return None;
+                }
+                loop {
+                    cursor.skip_ws();
+                    if cursor.peek() == Some(b'}') {
+                        cursor.consume_byte(b'}');
+                        break;
+                    }
+                    let entry_key = cursor.read_json_string_full()?;
+                    cursor.skip_ws();
+                    if !cursor.consume_byte(b':') {
+                        return None;
+                    }
+                    cursor.skip_ws();
+                    match entry_key.as_str() {
+                        "role" => {
+                            let role = cursor.read_json_string_full()?;
+                            if role != "user" {
+                                return None;
+                            }
+                            is_user = Some(true);
+                        }
+                        "content" => {
+                            let can_stop_early = is_entry == Some(true) && is_user == Some(true);
+                            let (preview, closed) = cursor.read_content_preview(can_stop_early)?;
+                            content_candidate = preview;
+                            if can_stop_early {
+                                return content_candidate;
+                            }
+                            if !closed {
+                                return None;
+                            }
+                        }
+                        _ => {
+                            if !cursor.skip_json_value() {
+                                break;
+                            }
+                        }
+                    }
+                    cursor.skip_ws();
+                    if cursor.consume_byte(b',') {
+                        continue;
+                    }
+                    if cursor.consume_byte(b'}') {
+                        break;
+                    }
+                    return None;
+                }
+            }
+            _ => {
+                if !cursor.skip_json_value() {
+                    break;
+                }
+            }
+        }
+        cursor.skip_ws();
+        if cursor.consume_byte(b',') {
+            continue;
+        }
+        if cursor.consume_byte(b'}') {
+            break;
+        }
+        break;
+    }
+
+    if is_entry == Some(true) && is_user == Some(true) {
+        content_candidate
+    } else {
+        None
+    }
+}
+
+struct JsonPrefixCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonPrefixCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let byte = self.bytes.get(self.pos).copied()?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    fn consume_byte(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn next_json_string_char(&mut self) -> Result<Option<char>, ()> {
+        let Some(byte) = self.next_byte() else {
+            return Err(());
+        };
+        match byte {
+            b'"' => Ok(None),
+            b'\\' => {
+                let Some(esc) = self.next_byte() else {
+                    return Err(());
+                };
+                match esc {
+                    b'"' => Ok(Some('"')),
+                    b'\\' => Ok(Some('\\')),
+                    b'/' => Ok(Some('/')),
+                    b'b' => Ok(Some('\u{0008}')),
+                    b'f' => Ok(Some('\u{000C}')),
+                    b'n' => Ok(Some('\n')),
+                    b'r' => Ok(Some('\r')),
+                    b't' => Ok(Some('\t')),
+                    b'u' => {
+                        let code = self.read_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if !self.consume_byte(b'\\') || !self.consume_byte(b'u') {
+                                return Err(());
+                            }
+                            let low = self.read_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(());
+                            }
+                            let combined = 0x10000
+                                + ((u32::from(code) - 0xD800) << 10)
+                                + (u32::from(low) - 0xDC00);
+                            char::from_u32(combined).map(Some).ok_or(())
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            Err(())
+                        } else {
+                            char::from_u32(u32::from(code)).map(Some).ok_or(())
+                        }
+                    }
+                    _ => Err(()),
+                }
+            }
+            0x00..=0x1F => Err(()),
+            0x20..=0x7F => Ok(Some(byte as char)),
+            lead => {
+                let width = if lead & 0b1110_0000 == 0b1100_0000 {
+                    2
+                } else if lead & 0b1111_0000 == 0b1110_0000 {
+                    3
+                } else if lead & 0b1111_1000 == 0b1111_0000 {
+                    4
+                } else {
+                    return Err(());
+                };
+                let start = self.pos - 1;
+                let end = start + width;
+                if end > self.bytes.len() {
+                    return Err(());
+                }
+                let s = std::str::from_utf8(&self.bytes[start..end]).map_err(|_| ())?;
+                self.pos = end;
+                s.chars().next().map(Some).ok_or(())
+            }
+        }
+    }
+
+    fn read_hex4(&mut self) -> Result<u16, ()> {
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let Some(byte) = self.next_byte() else {
+                return Err(());
+            };
+            let digit = match byte {
+                b'0'..=b'9' => u16::from(byte - b'0'),
+                b'a'..=b'f' => u16::from(byte - b'a' + 10),
+                b'A'..=b'F' => u16::from(byte - b'A' + 10),
+                _ => return Err(()),
+            };
+            val = (val << 4) | digit;
+        }
+        Ok(val)
+    }
+
+    fn read_json_string_full(&mut self) -> Option<String> {
+        if !self.consume_byte(b'"') {
+            return None;
+        }
+        let mut out = String::new();
+        loop {
+            match self.next_json_string_char() {
+                Ok(Some(ch)) => out.push(ch),
+                Ok(None) => return Some(out),
+                Err(()) => return None,
+            }
+        }
+    }
+
+    /// Reads the `"content"` string and returns `(prompt_preview, closed)`.
+    /// Returns `None` if `"content"` was not a valid JSON string or was cut
+    /// mid-line before `PROMPT_PREVIEW_CHARS` decoded characters.
+    fn read_content_preview(&mut self, can_stop_early: bool) -> Option<(Option<String>, bool)> {
+        if !self.consume_byte(b'"') {
+            return None;
+        }
+        let mut current_line = String::new();
+        let mut current_line_chars = 0usize;
+        let mut last_non_ws_chars = 0usize;
+        let mut has_non_ws = false;
+        let mut saw_newline_after_non_ws = false;
+        let mut total_decoded = 0usize;
+
+        loop {
+            match self.next_json_string_char() {
+                Ok(Some(ch)) => {
+                    total_decoded += 1;
+                    if saw_newline_after_non_ws || last_non_ws_chars > PROMPT_PREVIEW_CHARS {
+                        continue;
+                    }
+                    if ch == '\n' || ch == '\r' {
+                        if has_non_ws {
+                            saw_newline_after_non_ws = true;
+                            if can_stop_early {
+                                return Some((prompt_preview(&current_line), false));
+                            }
+                        } else {
+                            current_line.clear();
+                            current_line_chars = 0;
+                        }
+                    } else if !has_non_ws {
+                        if !ch.is_whitespace() {
+                            has_non_ws = true;
+                            current_line.push(ch);
+                            current_line_chars = 1;
+                            last_non_ws_chars = 1;
+                        }
+                    } else {
+                        current_line.push(ch);
+                        current_line_chars += 1;
+                        if !ch.is_whitespace() {
+                            last_non_ws_chars = current_line_chars;
+                            if can_stop_early && last_non_ws_chars > PROMPT_PREVIEW_CHARS {
+                                return Some((prompt_preview(&current_line), false));
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    return Some((
+                        has_non_ws.then(|| prompt_preview(&current_line)).flatten(),
+                        true,
+                    ));
+                }
+                Err(()) => {
+                    if has_non_ws
+                        && (saw_newline_after_non_ws || total_decoded >= PROMPT_PREVIEW_CHARS)
+                    {
+                        return Some((prompt_preview(&current_line), false));
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn skip_json_string(&mut self) -> bool {
+        if !self.consume_byte(b'"') {
+            return false;
+        }
+        loop {
+            match self.next_json_string_char() {
+                Ok(Some(_)) => {}
+                Ok(None) => return true,
+                Err(()) => return false,
+            }
+        }
+    }
+
+    fn skip_json_value(&mut self) -> bool {
+        self.skip_ws();
+        let Some(first) = self.peek() else {
+            return false;
+        };
+        match first {
+            b'"' => self.skip_json_string(),
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                while let Some(byte) = self.peek() {
+                    match byte {
+                        b'"' => {
+                            if !self.skip_json_string() {
+                                return false;
+                            }
+                        }
+                        b'{' | b'[' => {
+                            depth += 1;
+                            self.pos += 1;
+                        }
+                        b'}' | b']' => {
+                            depth = depth.saturating_sub(1);
+                            self.pos += 1;
+                            if depth == 0 {
+                                return true;
+                            }
+                        }
+                        _ => {
+                            self.pos += 1;
+                        }
+                    }
+                }
+                false
+            }
+            b't' => self.consume_literal(b"true"),
+            b'f' => self.consume_literal(b"false"),
+            b'n' => self.consume_literal(b"null"),
+            b'-' | b'0'..=b'9' => {
+                let start = self.pos;
+                while matches!(
+                    self.peek(),
+                    Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                ) {
+                    self.pos += 1;
+                }
+                self.pos > start
+            }
+            _ => false,
+        }
+    }
+
+    fn consume_literal(&mut self, literal: &[u8]) -> bool {
+        if self.bytes.get(self.pos..self.pos + literal.len()) == Some(literal) {
+            self.pos += literal.len();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ProviderContentBlock;
+    use crate::session::schema_v2::{DurableEntry, DurableOperation};
+    use crate::session::DurableRepo;
+    use std::fs;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "slim-turns-unit-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn peek_extracts_first_prompt_when_content_blocks_exceed_head_window() {
+        let dir = temp_dir("5c4-image");
+        let path = dir.join("session.jsonl");
+        let header = DurableSessionHeader::new("s-5c4", "now", "/tmp", None, None);
+        let mut repo = JsonlRepo::create(&path, header).expect("create session");
+        let image_data = "A".repeat(90 * 1024);
+        repo.append_batch(vec![
+            DurableRecord::Entry {
+                seq: 0,
+                entry: DurableEntry {
+                    entry_id: "entry-0".into(),
+                    role: DurableEntryRole::User,
+                    content: "check screenshot".into(),
+                    parent_entry_id: None,
+                    operation_id: "op-0".into(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    content_blocks: vec![ProviderContentBlock::image("image/png", image_data)],
+                },
+            },
+            DurableRecord::Operation {
+                seq: 1,
+                operation: DurableOperation {
+                    operation_id: "op-0".into(),
+                    kind: DurableOperationKind::Started {
+                        input_entry_id: "entry-0".into(),
+                    },
+                },
+            },
+        ])
+        .expect("append user entry");
+        drop(repo);
+
+        let peek = peek_session(&path, 64 * 1024).expect("peek");
+        assert_eq!(peek.first_prompt.as_deref(), Some("check screenshot"));
+
+        // Whitespace-only content with large content_blocks stays None.
+        let ws_path = dir.join("ws.jsonl");
+        let ws_header = DurableSessionHeader::new("s-5c4-ws", "now", "/tmp", None, None);
+        let mut ws_repo = JsonlRepo::create(&ws_path, ws_header).expect("create ws session");
+        ws_repo
+            .append(DurableRecord::Entry {
+                seq: 0,
+                entry: DurableEntry {
+                    entry_id: "entry-0".into(),
+                    role: DurableEntryRole::User,
+                    content: "   \n\t ".into(),
+                    parent_entry_id: None,
+                    operation_id: "op-0".into(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    content_blocks: vec![ProviderContentBlock::image(
+                        "image/png",
+                        "B".repeat(90 * 1024),
+                    )],
+                },
+            })
+            .expect("append ws entry");
+        drop(ws_repo);
+        assert_eq!(
+            peek_session(&ws_path, 64 * 1024)
+                .expect("ws peek")
+                .first_prompt,
+            None
+        );
+
+        // Escapes and >64 KiB prompt content itself also produce a bounded preview.
+        let long_path = dir.join("long.jsonl");
+        let long_header = DurableSessionHeader::new("s-5c4-long", "now", "/tmp", None, None);
+        let mut long_repo =
+            JsonlRepo::create(&long_path, long_header).expect("create long session");
+        long_repo
+            .append(DurableRecord::Entry {
+                seq: 0,
+                entry: DurableEntry {
+                    entry_id: "entry-0".into(),
+                    role: DurableEntryRole::User,
+                    content: "x".repeat(70 * 1024),
+                    parent_entry_id: None,
+                    operation_id: "op-0".into(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    content_blocks: Vec::new(),
+                },
+            })
+            .expect("append long entry");
+        drop(long_repo);
+        let expected_long = format!("{}…", "x".repeat(PROMPT_PREVIEW_CHARS - 1));
+        assert_eq!(
+            peek_session(&long_path, 64 * 1024)
+                .expect("long peek")
+                .first_prompt
+                .as_deref(),
+            Some(expected_long.as_str())
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
 }

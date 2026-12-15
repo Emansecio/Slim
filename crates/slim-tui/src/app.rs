@@ -7,9 +7,9 @@ use crate::api::{
     BlockId, ClinePassCatalogSource, CodexCatalogSource, CommandCodeCatalogSource,
     ContentRequestId, DevinCatalogSource, InteractionRequestId, LoginProvider, ModelAlias,
     OpenCodeCatalogSource, OpenCodeModelView, OpenDesignCatalogSource, PromptAdmission,
-    PromptGeneration, PromptId,
-    PromptOrigin, ReasoningEffort, SensitiveText, SessionId, ToolBatchId, ToolCallId,
-    TranscriptMessage, TranscriptRole, UiCommand, UiEvent, ZenCatalogSource,
+    PromptGeneration, PromptId, PromptOrigin, ReasoningEffort, SensitiveText, SessionId,
+    ToolBatchId, ToolCallId, TranscriptMessage, TranscriptRole, UiCommand, UiEvent,
+    ZenCatalogSource,
 };
 use crate::block::{
     Block, BlockKind, BlockLifecycle, FoldState, InteractionRequestKind, InteractionRequestState,
@@ -861,11 +861,7 @@ impl ModelOverlay {
             {
                 Some(5)
             }
-            LoginProvider::Devin
-                if devin_models
-                    .iter()
-                    .any(|model| model.id == current_model) =>
-            {
+            LoginProvider::Devin if devin_models.iter().any(|model| model.id == current_model) => {
                 Some(6)
             }
             _ => None,
@@ -896,10 +892,7 @@ impl ModelOverlay {
             .any(|model| model.id == current_model)
         {
             5
-        } else if devin_models
-            .iter()
-            .any(|model| model.id == current_model)
-        {
+        } else if devin_models.iter().any(|model| model.id == current_model) {
             6
         } else {
             active_provider.map_or(0, |provider| match provider {
@@ -2719,9 +2712,8 @@ impl AppState {
                         if &state.request_id == request_id && state.acknowledgement.is_none())
             })
             .map(|(index, _)| index);
-        let acknowledged = ack_idx.is_some_and(|index| {
-            self.blocks[index].acknowledge_interaction(accepted, message)
-        });
+        let acknowledged = ack_idx
+            .is_some_and(|index| self.blocks[index].acknowledge_interaction(accepted, message));
         if !acknowledged {
             return;
         }
@@ -3954,7 +3946,8 @@ impl AppState {
                 ..
             } => {
                 self.cache_read_tokens = self.cache_read_tokens.saturating_add(cache_read_tokens);
-                self.cache_write_tokens = self.cache_write_tokens.saturating_add(cache_write_tokens);
+                self.cache_write_tokens =
+                    self.cache_write_tokens.saturating_add(cache_write_tokens);
                 self.revisions.status += 1;
             }
             UiEvent::RequestCompleted {
@@ -4604,6 +4597,9 @@ impl AppState {
                     if let Some(state) = self.blocks[block_index].tool_state_mut() {
                         state.pending_page = None;
                     }
+                    self.blocks[block_index].touch_tool_content();
+                    self.mark_blocks_dirty_from(block_index);
+                    self.revisions.content += 1;
                     self.push_notification_with_priority(
                         "Limite da página de conteúdo inválido".into(),
                         NotificationPriority::Error,
@@ -4616,6 +4612,9 @@ impl AppState {
                     if let Some(state) = self.blocks[block_index].tool_state_mut() {
                         state.pending_page = None;
                     }
+                    self.blocks[block_index].touch_tool_content();
+                    self.mark_blocks_dirty_from(block_index);
+                    self.revisions.content += 1;
                     self.push_notification_with_priority(
                         "A página de conteúdo excede o limite de bloco de 2 MiB".into(),
                         NotificationPriority::Error,
@@ -4629,7 +4628,7 @@ impl AppState {
                 cursor,
                 message,
             } => {
-                let Some(block) = self.blocks.iter_mut().rev().find(|block| {
+                let Some(block_index) = self.blocks.iter().rposition(|block| {
                     matches!(block.kind(), BlockKind::Tool(state)
                         if state.content_handle.as_ref() == Some(&handle)
                             && state.pending_page.as_ref().is_some_and(|pending|
@@ -4637,9 +4636,12 @@ impl AppState {
                 }) else {
                     return;
                 };
-                if let Some(state) = block.tool_state_mut() {
+                if let Some(state) = self.blocks[block_index].tool_state_mut() {
                     state.pending_page = None;
                 }
+                self.blocks[block_index].touch_tool_content();
+                self.mark_blocks_dirty_from(block_index);
+                self.revisions.content += 1;
                 self.push_notification_with_priority(message, NotificationPriority::Error);
                 self.revisions.status += 1;
             }
@@ -4876,12 +4878,10 @@ mod tests {
         state.apply_event(UiEvent::SessionRestored {
             session_id: SessionId("s1".into()),
             cwd: "/tmp".into(),
-            messages: vec![
-                TranscriptMessage {
-                    role: TranscriptRole::User,
-                    text: "restored turn".into(),
-                },
-            ],
+            messages: vec![TranscriptMessage {
+                role: TranscriptRole::User,
+                text: "restored turn".into(),
+            }],
             skill_names: Vec::new(),
         });
         assert_eq!(state.active_turn_blocks().len(), 1);
@@ -4917,5 +4917,110 @@ mod tests {
 
         assert_eq!(state.context_tokens, 18_000);
         assert_eq!(state.context_window_tokens, 200_000);
+    }
+
+    #[test]
+    fn content_page_failed_invalidates_wrap_cache_loading_note() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut state = AppState::new();
+        let batch_id = ToolBatchId("b1".into());
+        let call_id = ToolCallId("c1".into());
+        let handle = crate::api::ContentHandle("page-handle".into());
+        state.apply_event(UiEvent::ToolStarted {
+            batch_id: batch_id.clone(),
+            call_id: call_id.clone(),
+            name: "read".into(),
+            arguments_summary: "big.log".into(),
+        });
+        state.apply_event(UiEvent::ToolProgress {
+            batch_id: batch_id.clone(),
+            call_id: call_id.clone(),
+            name: "read".into(),
+            preview: "truncated".into(),
+            content_handle: Some(handle.clone()),
+        });
+        state.apply_event(UiEvent::ToolEnded {
+            batch_id,
+            call_id,
+            name: "read".into(),
+            success: true,
+            duration_ms: 10,
+        });
+
+        let tool_id = state.blocks.last().expect("tool block").id.clone();
+        let (changed, cmd) = state.activate_block(&tool_id);
+        assert!(changed);
+        let Some(UiCommand::RequestContentPage {
+            handle: req_handle,
+            request_id,
+            cursor,
+        }) = cmd
+        else {
+            panic!("expected RequestContentPage");
+        };
+        assert_eq!(req_handle, handle);
+
+        let caps = crate::theme::Capabilities {
+            color_depth: crate::theme::ColorDepth::TrueColor,
+            mouse: false,
+            clipboard: false,
+            images: false,
+            reduced_motion: false,
+        };
+        let mut cache = crate::render::WrapCache::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).expect("terminal");
+
+        let buffer_text = |terminal: &Terminal<TestBackend>| -> String {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        terminal
+            .draw(|frame| crate::runtime::render_frame(frame, &state, caps, &mut cache))
+            .expect("first draw");
+        assert!(buffer_text(&terminal).contains("carregando…"));
+        let height_before = cache
+            .height_index(
+                state.blocks(),
+                state.revisions.content,
+                state.revisions.fold,
+                80,
+                state.dirty_from_block(),
+                state.dirty_base_content_rev(),
+            )
+            .total_rows;
+        state.clear_dirty_from_block();
+
+        state.apply_event(UiEvent::ContentPageFailed {
+            handle,
+            request_id,
+            cursor,
+            message: "page error".into(),
+        });
+
+        terminal
+            .draw(|frame| crate::runtime::render_frame(frame, &state, caps, &mut cache))
+            .expect("second draw");
+        assert!(!buffer_text(&terminal).contains("carregando…"));
+        let height_after = cache
+            .height_index(
+                state.blocks(),
+                state.revisions.content,
+                state.revisions.fold,
+                80,
+                state.dirty_from_block(),
+                state.dirty_base_content_rev(),
+            )
+            .total_rows;
+        assert_eq!(height_after, height_before - 1);
     }
 }

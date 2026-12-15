@@ -293,6 +293,7 @@ impl PersistentQueue {
             Action::UiEventReceived(
                 UiEvent::PromptPreparationCancelled { .. }
                     | UiEvent::PromptPreparationFailed { .. }
+                    | UiEvent::PromptRunFailed { run_id: None, .. }
             )
         ) && state.composer.is_empty();
         let ui_event = matches!(&action, Action::UiEventReceived(_));
@@ -481,7 +482,12 @@ impl PersistentQueue {
 
         match prompt_event.as_ref() {
             Some(UiEvent::PromptPreparationCancelled { admission })
-            | Some(UiEvent::PromptPreparationFailed { admission, .. }) => {
+            | Some(UiEvent::PromptPreparationFailed { admission, .. })
+            | Some(UiEvent::PromptRunFailed {
+                admission,
+                run_id: None,
+                ..
+            }) => {
                 if let Some(active) = self
                     .active
                     .as_ref()
@@ -589,6 +595,25 @@ impl PersistentQueue {
                 snapshot.in_flight = None;
                 snapshot.recovery_draft = None;
             }
+            Some(UiEvent::RunFailed { run_id: None, .. })
+                if self.active.as_ref().is_some_and(|active| {
+                    active.admission.is_none() && active.run_id.is_none()
+                }) =>
+            {
+                self.active = None;
+                snapshot.in_flight = None;
+                snapshot.recovery_draft = None;
+            }
+            Some(UiEvent::FatalError { run_id, .. })
+                if self.active.as_ref().is_some_and(|active| match run_id {
+                    Some(run_id) => active.run_id == Some(*run_id),
+                    None => active.admission.is_none(),
+                }) =>
+            {
+                self.active = None;
+                snapshot.in_flight = None;
+                snapshot.recovery_draft = None;
+            }
             _ => {}
         }
 
@@ -642,6 +667,7 @@ fn queue_reads(event: &UiEvent) -> bool {
             | UiEvent::RunStopped { .. }
             | UiEvent::RunCancelled { .. }
             | UiEvent::RunFailed { .. }
+            | UiEvent::FatalError { .. }
     )
 }
 
@@ -1281,7 +1307,9 @@ mod tests {
         // must still report failure for callers waiting on seq=1, while seq=3 succeeds.
         let seq3 = bridge.next_enqueue_seq();
         bridge.mark_durable(seq3, seq3, None, true);
-        bridge.wait_durable().expect("real write heals future targets");
+        bridge
+            .wait_durable()
+            .expect("real write heals future targets");
 
         let root = temp_workspace("retry-after-save-error");
         let journal = PromptQueueJournal::open(&root, "retry-session").unwrap();
@@ -1370,10 +1398,8 @@ mod tests {
     #[test]
     fn fresh_session_attach_matches_prepersisted_in_flight_without_false_recovery() {
         let root = temp_workspace("fresh-prepersisted-in-flight");
-        let mut queue = PersistentQueue::with_initial_prompt_and_bridge(
-            None,
-            QueueJournalBridge::new(),
-        );
+        let mut queue =
+            PersistentQueue::with_initial_prompt_and_bridge(None, QueueJournalBridge::new());
         let bridge = queue.bridge.clone();
         let mut state = AppState::new();
         state.authenticated = true;
@@ -1597,6 +1623,157 @@ mod tests {
         bridge
             .wait_durable()
             .expect("Session 1 save error must not leak into Session 2");
+
+        drop(queue);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_send_prompt_clears_on_run_failed_without_run_id_and_does_not_clobber_prepare() {
+        let root = temp_workspace("run-failed-none");
+        let mut queue = PersistentQueue::default();
+        let mut state = AppState::new();
+        queue
+            .reduce(&mut state, session_snapshot(&root, "legacy-fail"))
+            .unwrap();
+
+        // Legacy SendPrompt state (`admission: None, run_id: None`).
+        queue.active = Some(ActivePrompt {
+            admission: None,
+            text: "legacy prompt".into(),
+            run_id: None,
+        });
+        queue.snapshot.in_flight = Some("legacy prompt".into());
+
+        queue
+            .reduce(
+                &mut state,
+                Action::UiEventReceived(UiEvent::RunFailed {
+                    run_id: None,
+                    message: "failed before start".into(),
+                }),
+            )
+            .unwrap();
+        assert!(queue.active.is_none());
+        assert_eq!(queue.snapshot().unwrap().in_flight, None);
+
+        // Active PreparePrompt admission must NOT be clobbered by RunFailed { run_id: None }.
+        let admission = submit_direct(&mut queue, &mut state, "prepared prompt");
+        queue
+            .reduce(
+                &mut state,
+                Action::UiEventReceived(UiEvent::RunFailed {
+                    run_id: None,
+                    message: "unrelated failure".into(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            queue.active.as_ref().and_then(|active| active.admission),
+            Some(admission)
+        );
+        assert_eq!(
+            queue.snapshot().unwrap().in_flight.as_deref(),
+            Some("prepared prompt")
+        );
+
+        drop(queue);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prepare_prompt_clears_and_recovers_on_prompt_run_failed_without_run_id() {
+        let root = temp_workspace("prompt-run-failed-none");
+        let mut queue = PersistentQueue::default();
+        let mut state = AppState::new();
+        queue
+            .reduce(&mut state, session_snapshot(&root, "prep-run-fail"))
+            .unwrap();
+
+        let admission = submit_direct(&mut queue, &mut state, "direct prompt");
+        queue
+            .reduce(
+                &mut state,
+                Action::UiEventReceived(UiEvent::PromptRunFailed {
+                    admission,
+                    run_id: None,
+                    message: "auth failed".into(),
+                }),
+            )
+            .unwrap();
+
+        assert!(queue.active.is_none());
+        assert_eq!(state.composer.payload(), "direct prompt");
+        let snapshot = queue.snapshot().unwrap();
+        assert_eq!(snapshot.in_flight, None);
+        assert_eq!(snapshot.recovery_draft.as_deref(), Some("direct prompt"));
+
+        drop(queue);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fatal_error_clears_matching_run_and_legacy_prompt_without_clobbering_prepare() {
+        let root = temp_workspace("fatal-error");
+        let mut queue = PersistentQueue::default();
+        let mut state = AppState::new();
+        queue
+            .reduce(&mut state, session_snapshot(&root, "fatal"))
+            .unwrap();
+
+        // RunStarted -> FatalError { run_id: Some(7) } clears active/in_flight.
+        queue.active = Some(ActivePrompt {
+            admission: None,
+            text: "running prompt".into(),
+            run_id: None,
+        });
+        queue.snapshot.in_flight = Some("running prompt".into());
+        queue
+            .reduce(
+                &mut state,
+                Action::UiEventReceived(UiEvent::RunStarted {
+                    run_id: 7,
+                    max_mutating_tool_calls: 8,
+                    max_read_tool_calls: 8,
+                    max_turns: 8,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            queue.active.as_ref().and_then(|active| active.run_id),
+            Some(7)
+        );
+        queue
+            .reduce(
+                &mut state,
+                Action::UiEventReceived(UiEvent::FatalError {
+                    run_id: Some(7),
+                    message: "fatal".into(),
+                }),
+            )
+            .unwrap();
+        assert!(queue.active.is_none());
+        assert_eq!(queue.snapshot().unwrap().in_flight, None);
+
+        // FatalError { run_id: None } must not clobber an active PreparePrompt admission.
+        let admission = submit_direct(&mut queue, &mut state, "prepared prompt");
+        queue
+            .reduce(
+                &mut state,
+                Action::UiEventReceived(UiEvent::FatalError {
+                    run_id: None,
+                    message: "background fatal".into(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            queue.active.as_ref().and_then(|active| active.admission),
+            Some(admission)
+        );
+        assert_eq!(
+            queue.snapshot().unwrap().in_flight.as_deref(),
+            Some("prepared prompt")
+        );
 
         drop(queue);
         std::fs::remove_dir_all(root).unwrap();

@@ -62,8 +62,8 @@ pub use reducer::{reduce, restore_records, DurableState, ReduceError};
 pub use repository::DurableRepo;
 pub use resume::{
     open_resume_v2, preflight_session, recover_durable_v2, resume_plan_from_path,
-    resume_plan_from_preflight, PreflightStatus, ResumePlan, ResumePlanError, SessionPreflight,
-    SessionSummary,
+    resume_plan_from_preflight, validate_resume_plan_from_preflight, PreflightStatus, ResumePlan,
+    ResumePlanError, SessionPreflight, SessionSummary,
 };
 pub use schema_v2::{
     CompactionCheckpoint, DurableEntry, DurableEntryRole, DurableErrorClass, DurableFact,

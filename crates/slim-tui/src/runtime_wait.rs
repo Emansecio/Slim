@@ -283,8 +283,20 @@ fn read_ready_batch() -> io::Result<Vec<crossterm::event::Event>> {
     Ok(batch)
 }
 
+#[cfg(any(not(unix), test))]
+fn poll_then_read<F, R>(pending: F, read: R) -> io::Result<Option<crossterm::event::Event>>
+where
+    F: FnOnce() -> io::Result<bool>,
+    R: FnOnce() -> io::Result<crossterm::event::Event>,
+{
+    if !pending()? {
+        return Ok(None);
+    }
+    read().map(Some)
+}
+
 /// Off Unix the console wait already reports input readiness, so the loop
-/// reads crossterm directly.
+/// checks readiness before reading crossterm to avoid blocking on spurious wakes.
 #[cfg(not(unix))]
 pub(crate) struct InputPump;
 
@@ -299,7 +311,7 @@ impl InputPump {
     }
 
     pub(crate) fn next(&mut self) -> io::Result<Option<crossterm::event::Event>> {
-        crossterm::event::read().map(Some)
+        poll_then_read(|| self.pending(), crossterm::event::read)
     }
 }
 
@@ -415,5 +427,24 @@ mod tests {
 
         assert_eq!(outcome, WaitOutcome::Wake);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn poll_then_read_skips_read_when_not_pending() {
+        let mut read_called = false;
+        let result = poll_then_read(
+            || Ok(false),
+            || {
+                read_called = true;
+                Ok(crossterm::event::Event::FocusGained)
+            },
+        )
+        .expect("poll_then_read");
+        assert_eq!(result, None);
+        assert!(!read_called);
+
+        let result = poll_then_read(|| Ok(true), || Ok(crossterm::event::Event::FocusGained))
+            .expect("poll_then_read ready");
+        assert_eq!(result, Some(crossterm::event::Event::FocusGained));
     }
 }

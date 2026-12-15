@@ -59,7 +59,9 @@ async fn accept_any(listeners: &[TcpListener]) -> Result<(TcpStream, SocketAddr)
             res = first.accept() => res.map_err(|_| OAuthError::Callback("OAuth callback accept failed".into())),
             res = second.accept() => res.map_err(|_| OAuthError::Callback("OAuth callback accept failed".into())),
         },
-        [] => Err(OAuthError::Callback("OAuth callback listener missing".into())),
+        [] => Err(OAuthError::Callback(
+            "OAuth callback listener missing".into(),
+        )),
     }
 }
 
@@ -151,7 +153,11 @@ async fn handle_callback_connection(
         respond(&mut stream, 400, "Invalid OAuth callback").await;
         return Ok(None);
     };
-    let mut request_line = request.lines().next().unwrap_or_default().split_whitespace();
+    let mut request_line = request
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace();
     let method = request_line.next().unwrap_or_default();
     let target = request_line.next().unwrap_or_default();
     if method != "GET" {
@@ -171,14 +177,22 @@ async fn handle_callback_connection(
         respond(&mut stream, 404, "OAuth callback route not found").await;
         return Ok(None);
     }
+    let state = url
+        .query_pairs()
+        .find(|(name, _)| name == "state")
+        .map(|(_, value)| value.into_owned());
+    if state.as_deref() != Some(expected_state) {
+        respond(&mut stream, 400, "OAuth state mismatch").await;
+        return Ok(None);
+    }
     let error = url
         .query_pairs()
         .find(|(name, _)| name == "error")
-        .map(|(_, value)| value.into_owned());
+        .map(|(_, value)| sanitize_error_text(&value, MAX_ERROR_DETAIL_CHARS));
     let error_desc = url
         .query_pairs()
         .find(|(name, _)| name == "error_description")
-        .map(|(_, value)| value.into_owned());
+        .map(|(_, value)| sanitize_error_text(&value, MAX_ERROR_DETAIL_CHARS));
     if let Some(err) = error.filter(|e| !e.is_empty()) {
         respond(&mut stream, 400, "OAuth authorization failed").await;
         let detail = error_desc
@@ -188,18 +202,10 @@ async fn handle_callback_connection(
             "OAuth authorization failed: {detail}"
         )));
     }
-    let state = url
-        .query_pairs()
-        .find(|(name, _)| name == "state")
-        .map(|(_, value)| value.into_owned());
     let code = url
         .query_pairs()
         .find(|(name, _)| name == "code")
         .map(|(_, value)| value.into_owned());
-    if state.as_deref() != Some(expected_state) {
-        respond(&mut stream, 400, "OAuth state mismatch").await;
-        return Ok(None);
-    }
     let Some(code) = code.filter(|code| !code.is_empty()) else {
         respond(&mut stream, 400, "OAuth code missing").await;
         return Ok(None);
@@ -246,6 +252,15 @@ async fn read_request(
     tokio::time::timeout(CALLBACK_READ_TIMEOUT, read)
         .await
         .unwrap_or(Ok(None))
+}
+
+const MAX_ERROR_DETAIL_CHARS: usize = 200;
+
+fn sanitize_error_text(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect()
 }
 
 async fn respond(stream: &mut TcpStream, status: u16, message: &str) {
@@ -327,5 +342,85 @@ mod tests {
             matches!(res, Err(OAuthError::Callback(_))),
             "expected Callback error when ::1:{port} is already bound, got {res:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn reg_5e_7_wrong_state_with_error_is_ignored_and_valid_callback_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let server = tokio::spawn(async move {
+            await_callback(
+                listener,
+                "/callback",
+                "expected",
+                cancel_rx,
+                Duration::from_secs(5),
+            )
+            .await
+        });
+
+        let mut forged = TcpStream::connect(addr).await.unwrap();
+        forged
+            .write_all(
+                b"GET /callback?error=access_denied&state=wrong HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let _ = forged.read_to_end(&mut resp).await;
+        let resp_text = String::from_utf8_lossy(&resp);
+        assert!(resp_text.starts_with("HTTP/1.1 400"), "{resp_text}");
+
+        let mut valid = TcpStream::connect(addr).await.unwrap();
+        valid
+            .write_all(b"GET /callback?code=ok&state=expected HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let _ = valid.read_to_end(&mut resp).await;
+        let resp_text = String::from_utf8_lossy(&resp);
+        assert!(resp_text.starts_with("HTTP/1.1 200 OK"), "{resp_text}");
+
+        let code = server.await.unwrap().unwrap();
+        assert_eq!(code, "ok");
+    }
+
+    #[tokio::test]
+    async fn reg_5e_7_error_description_strips_control_chars_and_caps_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let server = tokio::spawn(async move {
+            await_callback(
+                listener,
+                "/callback",
+                "expected",
+                cancel_rx,
+                Duration::from_secs(5),
+            )
+            .await
+        });
+
+        let long_tail = "x".repeat(250);
+        let req = format!(
+            "GET /callback?state=expected&error=access%0a_denied&error_description=bad%0d%0a%1bdetail-{long_tail} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        );
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp).await;
+        let resp_text = String::from_utf8_lossy(&resp);
+        assert!(resp_text.starts_with("HTTP/1.1 400"), "{resp_text}");
+
+        let Err(OAuthError::Callback(msg)) = server.await.unwrap() else {
+            panic!("expected Callback error");
+        };
+        assert!(!msg.chars().any(char::is_control), "{msg:?}");
+        assert!(msg.contains("access_denied: baddetail-"), "{msg:?}");
+        let desc_part = msg.split("access_denied: ").nth(1).unwrap();
+        assert_eq!(desc_part.chars().count(), 200);
     }
 }

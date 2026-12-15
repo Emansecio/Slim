@@ -142,19 +142,21 @@ struct KnownPrefix<'a> {
 impl ResidentSession {
     /// Resident state for a prefix read without the session lock, when the
     /// file stamp was the same before and after the read, so the read saw one
-    /// complete state. The validator is rebuilt from the records on reopen.
+    /// complete state. Reuses the already-built validator when the file is
+    /// unchanged.
     pub(crate) fn observed(
         before: FileStamp,
         after: FileStamp,
         header: &DurableSessionHeader,
         records: &[DurableRecord],
+        validator: DurableAppendValidator,
     ) -> Option<Self> {
         (before == after).then(|| Self {
             stamp: after,
             header: header.clone(),
             record_count: records.len(),
             last_record: records.last().cloned(),
-            validator: Arc::new(Mutex::new(None)),
+            validator: Arc::new(Mutex::new(Some(validator))),
         })
     }
 
@@ -595,8 +597,15 @@ pub(crate) fn parse(file: &mut File) -> io::Result<ParsedJsonl> {
         ));
     }
     file.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let mut bytes = Vec::with_capacity(file_len as usize);
+    (&mut *file)
+        .take(MAX_DURABLE_SESSION_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_DURABLE_SESSION_BYTES {
+        return Err(invalid_data(
+            "durable session file exceeds the 64 MiB limit",
+        ));
+    }
     let mut offset = 0usize;
     let mut header = None;
     let mut records = Vec::new();
@@ -624,7 +633,7 @@ pub(crate) fn parse(file: &mut File) -> io::Result<ParsedJsonl> {
         }
         let value = match serde_json::from_slice::<Value>(line) {
             Ok(value) => value,
-            Err(error) if error.is_eof() && !has_newline && is_final_line => {
+            Err(error) if !has_newline && is_final_line && is_torn_tail_error(line, &error) => {
                 torn_tail = Some(bytes[offset..].to_vec());
                 break;
             }
@@ -665,6 +674,22 @@ pub(crate) fn parse(file: &mut File) -> io::Result<ParsedJsonl> {
         torn_tail,
         needs_separator,
     })
+}
+
+fn is_torn_tail_error(line: &[u8], error: &serde_json::Error) -> bool {
+    if error.is_eof() || line.iter().all(|&b| b == 0) {
+        return true;
+    }
+    let trimmed_len = line
+        .iter()
+        .rposition(|&b| b != 0)
+        .map_or(0, |index| index + 1);
+    if trimmed_len == line.len() {
+        return false;
+    }
+    let trimmed = &line[..trimmed_len];
+    trimmed.is_empty()
+        || matches!(serde_json::from_slice::<Value>(trimmed), Err(err) if err.is_eof())
 }
 
 fn encode_line<T: serde::Serialize>(value: &T) -> io::Result<Vec<u8>> {
@@ -1481,8 +1506,14 @@ mod tests {
         let preflight = super::super::resume::preflight_session(&path).expect("preflight");
         assert!(preflight.resident.is_some());
         take_full_reopen_parses();
+        super::super::repository::take_full_prefix_validations();
         let repo = preflight.open_expected().expect("reopen");
         assert_eq!(take_full_reopen_parses(), 0);
+        assert_eq!(
+            super::super::repository::take_full_prefix_validations(),
+            0,
+            "stashed validator must be reused without rebuilding"
+        );
         assert_eq!(repo.records(), preflight.records.as_slice());
         drop(repo);
         {
@@ -1496,5 +1527,70 @@ mod tests {
         );
         assert_eq!(take_full_reopen_parses(), 1);
         fs::remove_dir_all(path.parent().unwrap()).expect("cleanup");
+    }
+
+    #[test]
+    fn nul_padded_torn_tail_is_classified_as_torn_tail_and_recovers() {
+        for tail in [b"\0\0\0\0".as_slice(), b"{\"type\":\"ent\0\0".as_slice()] {
+            let path = test_path();
+            let mut repo = JsonlRepo::create(
+                &path,
+                DurableSessionHeader::new("nul-tail", "now", "/tmp", None, None),
+            )
+            .expect("create session");
+            repo.append(resident_fact(0)).expect("append fact");
+            drop(repo);
+
+            let mut file = OpenOptions::new().append(true).open(&path).expect("append");
+            file.write_all(tail).expect("write NUL-padded tail");
+            drop(file);
+
+            let report = super::super::resume::preflight_session(&path).expect("preflight");
+            assert!(
+                matches!(
+                    report.status,
+                    super::super::resume::PreflightStatus::TornTail { tail_bytes, .. }
+                        if tail_bytes == tail.len()
+                ),
+                "expected TornTail, got {:?}",
+                report.status
+            );
+            let recovered = JsonlRepo::open(&path).expect("recover torn tail");
+            assert_eq!(recovered.records(), &[resident_fact(0)]);
+            drop(recovered);
+            fs::remove_dir_all(path.parent().unwrap()).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn non_nul_corrupt_tail_remains_invalid() {
+        for garbage in [b"{bad-json".as_slice(), b"{bad-json\0\0".as_slice()] {
+            let path = test_path();
+            let mut repo = JsonlRepo::create(
+                &path,
+                DurableSessionHeader::new("bad-tail", "now", "/tmp", None, None),
+            )
+            .expect("create session");
+            repo.append(resident_fact(0)).expect("append fact");
+            drop(repo);
+
+            let mut file = OpenOptions::new().append(true).open(&path).expect("append");
+            file.write_all(garbage).expect("write garbage");
+            drop(file);
+            let before = fs::read(&path).expect("read before");
+
+            let report = super::super::resume::preflight_session(&path).expect("preflight");
+            assert!(
+                matches!(
+                    report.status,
+                    super::super::resume::PreflightStatus::Invalid { .. }
+                ),
+                "expected Invalid, got {:?}",
+                report.status
+            );
+            assert!(JsonlRepo::open(&path).is_err());
+            assert_eq!(fs::read(&path).expect("bytes unchanged"), before);
+            fs::remove_dir_all(path.parent().unwrap()).expect("cleanup");
+        }
     }
 }

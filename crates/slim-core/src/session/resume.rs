@@ -9,13 +9,29 @@ use serde_json::Value;
 use super::attempts::{AttemptLedger, AttemptLedgerError};
 use super::jsonl_repo::{parse, FileStamp, ParsedJsonl, ResidentSession};
 use super::queue::{DurableQueue, DurableQueueError, QueueItem};
-use super::reducer::{restore_records, DurableState, ReduceError};
-use super::repository::{validate_durable_records, DurableRepo};
+use super::reducer::{restore_records, DurableState, EntryIndex, ReduceError};
+use super::repository::{DurableAppendValidator, DurableRepo};
 use super::schema_v2::{
     DurableOperationKind, DurableRecord, DurableSessionHeader, MAX_DURABLE_SESSION_BYTES,
 };
 use super::tool_phases::{ReplayItem, ToolPhaseError, ToolPhaseLedger};
 use super::{JsonlRepo, SessionFormat, SessionHeader};
+
+#[cfg(test)]
+thread_local! {
+    static RESTORE_RECORDS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_restore_records_calls() -> usize {
+    RESTORE_RECORDS_CALLS.with(|count| count.replace(0))
+}
+
+fn counted_restore_records(records: &[DurableRecord]) -> Result<DurableState, ReduceError> {
+    #[cfg(test)]
+    RESTORE_RECORDS_CALLS.with(|count| count.set(count.get().saturating_add(1)));
+    restore_records(records)
+}
 
 /// Read-only result of inspecting one durable session file.
 ///
@@ -290,18 +306,15 @@ pub fn preflight_session(path: impl AsRef<Path>) -> io::Result<SessionPreflight>
             ));
         }
     };
-    if let Err(error) = restore_records(&parsed.records) {
-        let status = PreflightStatus::Invalid {
-            message: error.to_string(),
-        };
-        return Ok(v2_report(path, header, status, parsed));
-    }
-    if let Err(error) = validate_durable_records(&parsed.records) {
-        let status = PreflightStatus::Invalid {
-            message: error.to_string(),
-        };
-        return Ok(v2_report(path, header, status, parsed));
-    }
+    let validator = match DurableAppendValidator::from_records(&parsed.records) {
+        Ok(validator) => validator,
+        Err(error) => {
+            let status = PreflightStatus::Invalid {
+                message: error.to_string(),
+            };
+            return Ok(v2_report(path, header, status, parsed));
+        }
+    };
 
     let status = parsed
         .torn_tail
@@ -318,7 +331,7 @@ pub fn preflight_session(path: impl AsRef<Path>) -> io::Result<SessionPreflight>
         (Some(before), Some(after))
             if status == PreflightStatus::Healthy && !parsed.needs_separator =>
         {
-            ResidentSession::observed(before, after, &header, &parsed.records)
+            ResidentSession::observed(before, after, &header, &parsed.records, validator)
         }
         _ => None,
     };
@@ -420,9 +433,11 @@ pub struct ResumePlan {
 
 impl ResumePlan {
     pub fn from_records(records: &[DurableRecord]) -> Result<Self, ResumePlanError> {
-        let state = restore_records(records).map_err(ResumePlanError::Reducer)?;
-        let attempts = AttemptLedger::from_records(records).map_err(ResumePlanError::Attempts)?;
-        let tools = ToolPhaseLedger::from_records(records).map_err(ResumePlanError::Tools)?;
+        let state = counted_restore_records(records).map_err(ResumePlanError::Reducer)?;
+        let attempts =
+            AttemptLedger::from_validated_records(records).map_err(ResumePlanError::Attempts)?;
+        let tools =
+            ToolPhaseLedger::from_validated_records(records).map_err(ResumePlanError::Tools)?;
         let queue = DurableQueue::from_records(records.len().max(1), records)
             .map_err(ResumePlanError::Queue)?;
         let tool_replays = super::tool_phases::ReplayPlan::from_ledger(&tools)
@@ -468,9 +483,7 @@ impl ResumePlan {
     }
 }
 
-pub fn resume_plan_from_preflight(
-    preflight: &SessionPreflight,
-) -> Result<ResumePlan, ResumePlanError> {
+fn check_resume_preflight(preflight: &SessionPreflight) -> Result<(), ResumePlanError> {
     if preflight.format != Some(SessionFormat::DurableV2) {
         return Err(ResumePlanError::UnsupportedSchema {
             schema_version: preflight
@@ -486,6 +499,34 @@ pub fn resume_plan_from_preflight(
     if preflight.sequence_overflow {
         return Err(ResumePlanError::SequenceOverflow);
     }
+    Ok(())
+}
+
+/// Validates all [`ResumePlan`] invariants (entry index, attempts, tool phases
+/// including legacy tool phase rejection, and queue lifecycle) for an
+/// already-loaded preflight without cloning [`DurableState`] via
+/// `restore_records` or copying `records`.
+pub fn validate_resume_plan_from_preflight(
+    preflight: &SessionPreflight,
+) -> Result<(), ResumePlanError> {
+    check_resume_preflight(preflight)?;
+    let records = &preflight.records;
+    let mut entry_index = EntryIndex::default();
+    for record in records {
+        entry_index
+            .apply(record)
+            .map_err(ResumePlanError::Reducer)?;
+    }
+    AttemptLedger::from_validated_records(records).map_err(ResumePlanError::Attempts)?;
+    ToolPhaseLedger::validate_after_attempts(records).map_err(ResumePlanError::Tools)?;
+    DurableQueue::from_records(records.len().max(1), records).map_err(ResumePlanError::Queue)?;
+    Ok(())
+}
+
+pub fn resume_plan_from_preflight(
+    preflight: &SessionPreflight,
+) -> Result<ResumePlan, ResumePlanError> {
+    check_resume_preflight(preflight)?;
     ResumePlan::from_records(&preflight.records)
 }
 
@@ -495,21 +536,7 @@ pub fn resume_plan_from_preflight(
 pub fn open_resume_v2(
     preflight: &SessionPreflight,
 ) -> Result<(JsonlRepo, ResumePlan), ResumePlanError> {
-    if preflight.format != Some(SessionFormat::DurableV2) {
-        return Err(ResumePlanError::UnsupportedSchema {
-            schema_version: preflight
-                .format
-                .and_then(|format| (format == SessionFormat::LegacyV1).then_some(1)),
-        });
-    }
-    if preflight.status != PreflightStatus::Healthy || preflight.needs_separator {
-        return Err(ResumePlanError::PreflightNotHealthy {
-            status: preflight.status.clone(),
-        });
-    }
-    if preflight.sequence_overflow {
-        return Err(ResumePlanError::SequenceOverflow);
-    }
+    check_resume_preflight(preflight)?;
     let repo = preflight
         .open_expected()
         .map_err(ResumePlanError::Repository)?;
@@ -591,5 +618,216 @@ fn invalid_report(path: PathBuf, status: PreflightStatus) -> SessionPreflight {
         records: Vec::new(),
         resident: None,
         rebuilt: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::schema_v2::{
+        DurableEntry, DurableEntryRole, DurableOperation, DurableOutcome, ReplayPolicy,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_dir(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "slim-resume-unit-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn user_entry(seq: u64, operation_id: &str, entry_id: &str) -> DurableRecord {
+        DurableRecord::Entry {
+            seq,
+            entry: DurableEntry {
+                entry_id: entry_id.into(),
+                role: DurableEntryRole::User,
+                content: "hello".into(),
+                parent_entry_id: None,
+                operation_id: operation_id.into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                content_blocks: Vec::new(),
+            },
+        }
+    }
+
+    fn op(seq: u64, operation_id: &str, kind: DurableOperationKind) -> DurableRecord {
+        DurableRecord::Operation {
+            seq,
+            operation: DurableOperation {
+                operation_id: operation_id.into(),
+                kind,
+            },
+        }
+    }
+
+    #[test]
+    fn preflight_and_validate_resume_plan_avoid_restore_records_while_resume_plan_restores_once() {
+        let dir = test_dir("5c6-counts");
+        let path = dir.join("session.jsonl");
+        let mut repo = JsonlRepo::create(
+            &path,
+            DurableSessionHeader::new("resume-5c6", "now", "/tmp", None, None),
+        )
+        .expect("create repo");
+        repo.append_batch(vec![
+            user_entry(0, "op-1", "entry-0"),
+            op(
+                1,
+                "op-1",
+                DurableOperationKind::Started {
+                    input_entry_id: "entry-0".into(),
+                },
+            ),
+            op(
+                2,
+                "op-1",
+                DurableOperationKind::ToolPhaseIntent {
+                    batch_id: "b-1".into(),
+                    batch_index: 0,
+                    batch_limit: 1,
+                    tool_call_id: "call-1".into(),
+                    tool_name: "read".into(),
+                    replay_policy: ReplayPolicy::Safe,
+                    input_redacted: "{}".into(),
+                },
+            ),
+            op(
+                3,
+                "op-2",
+                DurableOperationKind::QueueIntent {
+                    input_entry_id: None,
+                },
+            ),
+        ])
+        .expect("append records");
+        drop(repo);
+
+        take_restore_records_calls();
+        let preflight = preflight_session(&path).expect("preflight");
+        validate_resume_plan_from_preflight(&preflight).expect("validate resume plan");
+        assert_eq!(
+            take_restore_records_calls(),
+            0,
+            "preflight_session + validate_resume_plan_from_preflight must not call restore_records"
+        );
+
+        let plan = ResumePlan::from_records(&preflight.records).expect("build resume plan");
+        assert_eq!(
+            take_restore_records_calls(),
+            1,
+            "ResumePlan::from_records must call restore_records exactly once"
+        );
+        assert_eq!(plan.tool_replays().len(), 1);
+        assert_eq!(plan.pending_queue().len(), 1);
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn validate_resume_plan_from_preflight_enforces_all_resume_invariants() {
+        let base_preflight = |records: Vec<DurableRecord>| SessionPreflight {
+            path: PathBuf::from("session.jsonl"),
+            format: Some(SessionFormat::DurableV2),
+            session_id: Some("s-1".into()),
+            header: Some(DurableSessionHeader::new("s-1", "now", "/tmp", None, None)),
+            status: PreflightStatus::Healthy,
+            last_seq: records.last().map(DurableRecord::seq),
+            next_seq: Some(records.last().map_or(0, |r| r.seq() + 1)),
+            sequence_overflow: false,
+            needs_separator: false,
+            summary: SessionSummary::default(),
+            records,
+            resident: None,
+            rebuilt: None,
+        };
+
+        // Legacy tool phase must be rejected.
+        let legacy_tool = base_preflight(vec![
+            user_entry(0, "op-1", "entry-0"),
+            op(
+                1,
+                "op-1",
+                DurableOperationKind::Started {
+                    input_entry_id: "entry-0".into(),
+                },
+            ),
+            op(
+                2,
+                "op-1",
+                DurableOperationKind::ToolIntent {
+                    tool_call_id: "legacy-call".into(),
+                    tool_name: "read".into(),
+                    replay_policy: ReplayPolicy::Safe,
+                },
+            ),
+        ]);
+        assert!(matches!(
+            validate_resume_plan_from_preflight(&legacy_tool),
+            Err(ResumePlanError::Tools(ToolPhaseError::LegacyToolPhase))
+        ));
+
+        // Queue invariant (Claimed without QueueIntent) must be rejected.
+        let orphan_claimed = base_preflight(vec![
+            user_entry(0, "op-1", "entry-0"),
+            op(
+                1,
+                "op-1",
+                DurableOperationKind::Started {
+                    input_entry_id: "entry-0".into(),
+                },
+            ),
+            op(2, "op-1", DurableOperationKind::Claimed),
+        ]);
+        assert!(matches!(
+            validate_resume_plan_from_preflight(&orphan_claimed),
+            Err(ResumePlanError::Queue(_))
+        ));
+
+        // Reducer invariant (missing input entry) must be rejected.
+        let missing_input = base_preflight(vec![op(
+            0,
+            "op-1",
+            DurableOperationKind::Started {
+                input_entry_id: "missing".into(),
+            },
+        )]);
+        assert!(matches!(
+            validate_resume_plan_from_preflight(&missing_input),
+            Err(ResumePlanError::Reducer(
+                ReduceError::MissingInputEntry { .. }
+            ))
+        ));
+
+        // Attempt invariant (finish attempt without start) must be rejected.
+        let bad_attempt = base_preflight(vec![
+            user_entry(0, "op-1", "entry-0"),
+            op(
+                1,
+                "op-1",
+                DurableOperationKind::Started {
+                    input_entry_id: "entry-0".into(),
+                },
+            ),
+            op(
+                2,
+                "op-1",
+                DurableOperationKind::ProviderAttemptFinished {
+                    attempt_id: "a-1".into(),
+                    outcome: DurableOutcome::Success,
+                },
+            ),
+        ]);
+        assert!(matches!(
+            validate_resume_plan_from_preflight(&bad_attempt),
+            Err(ResumePlanError::Attempts(_))
+        ));
     }
 }

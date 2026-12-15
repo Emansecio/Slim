@@ -1,10 +1,11 @@
 use super::{
     abort_active_with_grace, advance_pending_delivery, associate_projected_run,
-    attach_workspace_to_snapshot, esc_forces_quit, execution_result_events, project_core_event,
+    attach_workspace_to_snapshot, esc_forces_quit, execution_result_events,
+    handle_active_cancel_prompt_preparation, handle_active_cancel_run, project_core_event,
     project_sync_tui_events, request_compaction_during_run, send_cancel_result, take_run_id,
-    ActiveRun, ContentStore, EventSink, PendingDeliveryStep, PendingRun, WakeSignal,
-    CONTENT_ENTRY_BYTES, CONTENT_PAGE_BYTES, CONTENT_STORE_BYTES, CONTENT_STORE_ENTRIES,
-    ESC_FORCE_WINDOW,
+    ActiveCancelOutcome, ActiveRun, ContentStore, EventSink, PendingDeliveryStep, PendingRun,
+    WakeSignal, CONTENT_ENTRY_BYTES, CONTENT_PAGE_BYTES, CONTENT_STORE_BYTES,
+    CONTENT_STORE_ENTRIES, ESC_FORCE_WINDOW, ESC_GRACE_PERIOD,
 };
 use crate::exit_codes::ExitCode;
 use crate::headless::{ProviderExecution, ProviderHeadlessResult, ToolLoopLimits};
@@ -22,8 +23,13 @@ use std::time::{Duration, Instant};
 #[test]
 fn esc_escalates_only_inside_the_force_window() {
     let now = Instant::now();
+    assert_eq!(ESC_FORCE_WINDOW, ESC_GRACE_PERIOD);
     assert!(!esc_forces_quit(None, now));
     assert!(esc_forces_quit(Some(now), now));
+    assert!(esc_forces_quit(
+        Some(now),
+        now + Duration::from_millis(1500)
+    ));
     assert!(esc_forces_quit(
         Some(now),
         now + ESC_FORCE_WINDOW - Duration::from_millis(1)
@@ -908,6 +914,7 @@ async fn a_forced_abort_clears_only_the_manual_request_of_an_idle_compaction() {
         run_id: 1,
         admission: None,
         cancellation_from_preparation: false,
+        ignored_prep_cancel: false,
         // A run that ignores its cancellation token.
         task: tokio::spawn(async { std::future::pending().await }),
         projector: std::thread::spawn(|| {}),
@@ -954,6 +961,7 @@ async fn a_second_compact_during_an_idle_compaction_is_refused() {
         run_id: 1,
         admission: None,
         cancellation_from_preparation: false,
+        ignored_prep_cancel: false,
         task: tokio::spawn(async { std::future::pending().await }),
         projector: std::thread::spawn(|| {}),
         projector_done: std::sync::Arc::new(tokio::sync::Notify::new()),
@@ -995,4 +1003,100 @@ async fn a_second_compact_during_an_idle_compaction_is_refused() {
     );
     idle.task.abort();
     normal.task.abort();
+}
+
+#[tokio::test]
+async fn reg_5b_5_esc_at_1500ms_forces_abort_without_pushing_deadline() {
+    let (sink, _control_rx, _data_rx) = sink();
+    let mut active = Some(ActiveRun {
+        run_id: 11,
+        admission: None,
+        cancellation_from_preparation: false,
+        ignored_prep_cancel: false,
+        task: tokio::spawn(async { std::future::pending().await }),
+        projector: std::thread::spawn(|| {}),
+        projector_done: std::sync::Arc::new(tokio::sync::Notify::new()),
+        cancellation: CancellationToken::new(),
+        durable: false,
+        content_store: Default::default(),
+        interaction_responder: None,
+        manual_retry: Default::default(),
+        workspace_root: None,
+        idle_compaction: None,
+        job_wake: false,
+    });
+    let mut last_esc_at = None;
+    let t0 = Instant::now();
+
+    assert_eq!(
+        handle_active_cancel_run(&mut active, &mut last_esc_at, t0, &sink),
+        ActiveCancelOutcome::GracefulRequested
+    );
+    assert_eq!(last_esc_at, Some(t0));
+    assert!(active.as_ref().unwrap().cancellation.is_cancelled());
+
+    let t1 = t0 + Duration::from_millis(1500);
+    assert_eq!(
+        handle_active_cancel_run(&mut active, &mut last_esc_at, t1, &sink),
+        ActiveCancelOutcome::ForceAbort
+    );
+    assert_eq!(last_esc_at, Some(t0));
+
+    let options = crate::ProviderRunOptions::default();
+    let pending = abort_active_with_grace(&mut active, &options, &sink, Duration::ZERO).await;
+    assert!(pending.is_some() && active.is_none());
+}
+
+#[tokio::test]
+async fn reg_5b_5_ignored_prep_cancel_does_not_leak_across_runs() {
+    let (sink, _control_rx, _data_rx) = sink();
+    let admission = slim_tui::api::PromptAdmission {
+        id: slim_tui::api::PromptId(42),
+        generation: slim_tui::api::PromptGeneration(1),
+        origin: slim_tui::api::PromptOrigin::Direct,
+    };
+    let make_run = |run_id: u64, adm: Option<slim_tui::api::PromptAdmission>| ActiveRun {
+        run_id,
+        admission: adm,
+        cancellation_from_preparation: false,
+        ignored_prep_cancel: false,
+        task: tokio::spawn(async { std::future::pending().await }),
+        projector: std::thread::spawn(|| {}),
+        projector_done: std::sync::Arc::new(tokio::sync::Notify::new()),
+        cancellation: CancellationToken::new(),
+        durable: false,
+        content_store: Default::default(),
+        interaction_responder: None,
+        manual_retry: Default::default(),
+        workspace_root: None,
+        idle_compaction: None,
+        job_wake: false,
+    };
+
+    let mut active = Some(make_run(1, Some(admission)));
+    let mut last_esc_at = None;
+    let t0 = Instant::now();
+
+    handle_active_cancel_prompt_preparation(&mut active, admission, &mut last_esc_at, t0, &sink);
+    assert!(active.as_ref().unwrap().cancellation.is_cancelled());
+    assert!(active.as_ref().unwrap().ignored_prep_cancel);
+    assert_eq!(last_esc_at, Some(t0));
+
+    // Simulate CancelTimeout expiring before any CancelRun arrives for run 1.
+    let options = crate::ProviderRunOptions::default();
+    let pending = abort_active_with_grace(&mut active, &options, &sink, Duration::ZERO).await;
+    assert!(pending.is_some() && active.is_none());
+    last_esc_at = None;
+
+    // Start run 2: first CancelRun must cancel run 2 instead of being swallowed.
+    let mut active = Some(make_run(2, None));
+    let t1 = t0 + Duration::from_secs(3);
+    assert_eq!(
+        handle_active_cancel_run(&mut active, &mut last_esc_at, t1, &sink),
+        ActiveCancelOutcome::GracefulRequested
+    );
+    assert!(active.as_ref().unwrap().cancellation.is_cancelled());
+    assert_eq!(last_esc_at, Some(t1));
+
+    active.take().unwrap().task.abort();
 }

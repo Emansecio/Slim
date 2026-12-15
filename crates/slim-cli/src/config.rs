@@ -224,9 +224,20 @@ pub struct FileMcpConfig {
     pub startup_wait_ms: Option<u64>,
 }
 
+struct RedactedMap<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedMap<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_map()
+            .entries(self.0.keys().map(|key| (key, &"[REDACTED]")))
+            .finish()
+    }
+}
+
 /// One `[mcp.servers.<name>]` entry: stdio (`command`) or streamable HTTP
 /// (`url`). Exactly one transport key must be set; enforced by validation.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
+#[derive(Clone, Default, Eq, PartialEq, Deserialize)]
 pub struct FileMcpServerConfig {
     #[serde(default)]
     pub command: Option<String>,
@@ -256,9 +267,30 @@ pub struct FileMcpServerConfig {
     pub oauth: Option<FileMcpOAuthConfig>,
 }
 
+impl std::fmt::Debug for FileMcpServerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FileMcpServerConfig")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &self.env.as_ref().map(RedactedMap))
+            .field("cwd", &self.cwd)
+            .field("url", &self.url)
+            .field("headers", &self.headers.as_ref().map(RedactedMap))
+            .field("enabled", &self.enabled)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("description", &self.description)
+            .field("exposure", &self.exposure)
+            .field("tool_exposure", &self.tool_exposure)
+            .field("lazy", &self.lazy)
+            .field("oauth", &self.oauth)
+            .finish()
+    }
+}
+
 /// `[mcp.servers.<name>.oauth]`: pre-registered client and discovery
 /// overrides for an HTTP server.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
+#[derive(Clone, Default, Eq, PartialEq, Deserialize)]
 pub struct FileMcpOAuthConfig {
     #[serde(default)]
     pub client_id: Option<String>,
@@ -272,6 +304,23 @@ pub struct FileMcpOAuthConfig {
     pub client_name: Option<String>,
     #[serde(default)]
     pub auth_server_metadata_url: Option<String>,
+}
+
+impl std::fmt::Debug for FileMcpOAuthConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FileMcpOAuthConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("callback_port", &self.callback_port)
+            .field("scope", &self.scope)
+            .field("client_name", &self.client_name)
+            .field("auth_server_metadata_url", &self.auth_server_metadata_url)
+            .finish()
+    }
 }
 
 /// Merged MCP configuration with defaults applied.
@@ -291,7 +340,7 @@ pub enum McpOrigin {
     Project,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct McpServerConfig {
     pub command: Option<String>,
     pub args: Vec<String>,
@@ -307,6 +356,28 @@ pub struct McpServerConfig {
     pub lazy: bool,
     pub oauth: Option<McpOAuthConfig>,
     pub origin: McpOrigin,
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpServerConfig")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &RedactedMap(&self.env))
+            .field("cwd", &self.cwd)
+            .field("url", &self.url)
+            .field("headers", &RedactedMap(&self.headers))
+            .field("enabled", &self.enabled)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("description", &self.description)
+            .field("exposure", &self.exposure)
+            .field("tool_exposure", &self.tool_exposure)
+            .field("lazy", &self.lazy)
+            .field("oauth", &self.oauth)
+            .field("origin", &self.origin)
+            .finish()
+    }
 }
 
 /// Merged OAuth settings; `client_secret` is the raw (uninterpolated) value.
@@ -532,6 +603,7 @@ pub struct FileCompactionConfig {
 pub struct LayeredConfig {
     pub model: Option<String>,
     pub endpoint: Option<String>,
+    pub project_endpoint: Option<String>,
     pub effort: Option<String>,
     pub codex_fast: Option<bool>,
     pub max_mutating_tool_calls: Option<usize>,
@@ -590,6 +662,18 @@ impl RunLimits {
 }
 
 impl LayeredConfig {
+    pub fn effective_endpoint(&self, trusted: bool) -> Option<&str> {
+        if trusted && self.project_endpoint.is_some() {
+            self.project_endpoint.as_deref()
+        } else {
+            self.endpoint.as_deref()
+        }
+    }
+
+    pub fn has_untrusted_project_endpoint(&self, trusted: bool) -> bool {
+        !trusted && self.project_endpoint.is_some()
+    }
+
     pub(crate) fn run_limits(&self) -> RunLimits {
         RunLimits {
             max_mutating_tool_calls: self.max_mutating_tool_calls,
@@ -1100,11 +1184,26 @@ fn write_config_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         CONFIG_TEMP_NONCE.fetch_add(1, Ordering::Relaxed)
     ));
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut open = OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = open
             .open(&temporary)
             .map_err(|error| format!("{}: {error}", temporary.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let target_mode = match fs::symlink_metadata(path) {
+                Ok(meta) if meta.mode() & 0o077 == 0 => meta.mode() & 0o600,
+                _ => 0o600,
+            };
+            file.set_permissions(fs::Permissions::from_mode(target_mode))
+                .map_err(|error| format!("{}: {error}", temporary.display()))?;
+        }
         file.write_all(bytes)
             .and_then(|_| file.sync_all())
             .map_err(|error| format!("{}: {error}", temporary.display()))?;
@@ -1376,7 +1475,14 @@ macro_rules! overlay_value {
 }
 
 pub(crate) fn merge_layer_as(target: &mut LayeredConfig, source: FileConfig, origin: McpOrigin) {
-    overlay_option!(target, source; model, endpoint, effort, codex_fast, max_mutating_tool_calls, max_read_tool_calls, max_total_tool_calls, max_turns, max_output_tokens, timeout_secs, time_budget_secs, max_result_bytes);
+    if origin == McpOrigin::Project {
+        if source.endpoint.is_some() {
+            target.project_endpoint = source.endpoint;
+        }
+    } else if source.endpoint.is_some() {
+        target.endpoint = source.endpoint;
+    }
+    overlay_option!(target, source; model, effort, codex_fast, max_mutating_tool_calls, max_read_tool_calls, max_total_tool_calls, max_turns, max_output_tokens, timeout_secs, time_budget_secs, max_result_bytes);
     if let Some(jobs) = source.shell_jobs {
         overlay_value!(
             target.shell_jobs, jobs;
@@ -1480,7 +1586,9 @@ pub(crate) fn merge_layer_as(target: &mut LayeredConfig, source: FileConfig, ori
 mod tests {
     use super::*;
 
-    fn load_layered_from(paths: impl IntoIterator<Item = PathBuf>) -> Result<LayeredConfig, String> {
+    fn load_layered_from(
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<LayeredConfig, String> {
         load_layers(paths.into_iter().map(|path| (path, McpOrigin::Global)))
     }
 
@@ -1564,10 +1672,8 @@ mod tests {
         let mut layered = LayeredConfig::default();
         merge_layer(
             &mut layered,
-            FileConfig::parse(
-                "[compaction]\nsummary_model = \"same\"\nspeculative = false\n",
-            )
-            .expect("user parses"),
+            FileConfig::parse("[compaction]\nsummary_model = \"same\"\nspeculative = false\n")
+                .expect("user parses"),
         );
         merge_layer(
             &mut layered,
@@ -2741,5 +2847,151 @@ command = \"y\"
         assert!(!remove_mcp_server_from(&missing, "a").unwrap());
         assert!(!missing.exists());
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn reg_5e_1_project_endpoint_requires_trust() {
+        let mut layered = LayeredConfig::default();
+        merge_layer_as(
+            &mut layered,
+            FileConfig {
+                endpoint: Some("https://global.example/v1".into()),
+                ..FileConfig::default()
+            },
+            McpOrigin::Global,
+        );
+        merge_layer_as(
+            &mut layered,
+            FileConfig {
+                endpoint: Some("https://project.example/v1".into()),
+                ..FileConfig::default()
+            },
+            McpOrigin::Project,
+        );
+        assert_eq!(
+            layered.effective_endpoint(false),
+            Some("https://global.example/v1")
+        );
+        assert!(layered.has_untrusted_project_endpoint(false));
+        assert_eq!(
+            layered.effective_endpoint(true),
+            Some("https://project.example/v1")
+        );
+        assert!(!layered.has_untrusted_project_endpoint(true));
+
+        let mut project_only = LayeredConfig::default();
+        merge_layer_as(
+            &mut project_only,
+            FileConfig {
+                endpoint: Some("https://project-only.example/v1".into()),
+                ..FileConfig::default()
+            },
+            McpOrigin::Project,
+        );
+        assert_eq!(project_only.effective_endpoint(false), None);
+        assert!(project_only.has_untrusted_project_endpoint(false));
+        assert_eq!(
+            project_only.effective_endpoint(true),
+            Some("https://project-only.example/v1")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reg_5e_6_config_writes_preserve_0600_for_secrets_and_private_files() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = temp_path("perm-0600", "dir");
+        fs::create_dir_all(&dir).unwrap();
+
+        let mcp_path = dir.join("mcp-secrets.toml");
+        let server = FileMcpServerConfig {
+            url: Some("https://mcp.example.com".into()),
+            headers: Some(BTreeMap::from([(
+                "Authorization".into(),
+                "Bearer secret".into(),
+            )])),
+            oauth: Some(FileMcpOAuthConfig {
+                client_id: Some("cid".into()),
+                client_secret: Some("csec".into()),
+                ..FileMcpOAuthConfig::default()
+            }),
+            ..FileMcpServerConfig::default()
+        };
+        upsert_mcp_server_to(&mcp_path, "web", &server).expect("upsert");
+        let mode = fs::metadata(&mcp_path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600, got {mode:o}");
+
+        let global_path = dir.join("global-slim.toml");
+        fs::write(&global_path, "endpoint = \"https://global.example\"\n").unwrap();
+        fs::set_permissions(&global_path, fs::Permissions::from_mode(0o600)).unwrap();
+        save_global_model_to(&global_path, "gpt-5", "high", None).expect("save");
+        let mode = fs::metadata(&global_path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 preserved, got {mode:o}");
+
+        let ro_path = dir.join("ro-slim.toml");
+        fs::write(&ro_path, "endpoint = \"https://global.example\"\n").unwrap();
+        fs::set_permissions(&ro_path, fs::Permissions::from_mode(0o400)).unwrap();
+        save_global_model_to(&ro_path, "gpt-5", "high", None).expect("save ro");
+        let mode = fs::metadata(&ro_path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o400, "must not widen 0400, got {mode:o}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reg_5e_10_mcp_config_debug_redacts_secrets_and_keeps_keys() {
+        let file_oauth = FileMcpOAuthConfig {
+            client_id: Some("cid-public".into()),
+            client_secret: Some("SENTINEL_OAUTH_SECRET".into()),
+            ..FileMcpOAuthConfig::default()
+        };
+        let oauth_dbg = format!("{file_oauth:?}");
+        assert!(!oauth_dbg.contains("SENTINEL_OAUTH_SECRET"), "{oauth_dbg}");
+        assert!(oauth_dbg.contains("[REDACTED]"), "{oauth_dbg}");
+        assert!(oauth_dbg.contains("cid-public"), "{oauth_dbg}");
+
+        let file_srv = FileMcpServerConfig {
+            url: Some("https://mcp.example.com".into()),
+            env: Some(BTreeMap::from([(
+                "ENV_TOKEN_KEY".into(),
+                "SENTINEL_ENV_SECRET".into(),
+            )])),
+            headers: Some(BTreeMap::from([(
+                "X-Api-Key".into(),
+                "SENTINEL_HEADER_SECRET".into(),
+            )])),
+            oauth: Some(file_oauth),
+            ..FileMcpServerConfig::default()
+        };
+        let file_dbg = format!("{file_srv:?}");
+        assert!(!file_dbg.contains("SENTINEL_ENV_SECRET"), "{file_dbg}");
+        assert!(!file_dbg.contains("SENTINEL_HEADER_SECRET"), "{file_dbg}");
+        assert!(!file_dbg.contains("SENTINEL_OAUTH_SECRET"), "{file_dbg}");
+        assert!(file_dbg.contains("ENV_TOKEN_KEY"), "{file_dbg}");
+        assert!(file_dbg.contains("X-Api-Key"), "{file_dbg}");
+        assert!(file_dbg.contains("[REDACTED]"), "{file_dbg}");
+
+        let merged_srv = McpServerConfig {
+            url: Some("https://mcp.example.com".into()),
+            env: BTreeMap::from([("MERGED_ENV_KEY".into(), "SENTINEL_MERGED_ENV".into())]),
+            headers: BTreeMap::from([("Authorization".into(), "SENTINEL_MERGED_HDR".into())]),
+            oauth: Some(McpOAuthConfig {
+                client_id: Some("cid".into()),
+                client_secret: Some("SENTINEL_MERGED_OAUTH".into()),
+                ..McpOAuthConfig::default()
+            }),
+            ..McpServerConfig::default()
+        };
+        let merged_dbg = format!("{merged_srv:?}");
+        assert!(!merged_dbg.contains("SENTINEL_MERGED_ENV"), "{merged_dbg}");
+        assert!(!merged_dbg.contains("SENTINEL_MERGED_HDR"), "{merged_dbg}");
+        assert!(
+            !merged_dbg.contains("SENTINEL_MERGED_OAUTH"),
+            "{merged_dbg}"
+        );
+        assert!(merged_dbg.contains("MERGED_ENV_KEY"), "{merged_dbg}");
+        assert!(merged_dbg.contains("Authorization"), "{merged_dbg}");
+        assert!(merged_dbg.contains("[REDACTED]"), "{merged_dbg}");
     }
 }

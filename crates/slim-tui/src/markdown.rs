@@ -640,7 +640,9 @@ pub(crate) struct OpenFenceStart {
 pub(crate) fn parse_open_fence_start(tail: &str) -> Option<OpenFenceStart> {
     let newline = tail.find('\n')?;
     let header_len = newline + 1;
-    let line = tail[..newline].strip_suffix('\r').unwrap_or(&tail[..newline]);
+    let line = tail[..newline]
+        .strip_suffix('\r')
+        .unwrap_or(&tail[..newline]);
     let spaces = line.bytes().take_while(|&byte| byte == b' ').count();
     if spaces > 3 {
         return None;
@@ -853,6 +855,11 @@ pub(crate) fn prose_line_ranges(line: &str, width: usize) -> (Vec<std::ops::Rang
                 rows.push(start..at);
                 start = at + 1;
                 used -= before + 1;
+                if starts_new_row(used, cells, width) {
+                    rows.push(start..offset);
+                    start = offset;
+                    used = 0;
+                }
             } else {
                 rows.push(start..offset);
                 start = offset;
@@ -1751,7 +1758,10 @@ mod tests {
         assert_eq!(stable_prefix_len("- a\n\n- - -"), 0);
         // Indented fences or continuations inside a list item do not split at root.
         assert_eq!(stable_prefix_len("- item\n\n  ```rust\n  code\n  ```"), 0);
-        assert_eq!(stable_prefix_len("1. item\n\n   ```rust\n   code\n   ```"), 0);
+        assert_eq!(
+            stable_prefix_len("1. item\n\n   ```rust\n   code\n   ```"),
+            0
+        );
         // A list item's continuation, a quote, a table row or a marker after
         // prose do not open a block on their own.
         assert_eq!(stable_prefix_len("- a\n\n  b"), 0);
@@ -2193,5 +2203,21 @@ mod tests {
         assert_eq!(mapped[0], safe.len());
         assert_eq!(mapped[1], 0);
         assert_eq!(&safe[..mapped[2]], "a   ");
+    }
+
+    #[test]
+    fn prose_line_ranges_rechecks_width_after_space_backtrack() {
+        let line = "a bb\u{17D8}";
+        assert_eq!(unicode_width::UnicodeWidthStr::width("\u{17D8}"), 3);
+        let (ranges, replaced) = super::prose_line_ranges(line, 4);
+        assert!(!replaced);
+        let rows: Vec<&str> = ranges.into_iter().map(|r| &line[r]).collect();
+        for row in &rows {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(*row) <= 4,
+                "row {row:?} exceeds width 4"
+            );
+        }
+        assert_eq!(rows, vec!["a", "bb", "\u{17D8}"]);
     }
 }
