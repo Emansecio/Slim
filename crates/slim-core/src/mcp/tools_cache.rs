@@ -96,6 +96,9 @@ impl ToolsDiskCache {
             "tools": tools.iter().map(encode_tool).collect::<Vec<_>>(),
         });
         let bytes = serde_json::to_vec(&body).map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(format!("tool catalog larger than {MAX_FILE_BYTES} bytes"));
+        }
         let text = String::from_utf8_lossy(&bytes);
         for secret in secrets.iter().filter(|secret| secret.len() >= 4) {
             let escaped = serde_json::to_string(secret).unwrap_or_default();
@@ -111,6 +114,9 @@ impl ToolsDiskCache {
     /// Writes `bytes` atomically (temporary file + rename).
     pub fn store(&self, spec: &McpServerSpec, workspace: &Path, bytes: &[u8]) -> Result<(), String> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(format!("tool catalog larger than {MAX_FILE_BYTES} bytes"));
+        }
         let target = self.path_for(spec, workspace);
         std::fs::create_dir_all(&self.dir)
             .map_err(|error| format!("{}: {error}", self.dir.display()))?;
@@ -297,6 +303,10 @@ mod tests {
 
         std::fs::write(cache.path_for(&spec, workspace), b"{not json").unwrap();
         assert!(cache.load(&spec, workspace).is_err());
+
+        // Oversized catalogs are refused before writing.
+        let huge = vec![b' '; (MAX_FILE_BYTES as usize) + 1];
+        assert!(cache.store(&spec, workspace, &huge).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

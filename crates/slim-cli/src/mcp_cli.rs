@@ -864,6 +864,25 @@ fn set_enabled(context: &Context, args: &[String], enabled: bool) -> i32 {
             return fail(&format!("Could not update {}: {error}", path.display()));
         }
     }
+    if lifted {
+        let effective_enabled = context
+            .load()
+            .ok()
+            .and_then(|(reloaded, _)| reloaded.mcp.servers.get(&name).map(|s| s.enabled))
+            .unwrap_or(true);
+        if effective_enabled {
+            out!(
+                "Enabled MCP server \"{name}\" (removed project disable override in {}).",
+                path.display()
+            );
+        } else {
+            out!(
+                "Removed the project disable override for \"{name}\" in {}, but it remains disabled in the global config.",
+                path.display()
+            );
+        }
+        return 0;
+    }
     out!(
         "{} MCP server \"{name}\" in {} ({}).",
         if enabled { "Enabled" } else { "Disabled" },

@@ -61,6 +61,11 @@ impl ValueSource for SystemSource {
                 None => "shell command was terminated".to_owned(),
             });
         }
+        if output.stdout_discarded_bytes > 0 {
+            return Err(format!(
+                "shell command output exceeded {COMMAND_OUTPUT_LIMIT} bytes"
+            ));
+        }
         Ok(String::from_utf8_lossy(&output.output.stdout).into_owned())
     }
 }
@@ -382,5 +387,16 @@ mod tests {
     fn system_source_reads_process_environment() {
         let name = "SLIM_INTERP_TEST_VAR_UNSET_93f1";
         assert!(SystemSource.env_var(name).is_none());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn system_source_rejects_oversized_truncated_output() {
+        let source = SystemSource;
+        let cwd = std::env::temp_dir();
+        let error = source
+            .run_command("yes x | head -c 70000", &cwd)
+            .expect_err("truncated command stdout must fail rather than return partial secret");
+        assert!(error.contains("exceeded"), "{error}");
     }
 }

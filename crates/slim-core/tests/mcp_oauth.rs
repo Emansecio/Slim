@@ -320,6 +320,31 @@ async fn a_stored_client_is_reused_only_for_its_registered_redirect() {
     assert_eq!(stored.client.unwrap().redirect_uris, vec![other.to_owned()]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_dcr_client_is_not_reused_when_issuer_changes() {
+    let world = World::new();
+    let store = Arc::new(MemoryOAuthStore::new());
+    let auth = auth_for(&world, store.clone(), settings());
+    let pending = auth.begin_login(REDIRECT, VERIFIER, "s1").await.unwrap();
+    auth.complete_login(pending, authorization_response("s1"))
+        .await
+        .unwrap();
+    assert_eq!(world.server.count("/as/register"), 1);
+
+    let mut raw = serde_json::to_value(store.snapshot().unwrap()).unwrap();
+    raw["client"]["client_id"] = json!("old-dcr-client");
+    raw["discovery"]["metadata"]["issuer"] = json!("https://previous-auth.example");
+    let mutated: McpOAuthState = serde_json::from_value(raw).unwrap();
+    store.save(&mutated).unwrap();
+
+    let pending = auth.begin_login(REDIRECT, VERIFIER, "s2").await.unwrap();
+    assert_eq!(world.server.count("/as/register"), 2);
+    assert_ne!(
+        query_of(&pending.authorization_url)["client_id"],
+        "old-dcr-client"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Checks the client must make
 // ---------------------------------------------------------------------------
@@ -740,6 +765,32 @@ async fn tokens_refreshed_by_another_process_are_used_without_refreshing() {
     assert_eq!(store.locks.load(Ordering::SeqCst), 1);
     assert_eq!(world.server.count("/as/token"), 0);
     assert_eq!(auth.bearer().as_deref(), Some("by-other-process"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_disk_token_from_another_process_still_triggers_refresh() {
+    let world = World::new();
+    world.grant("unrelated", Some("rt-2"));
+    let mut state = bound_state(&world);
+    state.client = Some(OAuthClient {
+        client_id: "dcr-client".into(),
+        client_secret: None,
+        redirect_uris: vec![REDIRECT.into()],
+        token_endpoint_auth_method: None,
+    });
+    state.tokens = Some(tokens("stale", Some("rt-1"), Some(1)));
+    let store = Arc::new(RacingStore {
+        inner: MemoryOAuthStore::with_state(state),
+        // Different token from another process, but already expired (`expires_at_ms = 1`).
+        replacement: tokens("other-expired", Some("rt-2"), Some(1)),
+        locks: AtomicUsize::new(0),
+    });
+    let auth = auth_for(&world, store.clone(), settings());
+    let manager = manager_with(&world, auth.clone());
+    assert_eq!(manager.test("srv").await.unwrap(), 1);
+    assert_eq!(world.server.count("/as/token"), 1);
+    assert_ne!(auth.bearer().as_deref(), Some("other-expired"));
+    assert!(auth.bearer().is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]

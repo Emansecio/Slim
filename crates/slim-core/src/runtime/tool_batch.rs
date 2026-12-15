@@ -141,13 +141,14 @@ fn is_inline_preparable_meta_tool(name: &str) -> bool {
 
 fn finalize_prepared_invocation(
     mode: crate::OperatingMode,
+    mcp: Option<&crate::mcp::McpManager>,
     tuning_closed: bool,
     shell_may_run: bool,
     prepared: &mut PreparedToolInvocation,
 ) {
     // Parallel read and mutation waves execute `prepared` without
     // the per-call dispatch below, so the refusal travels with it.
-    if let Some(refusal) = super::mode::code_mode_direct_refusal(mode, &prepared.name) {
+    if let Some(refusal) = super::mode::code_mode_direct_refusal_for(mode, &prepared.name, mcp) {
         prepared.reject(&refusal);
     }
     if tuning_closed && prepared.error.is_none() && prepared.is_tuning_patch() {
@@ -666,9 +667,13 @@ async fn mcp_pool_outcome(
             v.get("resources").and_then(Value::as_bool) == Some(true)
                 || v.get("resource_templates").and_then(Value::as_bool) == Some(true)
         });
+    let effective_secrets = super::native_mcp::render::merge_mcp_secrets(
+        &env.sensitive_values,
+        env.mcp.as_deref(),
+    );
     blobs.extend(
         super::native_mcp::bound_mcp_output_with_store(
-            &env.sensitive_values,
+            &effective_secrets,
             env.artifact_store.clone(),
             &mut result,
             !is_resource_listing,
@@ -1067,6 +1072,7 @@ impl Runtime {
             );
             finalize_prepared_invocation(
                 mode,
+                self.mcp.as_deref(),
                 self.tuning_closed,
                 self.shell_jobs.running(),
                 &mut prepared,
@@ -1142,7 +1148,13 @@ impl Runtime {
                     Some(arc) => (*arc).clone(),
                     None => prepared[index.expect("non-hit call has distinct index")].clone(),
                 };
-                finalize_prepared_invocation(mode, self.tuning_closed, shell_may_run, &mut prepared);
+                finalize_prepared_invocation(
+                    mode,
+                    self.mcp.as_deref(),
+                    self.tuning_closed,
+                    shell_may_run,
+                    &mut prepared,
+                );
                 prepared
             })
             .collect())
@@ -1816,27 +1828,12 @@ impl Runtime {
             None
         };
         let skill_discovery = if has_skill_jobs {
-            self.cached_skill_discovery(ctx.cwd)
+            self.cached_skill_discovery_async(ctx.cwd).await
         } else {
             None
         };
         let known_artifact_ids = if has_artifact_read_jobs {
-            let events = self.app.events();
-            if events.len() < self.known_artifact_scan_offset {
-                self.known_artifact_ids = self.restored_artifact_ids.clone();
-                self.known_artifact_scan_offset = 0;
-            }
-            for event in &events[self.known_artifact_scan_offset..] {
-                if let crate::EventKind::ArtifactStored { id, .. } = &event.kind {
-                    self.known_artifact_ids.insert(id.clone());
-                }
-            }
-            self.known_artifact_scan_offset = events.len();
-            for id in &self.restored_artifact_ids {
-                if !self.known_artifact_ids.contains(id) {
-                    self.known_artifact_ids.insert(id.clone());
-                }
-            }
+            self.sync_known_artifact_ids_state();
             Some(Arc::new(self.known_artifact_ids.clone()))
         } else {
             None
@@ -2301,7 +2298,13 @@ impl Runtime {
             None
         };
         if let Some(refusal) = envelope_refusal
-            .or_else(|| super::mode::code_mode_direct_refusal(mode, invocation.name))
+            .or_else(|| {
+                super::mode::code_mode_direct_refusal_for(
+                    mode,
+                    invocation.name,
+                    self.mcp.as_deref(),
+                )
+            })
             .or_else(|| super::mode::auto_mode_codemode_refusal(mode, invocation.name, mcp_enabled))
         {
             self.ensure_not_cancelled()?;

@@ -60,42 +60,52 @@ struct Probe {
 
 async fn probe_server(manager: Arc<McpManager>, name: String, limit: Duration) -> Probe {
     let mut probe = Probe::default();
-    match tokio::time::timeout(limit, manager.list_tools(&name)).await {
+    let tools_cancel = McpCancellation::new();
+    match tokio::time::timeout(
+        limit,
+        manager.list_tools_cancellable(&name, tools_cancel.clone()),
+    )
+    .await
+    {
         Err(_) => {
+            tools_cancel.cancel();
             probe.error = Some(format!("no answer within {} s", limit.as_secs()));
             return probe;
         }
-        Ok(Err(error)) => {
-            probe.error = Some(error.to_string());
-            return probe;
+        Ok(outcome) => {
+            if let Err(error) = outcome.into_result() {
+                probe.error = Some(error.to_string());
+                return probe;
+            }
         }
-        Ok(Ok(_)) => {}
     }
     let offers_resources = manager
-        .statuses()
-        .into_iter()
-        .find(|info| info.name == name)
-        .and_then(|info| info.handshake)
+        .handshake(&name)
         .is_some_and(|handshake| handshake.capabilities.get("resources").is_some());
     if !offers_resources {
         return probe;
     }
-    let counted = tokio::time::timeout(limit, async {
-        let resources = manager
-            .all_resources_cancellable(&name, McpCancellation::new())
-            .await
-            .into_result()?;
-        let templates = manager
-            .all_resource_templates_cancellable(&name, McpCancellation::new())
-            .await
-            .into_result()?;
-        Ok::<_, McpError>((resources.items.len(), templates.items.len()))
+    let resource_cancel = McpCancellation::new();
+    let counted = tokio::time::timeout(limit, {
+        let resource_cancel = resource_cancel.clone();
+        async move {
+            let resources = manager
+                .all_resources_cancellable(&name, resource_cancel.clone())
+                .await
+                .into_result()?;
+            let templates = manager
+                .all_resource_templates_cancellable(&name, resource_cancel)
+                .await
+                .into_result()?;
+            Ok::<_, McpError>((resources.items.len(), templates.items.len()))
+        }
     })
     .await;
     match counted {
         Ok(Ok(counts)) => probe.resources = Some(counts),
         Ok(Err(error)) => probe.resources_error = Some(error.to_string()),
         Err(_) => {
+            resource_cancel.cancel();
             probe.resources_error = Some(format!("no answer within {} s", limit.as_secs()));
         }
     }

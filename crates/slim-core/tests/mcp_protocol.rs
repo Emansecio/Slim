@@ -681,6 +681,7 @@ fn stdio_server_log_messages_land_redacted_in_the_log_file() {
             json!({"log": true, "secret": "tok-s3cr3t-value"}),
         ))
         .unwrap();
+    harness.manager.flush_logs();
     let text = read_log(&log);
     assert!(!text.contains("tok-s3cr3t-value"), "{text}");
     assert!(
@@ -712,6 +713,7 @@ fn stdio_log_rotates_to_a_numbered_file_past_five_megabytes() {
                 .call("fixture", "ping", json!({"log": true, "secret": "s"})),
         )
         .unwrap();
+    harness.manager.flush_logs();
     let rotated = logs.path().join("mcp.log.1");
     assert_eq!(fs::metadata(&rotated).unwrap().len(), 5 * 1024 * 1024 + 1);
     let fresh = read_log(&log);
@@ -1387,6 +1389,7 @@ fn http_server_logs_land_redacted_in_the_log_file() {
     );
     let rt = runtime();
     rt.block_on(manager.call("web", "ping", json!({}))).unwrap();
+    manager.flush_logs();
     let text = read_log(&log);
     assert!(!text.contains("hdr-secret-123"), "{text}");
     assert!(

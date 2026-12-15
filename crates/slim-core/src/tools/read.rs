@@ -56,6 +56,8 @@ struct ReadCache {
 struct DeliveredSnapshot {
     version: FileVersion,
     first_line: usize,
+    requested_max_lines: Option<usize>,
+    has_more: bool,
     lines: Vec<String>,
     last_used: u64,
 }
@@ -185,6 +187,107 @@ impl ReadService {
         )
     }
 
+    /// Reads multiple line ranges without updating `complete_digest` (used by `ranges`),
+    /// reusing a single slab lookup or single opened/verified file across ranges.
+    pub(crate) fn read_file_ranges_no_digest(
+        &self,
+        canonical: &Path,
+        ranges: &[(usize, usize)],
+        max_lines_cap: usize,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Vec<ReadPage>, ToolExecutionError> {
+        if ranges.len() <= 1 {
+            let mut out = Vec::with_capacity(ranges.len());
+            for &(start, end) in ranges {
+                let count = end
+                    .saturating_sub(start)
+                    .saturating_add(1)
+                    .min(max_lines_cap);
+                out.push(self.read_file_range_no_digest(
+                    canonical,
+                    start,
+                    count,
+                    cancellation,
+                )?);
+            }
+            return Ok(out);
+        }
+        if let Some(cached) = try_read_via_slab(canonical) {
+            let mut out = Vec::with_capacity(ranges.len());
+            for &(start, end) in ranges {
+                let count = end
+                    .saturating_sub(start)
+                    .saturating_add(1)
+                    .min(max_lines_cap);
+                out.push(self.read_file_range_from_cached(
+                    canonical,
+                    &cached,
+                    start,
+                    Some(count),
+                    false,
+                    false,
+                    cancellation,
+                )?);
+            }
+            return Ok(out);
+        }
+        ensure_not_special_file(canonical)?;
+        let file =
+            std::fs::File::open(canonical).map_err(|error| read_path_error(canonical, error))?;
+        super::execution::verify_opened_path(&file, canonical)?;
+        let metadata = file.metadata()?;
+        if metadata.is_dir() {
+            return Err(directory_read_error());
+        }
+        let stamp = FastStamp::from_file(DependencyKind::File, &file, &metadata, None);
+        let version = FileVersion {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            file_id: stamp.file_id.clone(),
+        };
+        let dependency = DependencyObservation {
+            path: canonical.to_path_buf(),
+            stamp,
+        };
+        if metadata.len() > MAX_READ_FILE_BYTES {
+            return Err(with_context(
+                observed_read_error(
+                    ToolError::InvalidInput {
+                        message: format!(
+                            "read file exceeds the {MAX_READ_FILE_BYTES}-byte safety limit"
+                        ),
+                    },
+                    &dependency,
+                    0,
+                ),
+                slice_hint(canonical),
+            ));
+        }
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let mut pages = Vec::with_capacity(ranges.len());
+        for &(start, end) in ranges {
+            let count = end
+                .saturating_sub(start)
+                .saturating_add(1)
+                .min(max_lines_cap);
+            pages.push(self.read_range_from_opened_file(
+                canonical,
+                &mut reader,
+                &mut line,
+                metadata.len(),
+                &version,
+                &dependency,
+                start,
+                Some(count),
+                false,
+                false,
+                cancellation,
+            )?);
+        }
+        Ok(pages)
+    }
+
     /// Reads an entire UTF-8 file up to `MAX_READ_FILE_BYTES` for structural outline
     /// or symbol resolution without setting `complete_digest`.
     pub(crate) fn read_full_utf8_for_outline(
@@ -192,13 +295,13 @@ impl ReadService {
         canonical: &Path,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(String, DependencyObservation, u64), ToolExecutionError> {
-        ensure_not_special_file(canonical)?;
         if let Some(cached) = try_read_via_slab(canonical) {
             check_cancellation(cancellation)?;
             let dependency = dependency_from_cached(canonical, &cached);
             let bytes = cached.version.len;
             return Ok(((*cached.text).to_owned(), dependency, bytes));
         }
+        ensure_not_special_file(canonical)?;
         let file =
             std::fs::File::open(canonical).map_err(|error| read_path_error(canonical, error))?;
         super::execution::verify_opened_path(&file, canonical)?;
@@ -254,7 +357,6 @@ impl ReadService {
         record_digest: bool,
         cancellation: Option<&CancellationToken>,
     ) -> Result<ReadPage, ToolExecutionError> {
-        ensure_not_special_file(canonical)?;
         if let Some(cached) = try_read_via_slab(canonical) {
             return self.read_file_range_from_cached(
                 canonical,
@@ -266,6 +368,7 @@ impl ReadService {
                 cancellation,
             );
         }
+        ensure_not_special_file(canonical)?;
         let file =
             std::fs::File::open(canonical).map_err(|error| read_path_error(canonical, error))?;
         super::execution::verify_opened_path(&file, canonical)?;
@@ -299,6 +402,38 @@ impl ReadService {
                 slice_hint(canonical),
             ));
         }
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        self.read_range_from_opened_file(
+            canonical,
+            &mut reader,
+            &mut line,
+            metadata.len(),
+            &version,
+            &dependency,
+            start_line,
+            max_lines,
+            numbered,
+            record_digest,
+            cancellation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_range_from_opened_file(
+        &self,
+        canonical: &Path,
+        reader: &mut BufReader<std::fs::File>,
+        line: &mut Vec<u8>,
+        file_len: u64,
+        version: &FileVersion,
+        dependency: &DependencyObservation,
+        start_line: usize,
+        max_lines: Option<usize>,
+        numbered: bool,
+        record_digest: bool,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<ReadPage, ToolExecutionError> {
         let requested_first = start_line.max(1);
         // Default first page of a file that fits the page/line caps returns
         // the whole file so one read records complete_digest. Explicit
@@ -306,7 +441,7 @@ impl ReadService {
         let max_lines = if numbered {
             max_lines.unwrap_or(DEFAULT_MAX_READ_LINES)
         } else {
-            page_lines(requested_first, max_lines, metadata.len())
+            page_lines(requested_first, max_lines, file_len)
         };
         let index = self.index_for(canonical, version.clone());
         let checkpoint = index
@@ -317,38 +452,29 @@ impl ReadService {
             .copied()
             .unwrap_or(Checkpoint { line: 1, offset: 0 });
 
-        let mut reader = BufReader::new(file);
         reader
             .seek(SeekFrom::Start(checkpoint.offset))
-            .map_err(|error| observed_read_error(error.into(), &dependency, 0))?;
+            .map_err(|error| observed_read_error(error.into(), dependency, 0))?;
         let mut current_line = checkpoint.line;
         let mut discovered = Vec::new();
-        let mut line = Vec::new();
+        line.clear();
         let mut bytes_read = 0u64;
 
         while current_line < requested_first {
             check_cancellation(cancellation)
-                .map_err(|error| observed_read_error(error, &dependency, bytes_read))?;
-            if read_utf8_line(
-                &mut reader,
-                &mut line,
-                &dependency,
-                &mut bytes_read,
-                current_line,
-            )?
-            .is_none()
-            {
-                self.merge_checkpoints(canonical, version, discovered);
+                .map_err(|error| observed_read_error(error, dependency, bytes_read))?;
+            if read_utf8_line(reader, line, dependency, &mut bytes_read, current_line)?.is_none() {
+                self.merge_checkpoints(canonical, version.clone(), discovered);
                 return Ok(ReadPage {
                     output: if numbered {
                         String::new()
                     } else {
-                        empty_page_note(metadata.len(), requested_first, current_line - 1)
+                        empty_page_note(file_len, requested_first, current_line - 1)
                     },
                     first_line: requested_first,
                     records: Vec::new(),
                     next_offset: None,
-                    dependency,
+                    dependency: dependency.clone(),
                     bytes_read,
                 });
             }
@@ -363,7 +489,7 @@ impl ReadService {
         let mut output = String::new();
         let mut records = Vec::new();
         let mut returned = 0usize;
-        let mut content_hasher = if !record_digest {
+        let mut content_hasher = if !record_digest || (max_lines == 0 && file_len > 0) {
             None
         } else if requested_first == 1 {
             Some(Sha256::new())
@@ -376,11 +502,11 @@ impl ReadService {
         };
         while returned < max_lines {
             check_cancellation(cancellation)
-                .map_err(|error| observed_read_error(error, &dependency, bytes_read))?;
-            let Some(line) = read_utf8_line(
-                &mut reader,
-                &mut line,
-                &dependency,
+                .map_err(|error| observed_read_error(error, dependency, bytes_read))?;
+            let Some(chunk) = read_utf8_line(
+                reader,
+                line,
+                dependency,
                 &mut bytes_read,
                 current_line,
             )?
@@ -388,18 +514,18 @@ impl ReadService {
                 break;
             };
             if let Some(hasher) = content_hasher.as_mut() {
-                hasher.update(line.as_bytes());
+                hasher.update(chunk.as_bytes());
             }
             let rendered_bytes = if numbered {
                 decimal_digits(current_line)
                     .saturating_add(3)
-                    .saturating_add(strip_line_ending(line).len())
+                    .saturating_add(strip_line_ending(chunk).len())
             } else {
-                line.len()
+                chunk.len()
             };
             if output.len().saturating_add(rendered_bytes) > MAX_READ_PAGE_BYTES {
                 return Err(page_too_large(
-                    &dependency,
+                    dependency,
                     bytes_read,
                     if returned == 0 {
                         long_line_hint(canonical, current_line)
@@ -409,15 +535,15 @@ impl ReadService {
                 ));
             }
             if numbered {
-                let record = format!("{current_line}: {}", strip_line_ending(line));
+                let record = format!("{current_line}: {}", strip_line_ending(chunk));
                 records.push(record.clone());
                 writeln!(&mut output, "{record}").expect("writing to String cannot fail");
             } else {
                 // Keep the exact chunk (including its line ending) so a later
                 // model-facing projection cannot rewrite CRLF or the final
                 // newline while selecting complete records.
-                records.push(line.to_owned());
-                output.push_str(line);
+                records.push(chunk.to_owned());
+                output.push_str(chunk);
             }
             returned = returned.saturating_add(1);
             current_line = current_line.saturating_add(1);
@@ -428,9 +554,11 @@ impl ReadService {
             );
         }
 
-        let has_more = if returned == max_lines && returned > 0 {
+        let has_more = if max_lines == 0 && file_len > 0 {
+            false
+        } else if returned == max_lines && returned > 0 {
             check_cancellation(cancellation)
-                .map_err(|error| observed_read_error(error, &dependency, bytes_read))?;
+                .map_err(|error| observed_read_error(error, dependency, bytes_read))?;
             // Capture the next page's start before lookahead consumes its first line.
             let next_page = Checkpoint {
                 line: current_line,
@@ -439,10 +567,10 @@ impl ReadService {
             // Only the presence of a next line matters here; its encoding is
             // checked when that page is read, so it cannot fail this one.
             line.clear();
-            let next_read = reader.read_until(b'\n', &mut line).map_err(|error| {
+            let next_read = reader.read_until(b'\n', line).map_err(|error| {
                 bytes_read =
                     bytes_read.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
-                observed_read_error(error.into(), &dependency, bytes_read)
+                observed_read_error(error.into(), dependency, bytes_read)
             })?;
             bytes_read = bytes_read.saturating_add(u64::try_from(next_read).unwrap_or(u64::MAX));
             let more = next_read > 0;
@@ -468,7 +596,7 @@ impl ReadService {
             );
             if output.len().saturating_add(footer.len()) > MAX_READ_PAGE_BYTES {
                 return Err(page_too_large(
-                    &dependency,
+                    dependency,
                     bytes_read,
                     SMALLER_PAGE_HINT.into(),
                 ));
@@ -478,13 +606,13 @@ impl ReadService {
         if let Some(hasher) = content_hasher {
             let mut cache = lock_mutex(&self.cache);
             if let Some(index) = cache.entries.get_mut(canonical) {
-                if index.version == version {
+                if index.version == *version {
                     if has_more {
                         index.read_progress = Some(ReadProgress {
                             next_line: current_line,
                             hasher,
                         });
-                    } else {
+                    } else if returned > 0 || file_len == 0 {
                         index.complete_digest = Some(hasher.finalize().into());
                         index.read_progress = None;
                     }
@@ -492,16 +620,16 @@ impl ReadService {
             }
         }
 
-        self.merge_checkpoints(canonical, version, discovered);
+        self.merge_checkpoints(canonical, version.clone(), discovered);
         if returned == 0 && !numbered {
-            output = empty_page_note(metadata.len(), requested_first, current_line - 1);
+            output = empty_page_note(file_len, requested_first, current_line - 1);
         }
         Ok(ReadPage {
             output,
             first_line: requested_first,
             records,
             next_offset: has_more.then_some(current_line),
-            dependency,
+            dependency: dependency.clone(),
             bytes_read,
         })
     }
@@ -533,6 +661,16 @@ impl ReadService {
         let _ = self.index_for(canonical, version.clone());
 
         if requested_first > total_lines {
+            if record_digest && total_lines == 0 && requested_first == 1 && cached.version.len == 0 {
+                let mut cache = lock_mutex(&self.cache);
+                if let Some(index) = cache.entries.get_mut(canonical) {
+                    if index.version == version {
+                        index.complete_digest = Some(cached.sha256);
+                        index.cached_digest_progress = None;
+                        index.read_progress = None;
+                    }
+                }
+            }
             return Ok(ReadPage {
                 output: if numbered {
                     String::new()
@@ -605,16 +743,21 @@ impl ReadService {
             }
             output.push_str(&footer);
         }
-        if record_digest {
+        if record_digest && (max_lines > 0 || cached.version.len == 0) {
+            let eof_reached = !has_more && current_line > total_lines;
             let mut cache = lock_mutex(&self.cache);
             if let Some(index) = cache.entries.get_mut(canonical) {
                 if index.version == version {
                     let continuous = requested_first == 1
-                        || index.cached_digest_progress == Some(requested_first);
+                        || index.cached_digest_progress == Some(requested_first)
+                        || index
+                            .read_progress
+                            .as_ref()
+                            .is_some_and(|progress| progress.next_line == requested_first);
                     if continuous {
                         if has_more {
                             index.cached_digest_progress = Some(current_line);
-                        } else {
+                        } else if eof_reached {
                             index.complete_digest = Some(cached.sha256);
                             index.cached_digest_progress = None;
                             index.read_progress = None;
@@ -649,7 +792,12 @@ impl ReadService {
         canonical: &Path,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Option<(String, DependencyObservation, u64)>, ToolExecutionError> {
-        let file_len = std::fs::metadata(canonical).map(|m| m.len()).unwrap_or(0);
+        if super::outline::OutlineLang::from_path(canonical).is_none() {
+            return Ok(None);
+        }
+        let file_len = try_read_via_slab(canonical)
+            .map(|cached| cached.version.len)
+            .unwrap_or_else(|| std::fs::metadata(canonical).map(|m| m.len()).unwrap_or(0));
         if file_len <= SMART_READ_OUTLINE_BYTES {
             return Ok(None);
         }
@@ -670,7 +818,7 @@ impl ReadService {
             .map(|l| (*l).to_owned())
             .collect();
         let version = FileVersion::from_fast_stamp(&dependency.stamp);
-        self.record_delivered_snapshot(canonical, version, 1, &preview_records);
+        self.record_delivered_snapshot(canonical, version, 1, None, false, &preview_records);
         let outline_text = super::outline::format_outline(&syms, total_lines);
         let preview_body = preview_records.concat();
         let out = format!(
@@ -681,32 +829,59 @@ impl ReadService {
 
     /// Records the delivered slice for `canonical` and returns a compact diff
     /// against the previous delivered read when the file changed on disk,
-    /// `raw == false`, and the diff saves at least 60% of the response size.
+    /// `raw == false`, the window is compatible, and the diff saves at least 35% of the response size.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn maybe_compact_delta(
         &self,
         canonical: &Path,
         stamp: &FastStamp,
         first_line: usize,
+        requested_max_lines: Option<usize>,
+        next_offset: Option<usize>,
         records: &[String],
         full_output_bytes: usize,
         raw: bool,
     ) -> Option<String> {
         let version = FileVersion::from_fast_stamp(stamp);
+        let has_more = next_offset.is_some();
         if version.len > DELTA_READ_MAX_FILE_BYTES || records.is_empty() {
             return None;
         }
         let delta = if !raw {
             let cache = lock_mutex(&self.cache);
             cache.delivered.get(canonical).and_then(|prev| {
-                if prev.version == version || prev.first_line != first_line {
+                if prev.version == version
+                    || prev.first_line != first_line
+                    || prev.has_more != has_more
+                    || (has_more && prev.requested_max_lines != requested_max_lines)
+                {
                     return None;
                 }
-                render_compact_delta(first_line, &prev.lines, records, full_output_bytes)
+                let footer = next_offset.map(|next| {
+                    let last = first_line.saturating_add(records.len()).saturating_sub(1);
+                    format!(
+                        "\n[showing lines {first_line}-{last}; more content available; pass \"offset\": {next} for the next page]"
+                    )
+                });
+                render_compact_delta(
+                    first_line,
+                    &prev.lines,
+                    records,
+                    full_output_bytes,
+                    footer.as_deref(),
+                )
             })
         } else {
             None
         };
-        self.record_delivered_snapshot(canonical, version, first_line, records);
+        self.record_delivered_snapshot(
+            canonical,
+            version,
+            first_line,
+            requested_max_lines,
+            has_more,
+            records,
+        );
         delta
     }
 
@@ -715,6 +890,8 @@ impl ReadService {
         canonical: &Path,
         version: FileVersion,
         first_line: usize,
+        requested_max_lines: Option<usize>,
+        has_more: bool,
         lines: &[String],
     ) {
         if version.len > DELTA_READ_MAX_FILE_BYTES || lines.is_empty() {
@@ -728,6 +905,8 @@ impl ReadService {
             DeliveredSnapshot {
                 version,
                 first_line,
+                requested_max_lines,
+                has_more,
                 lines: lines.to_vec(),
                 last_used: now,
             },
@@ -1207,8 +1386,11 @@ fn dependency_from_cached(
 }
 
 fn try_read_via_slab(canonical: &Path) -> Option<Arc<crate::project_index::CachedFile>> {
-    if std::fs::canonicalize(canonical).ok().as_deref() != Some(canonical) {
-        return None;
+    let daemon = crate::project_index::existing_for_path(canonical)?;
+    if daemon.watcher_active() {
+        if let Some(cached) = daemon.peek_file_cached(canonical) {
+            return (!cached.has_nul).then_some(cached);
+        }
     }
     let meta = std::fs::symlink_metadata(canonical).ok()?;
     if meta.file_type().is_symlink()
@@ -1217,7 +1399,6 @@ fn try_read_via_slab(canonical: &Path) -> Option<Arc<crate::project_index::Cache
     {
         return None;
     }
-    let daemon = crate::project_index::existing_for_path(canonical)?;
     let cached = daemon.read_file_cached_with_meta(canonical, &meta).ok()??;
     if cached.has_nul {
         return None;
@@ -1270,6 +1451,7 @@ fn render_compact_delta(
     prev: &[String],
     cur: &[String],
     full_output_bytes: usize,
+    footer: Option<&str>,
 ) -> Option<String> {
     let mut prefix = 0usize;
     let min_len = prev.len().min(cur.len());
@@ -1390,7 +1572,21 @@ fn render_compact_delta(
     let mut hunks = String::new();
     for &(start, end) in &spans {
         let (hunk_old, hunk_new, _) = all_ops[start];
-        let _ = writeln!(hunks, "@@ -{},{} +{},{} @@", hunk_old, end - start + 1, hunk_new, end - start + 1);
+        let (mut old_count, mut new_count) = (0usize, 0usize);
+        for &(_, _, op) in &all_ops[start..=end] {
+            match op {
+                Op::Eq(_) => {
+                    old_count += 1;
+                    new_count += 1;
+                }
+                Op::Del(_) => old_count += 1,
+                Op::Add(_) => new_count += 1,
+            }
+        }
+        let _ = writeln!(
+            hunks,
+            "@@ -{hunk_old},{old_count} +{hunk_new},{new_count} @@"
+        );
         for &(_, _, op) in &all_ops[start..=end] {
             let (sigil, text) = match op {
                 Op::Eq(t) => (' ', t),
@@ -1405,11 +1601,14 @@ fn render_compact_delta(
         }
     }
 
-    let rendered = format!(
+    let mut rendered = format!(
         "[delta since previous read; {} hunk(s); raw:true for full]\n{}",
         spans.len(),
         hunks.trim_end_matches('\n')
     );
+    if let Some(footer) = footer {
+        rendered.push_str(footer);
+    }
     (rendered.len() <= (full_output_bytes.saturating_mul(65)) / 100).then_some(rendered)
 }
 
@@ -1604,6 +1803,8 @@ mod tests {
                 &canonical,
                 &p1.dependency.stamp,
                 p1.first_line,
+                None,
+                p1.next_offset,
                 &p1.records,
                 p1.output.len(),
                 false,
@@ -1622,6 +1823,8 @@ mod tests {
                 &canonical,
                 &p2.dependency.stamp,
                 p2.first_line,
+                None,
+                p2.next_offset,
                 &p2.records,
                 p2.output.len(),
                 false,
@@ -1642,6 +1845,8 @@ mod tests {
                 &canonical,
                 &p3.dependency.stamp,
                 p3.first_line,
+                None,
+                p3.next_offset,
                 &p3.records,
                 p3.output.len(),
                 true,
@@ -1690,5 +1895,100 @@ mod tests {
         let d4 = [0x44u8; 32];
         service.remember_complete_digest_with_stamp(&p1, &stamp, d4);
         assert_eq!(service.complete_digest(&p1), Some(d4));
+    }
+
+    #[test]
+    fn delta_preserves_hunk_counts_rejects_mismatched_windows_and_handles_zero_max_lines() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("slim-nt4-nt7-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("sample.txt");
+        let lines: Vec<String> = (1..=80).map(|i| format!("row {i:03} content line\n")).collect();
+        std::fs::write(&file, lines.concat()).unwrap();
+        let canonical = file.canonicalize().unwrap();
+        let service = ReadService::default();
+
+        // NT-7: max_lines == 0 must NOT forge complete_digest for a non-empty file.
+        let zero = service
+            .read_file_range_resolved(&canonical, 1, Some(0), false, None)
+            .unwrap();
+        assert_eq!(zero.records.len(), 0);
+        assert!(service.complete_digest(&canonical).is_none());
+
+        // NT-4: Mismatched max_lines windows must NOT fabricate deletions, and hunk header counts
+        // must match actual old/new line counts when inserting lines.
+        let full_v1 = service
+            .read_file_range_resolved(&canonical, 1, Some(80), false, None)
+            .unwrap();
+        assert!(service
+            .maybe_compact_delta(
+                &canonical,
+                &full_v1.dependency.stamp,
+                full_v1.first_line,
+                Some(80),
+                full_v1.next_offset,
+                &full_v1.records,
+                full_v1.output.len(),
+                false,
+            )
+            .is_none());
+
+        let mut modified = lines.clone();
+        modified.insert(40, "inserted line a\n".into());
+        modified.insert(41, "inserted line b\n".into());
+        std::fs::write(&file, modified.concat()).unwrap();
+
+        let full_v2 = service
+            .read_file_range_resolved(&canonical, 1, Some(90), false, None)
+            .unwrap();
+        let delta = service
+            .maybe_compact_delta(
+                &canonical,
+                &full_v2.dependency.stamp,
+                full_v2.first_line,
+                Some(90),
+                full_v2.next_offset,
+                &full_v2.records,
+                full_v2.output.len(),
+                false,
+            )
+            .expect("2 inserted lines inside 80-line file should produce delta");
+        // Hunk has 6 context lines + 2 added lines => -38,6 +38,8 (old_count != new_count).
+        assert!(delta.contains("@@ -38,6 +38,8 @@"), "{delta}");
+
+        // Narrower paginated window after full read must NOT fabricate deletions for lines 16..32.
+        std::fs::write(&file, lines.concat()).unwrap();
+        let narrower = service
+            .read_file_range_resolved(&canonical, 1, Some(15), false, None)
+            .unwrap();
+        assert!(
+            service
+                .maybe_compact_delta(
+                    &canonical,
+                    &narrower.dependency.stamp,
+                    narrower.first_line,
+                    Some(15),
+                    narrower.next_offset,
+                    &narrower.records,
+                    narrower.output.len(),
+                    false,
+                )
+                .is_none(),
+            "different window/has_more boundary must not fabricate deletions"
+        );
+
+        // NT-7: Empty file read records complete_digest (disk & slab).
+        let empty = root.join("empty.txt");
+        std::fs::write(&empty, b"").unwrap();
+        let canon_empty = empty.canonicalize().unwrap();
+        service
+            .read_file_range_resolved(&canon_empty, 1, None, false, None)
+            .unwrap();
+        assert!(service.complete_digest(&canon_empty).is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

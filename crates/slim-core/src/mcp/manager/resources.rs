@@ -384,7 +384,7 @@ impl McpManager {
             return McpResourceCounts::default();
         };
         slot.as_ref()
-            .map(|connection| self.resource_cache.counts(server, connection))
+            .map(|connection| self.resource_cache_for(server).counts(server, connection))
             .unwrap_or_default()
     }
 
@@ -500,7 +500,7 @@ impl McpManager {
             ))));
         }
         if live.connection.take_resources_stale() {
-            self.resource_cache.invalidate(server);
+            self.resource_cache_for(server).invalidate(server);
         }
         outcome
     }
@@ -571,7 +571,8 @@ impl McpManager {
             Ok(live) => live,
             Err(outcome) => return outcome,
         };
-        if let Some(cached) = self.resource_cache.get(server, &live.connection, kind) {
+        let cache = self.resource_cache_for(server);
+        if let Some(cached) = cache.get(server, &live.connection, kind) {
             return McpRequestOutcome::Completed(Ok(cached));
         }
         let mut listing = McpResourceListing::default();
@@ -636,7 +637,7 @@ impl McpManager {
             listing.truncated = true;
         }
         let listing = Arc::new(listing);
-        self.resource_cache
+        self.resource_cache_for(server)
             .put(server, &live.connection, kind, Arc::clone(&listing));
         McpRequestOutcome::Completed(Ok(listing))
     }

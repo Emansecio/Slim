@@ -1,4 +1,57 @@
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
+
 use super::*;
+
+const MAX_ARTIFACT_PATTERN_BYTES: usize = 1024;
+const MAX_CANONICAL_PATH_CACHE: usize = 16;
+
+fn canonical_path_cached(path: &Path) -> Option<PathBuf> {
+    static CACHE: OnceLock<Mutex<VecDeque<(PathBuf, PathBuf)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_CANONICAL_PATH_CACHE)));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(pos) = guard.iter().position(|(key, _)| key == path) {
+            if let Some(entry) = guard.remove(pos) {
+                let resolved = entry.1.clone();
+                guard.push_back(entry);
+                return Some(resolved);
+            }
+        }
+    }
+    let resolved = std::fs::canonicalize(path).ok()?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.retain(|(key, _)| key != path);
+        if guard.len() >= MAX_CANONICAL_PATH_CACHE {
+            guard.pop_front();
+        }
+        guard.push_back((path.to_path_buf(), resolved.clone()));
+    }
+    Some(resolved)
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    if needle_lower.len() > hay.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let rest = &needle_lower[1..];
+    let limit = hay.len() - needle_lower.len();
+    for i in 0..=limit {
+        if hay[i].to_ascii_lowercase() == first
+            && hay[i + 1..i + needle_lower.len()]
+                .iter()
+                .zip(rest.iter())
+                .all(|(h, n)| h.to_ascii_lowercase() == *n)
+        {
+            return true;
+        }
+    }
+    false
+}
 
 pub(super) fn default_artifact_page_bytes() -> usize {
     8 * 1024
@@ -7,14 +60,14 @@ pub(super) fn default_artifact_page_bytes() -> usize {
 pub(super) fn artifact_read_definition() -> Value {
     serde_json::json!({
         "name": "artifact_read",
-        "description": "Read or search a verified text artifact by id from this session. Pass `pattern` (literal or `|`-separated terms) to extract matching lines with context instead of paging sequentially, or use `next_offset` to page.",
+        "description": "Read or search a session artifact by id (text or PNG/JPEG/GIF/WebP). Prefer `pattern` (literal or `|`-terms) over sequential paging.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "id": {"type": "string"},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
                 "max_bytes": {"type": "integer", "minimum": 4, "maximum": 16384, "default": 8192},
-                "pattern": {"type": "string", "minLength": 1, "description": "Search literal or `|`-separated terms across lines."},
+                "pattern": {"type": "string", "minLength": 1},
                 "case_insensitive": {"type": "boolean", "default": true},
                 "context_lines": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
                 "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "default": 40}
@@ -25,23 +78,197 @@ pub(super) fn artifact_read_definition() -> Value {
     })
 }
 
+pub(super) fn read_artifact_standalone(
+    store: Option<&ArtifactStore>,
+    accepts_tool_result_images: bool,
+    known_artifact_ids: &std::collections::HashSet<String>,
+    subagents: Option<&SubagentRegistry>,
+    arguments: &str,
+    max_bytes_cap: usize,
+) -> Result<(String, Vec<crate::provider::ProviderContentBlock>), String> {
+    let args = parse_artifact_read_args(arguments, max_bytes_cap)?;
+    let known_subagent_artifact =
+        subagents.is_some_and(|reg| reg.has_spilled_artifact(&args.id));
+    if !known_subagent_artifact && !known_artifact_ids.contains(&args.id) {
+        return Err("artifact id is not available in this session".into());
+    }
+    read_artifact_payload(store, accepts_tool_result_images, &args)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactReadArgs {
+    id: String,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "default_artifact_page_bytes")]
+    max_bytes: usize,
+    #[serde(default)]
+    pattern: Option<String>,
+    #[serde(default = "default_artifact_case_insensitive")]
+    case_insensitive: bool,
+    #[serde(default = "default_artifact_context_lines")]
+    context_lines: usize,
+    #[serde(default = "default_artifact_max_matches")]
+    max_matches: usize,
+}
+
+fn default_artifact_case_insensitive() -> bool {
+    true
+}
+
+fn default_artifact_context_lines() -> usize {
+    2
+}
+
+fn default_artifact_max_matches() -> usize {
+    40
+}
+
+fn parse_artifact_read_args(
+    arguments: &str,
+    max_bytes_cap: usize,
+) -> Result<ArtifactReadArgs, String> {
+    let mut args: ArtifactReadArgs = serde_json::from_str(arguments)
+        .map_err(|_| "artifact_read requires id, offset and max_bytes".to_owned())?;
+    if !(4..=max_bytes_cap).contains(&args.max_bytes) {
+        return Err(format!("artifact_read max_bytes must be 4..={max_bytes_cap}"));
+    }
+    args.context_lines = args.context_lines.min(10);
+    if !(1..=200).contains(&args.max_matches) {
+        return Err("artifact_read max_matches must be 1..=200".into());
+    }
+    Ok(args)
+}
+
+fn read_artifact_payload(
+    store: Option<&ArtifactStore>,
+    accepts_tool_result_images: bool,
+    args: &ArtifactReadArgs,
+) -> Result<(String, Vec<crate::provider::ProviderContentBlock>), String> {
+    let store = store.ok_or("artifact storage is unavailable")?;
+    let verified = store
+        .read_id_verified(&args.id)
+        .map_err(|error| format!("artifact could not be verified: {:?}", error.kind()))?;
+    let bytes = &verified.bytes;
+    if args.pattern.is_none() {
+        if let Some(mime) = crate::provider::image_limits::detect_image_media_type(bytes) {
+            let size = bytes.len();
+            if !accepts_tool_result_images {
+                return Ok((
+                    format!(
+                        "[artifact image id={} ({mime}, {size} bytes) not sent inline: this provider does not accept images in tool results]",
+                        args.id
+                    ),
+                    Vec::new(),
+                ));
+            }
+            const MAX_ARTIFACT_IMAGE_BASE64: usize = 4 * 1024 * 1024;
+            return match crate::provider::image_limits::inline_image_from_bytes(
+                bytes,
+                MAX_ARTIFACT_IMAGE_BASE64,
+            ) {
+                Ok((block, detected_mime, width, height)) => Ok((
+                    format!(
+                        "[artifact image id={} ({detected_mime}, {width}x{height}, {size} bytes)]",
+                        args.id
+                    ),
+                    vec![block],
+                )),
+                Err(reason) => Ok((
+                    format!(
+                        "[artifact image id={} ({mime}, {size} bytes) could not be attached inline: {reason}]",
+                        args.id
+                    ),
+                    Vec::new(),
+                )),
+            };
+        }
+    }
+    let content = verified
+        .as_str()
+        .ok_or_else(|| "artifact is not UTF-8 text".to_owned())?;
+
+    if let Some(pattern) = args.pattern.as_deref() {
+        return search_artifact_content(
+            &args.id,
+            content,
+            pattern,
+            args.case_insensitive,
+            args.context_lines,
+            args.max_matches,
+            args.max_bytes,
+        )
+        .map(|text| (text, Vec::new()));
+    }
+
+    if args.offset > content.len() || !content.is_char_boundary(args.offset) {
+        return Err("artifact offset is not a UTF-8 boundary".into());
+    }
+    let mut end = args
+        .offset
+        .saturating_add(args.max_bytes)
+        .min(content.len());
+    while end > args.offset && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == args.offset && end < content.len() {
+        return Err("artifact max_bytes is too small for the next character".into());
+    }
+    Ok((
+        serde_json::json!({
+            "id": args.id,
+            "offset": args.offset,
+            "next_offset": end,
+            "eof": end == content.len(),
+            "content": &content[args.offset..end],
+        })
+        .to_string(),
+        Vec::new(),
+    ))
+}
+
 impl Runtime {
+    fn sync_known_artifact_ids(&mut self) {
+        self.sync_known_artifact_ids_state();
+    }
+
     pub(super) fn execute_artifact_read(
         &mut self,
         invocation: ToolInvocation<'_>,
         mut seq: u64,
     ) -> Result<(ToolResult, u64), ProviderError> {
         let started_at = self.begin_tool(invocation, &mut seq)?;
-        let mut result = match self.read_artifact_page(invocation.arguments) {
-            Ok(output) => ToolResult::ok(invocation.name, output),
+        self.sync_known_artifact_ids();
+        let store = self.artifact_store.as_ref();
+        let accepts_images = self.accepts_tool_result_images;
+        let known_ids = &self.known_artifact_ids;
+        let subagents = self.subagents.as_ref();
+        let outcome = super::events::journal_io(|| {
+            read_artifact_standalone(
+                store,
+                accepts_images,
+                known_ids,
+                subagents,
+                invocation.arguments,
+                16 * 1024,
+            )
+        });
+        let mut result = match outcome {
+            Ok((output, media)) => ToolResult {
+                name: invocation.name.to_owned(),
+                success: true,
+                output,
+                artifact: None,
+                media,
+            },
             Err(error) => ToolResult::fail(invocation.name, error),
         };
         self.finish_tool(invocation, &mut result, started_at, &mut seq, None)?;
         Ok((result, seq))
     }
 
-    /// One verified UTF-8 page (or pattern search) of a session artifact, as
-    /// the JSON the model reads; the error text is the tool failure message.
+    #[cfg(test)]
     fn read_artifact_page(&self, arguments: &str) -> Result<String, String> {
         self.read_artifact_page_with_cap(arguments, 16 * 1024)
     }
@@ -51,97 +278,36 @@ impl Runtime {
         arguments: &str,
         max_bytes_cap: usize,
     ) -> Result<String, String> {
-        fn default_true() -> bool {
-            true
-        }
-        fn default_context_lines() -> usize {
-            2
-        }
-        fn default_max_matches() -> usize {
-            40
-        }
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Arguments {
-            id: String,
-            #[serde(default)]
-            offset: usize,
-            #[serde(default = "default_artifact_page_bytes")]
-            max_bytes: usize,
-            #[serde(default)]
-            pattern: Option<String>,
-            #[serde(default = "default_true")]
-            case_insensitive: bool,
-            #[serde(default = "default_context_lines")]
-            context_lines: usize,
-            #[serde(default = "default_max_matches")]
-            max_matches: usize,
-        }
+        self.read_artifact_with_cap(arguments, max_bytes_cap, false)
+            .map(|(output, _)| output)
+    }
 
-        let args: Arguments = serde_json::from_str(arguments)
-            .map_err(|_| "artifact_read requires id, offset and max_bytes".to_owned())?;
-        if !(4..=max_bytes_cap).contains(&args.max_bytes) {
-            return Err(format!("artifact_read max_bytes must be 4..={max_bytes_cap}"));
-        }
-        let context_lines = args.context_lines.min(10);
-        if !(1..=200).contains(&args.max_matches) {
-            return Err("artifact_read max_matches must be 1..=200".into());
-        }
+    fn read_artifact_with_cap(
+        &self,
+        arguments: &str,
+        max_bytes_cap: usize,
+        accepts_images: bool,
+    ) -> Result<(String, Vec<crate::provider::ProviderContentBlock>), String> {
+        let args = parse_artifact_read_args(arguments, max_bytes_cap)?;
         let known_subagent_artifact = self
             .subagents
             .as_ref()
             .is_some_and(|reg| reg.has_spilled_artifact(&args.id));
+        let events = self.app.events();
+        let unscanned = events
+            .get(self.known_artifact_scan_offset..)
+            .unwrap_or(events);
         if !known_subagent_artifact
             && !self.restored_artifact_ids.contains(&args.id)
-            && !self.app.events().iter().any(|event| {
+            && !self.known_artifact_ids.contains(&args.id)
+            && !unscanned.iter().any(|event| {
                 matches!(&event.kind, crate::EventKind::ArtifactStored { id, .. } if id == &args.id)
             })
         {
             return Err("artifact id is not available in this session".into());
         }
-        let store = self
-            .artifact_store
-            .as_ref()
-            .ok_or("artifact storage is unavailable")?;
-        let bytes = store
-            .read_id(&args.id)
-            .map_err(|error| format!("artifact could not be verified: {:?}", error.kind()))?;
-        let content =
-            std::str::from_utf8(&bytes).map_err(|_| "artifact is not UTF-8 text".to_owned())?;
-
-        if let Some(pattern) = args.pattern.as_deref() {
-            return search_artifact_content(
-                &args.id,
-                content,
-                pattern,
-                args.case_insensitive,
-                context_lines,
-                args.max_matches,
-                args.max_bytes,
-            );
-        }
-
-        if args.offset > content.len() || !content.is_char_boundary(args.offset) {
-            return Err("artifact offset is not a UTF-8 boundary".into());
-        }
-        let mut end = args
-            .offset
-            .saturating_add(args.max_bytes)
-            .min(content.len());
-        while end > args.offset && !content.is_char_boundary(end) {
-            end -= 1;
-        }
-        if end == args.offset && end < content.len() {
-            return Err("artifact max_bytes is too small for the next character".into());
-        }
-        Ok(serde_json::json!({
-            "id": args.id,
-            "offset": args.offset,
-            "next_offset": end,
-            "eof": end == content.len(),
-            "content": &content[args.offset..end],
-        })
-        .to_string())
+        let store = self.artifact_store.as_ref();
+        super::events::journal_io(|| read_artifact_payload(store, accepts_images, &args))
     }
 
     pub(super) fn record_existing_artifact(
@@ -154,14 +320,20 @@ impl Runtime {
             handles.push(handle.clone());
         }
         if let Some(reg) = self.subagents.as_ref() {
-            handles.extend(reg.spilled_artifacts());
+            let (new_handles, next_offset) =
+                reg.spilled_artifacts_since(self.subagent_artifact_scan_offset);
+            self.subagent_artifact_scan_offset = next_offset;
+            handles.extend(new_handles);
         }
+        if handles.is_empty() {
+            return Ok(());
+        }
+        self.sync_known_artifact_ids();
         for handle in handles {
-            if self.app.events().iter().any(|event| {
-                matches!(&event.kind, crate::EventKind::ArtifactStored { id, .. } if id == &handle.id)
-            }) {
+            if self.known_artifact_ids.contains(&handle.id) {
                 continue;
             }
+            let id = handle.id.clone();
             push_runtime_event(
                 &mut self.app,
                 next_seq,
@@ -170,16 +342,30 @@ impl Runtime {
                     size: handle.size,
                 },
             )?;
+            self.known_artifact_ids.insert(id);
+            self.known_artifact_scan_offset = self.app.events().len();
         }
         Ok(())
     }
 
     pub(super) fn artifact_reference(result: &ToolResult, cwd: &Path) -> Option<String> {
         result.artifact.as_ref().map(|handle| {
-            let read_path = std::fs::canonicalize(cwd)
+            let read_path = handle
+                .path
+                .strip_prefix(cwd)
                 .ok()
-                .zip(std::fs::canonicalize(&handle.path).ok())
-                .and_then(|(root, path)| path.strip_prefix(root).ok().map(Path::to_path_buf))
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    let root = canonical_path_cached(cwd)?;
+                    let canonical_path = handle
+                        .path
+                        .parent()
+                        .and_then(canonical_path_cached)
+                        .zip(handle.path.file_name())
+                        .map(|(dir, name)| dir.join(name))
+                        .or_else(|| canonical_path_cached(&handle.path))?;
+                    canonical_path.strip_prefix(root).ok().map(Path::to_path_buf)
+                })
                 .map(|path| path.to_string_lossy().replace('\\', "/"));
             match read_path {
                 Some(path) => format!(
@@ -221,13 +407,18 @@ fn search_artifact_content(
     if pattern.is_empty() {
         return Err("artifact_read pattern must not be empty".into());
     }
+    if pattern.len() > MAX_ARTIFACT_PATTERN_BYTES {
+        return Err(format!(
+            "artifact_read pattern exceeds {MAX_ARTIFACT_PATTERN_BYTES} bytes"
+        ));
+    }
     let terms: Vec<String> = if pattern.contains('|') {
         let split: Vec<String> = pattern
             .split('|')
             .filter(|s| !s.is_empty())
             .map(|s| {
                 if case_insensitive {
-                    s.to_ascii_lowercase()
+                    s.to_lowercase()
                 } else {
                     s.to_owned()
                 }
@@ -239,79 +430,110 @@ fn search_artifact_content(
         split
     } else {
         vec![if case_insensitive {
-            pattern.to_ascii_lowercase()
+            pattern.to_lowercase()
         } else {
             pattern.to_owned()
         }]
     };
+    let terms_all_ascii = case_insensitive && terms.iter().all(|t| t.is_ascii());
 
-    let mut lines = Vec::new();
-    let mut byte_off = 0usize;
-    for chunk in content.split_inclusive('\n') {
-        lines.push((byte_off, chunk));
-        byte_off = byte_off.saturating_add(chunk.len());
-    }
-    if !content.is_empty() && lines.is_empty() {
-        lines.push((0, content));
-    }
-
-    let line_cap = (max_bytes / 2).clamp(128, 1024);
-    let mut matches = Vec::new();
-    let mut total_matches = 0usize;
-    let mut truncated = false;
-    let mut approx_bytes = 128usize;
-
-    for (idx, &(off, line_text)) in lines.iter().enumerate() {
-        let stripped = line_text.trim_end_matches(['\r', '\n']);
-        let matched = if case_insensitive {
-            let lower = stripped.to_ascii_lowercase();
-            terms.iter().any(|t| lower.contains(t.as_str()))
-        } else {
-            terms.iter().any(|t| stripped.contains(t.as_str()))
-        };
-        if !matched {
-            continue;
-        }
-        total_matches += 1;
-        if matches.len() >= max_matches || truncated {
-            truncated = true;
-            continue;
-        }
-        let before_start = idx.saturating_sub(context_lines);
-        let before: Vec<String> = lines[before_start..idx]
-            .iter()
-            .map(|&(_, l)| bound_line_chars(l, line_cap))
-            .collect();
-        let after_end = (idx + 1 + context_lines).min(lines.len());
-        let after: Vec<String> = lines[idx + 1..after_end]
-            .iter()
-            .map(|&(_, l)| bound_line_chars(l, line_cap))
-            .collect();
-        let entry = serde_json::json!({
-            "line": idx + 1,
-            "byte_offset": off,
-            "text": bound_line_chars(line_text, line_cap),
-            "before": before,
-            "after": after,
-        });
-        let entry_len = entry.to_string().len() + 2;
-        if !matches.is_empty() && approx_bytes + entry_len > max_bytes {
-            truncated = true;
-            continue;
-        }
-        approx_bytes += entry_len;
-        matches.push(entry);
-    }
-
-    Ok(serde_json::json!({
+    let empty_envelope = serde_json::json!({
         "id": id,
         "pattern": pattern,
-        "total_matches": total_matches,
-        "returned_matches": matches.len(),
-        "truncated": truncated,
-        "matches": matches,
+        "total_matches": 0u64,
+        "returned_matches": 0u64,
+        "truncated": false,
+        "matches": [],
     })
-    .to_string())
+    .to_string();
+    // Leave generous room for final `total_matches` / `returned_matches` digits (`u64::MAX` <= 20B x2) + `true` (+1B).
+    let envelope_bytes = empty_envelope.len().saturating_add(44);
+    let budget_for_matches = max_bytes.saturating_sub(envelope_bytes);
+    let line_cap = (budget_for_matches / 2).clamp(32, 1024);
+
+    let mut before_buf: VecDeque<&str> = VecDeque::with_capacity(context_lines);
+    let mut match_entries: Vec<String> = Vec::new();
+    let mut total_matches = 0usize;
+    let mut truncated = false;
+    let mut used_match_bytes = 0usize;
+    let mut byte_off = 0usize;
+
+    let chunks: Box<dyn Iterator<Item = &str> + '_> = if content.is_empty() {
+        Box::new(std::iter::empty())
+    } else {
+        Box::new(content.split_inclusive('\n'))
+    };
+
+    for (idx, line_text) in chunks.enumerate() {
+        let next_off = byte_off.saturating_add(line_text.len());
+        let stripped = line_text.trim_end_matches(['\r', '\n']);
+        let matched = if !case_insensitive {
+            terms.iter().any(|t| stripped.contains(t.as_str()))
+        } else if terms_all_ascii {
+            terms
+                .iter()
+                .any(|t| contains_ascii_case_insensitive(stripped, t.as_bytes()))
+        } else {
+            let lower = stripped.to_lowercase();
+            terms.iter().any(|t| lower.contains(t.as_str()))
+        };
+
+        if matched {
+            total_matches += 1;
+            if match_entries.len() >= max_matches || truncated {
+                truncated = true;
+            } else {
+                let before: Vec<String> = if context_lines > 0 {
+                    before_buf
+                        .iter()
+                        .map(|l| bound_line_chars(l, line_cap))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let after: Vec<String> = if context_lines > 0 && next_off < content.len() {
+                    content[next_off..]
+                        .split_inclusive('\n')
+                        .take(context_lines)
+                        .map(|l| bound_line_chars(l, line_cap))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let entry_json = serde_json::to_string(&serde_json::json!({
+                    "line": idx + 1,
+                    "byte_offset": byte_off,
+                    "text": bound_line_chars(line_text, line_cap),
+                    "before": before,
+                    "after": after,
+                }))
+                .map_err(|error| error.to_string())?;
+                let sep = usize::from(!match_entries.is_empty());
+                if used_match_bytes.saturating_add(sep + entry_json.len()) > budget_for_matches {
+                    truncated = true;
+                } else {
+                    used_match_bytes = used_match_bytes.saturating_add(sep + entry_json.len());
+                    match_entries.push(entry_json);
+                }
+            }
+        }
+
+        if context_lines > 0 && !truncated && match_entries.len() < max_matches {
+            if before_buf.len() == context_lines {
+                before_buf.pop_front();
+            }
+            before_buf.push_back(line_text);
+        }
+        byte_off = next_off;
+    }
+
+    let id_json = serde_json::to_string(id).map_err(|error| error.to_string())?;
+    let pattern_json = serde_json::to_string(pattern).map_err(|error| error.to_string())?;
+    let returned = match_entries.len();
+    let matches_joined = match_entries.join(",");
+    Ok(format!(
+        "{{\"id\":{id_json},\"pattern\":{pattern_json},\"total_matches\":{total_matches},\"returned_matches\":{returned},\"truncated\":{truncated},\"matches\":[{matches_joined}]}}"
+    ))
 }
 
 #[cfg(test)]
@@ -378,5 +600,166 @@ mod tests {
             .read_artifact_page(&serde_json::json!({ "id": handle.id, "pattern": "" }).to_string())
             .unwrap_err();
         assert!(err.contains("must not be empty"));
+    }
+
+    #[test]
+    fn artifact_read_returns_image_media_without_utf8_error() {
+        let dir = std::env::temp_dir().join(format!("slim-art-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::context::ArtifactStore::new(&dir).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(12u32.to_be_bytes());
+        png.extend(8u32.to_be_bytes());
+        let handle = store.put("mcp-image", &png).unwrap();
+        let mut runtime = Runtime::new();
+        runtime.artifact_store = Some(store);
+        runtime.restore_artifact_ids(&[handle.id.clone()]);
+
+        let (result, next_seq) = runtime
+            .execute_artifact_read(
+                ToolInvocation {
+                    batch_id: "b1",
+                    call_id: "c1",
+                    name: "artifact_read",
+                    arguments: &serde_json::json!({ "id": handle.id }).to_string(),
+                },
+                1,
+            )
+            .unwrap();
+        assert!(result.success, "{}", result.output);
+        assert!(result.output.contains("image/png"), "{}", result.output);
+        assert_eq!(result.media.len(), 1);
+
+        runtime.set_accepts_tool_result_images(false);
+        let (rejected, _) = runtime
+            .execute_artifact_read(
+                ToolInvocation {
+                    batch_id: "b2",
+                    call_id: "c2",
+                    name: "artifact_read",
+                    arguments: &serde_json::json!({ "id": handle.id }).to_string(),
+                },
+                next_seq,
+            )
+            .unwrap();
+        assert!(rejected.success, "{}", rejected.output);
+        assert!(rejected.media.is_empty());
+        assert!(
+            rejected
+                .output
+                .contains("does not accept images in tool results"),
+            "{}",
+            rejected.output
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_existing_artifact_tracks_known_ids_in_o1_and_standalone_reads() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-art-known-ids-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ArtifactStore::new(&dir).unwrap();
+        let handle = store.put("tool-test", b"hello artifact world").unwrap();
+
+        let mut runtime = Runtime::new();
+        runtime.artifact_store = Some(store);
+        let result = ToolResult {
+            name: "shell".into(),
+            success: true,
+            output: "spilled".into(),
+            artifact: Some(handle.clone()),
+            media: Vec::new(),
+        };
+        let mut seq = 1;
+        runtime.record_existing_artifact(&result, &mut seq).unwrap();
+        assert!(runtime.known_artifact_ids.contains(&handle.id));
+        let stored_count = runtime
+            .app
+            .events()
+            .iter()
+            .filter(|e| matches!(e.kind, crate::EventKind::ArtifactStored { .. }))
+            .count();
+        assert_eq!(stored_count, 1);
+
+        // Second call must hit O(1) known_artifact_ids and not emit a duplicate event.
+        runtime.record_existing_artifact(&result, &mut seq).unwrap();
+        let stored_count_after = runtime
+            .app
+            .events()
+            .iter()
+            .filter(|e| matches!(e.kind, crate::EventKind::ArtifactStored { .. }))
+            .count();
+        assert_eq!(stored_count_after, 1);
+
+        let (text, media) = read_artifact_standalone(
+            runtime.artifact_store.as_ref(),
+            true,
+            &runtime.known_artifact_ids,
+            runtime.subagents.as_ref(),
+            &serde_json::json!({ "id": handle.id }).to_string(),
+            16 * 1024,
+        )
+        .unwrap();
+        assert!(text.contains("hello artifact world"));
+        assert!(media.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_artifact_respects_max_bytes_unicode_and_pattern_limit() {
+        let content = format!(
+            "Linha um com CAFÉ\n{}\nLinha tres com ação\n",
+            "x".repeat(400)
+        );
+        // SK-18: Unicode case-insensitive match.
+        let unicode_raw =
+            search_artifact_content("a-0", &content, "café|AÇÃO", true, 0, 10, 4096).unwrap();
+        let unicode: Value = serde_json::from_str(&unicode_raw).unwrap();
+        assert_eq!(unicode["returned_matches"], 2);
+        assert_eq!(unicode["matches"][0]["line"], 1);
+        assert_eq!(unicode["matches"][1]["line"], 3);
+
+        // SK-7: First oversized match must not overflow `max_bytes`.
+        let tight =
+            search_artifact_content("a-0", &content, "xxx", false, 0, 10, 180).unwrap();
+        assert!(
+            tight.len() <= 180,
+            "output len {} exceeded max_bytes 180: {tight}",
+            tight.len()
+        );
+        let tight_json: Value = serde_json::from_str(&tight).unwrap();
+        assert_eq!(tight_json["truncated"], true);
+
+        // SK-7: Pattern length limit enforced.
+        let huge_pattern = "a".repeat(MAX_ARTIFACT_PATTERN_BYTES + 1);
+        assert!(search_artifact_content("a-0", &content, &huge_pattern, false, 0, 10, 4096).is_err());
+    }
+
+    #[test]
+    fn read_artifact_page_with_cap_skips_inline_image_encoding() {
+        let dir = TempRoot::new("art-page-no-image-b64");
+        let store = ArtifactStore::new(&dir).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(12u32.to_be_bytes());
+        png.extend(8u32.to_be_bytes());
+        let handle = store.put("mcp-image", &png).unwrap();
+
+        let mut runtime = Runtime::new();
+        runtime.artifact_store = Some(store);
+        runtime.set_accepts_tool_result_images(true);
+        runtime.restore_artifact_ids(&[handle.id.clone()]);
+
+        let out = runtime
+            .read_artifact_page_with_cap(
+                &serde_json::json!({ "id": handle.id }).to_string(),
+                16 * 1024,
+            )
+            .unwrap();
+        assert!(out.contains("not sent inline"), "{out}");
     }
 }

@@ -16,12 +16,12 @@ use super::{
 };
 use crate::runtime::CancellationToken;
 
-pub const DEFAULT_MAX_HITS: usize = 200;
+pub const DEFAULT_MAX_HITS: usize = 60;
 pub const MAX_HITS_CAP: usize = 500;
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 pub(crate) const MAX_CONTEXT_LINES: usize = 3;
-const MAX_CONTEXT_TEXT_BYTES: usize = 1024;
-const MAX_HIT_TEXT_BYTES: usize = 8 * 1024;
+const MAX_CONTEXT_TEXT_BYTES: usize = 512;
+const MAX_HIT_TEXT_BYTES: usize = 1024;
 const TRUNCATION_MARKER_RESERVE_BYTES: usize = 64;
 pub(crate) const MAX_SEARCH_PATTERNS: usize = 32;
 const MAX_SEARCH_SNAPSHOT_HITS: usize = MAX_HITS_CAP;
@@ -49,7 +49,7 @@ pub(crate) const SKIP_DIR_NAMES: &[&str] = &[
 ];
 // `.gitignore` is honored only inside a git repository; `.ignore` anywhere.
 const SEARCH_SKIP_FOOTER: &str =
-    "[skipped: node_modules, target, dist, .git, .slim, .pi, .venv, *.lock/*.map/*.min.js files and .ignore'd files, plus .gitignore'd files inside a git repository, are not searched in directory scans — use read/list/shell to reach them]";
+    "[skipped: node_modules, target, dist, .git, .slim, .pi, .venv, *.lock/*.map/*.min.js, .ignore and .gitignore'd files; use read/list/shell]";
 const CASE_VARIANT_NOTE_CHARS: usize = 80;
 const HIT_WINDOW_CONTEXT_BYTES: usize = 256;
 
@@ -116,6 +116,7 @@ pub(crate) struct CaseVariant {
     pub path: PathBuf,
     pub line: usize,
     pub spelling: String,
+    pub raw_spelling: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -206,7 +207,7 @@ pub(crate) struct SearchBatchPage {
     pub coverage: Arc<Vec<SearchPatternCoverage>>,
     pub io_failures: Arc<SearchIoSummary>,
     pub next_cursor: Option<String>,
-    snapshot_id: String,
+    pub(crate) snapshot_id: String,
     pub dependency: DependencyObservation,
     pub bytes_read: u64,
 }
@@ -231,10 +232,15 @@ impl SearchBatchPage {
             let next = self.first.saturating_add(count);
             let next_cursor =
                 (next <= self.total).then(|| format!("{}:{next:x}", self.snapshot_id));
-            format_search_batch_hits(self, &self.hits[..count], next_cursor.as_deref(), display_root)
+            format_search_batch_hits(
+                self,
+                &self.hits[..count],
+                next_cursor.as_deref(),
+                display_root,
+            )
         };
         let low = super::execution::fit_count(self.hits.len(), |count| {
-            render(count).len() <= max_bytes
+            measure_search_batch_hits_len(self, count, display_root) <= max_bytes
         });
         let mut text = render(low);
         if low == 0 {
@@ -377,6 +383,13 @@ impl Default for SearchService {
 }
 
 impl SearchService {
+    pub(crate) fn has_live_snapshot(&self, snapshot_id: &str) -> bool {
+        let now = Instant::now();
+        let mut cache = lock_mutex(&self.snapshots);
+        remove_expired(&mut cache, now);
+        cache.snapshots.contains_key(snapshot_id)
+    }
+
     pub(crate) fn page(
         &self,
         root: &Path,
@@ -423,15 +436,7 @@ impl SearchService {
             .into());
         }
         if let Some(cursor) = cursor {
-            return self.page_from_cursor(
-                root,
-                &patterns,
-                max_hits,
-                context_lines,
-                cursor,
-                cancellation,
-                glob,
-            );
+            return self.page_from_cursor(root, &patterns, options, cursor, cancellation, glob);
         }
         check_cancellation(cancellation)?;
         // Offset pagination without a cursor reuses the live snapshot for the
@@ -456,20 +461,28 @@ impl SearchService {
             cancellation,
             filter.as_ref(),
         )?;
-        note_case_variants(&canonical, &patterns, &mut scan, cancellation)?;
+        note_case_variants(
+            &canonical,
+            &patterns,
+            &mut scan,
+            cancellation,
+            filter.as_ref(),
+        )?;
         // A single pattern missed only by letter case: answer with the hits of
         // the spelling that occurs instead of asking for a second call. The
         // snapshot stays under the pattern asked for, so its cursor still works.
         if patterns.len() == 1 && scan.hits.is_empty() {
             if let Some(variant) = scan.coverage[0].case_variant.clone() {
+                let initial_bytes_read = scan.bytes_read;
                 scan = search_with_index_or_walker(
                     &canonical,
-                    std::slice::from_ref(&variant.spelling),
+                    std::slice::from_ref(&variant.raw_spelling),
                     MAX_SEARCH_SNAPSHOT_HITS,
                     context_lines,
                     cancellation,
                     filter.as_ref(),
                 )?;
+                scan.bytes_read = scan.bytes_read.saturating_add(initial_bytes_read);
                 scan.coverage[0].case_variant = Some(variant);
             }
         }
@@ -524,12 +537,16 @@ impl SearchService {
         &self,
         root: &Path,
         patterns: &[String],
-        max_hits: usize,
-        context_lines: usize,
+        options: SearchPageOptions,
         cursor: &str,
         cancellation: Option<&CancellationToken>,
         glob: Option<&str>,
     ) -> Result<SearchBatchPage, ToolExecutionError> {
+        let SearchPageOptions {
+            max_hits,
+            context_lines,
+            ..
+        } = options;
         check_cancellation(cancellation)?;
         let (id, offset) = parse_cursor(cursor).ok_or_else(expired_cursor_error)?;
         if !id.starts_with("search-") {
@@ -887,6 +904,208 @@ fn format_search_batch_hits(
         append_skip_footer(&mut output);
     }
     output
+}
+
+fn decimal_digits_usize(mut value: usize) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn measure_search_batch_hits_len(
+    page: &SearchBatchPage,
+    count: usize,
+    display_root: &Path,
+) -> usize {
+    let hits = &page.hits[..count];
+    let next = page.first.saturating_add(count);
+    let next_cursor_storage = (next <= page.total).then(|| format!("{}:{next:x}", page.snapshot_id));
+    let next_cursor = next_cursor_storage.as_deref();
+    let multiple = page.patterns.len() > 1;
+
+    let mut merged: Vec<(usize, BTreeMap<usize, (usize, Vec<usize>)>)> = Vec::new();
+    {
+        let mut start = 0usize;
+        while start < hits.len() {
+            let mut end = start + 1;
+            while end < hits.len() && hits[end].hit.path == hits[start].hit.path {
+                end += 1;
+            }
+            let mut lines = BTreeMap::new();
+            for matched in &hits[start..end] {
+                lines
+                    .entry(matched.hit.line)
+                    .and_modify(|entry: &mut (usize, Vec<usize>)| {
+                        entry.0 = matched.hit.text.len();
+                        if !entry.1.contains(&matched.pattern_index) {
+                            entry.1.push(matched.pattern_index);
+                        }
+                    })
+                    .or_insert_with(|| (matched.hit.text.len(), vec![matched.pattern_index]));
+                for line in &matched.context {
+                    lines.entry(line.0).or_insert((line.1.len(), Vec::new()));
+                }
+            }
+            merged.push((start, lines));
+            start = end;
+        }
+    }
+
+    let mut legend_len = 0usize;
+    if multiple {
+        let mut seen = [false; MAX_SEARCH_PATTERNS];
+        let mut repeated_bytes = 0usize;
+        for (_, lines) in &merged {
+            for (_, patterns) in lines.values() {
+                for &index in patterns {
+                    let pattern = &page.patterns[index];
+                    repeated_bytes = repeated_bytes.saturating_add(pattern.len() + 2);
+                    if !seen[index] {
+                        // "[pattern N: P]\n"
+                        legend_len = legend_len
+                            .saturating_add(12 + decimal_digits_usize(index + 1) + pattern.len());
+                        seen[index] = true;
+                    }
+                }
+            }
+        }
+        if legend_len >= repeated_bytes {
+            legend_len = 0;
+        }
+    }
+
+    let mut len = 0usize;
+    for (first, lines) in &merged {
+        if len > 0 {
+            len += 1;
+        }
+        let path_len = display_path(display_root, &hits[*first].hit.path)
+            .display()
+            .to_string()
+            .len();
+        len += 3 + path_len; // "[path]\n"
+        for (number, (text_len, patterns)) in lines {
+            if patterns.is_empty() {
+                len += decimal_digits_usize(*number) + 3 + *text_len; // "{number}- {text}\n"
+                continue;
+            }
+            let label_len = if legend_len > 0 {
+                let mut l = 11 + patterns.len().saturating_sub(1); // "[pattern " + "] " + '|' joins
+                for &idx in patterns {
+                    l += decimal_digits_usize(idx + 1);
+                }
+                l
+            } else if multiple {
+                let mut l = 3 + patterns.len().saturating_sub(1) * 3; // "[" + "] " + " | " joins
+                for &idx in patterns {
+                    // "pattern {n}: {pat}"
+                    l += 10 + decimal_digits_usize(idx + 1) + page.patterns[idx].len();
+                }
+                l
+            } else {
+                0
+            };
+            len += label_len + decimal_digits_usize(*number) + 3 + *text_len;
+        }
+    }
+    if len > 0 {
+        // trailing '\n' popped
+        len -= 1;
+    }
+    len += legend_len;
+
+    if let Some(variant) = page
+        .coverage
+        .first()
+        .and_then(|coverage| coverage.case_variant.as_ref())
+        .filter(|_| page.total > 0 && !multiple)
+    {
+        len += 59 + page.patterns[0].len() + variant.spelling.len();
+    }
+
+    if page.total == 0
+        && page.patterns.len() == 1
+        && page.scan_complete
+        && !page.work_limited
+        && !page.io_failures.has_failures()
+    {
+        len = match page.unsearched_files {
+            0 => "[no matches after full scan]".len(),
+            cnt => {
+                format!(
+                    "[no matches in searched text ({})]",
+                    unsearched_notice(cnt)
+                )
+                .len()
+            }
+        };
+        len += regex_note(&page.patterns[0]).len();
+        len += case_variant_note(page.coverage.first(), display_root).len();
+    }
+    if let Some(cursor) = next_cursor {
+        let last = page.first.saturating_add(hits.len()).saturating_sub(1);
+        if len > 0 {
+            len += 1;
+        }
+        let total = if page.capped {
+            format!("{}+", page.total)
+        } else {
+            page.total.to_string()
+        };
+        len += format!(
+            "\n[showing hits {}-{last} of {total}; pass \"cursor\": \"{cursor}\" for the next page]",
+            page.first
+        )
+        .len();
+    } else if page.capped {
+        if len > 0 {
+            len += 1;
+        }
+        len += format!(
+            "\n[search snapshot capped at {MAX_SEARCH_SNAPSHOT_HITS} hits; narrow the path or pattern]"
+        )
+        .len();
+    }
+    if page.work_limited {
+        if len > 0 {
+            len += 1;
+        }
+        len += format!(
+            "\n[search scan work budget exhausted at {MAX_SEARCH_SCAN_BYTES} bytes or {MAX_SEARCH_SCAN_FILES} files; uncovered patterns are not confirmed absent]"
+        )
+        .len();
+    }
+    if page.io_failures.has_failures() {
+        if len > 0 {
+            len += 1;
+        }
+        len += format_search_io_notice(&page.io_failures).len();
+    }
+    if let Some(coverage) = format_search_coverage(page, display_root) {
+        if len > 0 {
+            len += 1;
+        }
+        len += coverage.len();
+    }
+    if page.context_lines > 0 {
+        len += format!(
+            "\n[context: up to {} lines each side; '-' marks context, ':' marks hits; context lines capped at {MAX_CONTEXT_TEXT_BYTES} bytes; file boundaries/unreadable data may shorten context.",
+            page.context_lines
+        )
+        .len();
+        if next_cursor.is_some() {
+            len += " Snapshot, not a current-file guarantee; keep context_lines with cursor."
+                .len();
+        }
+        len += 1; // ']'
+    }
+    if page.total == 0 {
+        len += 1 + SEARCH_SKIP_FOOTER.len();
+    }
+    len
 }
 
 /// Matching is literal, so a pattern written as a regular expression finds
@@ -1285,6 +1504,52 @@ impl BufRead for IndexedOrFileReader {
     }
 }
 
+fn canonical_lookup_path<'a>(
+    path: &'a Path,
+    root: &Path,
+    canonical_root: &Path,
+) -> std::borrow::Cow<'a, Path> {
+    if canonical_root == root {
+        std::borrow::Cow::Borrowed(path)
+    } else if let Ok(rel) = path.strip_prefix(root) {
+        std::borrow::Cow::Owned(canonical_root.join(rel))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
+fn root_display_path(
+    canonical_path: PathBuf,
+    root: &Path,
+    canonical_root: &Path,
+) -> PathBuf {
+    if canonical_root == root {
+        canonical_path
+    } else if let Ok(rel) = canonical_path.strip_prefix(canonical_root) {
+        root.join(rel)
+    } else {
+        canonical_path
+    }
+}
+
+fn resolve_indexed_search_root(
+    root: &Path,
+) -> Option<(Arc<crate::project_index::ProjectIndexDaemon>, PathBuf)> {
+    // Fast path: when `root` is already canonical (matches the workspace root
+    // or a clean indexed directory), skip `fs::canonicalize(root)`.
+    if let Some(daemon) = crate::project_index::existing_for_path(root) {
+        if daemon.has_clean_dir(root) || (root == daemon.canonical_root() && root.is_dir()) {
+            return Some((daemon, root.to_path_buf()));
+        }
+    }
+    if !root.is_dir() {
+        return None;
+    }
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    let daemon = crate::project_index::existing_for_path(&canonical_root)?;
+    Some((daemon, canonical_root))
+}
+
 fn search_with_index_or_walker(
     root: &Path,
     patterns: &[String],
@@ -1298,15 +1563,86 @@ fn search_with_index_or_walker(
     // search root never spawns a daemon: one per subdirectory would warm and
     // watch the same files again, and local writes would update only the
     // deepest daemon, leaving the workspace index stale.
-    let daemon = if root.is_dir() && !patterns.is_empty() && patterns.iter().all(|p| p.len() >= 3)
-    {
-        std::fs::canonicalize(root)
-            .ok()
-            .and_then(|canonical_root| crate::project_index::existing_for_path(&canonical_root))
+    let daemon = if !patterns.is_empty() && patterns.iter().all(|p| p.len() >= 3) {
+        resolve_indexed_search_root(root)
     } else {
         None
     };
-    if let Some(daemon) = daemon {
+    if let Some((daemon, canonical_root)) = daemon {
+        // Fast path: when watcher is active, tree is clean & non-truncated, and
+        // trigram index is ready, scan only trigram candidates + fallback files
+        // directly in memory without walking the filesystem at all.
+        if let Some(fast_paths) = daemon.search_candidates_fast(&canonical_root, patterns) {
+            let binary_unsearched = daemon
+                .binary_paths_under(&canonical_root)
+                .into_iter()
+                .filter(|canon_path| {
+                    let path = root_display_path(canon_path.clone(), root, &canonical_root);
+                    if should_skip_entry(&path) || should_skip_file(&path, root) {
+                        return false;
+                    }
+                    if let Some(glob) = glob {
+                        if glob.matched(&path, false).is_ignore() {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .count();
+            let entries = fast_paths.into_iter().filter_map(|canon_path| {
+                let path = root_display_path(canon_path, root, &canonical_root);
+                if should_skip_entry(&path) {
+                    return None;
+                }
+                if let Some(glob) = glob {
+                    if glob.matched(&path, false).is_ignore() {
+                        return None;
+                    }
+                }
+                Some(Ok(SearchWalkEntry {
+                    path,
+                    is_dir: false,
+                }))
+            });
+            let daemon_read = &daemon;
+            let canon_read = &canonical_root;
+            let mut scan = search_with_entries(
+                root,
+                patterns,
+                hit_limit,
+                context_lines,
+                cancellation,
+                entries,
+                move |path, evidence| {
+                    if let Ok(meta) = std::fs::symlink_metadata(path) {
+                        if !meta.file_type().is_symlink() && meta.is_file() {
+                            let lookup = canonical_lookup_path(path, root, canon_read);
+                            if let Ok(Some(cached)) =
+                                daemon_read.read_file_cached_with_meta(lookup.as_ref(), &meta)
+                            {
+                                if evidence.record_file_metadata(path, &meta) {
+                                    let len = cached.text.len() as u64;
+                                    return Ok(SearchOpenedFile {
+                                        reader: IndexedOrFileReader::Slab(SlabBytesReader {
+                                            text: Arc::clone(&cached.text),
+                                            pos: 0,
+                                        }),
+                                        len,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let opened = open_search_file(path, evidence)?;
+                    Ok(SearchOpenedFile {
+                        reader: IndexedOrFileReader::File(opened.reader),
+                        len: opened.len,
+                    })
+                },
+            )?;
+            scan.unsearched_files = scan.unsearched_files.saturating_add(binary_unsearched);
+            return Ok(scan);
+        }
         let mut union_candidates: Option<std::collections::HashSet<PathBuf>> =
             Some(std::collections::HashSet::new());
         for pattern in patterns {
@@ -1324,14 +1660,17 @@ fn search_with_index_or_walker(
         }
         if let Some(candidates) = union_candidates {
             let daemon_prune = Arc::clone(&daemon);
+            let canon_prune = canonical_root.clone();
             let entries = walk_search_entries(root, glob).filter(move |entry| match entry {
                 Ok(entry) if !entry.is_dir => {
-                    candidates.contains(&entry.path)
-                        || !daemon_prune.trigram_tracks_clean_file(&entry.path)
+                    let lookup = canonical_lookup_path(&entry.path, root, &canon_prune);
+                    candidates.contains(lookup.as_ref())
+                        || !daemon_prune.trigram_tracks_clean_file(lookup.as_ref())
                 }
                 _ => true,
             });
             let daemon_read = &daemon;
+            let canon_read = &canonical_root;
             return search_with_entries(
                 root,
                 patterns,
@@ -1341,7 +1680,9 @@ fn search_with_index_or_walker(
                 entries,
                 move |path, evidence| {
                     if let Ok(meta) = std::fs::metadata(path) {
-                        if let Ok(Some(cached)) = daemon_read.read_file_cached_with_meta(path, &meta)
+                        let lookup = canonical_lookup_path(path, root, canon_read);
+                        if let Ok(Some(cached)) =
+                            daemon_read.read_file_cached_with_meta(lookup.as_ref(), &meta)
                         {
                             if evidence.record_file_metadata(path, &meta) {
                                 let len = cached.text.len() as u64;
@@ -1386,17 +1727,82 @@ fn search_with_walker(
     )
 }
 
+fn open_verified_regular_file(path: &Path) -> Result<(File, Metadata), SearchOpenFailure> {
+    let link_meta = std::fs::symlink_metadata(path).map_err(|_| SearchOpenFailure::Open)?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err(SearchOpenFailure::Open);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path).map_err(|_| SearchOpenFailure::Open)?;
+    let metadata = file.metadata().map_err(|_| SearchOpenFailure::Metadata)?;
+    if !metadata.is_file() {
+        return Err(SearchOpenFailure::Metadata);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if link_meta.dev() != metadata.dev() || link_meta.ino() != metadata.ino() {
+            return Err(SearchOpenFailure::Metadata);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(SearchOpenFailure::Metadata);
+        }
+    }
+    Ok((file, metadata))
+}
+
 fn open_search_file(
     path: &Path,
     evidence: &mut SearchEvidence,
 ) -> Result<SearchOpenedFile<BufReader<File>>, SearchOpenFailure> {
-    let file = File::open(path).map_err(|_| SearchOpenFailure::Open)?;
-    let metadata = file.metadata().map_err(|_| SearchOpenFailure::Metadata)?;
+    let (file, metadata) = open_verified_regular_file(path)?;
     evidence.record_file(path, &file, &metadata);
     Ok(SearchOpenedFile {
         reader: BufReader::with_capacity(SEARCH_READ_BUFFER_BYTES, file),
         len: metadata.len(),
     })
+}
+
+enum LinePrefilter<'a> {
+    Single(memchr::memmem::Finder<'a>),
+    Multi(aho_corasick::AhoCorasick),
+    Fallback(Vec<&'a [u8]>),
+}
+
+impl<'a> LinePrefilter<'a> {
+    fn new(patterns: &'a [String]) -> Self {
+        if patterns.len() == 1 {
+            Self::Single(memchr::memmem::Finder::new(patterns[0].as_bytes()))
+        } else if let Ok(ac) = aho_corasick::AhoCorasick::new(patterns) {
+            Self::Multi(ac)
+        } else {
+            Self::Fallback(patterns.iter().map(String::as_bytes).collect())
+        }
+    }
+
+    #[inline]
+    fn is_match(&self, haystack: &[u8]) -> bool {
+        match self {
+            Self::Single(finder) => finder.find(haystack).is_some(),
+            Self::Multi(ac) => ac.is_match(haystack),
+            Self::Fallback(needles) => needles.iter().any(|n| bytes_contains(haystack, n)),
+        }
+    }
 }
 
 fn search_with_entries<I, F, R>(
@@ -1433,10 +1839,7 @@ where
             ),
         }));
     }
-    let pattern_bytes = patterns
-        .iter()
-        .map(|pattern| pattern.as_bytes())
-        .collect::<Vec<_>>();
+    let prefilter = LinePrefilter::new(patterns);
     'walk: for entry in entries {
         if let Err(error) = check_cancellation(cancellation) {
             return Err(evidence.error(error));
@@ -1485,7 +1888,7 @@ where
                 continue;
             }
         };
-        if sample.contains(&0) {
+        if memchr::memchr(0, sample).is_some() {
             if !record_search_bytes(&mut evidence, sample) {
                 scan_complete = false;
                 work_limited = true;
@@ -1498,7 +1901,23 @@ where
         let mut line_bytes = Vec::new();
         let mut line_number = 0usize;
         let file_hits_start = hits.len();
-        let mut preceding = VecDeque::new();
+        struct PendingContextLine {
+            line_number: usize,
+            bytes: Vec<u8>,
+            decoded: Option<Arc<(usize, String)>>,
+        }
+        let mut preceding: VecDeque<PendingContextLine> = VecDeque::new();
+        let mut last_hit_line: Option<usize> = None;
+        let decode_context = |ln: usize, raw: &[u8]| -> Arc<(usize, String)> {
+            let text = match std::str::from_utf8(raw) {
+                Ok(text) => bound_text(
+                    strip_line_ending_str(text).to_owned(),
+                    MAX_CONTEXT_TEXT_BYTES,
+                ),
+                Err(_) => "[context unavailable: invalid UTF-8]".into(),
+            };
+            Arc::new((ln, text))
+        };
         loop {
             if let Err(error) = check_cancellation(cancellation) {
                 return Err(evidence.error(error));
@@ -1526,29 +1945,19 @@ where
                 }
             }
             line_number = line_number.saturating_add(1);
-            // Context shares the scan; bounded lines are shared by overlapping hits.
-            let context = (context_lines > 0).then(|| {
-                let text = match std::str::from_utf8(&line_bytes) {
-                    Ok(text) => bound_text(
-                        strip_line_ending_str(text).to_owned(),
-                        MAX_CONTEXT_TEXT_BYTES,
-                    ),
-                    Err(_) => "[context unavailable: invalid UTF-8]".into(),
-                };
-                Arc::new((line_number, text))
-            });
-            if let Some(context) = &context {
+            let is_trailing_context = context_lines > 0
+                && last_hit_line
+                    .is_some_and(|hit_ln| line_number.saturating_sub(hit_ln) <= context_lines);
+            let trailing_ctx = is_trailing_context.then(|| {
+                let ctx = decode_context(line_number, &line_bytes);
                 for hit in hits[file_hits_start..].iter_mut().rev() {
                     if line_number.saturating_sub(hit.hit.line) > context_lines {
                         break;
                     }
-                    hit.context.push(Arc::clone(context));
+                    hit.context.push(Arc::clone(&ctx));
                 }
-                preceding.push_back(Arc::clone(context));
-                if preceding.len() > context_lines + 1 {
-                    preceding.pop_front();
-                }
-            }
+                ctx
+            });
             if capped
                 && hits.len() >= hit_limit
                 && coverage.iter().all(|pattern| pattern.retained > 0)
@@ -1564,6 +1973,18 @@ where
                     scan_complete = false;
                     break 'walk;
                 }
+                if context_lines > 0 {
+                    preceding.push_back(PendingContextLine {
+                        line_number,
+                        bytes: std::mem::take(&mut line_bytes),
+                        decoded: trailing_ctx,
+                    });
+                    if preceding.len() > context_lines {
+                        if let Some(recycled) = preceding.pop_front() {
+                            line_bytes = recycled.bytes;
+                        }
+                    }
+                }
                 continue;
             }
             // Byte prefilter: skip UTF-8 conversion cost on lines no pattern
@@ -1577,10 +1998,19 @@ where
                     content_bytes = &content_bytes[..content_bytes.len() - 1];
                 }
             }
-            if !pattern_bytes
-                .iter()
-                .any(|needle| bytes_contains(content_bytes, needle))
-            {
+            if !prefilter.is_match(content_bytes) {
+                if context_lines > 0 {
+                    preceding.push_back(PendingContextLine {
+                        line_number,
+                        bytes: std::mem::take(&mut line_bytes),
+                        decoded: trailing_ctx,
+                    });
+                    if preceding.len() > context_lines {
+                        if let Some(recycled) = preceding.pop_front() {
+                            line_bytes = recycled.bytes;
+                        }
+                    }
+                }
                 continue;
             }
             // Invalid UTF-8 skips the rest of this file (like binary
@@ -1599,6 +2029,18 @@ where
                 })
                 .collect::<Vec<_>>();
             if matched.is_empty() {
+                if context_lines > 0 {
+                    preceding.push_back(PendingContextLine {
+                        line_number,
+                        bytes: std::mem::take(&mut line_bytes),
+                        decoded: trailing_ctx,
+                    });
+                    if preceding.len() > context_lines {
+                        if let Some(recycled) = preceding.pop_front() {
+                            line_bytes = recycled.bytes;
+                        }
+                    }
+                }
                 continue;
             }
             for &pattern_index in &matched {
@@ -1610,6 +2052,7 @@ where
             // left after one slot per uncovered pattern is reserved.
             matched.sort_by_key(|&pattern_index| coverage[pattern_index].retained > 0);
             let mut hit_text = None;
+            let mut before_context: Option<Vec<Arc<(usize, String)>>> = None;
             for pattern_index in matched.iter().copied() {
                 let uncovered = coverage
                     .iter()
@@ -1631,6 +2074,26 @@ where
                     }
                     continue;
                 }
+                last_hit_line = Some(line_number);
+                let ctx_vec = if context_lines > 0 {
+                    before_context
+                        .get_or_insert_with(|| {
+                            preceding
+                                .iter_mut()
+                                .filter(|entry| entry.line_number < line_number)
+                                .map(|entry| {
+                                    let ln = entry.line_number;
+                                    let raw = &entry.bytes;
+                                    Arc::clone(
+                                        entry.decoded.get_or_insert_with(|| decode_context(ln, raw)),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .clone()
+                } else {
+                    Vec::new()
+                };
                 hits.push(MatchedSearchHit {
                     hit: SearchHit {
                         path: path.to_path_buf(),
@@ -1647,14 +2110,30 @@ where
                         },
                     },
                     pattern_index,
-                    context: preceding
-                        .iter()
-                        .filter(|line| line.0 < line_number)
-                        .cloned()
-                        .collect(),
+                    context: ctx_vec,
                 });
                 coverage[pattern_index].retained =
                     coverage[pattern_index].retained.saturating_add(1);
+            }
+            if context_lines > 0 {
+                let current_ctx = if last_hit_line == Some(line_number) {
+                    Some(Arc::new((
+                        line_number,
+                        bound_text(line.to_owned(), MAX_CONTEXT_TEXT_BYTES),
+                    )))
+                } else {
+                    trailing_ctx
+                };
+                preceding.push_back(PendingContextLine {
+                    line_number,
+                    bytes: std::mem::take(&mut line_bytes),
+                    decoded: current_ctx,
+                });
+                if preceding.len() > context_lines {
+                    if let Some(recycled) = preceding.pop_front() {
+                        line_bytes = recycled.bytes;
+                    }
+                }
             }
         }
         if capped && hits.len() >= hit_limit && coverage.iter().all(|pattern| pattern.retained > 0)
@@ -1692,6 +2171,7 @@ fn note_case_variants(
     patterns: &[String],
     scan: &mut SearchScan,
     cancellation: Option<&CancellationToken>,
+    glob: Option<&Override>,
 ) -> Result<(), ToolExecutionError> {
     if !scan.scan_complete || scan.work_limited || scan.io_failures.has_failures() {
         return Ok(());
@@ -1706,9 +2186,14 @@ fn note_case_variants(
     if missing.is_empty() {
         return Ok(());
     }
-    for (index, variant) in
-        find_case_variants(root, patterns, &missing, cancellation, CASE_RECHECK_BUDGET)?
-    {
+    for (index, variant) in find_case_variants(
+        root,
+        patterns,
+        &missing,
+        cancellation,
+        CASE_RECHECK_BUDGET,
+        glob,
+    )? {
         scan.coverage[index].case_variant = Some(variant);
     }
     Ok(())
@@ -1748,6 +2233,7 @@ fn find_case_variants(
     missing: &[usize],
     cancellation: Option<&CancellationToken>,
     budget: Duration,
+    glob: Option<&Override>,
 ) -> Result<Vec<(usize, CaseVariant)>, ToolExecutionError> {
     let mut needles = missing
         .iter()
@@ -1763,10 +2249,49 @@ fn find_case_variants(
     let mut scanned_bytes = 0u64;
     let mut lines_until_check = 0usize;
     let mut line_bytes = Vec::new();
-    for entry in walk_search_entries(root, None) {
+
+    // Trigram fast path: trigrams are normalized to ASCII lowercase, so for
+    // ASCII patterns of length >= 3 an indexed workspace can skip all files
+    // that cannot match any case variant (usually 0 files on a true miss!).
+    let all_ascii_trigram = needles
+        .iter()
+        .all(|n| n.ascii.is_some() && patterns[n.index].len() >= 3);
+    let fast_candidates = if all_ascii_trigram {
+        resolve_indexed_search_root(root).and_then(|(daemon, canonical_root)| {
+            let missing_patterns: Vec<String> =
+                needles.iter().map(|n| patterns[n.index].clone()).collect();
+            let paths = daemon.search_candidates_fast(&canonical_root, &missing_patterns)?;
+            Some((daemon, canonical_root, paths))
+        })
+    } else {
+        None
+    };
+
+    let candidate_entries: Box<dyn Iterator<Item = Result<SearchWalkEntry, PathBuf>>> =
+        if let Some((_, canonical_root, paths)) = &fast_candidates {
+            Box::new(paths.iter().filter_map(move |canon_path| {
+                let path = root_display_path(canon_path.clone(), root, canonical_root);
+                if should_skip_entry(&path) {
+                    return None;
+                }
+                if let Some(glob) = glob {
+                    if glob.matched(&path, false).is_ignore() {
+                        return None;
+                    }
+                }
+                Some(Ok(SearchWalkEntry {
+                    path,
+                    is_dir: false,
+                }))
+            }))
+        } else {
+            Box::new(walk_search_entries(root, glob))
+        };
+
+    for entry in candidate_entries {
         check_cancellation(cancellation)?;
         let Ok(entry) = entry else {
-            return Ok(Vec::new());
+            continue;
         };
         if entry.is_dir || should_skip_file(&entry.path, root) {
             continue;
@@ -1775,20 +2300,46 @@ fn find_case_variants(
         if scanned_files > MAX_SEARCH_SCAN_FILES {
             return Ok(Vec::new());
         }
-        let Ok(file) = File::open(&entry.path) else {
-            return Ok(Vec::new());
+        let mut reader: IndexedOrFileReader = if let Some((daemon, canonical_root, _)) =
+            &fast_candidates
+        {
+            let lookup = canonical_lookup_path(&entry.path, root, canonical_root);
+            if let Ok(meta) = std::fs::symlink_metadata(&entry.path) {
+                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_FILE_BYTES
+                {
+                    continue;
+                }
+                if let Ok(Some(cached)) = daemon.read_file_cached_with_meta(lookup.as_ref(), &meta)
+                {
+                    IndexedOrFileReader::Slab(SlabBytesReader {
+                        text: Arc::clone(&cached.text),
+                        pos: 0,
+                    })
+                } else {
+                    let Ok((file, _)) = open_verified_regular_file(&entry.path) else {
+                        continue;
+                    };
+                    IndexedOrFileReader::File(BufReader::with_capacity(
+                        SEARCH_READ_BUFFER_BYTES,
+                        file,
+                    ))
+                }
+            } else {
+                continue;
+            }
+        } else {
+            let Ok((file, metadata)) = open_verified_regular_file(&entry.path) else {
+                continue;
+            };
+            if metadata.len() > MAX_FILE_BYTES {
+                continue;
+            }
+            IndexedOrFileReader::File(BufReader::with_capacity(SEARCH_READ_BUFFER_BYTES, file))
         };
-        let Ok(metadata) = file.metadata() else {
-            return Ok(Vec::new());
-        };
-        if metadata.len() > MAX_FILE_BYTES {
-            continue;
-        }
-        let mut reader = BufReader::with_capacity(SEARCH_READ_BUFFER_BYTES, file);
         match reader.fill_buf() {
-            Ok(sample) if sample.contains(&0) => continue,
+            Ok(sample) if memchr::memchr(0, sample).is_some() => continue,
             Ok(_) => {}
-            Err(_) => return Ok(Vec::new()),
+            Err(_) => continue,
         }
         let mut line_number = 0usize;
         loop {
@@ -1809,7 +2360,7 @@ fn find_case_variants(
                         return Ok(Vec::new());
                     }
                 }
-                Err(_) => return Ok(Vec::new()),
+                Err(_) => break,
             }
             line_number = line_number.saturating_add(1);
             // Invalid UTF-8 ends the file, as in the scan itself.
@@ -1840,6 +2391,7 @@ fn find_case_variants(
                                 }
                             })
                             .collect(),
+                        raw_spelling: spelling.to_owned(),
                     },
                 ));
                 false
@@ -1857,11 +2409,15 @@ fn find_case_variants(
 fn find_ascii_ignoring_case<'a>(line: &'a str, needle: &[u8]) -> Option<&'a str> {
     let bytes = line.as_bytes();
     let first = *needle.first()?;
+    let first_upper = first.to_ascii_uppercase();
     let mut from = 0;
     while from + needle.len() <= bytes.len() {
-        let offset = bytes[from..=bytes.len() - needle.len()]
-            .iter()
-            .position(|byte| byte.to_ascii_lowercase() == first)?;
+        let search_slice = &bytes[from..=bytes.len() - needle.len()];
+        let offset = if first == first_upper {
+            memchr::memchr(first, search_slice)?
+        } else {
+            memchr::memchr2(first, first_upper, search_slice)?
+        };
         let start = from + offset;
         if bytes[start..start + needle.len()].eq_ignore_ascii_case(needle) {
             return Some(&line[start..start + needle.len()]);
@@ -3850,11 +4406,38 @@ mod tests {
         let patterns = vec!["needle".to_owned()];
         let mut scan = search_with_walker(&root, &patterns, 10, 0, None, None).expect("scan");
         scan.work_limited = true;
-        note_case_variants(&root, &patterns, &mut scan, None).expect("recheck");
+        note_case_variants(&root, &patterns, &mut scan, None, None).expect("recheck");
         assert!(scan.coverage[0].case_variant.is_none());
         scan.work_limited = false;
-        note_case_variants(&root, &patterns, &mut scan, None).expect("recheck");
+        note_case_variants(&root, &patterns, &mut scan, None, None).expect("recheck");
         assert!(scan.coverage[0].case_variant.is_some());
+        let _ = fs::remove_dir_all(root.parent().expect("parent"));
+    }
+
+    #[test]
+    fn case_recheck_respects_glob_filter() {
+        let root = temp_root("case-variant-glob");
+        fs::create_dir_all(&root).expect("root");
+        fs::write(root.join("notes.txt"), "Needle\n").expect("txt fixture");
+        fs::write(root.join("code.rs"), "other\n").expect("rs fixture");
+        let filter = compile_glob(&root, "*.rs").expect("glob");
+        let patterns = vec!["needle".to_owned()];
+        let variants = find_case_variants(
+            &root,
+            &patterns,
+            &[0],
+            None,
+            Duration::from_secs(10),
+            Some(&filter),
+        )
+        .expect("recheck");
+        assert!(
+            variants.is_empty(),
+            "case recheck must ignore hits outside the active glob filter: {variants:?}"
+        );
+        let all = find_case_variants(&root, &patterns, &[0], None, Duration::from_secs(10), None)
+            .expect("unfiltered");
+        assert_eq!(all.len(), 1);
         let _ = fs::remove_dir_all(root.parent().expect("parent"));
     }
 
@@ -3865,7 +4448,7 @@ mod tests {
         fs::write(root.join("a.txt"), "Needle\n").expect("fixture");
         let patterns = vec!["needle".to_owned()];
         let run = |budget, cancellation: Option<&CancellationToken>| {
-            find_case_variants(&root, &patterns, &[0], cancellation, budget)
+            find_case_variants(&root, &patterns, &[0], cancellation, budget, None)
         };
         assert_eq!(run(Duration::from_secs(10), None).unwrap().len(), 1);
         // Out of time: nothing, not a partial answer.
@@ -3888,7 +4471,8 @@ mod tests {
         .expect("long");
         let nearly = vec!["aaaaaaaaac".to_owned()];
         let started = Instant::now();
-        let none = find_case_variants(&root, &nearly, &[0], None, Duration::from_secs(30)).unwrap();
+        let none =
+            find_case_variants(&root, &nearly, &[0], None, Duration::from_secs(30), None).unwrap();
         assert!(none.is_empty());
         assert!(
             started.elapsed() < Duration::from_secs(5),
@@ -3934,6 +4518,122 @@ mod tests {
         let patterns = vec!["needle".to_owned()];
         let short = "x".repeat(MAX_HIT_TEXT_BYTES - 6) + "needle";
         assert_eq!(bound_hit_text(&short, &patterns, &[0]), short);
+        let _ = fs::remove_dir_all(root.parent().expect("parent"));
+    }
+
+    #[test]
+    fn case_variant_retry_uses_raw_spelling_over_80_chars_and_tabs_preserving_bytes_read() {
+        let root = temp_root("raw-case-variant");
+        fs::create_dir_all(&root).expect("root");
+        let long_mixed = format!("Prefix\t{}", "AaBbCcDdEeFfGgHhIiJj".repeat(5));
+        fs::write(root.join("code.txt"), format!("{long_mixed}\n")).expect("write");
+        let query = long_mixed.to_ascii_lowercase();
+        let page = SearchService::default()
+            .page(
+                &root,
+                vec![query],
+                SearchPageOptions {
+                    offset: 1,
+                    max_hits: 10,
+                    context_lines: 0,
+                },
+                None,
+                None,
+            )
+            .expect("auto-retry should match unsanitized >80-char spelling");
+        assert_eq!(page.hits.len(), 1);
+        assert!(page.bytes_read > long_mixed.len() as u64, "{}", page.bytes_read);
+        let _ = fs::remove_dir_all(root.parent().expect("parent"));
+    }
+
+    #[test]
+    fn measure_search_batch_hits_len_matches_format_exactly_across_all_prefixes() {
+        let root = temp_root("measure-prefix-parity");
+        fs::create_dir_all(&root).expect("root");
+        let f1 = root.join("a.rs");
+        let f2 = root.join("b.rs");
+        let mk_ctx = |ln: usize| vec![Arc::new((ln.saturating_sub(1), "ctx before".to_owned()))];
+        let hits = vec![
+            MatchedSearchHit {
+                hit: SearchHit {
+                    path: f1.clone(),
+                    line: 2,
+                    text: "match one alpha".into(),
+                },
+                pattern_index: 0,
+                context: mk_ctx(2),
+            },
+            MatchedSearchHit {
+                hit: SearchHit {
+                    path: f1,
+                    line: 5,
+                    text: "match two beta and alpha".into(),
+                },
+                pattern_index: 1,
+                context: mk_ctx(5),
+            },
+            MatchedSearchHit {
+                hit: SearchHit {
+                    path: f2,
+                    line: 10,
+                    text: "match three alpha".into(),
+                },
+                pattern_index: 0,
+                context: mk_ctx(10),
+            },
+        ];
+        let page = SearchBatchPage {
+            context_lines: 1,
+            hits,
+            patterns: Arc::new(vec!["alpha".into(), "beta".into()]),
+            first: 1,
+            total: 5,
+            capped: true,
+            scan_complete: true,
+            work_limited: false,
+            unsearched_files: 0,
+            coverage: Arc::new(vec![
+                SearchPatternCoverage {
+                    observed: 2,
+                    retained: 2,
+                    omitted: 0,
+                    case_variant: None,
+                },
+                SearchPatternCoverage {
+                    observed: 1,
+                    retained: 1,
+                    omitted: 0,
+                    case_variant: None,
+                },
+            ]),
+            io_failures: Arc::new(SearchIoSummary::default()),
+            next_cursor: Some("search-1:4".into()),
+            snapshot_id: "search-1".into(),
+            dependency: DependencyObservation {
+                path: root.clone(),
+                stamp: FastStamp {
+                    kind: DependencyKind::Directory,
+                    len: 0,
+                    modified_nanos: None,
+                    file_id: None,
+                    operation_digest: None,
+                },
+            },
+            bytes_read: 100,
+        };
+        for count in 0..=page.hits.len() {
+            let next = page.first.saturating_add(count);
+            let next_cursor =
+                (next <= page.total).then(|| format!("{}:{next:x}", page.snapshot_id));
+            let formatted = format_search_batch_hits(
+                &page,
+                &page.hits[..count],
+                next_cursor.as_deref(),
+                &root,
+            );
+            let measured = measure_search_batch_hits_len(&page, count, &root);
+            assert_eq!(measured, formatted.len(), "count={count}\n{formatted}");
+        }
         let _ = fs::remove_dir_all(root.parent().expect("parent"));
     }
 }

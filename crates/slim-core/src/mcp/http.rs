@@ -885,6 +885,9 @@ impl HttpConnection {
             Ok(()) => {
                 self.epoch.fetch_add(1, Ordering::AcqRel);
                 self.shared.expired.store(false, Ordering::Release);
+                // Start the GET listener only after `expired` is cleared so
+                // `is_closed()` does not immediately abort stream startup.
+                self.start_listener();
                 // A new session may serve different catalogs.
                 self.shared.context.mark_tools_stale();
                 self.shared.context.mark_resources_stale();
@@ -918,7 +921,6 @@ impl HttpConnection {
                 "jsonrpc": "2.0", "method": "notifications/initialized", "params": {},
             }))
             .await?;
-        self.start_listener();
         Ok(())
     }
 
@@ -937,15 +939,16 @@ impl HttpConnection {
         if self.shared.closed.load(Ordering::Acquire) {
             return Err(McpError::Closed);
         }
-        let epoch = self.epoch.load(Ordering::Acquire);
         if self.shared.expired.load(Ordering::Acquire) {
             // Known gone before even sending: a read request opens the new
             // session first; anything else leaves that to the owner.
             if !is_idempotent(method) {
                 return Err(McpError::Closed);
             }
-            self.renew_session(epoch).await?;
+            let seen_epoch = self.epoch.load(Ordering::Acquire);
+            self.renew_session(seen_epoch).await?;
         }
+        let epoch = self.epoch.load(Ordering::Acquire);
         if method == "initialize" {
             *lock_mutex(&self.init_params) = Some(params.clone());
         }
@@ -975,6 +978,7 @@ impl HttpConnection {
                 id,
             }
         });
+        let observed_session = self.shared.session();
         let mut deadline = Instant::now() + self.shared.timeout;
         let first = self
             .shared
@@ -984,7 +988,7 @@ impl HttpConnection {
             return first;
         }
         if !is_idempotent(method) {
-            self.shared.expired.store(true, Ordering::Release);
+            self.shared.expire_session(&observed_session);
             return first;
         }
         self.renew_session(epoch).await?;
@@ -1102,9 +1106,10 @@ impl McpConnection for HttpConnection {
             return;
         }
         let body = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        let observed_session = self.shared.session();
         match self.shared.post_notification(&body).await {
             Ok(()) if method == "notifications/initialized" => self.start_listener(),
-            Err(McpError::SessionExpired) => self.shared.expired.store(true, Ordering::Release),
+            Err(McpError::SessionExpired) => self.shared.expire_session(&observed_session),
             _ => {}
         }
     }
@@ -1140,35 +1145,33 @@ impl McpConnection for HttpConnection {
             return McpRequestOutcome::cancelled_before_send();
         }
         let body = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        let session_sent = self.shared.has_session();
+        let observed_session = self.shared.session();
+        let session_sent = observed_session.is_some();
         tokio::select! {
             biased;
-            result = tokio::time::timeout(self.shared.timeout, self.shared.post(&body).send()) => match result {
+            result = tokio::time::timeout(
+                self.shared.timeout,
+                self.shared
+                    .send_authed(|| self.shared.post(&body), "notification"),
+            ) => match result {
                 Ok(Ok(response)) => {
                     let status = self.shared.check_status(&response, session_sent);
                     match &status {
                         Ok(()) if method == "notifications/initialized" => self.start_listener(),
                         Err(McpError::SessionExpired) => {
-                            self.shared.expired.store(true, Ordering::Release);
+                            self.shared.expire_session(&observed_session);
                         }
                         _ => {}
                     }
                     McpRequestOutcome::Completed(status)
                 }
+                Ok(Err(McpError::Timeout(_))) | Err(_) => McpRequestOutcome::OutcomeUncertain {
+                    interruption: McpInterruption::TimedOut(self.shared.timeout),
+                    cleanup: McpCleanupStatus::Unconfirmed,
+                },
                 // A notification has no effect to be unsure about: a network
-                // failure is an ordinary (transient) error, so the connect
-                // retry policy sees it like one on any handshake request.
-                Ok(Err(error)) if !error.is_timeout() => McpRequestOutcome::Completed(Err(
-                    self.shared.transport_error("notification", error),
-                )),
-                Ok(Err(_)) => McpRequestOutcome::OutcomeUncertain {
-                    interruption: McpInterruption::TimedOut(self.shared.timeout),
-                    cleanup: McpCleanupStatus::Unconfirmed,
-                },
-                Err(_) => McpRequestOutcome::OutcomeUncertain {
-                    interruption: McpInterruption::TimedOut(self.shared.timeout),
-                    cleanup: McpCleanupStatus::Unconfirmed,
-                },
+                // or OAuth failure surfaces cleanly as Completed(Err(...)).
+                Ok(Err(error)) => McpRequestOutcome::Completed(Err(error)),
             },
             _ = cancellation.cancelled() => McpRequestOutcome::OutcomeUncertain {
                 interruption: McpInterruption::Cancelled,
@@ -1858,5 +1861,79 @@ mod tests {
             super::classify_inbound(other, Some(7)),
             super::Inbound::Other
         ));
+    }
+
+    #[test]
+    fn renewed_session_restarts_get_listener() {
+        let init_count = std::sync::atomic::AtomicUsize::new(0);
+        let (url, seen) = scripted_server(move |verb, method, _, id, stream| {
+            match (verb, method) {
+                ("POST", "initialize") => {
+                    let n = init_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    reply_json(stream, Some(&format!("s{n}")), id, json!({}))
+                }
+                ("POST", "tools/list") => reply_json(stream, None, id, json!({"tools": []})),
+                ("POST", _) => reply_status(stream, 202),
+                ("GET", _) => reply_status(stream, 503),
+                _ => reply_status(stream, 405),
+            }
+        });
+        let policy = ReconnectPolicy {
+            initial: Duration::from_millis(5),
+            max: Duration::from_millis(20),
+            retries: 0,
+        };
+        let connection = HttpConnection::new(url, BTreeMap::new(), Duration::from_secs(5))
+            .expect("connection")
+            .with_reconnect(policy);
+        let runtime = multi_thread_runtime();
+        runtime.block_on(handshake(&connection));
+        wait_for_listener(&connection, ListenerState::Stopped);
+        assert_eq!(count(&seen, "GET", ""), 1);
+
+        let current = connection.shared.session();
+        connection.shared.expire_session(&current);
+        runtime
+            .block_on(connection.request("tools/list", json!({})))
+            .expect("renewed");
+        assert_eq!(connection.shared.session().as_deref(), Some("s2"));
+        wait_for_listener(&connection, ListenerState::Stopped);
+        assert_eq!(
+            count(&seen, "GET", ""),
+            2,
+            "renewed session must spawn a fresh GET listener after clearing expired"
+        );
+    }
+
+    #[test]
+    fn request_404_after_pre_send_renewal_expires_new_session() {
+        let init_count = std::sync::atomic::AtomicUsize::new(0);
+        let (url, _) = scripted_server(move |verb, method, session, id, stream| {
+            match (verb, method, session.as_deref()) {
+                ("POST", "initialize", _) => {
+                    let n = init_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    reply_json(stream, Some(&format!("s{n}")), id, json!({}))
+                }
+                ("POST", "notifications/initialized", _) => reply_status(stream, 202),
+                ("POST", "tools/list", Some("s2" | "s3")) => reply_status(stream, 404),
+                ("GET", _, _) => reply_status(stream, 405),
+                _ => reply_status(stream, 200),
+            }
+        });
+        let connection =
+            HttpConnection::new(url, BTreeMap::new(), Duration::from_secs(5)).expect("connection");
+        let runtime = multi_thread_runtime();
+        runtime.block_on(handshake(&connection));
+        assert_eq!(connection.shared.session().as_deref(), Some("s1"));
+
+        connection.shared.expire_session(&Some("s1".to_owned()));
+        let err = runtime
+            .block_on(connection.request("tools/list", json!({})))
+            .expect_err("404 on s2 must fail instead of returning a broken open connection");
+        assert!(matches!(err, McpError::SessionExpired), "{err:?}");
+        assert!(
+            connection.is_closed(),
+            "404 after pre-send renewal must expire s2 using reloaded epoch"
+        );
     }
 }

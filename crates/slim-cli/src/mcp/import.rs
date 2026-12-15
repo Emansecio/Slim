@@ -17,8 +17,8 @@ use serde_json::{Map, Value};
 use slim_core::mcp::McpExposure;
 
 use crate::config::{
-    mcp_server_defined_in, replace_mcp_server_to, FileConfig, FileMcpConfig, FileMcpOAuthConfig,
-    FileMcpServerConfig, LayeredConfig,
+    apply_mcp_servers_to, FileConfig, FileMcpConfig, FileMcpOAuthConfig, FileMcpServerConfig,
+    LayeredConfig,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -440,7 +440,10 @@ fn convert_server(
             for (key, value) in map {
                 let text = scalar_to_string(value);
                 match (key.as_str(), text) {
-                    ("clientId", Some(text)) => converted.client_id = Some(text),
+                    ("clientId", Some(text)) => {
+                        require_plain("oauth.clientId", &text)?;
+                        converted.client_id = Some(text);
+                    }
                     ("clientSecret", Some(text)) => {
                         if let Some(reading) = pi_reading(&text) {
                             warn(format!(
@@ -456,9 +459,16 @@ fn convert_server(
                         Ok(port) if port != 0 => converted.callback_port = Some(port),
                         _ => warn("ignored oauth.callbackPort (not a valid port)".to_owned()),
                     },
-                    ("scope", Some(text)) => converted.scope = Some(text),
-                    ("clientName", Some(text)) => converted.client_name = Some(text),
+                    ("scope", Some(text)) => {
+                        require_plain("oauth.scope", &text)?;
+                        converted.scope = Some(text);
+                    }
+                    ("clientName", Some(text)) => {
+                        require_plain("oauth.clientName", &text)?;
+                        converted.client_name = Some(text);
+                    }
                     ("authServerMetadataUrl", Some(text)) => {
+                        require_plain("oauth.authServerMetadataUrl", &text)?;
                         converted.auth_server_metadata_url = Some(text);
                     }
                     (other, _) => warn(format!("ignored unsupported field \"oauth.{other}\"")),
@@ -546,16 +556,11 @@ pub(crate) fn apply_import(
     report: &ImportReport,
     force: bool,
 ) -> Result<ApplyOutcome, String> {
-    let mut outcome = ApplyOutcome::default();
-    for (name, server) in &report.servers {
-        if !force && mcp_server_defined_in(path, name)? {
-            outcome.kept_existing.push(name.clone());
-            continue;
-        }
-        replace_mcp_server_to(path, name, server)?;
-        outcome.written.push(name.clone());
-    }
-    Ok(outcome)
+    let (written, kept_existing) = apply_mcp_servers_to(path, &report.servers, force)?;
+    Ok(ApplyOutcome {
+        written,
+        kept_existing,
+    })
 }
 
 #[cfg(test)]
@@ -820,6 +825,16 @@ mod tests {
         );
         assert_eq!(parsed["model"].as_str(), Some("keep"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn oauth_non_secret_fields_reject_variable_interpolation() {
+        let err = convert_mcp_json(
+            r#"{"mcpServers":{"web":{"url":"https://example.com/mcp","oauth":{"clientId":"${CID}"}}}}"#,
+        )
+        .expect("invalid entries are reported in skipped");
+        assert!(!err.skipped.is_empty());
+        assert!(err.skipped[0].message.contains("oauth.clientId"));
     }
 
     #[test]

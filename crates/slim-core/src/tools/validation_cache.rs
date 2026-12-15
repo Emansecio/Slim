@@ -45,10 +45,15 @@ const SHELL_METACHARS: &[char] = &[';', '|', '&', '>', '<', '`', '$', '\n', '\r'
 
 const DISALLOWED_FLAGS: &[&str] = &[
     "--fix",
+    "--fix-only",
     "--write",
     "-u",
+    "--update",
     "--update-snapshots",
+    "--updateSnapshot",
     "--overwrite",
+    "--output-file",
+    "-o",
     "--help",
     "-h",
     "--version",
@@ -56,6 +61,11 @@ const DISALLOWED_FLAGS: &[&str] = &[
     "--watch",
     "-w",
 ];
+
+struct NormalizedValidation {
+    display: String,
+    key: String,
+}
 
 pub(crate) fn validation_cache_enabled() -> bool {
     !std::env::var("SLIM_VALIDATION_CACHE")
@@ -69,18 +79,22 @@ pub(crate) fn normalized_cacheable_validation(
     command: &str,
     args: Option<&[String]>,
 ) -> Option<String> {
-    let tokens: Vec<&str> = match args {
+    normalize_validation(command, args).map(|v| v.key)
+}
+
+fn normalize_validation(command: &str, args: Option<&[String]>) -> Option<NormalizedValidation> {
+    let (mode_tag, tokens): (&str, Vec<&str>) = match args {
         Some(list) => {
             let mut v = Vec::with_capacity(1 + list.len());
             v.push(command);
             for a in list {
                 v.push(a.as_str());
             }
-            v
+            ("args", v)
         }
-        None => split_command_tokens(command)?,
+        None => ("script", split_command_tokens(command)?),
     };
-    normalized_cacheable_validation_tokens(tokens)
+    normalized_cacheable_validation_tokens(mode_tag, tokens)
 }
 
 /// Allocation-free variant for callers that already borrow `args` as `&str` slices.
@@ -88,16 +102,16 @@ pub(crate) fn normalized_cacheable_validation_strs(
     command: &str,
     args: Option<&[&str]>,
 ) -> Option<String> {
-    let tokens: Vec<&str> = match args {
+    let (mode_tag, tokens): (&str, Vec<&str>) = match args {
         Some(list) => {
             let mut v = Vec::with_capacity(1 + list.len());
             v.push(command);
             v.extend_from_slice(list);
-            v
+            ("args", v)
         }
-        None => split_command_tokens(command)?,
+        None => ("script", split_command_tokens(command)?),
     };
-    normalized_cacheable_validation_tokens(tokens)
+    normalized_cacheable_validation_tokens(mode_tag, tokens).map(|v| v.key)
 }
 
 fn split_command_tokens(command: &str) -> Option<Vec<&str>> {
@@ -107,7 +121,10 @@ fn split_command_tokens(command: &str) -> Option<Vec<&str>> {
     Some(command.split_whitespace().collect())
 }
 
-fn normalized_cacheable_validation_tokens(tokens: Vec<&str>) -> Option<String> {
+fn normalized_cacheable_validation_tokens(
+    mode_tag: &str,
+    tokens: Vec<&str>,
+) -> Option<NormalizedValidation> {
     if tokens.is_empty() {
         return None;
     }
@@ -133,7 +150,11 @@ fn normalized_cacheable_validation_tokens(tokens: Vec<&str>) -> Option<String> {
             .and_then(|t| t.strip_suffix('\''))
             .or_else(|| tok.strip_prefix('"').and_then(|t| t.strip_suffix('"')))
             .unwrap_or(tok);
-        DISALLOWED_FLAGS.contains(&unquoted) || unquoted.starts_with("--fix=")
+        DISALLOWED_FLAGS.contains(&unquoted)
+            || unquoted.starts_with("--fix=")
+            || unquoted.starts_with("--output-file=")
+            || unquoted.starts_with("--updateSnapshot=")
+            || unquoted.starts_with("--update-snapshots=")
     }) {
         return None;
     }
@@ -166,15 +187,22 @@ fn normalized_cacheable_validation_tokens(tokens: Vec<&str>) -> Option<String> {
     if !allowed {
         return None;
     }
-    Some(tokens.join(" "))
+    let display = tokens.join(" ");
+    let mut key = String::with_capacity(mode_tag.len() + display.len() + tokens.len() + 2);
+    key.push_str(mode_tag);
+    for tok in &tokens {
+        key.push('\0');
+        key.push_str(tok);
+    }
+    Some(NormalizedValidation { display, key })
 }
 
-fn parse_env_prefix<'a>(norm: &'a str, fallback_bin: &'a str) -> (&'a str, Vec<&'a str>) {
-    let tokens: Vec<&str> = norm.split_whitespace().collect();
-    let mut idx = 0usize;
+fn parse_env_prefix<'a>(norm_display: &'a str, fallback_bin: &'a str) -> (&'a str, Vec<&'a str>) {
+    let tokens: Vec<&str> = norm_display.split('\0').collect();
+    let mut idx = usize::from(matches!(tokens.first().copied(), Some("args" | "script")));
     let mut unsets = Vec::new();
-    if tokens.first() == Some(&"env") {
-        idx = 1;
+    if tokens.get(idx) == Some(&"env") {
+        idx += 1;
         while idx < tokens.len() {
             if tokens[idx] == "-u" {
                 if let Some(&var) = tokens.get(idx + 1) {
@@ -254,12 +282,13 @@ pub(crate) fn try_lookup_in(
     if !validation_cache_enabled() {
         return None;
     }
-    let norm = normalized_cacheable_validation(command, args)?;
+    let norm = normalize_validation(command, args)?;
     let daemon = daemon_for_cwd(canonical_cwd)?;
     let tree_digest = daemon.workspace_tree_digest()?;
-    let (bin, unsets) = parse_env_prefix(&norm, command);
+    let (bin, unsets) = parse_env_prefix(&norm.key, command);
     let env_digest = compute_env_digest_with_unsets(bin, &unsets);
-    let key = make_receipt_key(canonical_cwd, &norm);
+    let key = make_receipt_key(canonical_cwd, &norm.key);
+    let _ = &norm.display;
     match db.get_validation_receipt(&key, &tree_digest, &env_digest) {
         Some(receipt) if receipt.exit_code == 0 => {
             cache_db::record_validation_hit();
@@ -319,6 +348,35 @@ pub(crate) fn record_success_if_unchanged(
     let Some(pre) = pre_run else {
         return;
     };
+    let Some(db) = CacheDb::default_shared() else {
+        return;
+    };
+    record_success_if_unchanged_in(
+        &db,
+        canonical_cwd,
+        command,
+        args,
+        redacted_output,
+        duration_ms,
+        pre,
+    );
+}
+
+pub(crate) fn record_success_if_unchanged_in(
+    db: &Arc<CacheDb>,
+    canonical_cwd: &Path,
+    command: &str,
+    args: Option<&[String]>,
+    redacted_output: &str,
+    duration_ms: u64,
+    pre: &PreRunValidationSnapshot,
+) {
+    if !validation_cache_enabled() {
+        return;
+    }
+    let Some(norm) = normalize_validation(command, args) else {
+        return;
+    };
     let Some(daemon) = daemon_for_cwd(canonical_cwd) else {
         return;
     };
@@ -327,9 +385,42 @@ pub(crate) fn record_success_if_unchanged(
     {
         return;
     }
-    record_success(canonical_cwd, command, args, redacted_output, duration_ms);
+    let (bin, unsets) = parse_env_prefix(&norm.key, command);
+    let env_digest = compute_env_digest_with_unsets(bin, &unsets);
+    let key = make_receipt_key(canonical_cwd, &norm.key);
+    db.put_validation_receipt(
+        &key,
+        &canonical_cwd.to_string_lossy(),
+        &norm.display,
+        &pre.tree_digest,
+        &env_digest,
+        0,
+        redacted_output,
+        "",
+        duration_ms,
+        DEFAULT_VALIDATION_TTL_SECS,
+    );
+    // Close post-write TOCTOU window: if the workspace changed while writing
+    // the SQLite row, poison the receipt so future lookups cannot match.
+    if daemon.fs_epoch() != pre.fs_epoch
+        || daemon.workspace_tree_digest() != Some(pre.tree_digest)
+    {
+        db.put_validation_receipt(
+            &key,
+            &canonical_cwd.to_string_lossy(),
+            &norm.display,
+            &pre.tree_digest,
+            &env_digest,
+            -1,
+            "",
+            "",
+            0,
+            0,
+        );
+    }
 }
 
+#[cfg(test)]
 pub(crate) fn record_success_in(
     db: &Arc<CacheDb>,
     canonical_cwd: &Path,
@@ -341,7 +432,7 @@ pub(crate) fn record_success_in(
     if !validation_cache_enabled() {
         return;
     }
-    let Some(norm) = normalized_cacheable_validation(command, args) else {
+    let Some(norm) = normalize_validation(command, args) else {
         return;
     };
     let Some(daemon) = daemon_for_cwd(canonical_cwd) else {
@@ -350,13 +441,13 @@ pub(crate) fn record_success_in(
     let Some(tree_digest) = daemon.workspace_tree_digest() else {
         return;
     };
-    let (bin, unsets) = parse_env_prefix(&norm, command);
+    let (bin, unsets) = parse_env_prefix(&norm.key, command);
     let env_digest = compute_env_digest_with_unsets(bin, &unsets);
-    let key = make_receipt_key(canonical_cwd, &norm);
+    let key = make_receipt_key(canonical_cwd, &norm.key);
     db.put_validation_receipt(
         &key,
         &canonical_cwd.to_string_lossy(),
-        &norm,
+        &norm.display,
         &tree_digest,
         &env_digest,
         0,
@@ -365,19 +456,6 @@ pub(crate) fn record_success_in(
         duration_ms,
         DEFAULT_VALIDATION_TTL_SECS,
     );
-}
-
-pub(crate) fn record_success(
-    canonical_cwd: &Path,
-    command: &str,
-    args: Option<&[String]>,
-    redacted_output: &str,
-    duration_ms: u64,
-) {
-    let Some(db) = CacheDb::default_shared() else {
-        return;
-    };
-    record_success_in(&db, canonical_cwd, command, args, redacted_output, duration_ms);
 }
 
 /// Keeps `"exit 0"` verbatim on line 1 (contract of `CausalGovernor::validation_green`)
@@ -409,9 +487,23 @@ mod tests {
         // Unsafe / mutating commands must never be cached.
         assert!(normalized_cacheable_validation("cargo fmt", None).is_none());
         assert!(normalized_cacheable_validation("eslint --fix src/", None).is_none());
+        assert!(normalized_cacheable_validation("eslint --fix-only src/", None).is_none());
+        assert!(normalized_cacheable_validation("jest --updateSnapshot", None).is_none());
+        assert!(normalized_cacheable_validation("vitest run --update", None).is_none());
+        assert!(normalized_cacheable_validation("pytest --output-file out.txt", None).is_none());
+        assert!(normalized_cacheable_validation("cargo test -o out.txt", None).is_none());
         assert!(normalized_cacheable_validation("pytest | tee log.txt", None).is_none());
         assert!(normalized_cacheable_validation("cargo test && rm -rf /tmp/x", None).is_none());
         assert!(normalized_cacheable_validation("vitest --watch", None).is_none());
+
+        // Mode & token separator must avoid collisions between script vs args.
+        let s1 = normalized_cacheable_validation("cargo test a b", None).unwrap();
+        let a1 = normalized_cacheable_validation(
+            "cargo",
+            Some(&["test".into(), "a b".into()]),
+        )
+        .unwrap();
+        assert_ne!(s1, a1);
     }
 
     #[test]

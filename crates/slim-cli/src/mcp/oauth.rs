@@ -357,6 +357,22 @@ async fn bind_callback(hint: CallbackHint) -> Result<(TcpListener, u16), LoginEr
     Ok((listener, port))
 }
 
+async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    if *cancel.borrow_and_update() {
+        return;
+    }
+    loop {
+        match cancel.changed().await {
+            Ok(()) => {
+                if *cancel.borrow_and_update() {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 /// Signs in to the server: opens the authorization URL in the browser,
 /// waits for the loopback callback (or a pasted redirect URL), exchanges the
 /// code and stores the tokens. The listener lives only for this call.
@@ -371,6 +387,10 @@ pub(crate) async fn login(
         mut pasted,
         mut cancel,
     } = options;
+    if *cancel.borrow_and_update() {
+        return Err(LoginError::Cancelled);
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
     let hint = auth.callback_hint().await;
     let (listener, port) = bind_callback(hint).await?;
     let redirect_uri = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
@@ -378,9 +398,12 @@ pub(crate) async fn login(
         .map_err(|_| LoginError::Failed("secure random generation failed".into()))?;
     let state = generate_state()
         .map_err(|_| LoginError::Failed("secure random generation failed".into()))?;
-    let pending = auth
-        .begin_login(&redirect_uri, &pkce.verifier, &state)
-        .await?;
+    let pending = tokio::select! {
+        biased;
+        () = wait_cancelled(&mut cancel) => return Err(LoginError::Cancelled),
+        () = tokio::time::sleep_until(deadline) => return Err(LoginError::Timeout),
+        res = auth.begin_login(&redirect_uri, &pkce.verifier, &state) => res?,
+    };
     let url = pending.authorization_url.clone();
     let browser_opened = {
         let browser = Arc::clone(&browser);
@@ -394,27 +417,29 @@ pub(crate) async fn login(
         browser_opened,
         redirect_uri: redirect_uri.clone(),
     });
-    let response = tokio::time::timeout(timeout, async {
+    let response = {
+        let accept = accept_callback(&listener, &state);
+        tokio::pin!(accept);
         loop {
             tokio::select! {
                 biased;
-                changed = cancel.changed() => {
-                    // A dropped sender cancels as well.
-                    let _ = changed;
-                    return Err(LoginError::Cancelled);
-                }
-                callback = accept_callback(&listener, &state) => return callback,
+                () = wait_cancelled(&mut cancel) => return Err(LoginError::Cancelled),
+                () = tokio::time::sleep_until(deadline) => return Err(LoginError::Timeout),
+                callback = &mut accept => break callback?,
                 input = recv_pasted(&mut pasted) => match parse_redirect_input(&input, &state) {
-                    Ok(response) => return Ok(response),
+                    Ok(response) => break response,
                     Err(message) => notify(LoginNotice::Warning(message)),
                 },
             }
         }
-    })
-    .await
-    .map_err(|_| LoginError::Timeout)??;
+    };
     drop(listener);
-    Ok(auth.complete_login(pending, response).await?)
+    tokio::select! {
+        biased;
+        () = wait_cancelled(&mut cancel) => Err(LoginError::Cancelled),
+        () = tokio::time::sleep_until(deadline) => Err(LoginError::Timeout),
+        res = auth.complete_login(pending, response) => Ok(res?),
+    }
 }
 
 /// Next pasted line; never completes when there is no paste channel or it

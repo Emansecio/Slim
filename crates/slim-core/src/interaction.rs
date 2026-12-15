@@ -184,7 +184,7 @@ pub fn interaction_route() -> (InteractionRoute, InteractionResponder) {
 pub fn ask_question_definition() -> Value {
     json!({
         "name": "ask_question",
-        "description": "Ask the user one bounded question when a missing choice blocks progress. Use options for concrete alternatives; omit options for a free-form answer.",
+        "description": "Ask the user one bounded question when a missing choice blocks progress (options optional).",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -245,6 +245,55 @@ impl InteractionRoute {
             receiver: Some(receiver),
             state: Arc::clone(&self.state),
         })
+    }
+
+    /// Registers `base_id` verbatim when unused, or derives a unique `:n` suffix
+    /// so repeated provider call ids (such as `call_0` across turns) do not collide.
+    pub fn register_unique(
+        &self,
+        base_id: InteractionRequestId,
+    ) -> Result<(InteractionRequestId, PendingQuestion), InteractionError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| InteractionError::RouteClosed)?;
+        if state.pending.len() >= MAX_INTERACTIONS_PER_ROUTE {
+            return Err(InteractionError::RouteCapacity);
+        }
+        let chosen = if !state.pending.contains_key(&base_id) && !state.completed.contains(&base_id)
+        {
+            base_id
+        } else {
+            let base = base_id.as_str();
+            let mut found = None;
+            for n in 2_u64.. {
+                let suffix = format!(":{n}");
+                let max_prefix_chars = 256usize.saturating_sub(suffix.chars().count());
+                let prefix: String = base.chars().take(max_prefix_chars).collect();
+                let candidate_str = format!("{prefix}{suffix}");
+                let Ok(candidate) = InteractionRequestId::new(candidate_str) else {
+                    continue;
+                };
+                if !state.pending.contains_key(&candidate)
+                    && !state.completed.contains(&candidate)
+                {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            found.ok_or(InteractionError::RouteCapacity)?
+        };
+        let (sender, receiver) = oneshot::channel();
+        state.pending.insert(chosen.clone(), sender);
+        drop(state);
+        Ok((
+            chosen.clone(),
+            PendingQuestion {
+                request_id: chosen,
+                receiver: Some(receiver),
+                state: Arc::clone(&self.state),
+            },
+        ))
     }
 }
 

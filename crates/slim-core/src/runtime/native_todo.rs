@@ -19,31 +19,29 @@ impl TodoCadence {
             .any(|item| matches!(item.status.as_str(), "pending" | "in_progress"))
     }
 
-    /// Whether the batch just run earns a reminder. The first list rides the
-    /// turn its creation already needs; after that a list the model just
-    /// changed needs no nudge, and a reminder is spent only on one left
-    /// unchanged for four batches.
+    /// Whether the batch just run earns a reminder. Avoids nudging on list
+    /// creation or frequent intervals; spends at most one reminder only if an
+    /// unfinished list goes unchanged for eight batches.
     pub(super) fn after_batch(&mut self, items: &[crate::TodoChangedItem]) -> bool {
         if self.snapshot != items {
-            let created = self.snapshot.is_empty();
             self.snapshot = items.to_vec();
             self.unchanged_batches = 0;
-            if created && Self::unfinished(items) && self.reminders < 2 {
-                self.reminders += 1;
-                return true;
-            }
             return false;
         }
         if !Self::unfinished(items) {
             return false;
         }
         self.unchanged_batches = self.unchanged_batches.saturating_add(1);
-        if self.unchanged_batches < 4 || self.reminders >= 2 {
+        if self.unchanged_batches < 8 || self.reminders >= 1 {
             return false;
         }
         self.unchanged_batches = 0;
         self.reminders += 1;
         true
+    }
+
+    pub(super) fn has_unfinished(items: &[crate::TodoChangedItem]) -> bool {
+        Self::unfinished(items)
     }
 
     pub(super) fn before_final(&mut self, items: &[crate::TodoChangedItem]) -> bool {
@@ -58,7 +56,7 @@ impl TodoCadence {
 pub(super) fn todo_tool_definition() -> Value {
     json!({
         "name": "todo",
-        "description": "Track multi-step work when needed/requested. Update at transitions and before answering, based on results, not command success alone. Ordered entries: add {title,status?}; update {id,status,reason?} using returned IDs. One in_progress: complete the previous step before starting the next. Leave unfinished work pending/blocked; give blockers a short reason (requires id). Titles do not rename. Failure retains earlier applied entries.",
+        "description": "Track multi-step work: add {title,status?}; update {id,status,reason?}. One in_progress at a time; update at transitions and before answering.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -131,13 +129,14 @@ pub(super) fn todo_text(value: &Value) -> Option<String> {
 pub(super) fn parse_todo_entry(entry: &Value) -> Result<(String, TaskMutation), String> {
     let reason = entry
         .get("reason")
+        .filter(|value| !value.is_null())
         .map(|value| {
             let text = value
                 .as_str()
                 .map(str::trim)
                 .filter(|text| !text.is_empty() && text.len() <= 1024)
                 .ok_or_else(|| "reason must be nonempty text of at most 1024 bytes".to_owned())?;
-            if entry.get("id").is_none() {
+            if entry.get("id").filter(|id| !id.is_null()).is_none() {
                 return Err("reason requires an id/status update".to_owned());
             }
             Ok(text.to_owned())
@@ -145,6 +144,7 @@ pub(super) fn parse_todo_entry(entry: &Value) -> Result<(String, TaskMutation), 
         .transpose()?;
     let status = entry
         .get("status")
+        .filter(|value| !value.is_null())
         .map(|value| {
             value
                 .as_str()
@@ -155,7 +155,7 @@ pub(super) fn parse_todo_entry(entry: &Value) -> Result<(String, TaskMutation), 
                 })
         })
         .transpose()?;
-    if let Some(value) = entry.get("id") {
+    if let Some(value) = entry.get("id").filter(|value| !value.is_null()) {
         let id = todo_text(value)
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or_else(|| "id must be an unsigned integer returned by todo".to_owned())?;
@@ -277,35 +277,80 @@ impl Runtime {
         for (index, (label, mutation)) in mutations.into_iter().enumerate() {
             // Models trained on full-list todo writes resend every entry
             // without ids. A status entry whose title matches one existing
-            // item exactly is that item's update, not a new duplicate.
-            let mutation = match mutation {
-                TaskMutation::TodoAdd {
-                    title,
-                    status: Some(status),
-                } => {
+            // item uniquely is resolved against that item; identical status
+            // (and unstyled title-only resends) become no-ops so resends do
+            // not wipe reasons, duplicate items, or burn ledger budget.
+            enum ResolvedTodoMutation {
+                Apply(TaskMutation),
+                NoOp(u64),
+            }
+
+            let resolved = match mutation {
+                TaskMutation::TodoAdd { title, status } => {
                     let matched = bridge.todo("session").and_then(|tracker| {
                         let mut hits = tracker
                             .items()
                             .iter()
                             .filter(|item| item.title.trim() == title.trim());
                         match (hits.next(), hits.next()) {
-                            (Some(item), None) => Some(item.id),
+                            (Some(item), None) => Some((item.id, item.status)),
                             _ => None,
                         }
                     });
-                    match matched {
-                        Some(id) => TaskMutation::TodoSetStatus {
-                            reason: None,
-                            id: Some(id),
-                            status,
-                        },
-                        None => TaskMutation::TodoAdd {
-                            title,
-                            status: Some(status),
-                        },
+                    match (matched, status) {
+                        (Some((id, _)), None) => ResolvedTodoMutation::NoOp(id),
+                        (Some((id, existing_status)), Some(status))
+                            if todo_status_matches(existing_status, status.clone()) =>
+                        {
+                            ResolvedTodoMutation::NoOp(id)
+                        }
+                        (Some((id, _)), Some(status)) => {
+                            ResolvedTodoMutation::Apply(TaskMutation::TodoSetStatus {
+                                reason: None,
+                                id: Some(id),
+                                status,
+                            })
+                        }
+                        (None, status) => {
+                            ResolvedTodoMutation::Apply(TaskMutation::TodoAdd { title, status })
+                        }
                     }
                 }
-                other => other,
+                TaskMutation::TodoSetStatus {
+                    reason,
+                    id: Some(id),
+                    status,
+                } => {
+                    let is_noop = bridge.todo("session").is_some_and(|tracker| {
+                        tracker.items().iter().any(|item| {
+                            item.id == id
+                                && todo_status_matches(item.status, status.clone())
+                                && item.reason == reason
+                        })
+                    });
+                    if is_noop {
+                        ResolvedTodoMutation::NoOp(id)
+                    } else {
+                        ResolvedTodoMutation::Apply(TaskMutation::TodoSetStatus {
+                            reason,
+                            id: Some(id),
+                            status,
+                        })
+                    }
+                }
+                other => ResolvedTodoMutation::Apply(other),
+            };
+            let mutation = match resolved {
+                ResolvedTodoMutation::NoOp(id) => {
+                    if let Some(item) = bridge
+                        .todo("session")
+                        .and_then(|tracker| tracker.items().iter().find(|item| item.id == id))
+                    {
+                        lines.push(todo_line(item));
+                    }
+                    continue;
+                }
+                ResolvedTodoMutation::Apply(mutation) => mutation,
             };
             let target = match &mutation {
                 TaskMutation::TodoSetStatus { id, .. } => *id,
@@ -407,5 +452,105 @@ impl Runtime {
 
     pub fn todo_items(&self) -> Vec<crate::TodoChangedItem> {
         self.todo_snapshot().unwrap_or_default()
+    }
+}
+
+fn todo_status_matches(existing: crate::task::TodoStatus, target: TaskTodoStatus) -> bool {
+    matches!(
+        (existing, target),
+        (crate::task::TodoStatus::Pending, TaskTodoStatus::Pending)
+            | (
+                crate::task::TodoStatus::InProgress,
+                TaskTodoStatus::InProgress
+            )
+            | (crate::task::TodoStatus::Completed, TaskTodoStatus::Completed)
+            | (crate::task::TodoStatus::Blocked, TaskTodoStatus::Blocked)
+            | (crate::task::TodoStatus::Cancelled, TaskTodoStatus::Cancelled)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_todo_entry_ignores_explicit_null_optional_fields() {
+        let entry = serde_json::json!({
+            "content": "ship fix",
+            "id": null,
+            "status": null,
+            "reason": null
+        });
+        let (label, mutation) = parse_todo_entry(&entry).expect("null optionals should be ignored");
+        assert_eq!(label, "ship fix");
+        assert!(matches!(
+            mutation,
+            TaskMutation::TodoAdd {
+                title,
+                status: None
+            } if title == "ship fix"
+        ));
+    }
+
+    #[test]
+    fn resending_unchanged_todos_is_a_noop_and_preserves_reason_and_budget() {
+        let cwd = std::env::temp_dir();
+        let mut runtime = Runtime::new();
+        runtime.prepare_loop_capabilities(&cwd).unwrap();
+
+        let call = |runtime: &mut Runtime, id: &str, args: Value, seq| {
+            runtime
+                .execute_todo(
+                    crate::OperatingMode::Auto,
+                    ToolInvocation {
+                        batch_id: "todo-resend",
+                        call_id: id,
+                        name: "todo",
+                        arguments: &args.to_string(),
+                    },
+                    seq,
+                )
+                .unwrap()
+        };
+
+        let (_, seq) = call(
+            &mut runtime,
+            "c1",
+            serde_json::json!({"todos":[{"title":"design api","status":"in_progress"}]}),
+            1,
+        );
+        let id = runtime.todo_items()[0].id.unwrap();
+        let (_, seq) = call(
+            &mut runtime,
+            "c2",
+            serde_json::json!({"id":id,"status":"blocked","reason":"waiting schema"}),
+            seq,
+        );
+        let rev_before = runtime
+            .capability_bridge
+            .as_ref()
+            .unwrap()
+            .task_revision("session");
+
+        // Resend full list without ids (both same status and missing status): must be no-op.
+        let (res, _) = call(
+            &mut runtime,
+            "c3",
+            serde_json::json!({"todos":[{"title":"design api","status":"blocked"},{"title":"design api"}]}),
+            seq,
+        );
+        assert!(res.success, "{}", res.output);
+        let items = runtime.todo_items();
+        assert_eq!(items.len(), 1, "must not duplicate item without status");
+        assert_eq!(items[0].reason.as_deref(), Some("waiting schema"));
+        assert_eq!(
+            runtime
+                .capability_bridge
+                .as_ref()
+                .unwrap()
+                .task_revision("session"),
+            rev_before,
+            "unchanged resend must not consume ledger revisions"
+        );
     }
 }

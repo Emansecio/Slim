@@ -36,6 +36,13 @@ pub(crate) struct SseDecoder {
     /// Where the next newline search resumes, so a long unterminated line is
     /// never rescanned.
     scan: usize,
+    /// The last line ended in `\r`: a `\n` right after it is the same break.
+    skip_lf: bool,
+    max_bytes: usize,
+    state: SseState,
+}
+
+struct SseState {
     data: String,
     has_data: bool,
     event: Option<String>,
@@ -44,8 +51,6 @@ pub(crate) struct SseDecoder {
     last_event_id: Option<String>,
     retry: Option<Duration>,
     events_seen: bool,
-    /// The last line ended in `\r`: a `\n` right after it is the same break.
-    skip_lf: bool,
 }
 
 impl SseDecoder {
@@ -54,15 +59,18 @@ impl SseDecoder {
             buffer: Vec::new(),
             start: 0,
             scan: 0,
-            data: String::new(),
-            has_data: false,
-            event: None,
-            pending_id: None,
-            max_bytes,
-            last_event_id: None,
-            retry: None,
-            events_seen: false,
             skip_lf: false,
+            max_bytes,
+            state: SseState {
+                data: String::new(),
+                has_data: false,
+                event: None,
+                pending_id: None,
+                max_bytes,
+                last_event_id: None,
+                retry: None,
+                events_seen: false,
+            },
         }
     }
 
@@ -106,11 +114,10 @@ impl SseDecoder {
             let end = self.scan + relative;
             self.skip_lf = self.buffer[end] == b'\r';
             let line = std::str::from_utf8(&self.buffer[self.start..end])
-                .map_err(|_| McpError::Protocol("invalid UTF-8 in SSE message".into()))?
-                .to_owned();
+                .map_err(|_| McpError::Protocol("invalid UTF-8 in SSE message".into()))?;
             self.start = end + 1;
             self.scan = self.start;
-            if let Some(event) = self.process_line(&line)? {
+            if let Some(event) = self.state.process_line(line)? {
                 return Ok(Some(event));
             }
         }
@@ -119,19 +126,21 @@ impl SseDecoder {
     /// Last `id:` the server dispatched; the value for `Last-Event-ID` when
     /// the stream has to be resumed.
     pub fn last_event_id(&self) -> Option<&str> {
-        self.last_event_id.as_deref()
+        self.state.last_event_id.as_deref()
     }
 
     /// Reconnection delay the server asked for with `retry:`.
     pub fn retry(&self) -> Option<Duration> {
-        self.retry
+        self.state.retry
     }
 
     /// Whether any event (including a priming event) was dispatched.
     pub fn events_seen(&self) -> bool {
-        self.events_seen
+        self.state.events_seen
     }
+}
 
+impl SseState {
     fn process_line(&mut self, line: &str) -> Result<Option<SseEvent>, McpError> {
         if line.is_empty() {
             return Ok(self.dispatch());

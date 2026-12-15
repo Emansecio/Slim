@@ -15,34 +15,55 @@ pub use metadata::{read_body, read_metadata, SkillMetadata};
 /// elsewhere (`invocation` picks the interpreter by extension).
 pub const DEFAULT_SKILL_SCRIPT: &str = if cfg!(windows) { "run.ps1" } else { "run.sh" };
 
-/// Default script name after treating blank / `./` prefixes as
+/// Default script name after treating blank / repeated `./` prefixes as
 /// [`DEFAULT_SKILL_SCRIPT`].
 pub fn default_skill_script(script: Option<&str>) -> &str {
-    let script = script
+    let mut script = script
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(DEFAULT_SKILL_SCRIPT);
-    let stripped = script
+    while let Some(stripped) = script
         .strip_prefix("./")
         .or_else(|| script.strip_prefix(".\\"))
-        .unwrap_or(script);
-    if stripped.is_empty() {
+    {
+        script = stripped;
+    }
+    if script.is_empty() {
         DEFAULT_SKILL_SCRIPT
     } else {
-        stripped
+        script
     }
 }
 
 /// `SKILL.md` body when the default runner is missing. Instruction-only skills.
-pub fn fallback_skill_body(skill_dir: impl AsRef<Path>, script: &str) -> Option<String> {
+/// Propagates `SKILL.md` read/validation errors instead of masquerading as missing.
+pub fn fallback_skill_body_checked(
+    skill_dir: impl AsRef<Path>,
+    script: &str,
+) -> std::io::Result<Option<String>> {
     if script != DEFAULT_SKILL_SCRIPT {
-        return None;
+        return Ok(None);
     }
     let skill_dir = skill_dir.as_ref();
     if skill_dir.join(DEFAULT_SKILL_SCRIPT).is_file() {
-        return None;
+        return Ok(None);
     }
-    read_body(skill_dir.join("SKILL.md"))
-        .ok()
-        .filter(|body| !body.trim().is_empty())
+    let body = read_body(skill_dir.join("SKILL.md"))?;
+    Ok((!body.trim().is_empty()).then_some(body))
+}
+
+/// Convenience wrapper for callers that only need an optional body.
+pub fn fallback_skill_body(skill_dir: impl AsRef<Path>, script: &str) -> Option<String> {
+    fallback_skill_body_checked(skill_dir, script).ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_skill_script_strips_repeated_dot_slash_prefixes() {
+        assert_eq!(default_skill_script(Some("././run.sh")), "run.sh");
+        assert_eq!(default_skill_script(Some("./.\\./")), DEFAULT_SKILL_SCRIPT);
+    }
 }

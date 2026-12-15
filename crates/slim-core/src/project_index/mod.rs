@@ -1007,6 +1007,14 @@ impl ProjectIndexDaemon {
         Some(out)
     }
 
+    pub fn binary_paths_under(&self, canonical_subtree: &Path) -> Vec<PathBuf> {
+        read_or_recover(&self.trigrams)
+            .binary_paths()
+            .filter(|path| path.starts_with(canonical_subtree))
+            .cloned()
+            .collect()
+    }
+
     /// Returns `true` when `abs_path` is already tracked in the ready trigram
     /// index as a live clean UTF-8 document (so absence from `search_candidates`
     /// proves the file cannot contain the needle).
@@ -1684,7 +1692,10 @@ impl ProjectIndexDaemon {
                                         item.path.clone(),
                                         item.rel_str.clone(),
                                     ),
-                                    None => tri.remove_path(&item.path),
+                                    None => tri.record_binary_path(
+                                        item.path.clone(),
+                                        item.rel_str.clone(),
+                                    ),
                                 }
                             }
                         } else if item.live_meta.is_some() {
@@ -1942,7 +1953,7 @@ impl ProjectIndexDaemon {
                                     idx.record_fallback_scan_path(abs, rel.clone());
                                 }
                                 None => {
-                                    idx.remove_path(&abs);
+                                    idx.record_binary_path(abs, rel.clone());
                                 }
                             }
                             tri_changed = true;

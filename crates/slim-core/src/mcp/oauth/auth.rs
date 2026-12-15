@@ -13,6 +13,7 @@
 //! signed in) are adopted without refreshing.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -133,6 +134,7 @@ pub struct McpAuth {
     /// One refresh at a time in this process.
     gate: tokio::sync::Mutex<()>,
     challenge: Mutex<Option<Challenge>>,
+    secrets_generation: AtomicU64,
 }
 
 impl fmt::Debug for McpAuth {
@@ -183,6 +185,7 @@ impl McpAuth {
             cache: Mutex::new(Cache::default()),
             gate: tokio::sync::Mutex::new(()),
             challenge: Mutex::new(None),
+            secrets_generation: AtomicU64::new(0),
         });
         // A store that cannot be read means "not signed in"; the failure
         // surfaces when the user signs in or a request is rejected.
@@ -201,6 +204,10 @@ impl McpAuth {
 
     pub fn settings(&self) -> &McpOAuthSpec {
         &self.settings
+    }
+
+    pub fn secrets_generation(&self) -> u64 {
+        self.secrets_generation.load(Ordering::Acquire)
     }
 
     /// Access token to send, if signed in. Never refreshes: see
@@ -273,6 +280,8 @@ impl McpAuth {
         secrets.extend(self.settings.client_secret.clone());
         secrets.retain(|secret| !secret.is_empty());
         cache.secrets = secrets;
+        drop(cache);
+        self.secrets_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The configured client, or the one registered earlier.
@@ -399,9 +408,11 @@ impl McpAuth {
         let wanted = challenge.scope.clone();
         *lock_mutex(&self.challenge) = Some(challenge);
         if wanted.is_some() {
+            let _flight = self.gate.lock().await;
             let wanted = wanted.clone();
             let _ = self
                 .blocking(move |this| {
+                    let _guard = this.store.lock_refresh().map_err(McpOAuthError::Failed)?;
                     let Some(mut state) = this.load_bound_state()? else {
                         return Ok(());
                     };
@@ -481,7 +492,11 @@ impl McpAuth {
             self.adopt(Some(&state));
             return Err(not_signed_in());
         };
-        if stale.as_deref() != Some(tokens.access_token.as_str()) {
+        if stale.as_deref() != Some(tokens.access_token.as_str())
+            && tokens
+                .expires_at_ms
+                .is_none_or(|at| at > now_ms().saturating_add(REFRESH_SKEW_MS))
+        {
             // Another process refreshed (or the user signed in meanwhile).
             self.adopt(Some(&state));
             return Ok(());
@@ -642,10 +657,14 @@ impl McpAuth {
             (!supported.trim().is_empty()).then_some(supported)
         });
         let stored_state = stored.unwrap_or_else(|| self.empty_state());
+        let matching_issuer = stored_state.discovery.as_ref().is_none_or(|cached| {
+            super::discovery::same_issuer(&cached.metadata.issuer, &discovery.metadata.issuer)
+        });
         let (client, registered) = match self.client_of(&stored_state) {
             Some(client)
                 if self.settings.client_id.is_some()
-                    || client.redirect_uris.iter().any(|uri| uri == redirect_uri) =>
+                    || (matching_issuer
+                        && client.redirect_uris.iter().any(|uri| uri == redirect_uri)) =>
             {
                 (client, false)
             }
@@ -734,17 +753,29 @@ impl McpAuth {
             scope: tokens.scope.clone(),
             has_refresh_token: tokens.refresh_token.is_some(),
         };
-        let mut next = self
-            .blocking(Self::load_bound_state)
-            .await?
-            .unwrap_or_else(|| self.empty_state());
-        next.tokens = Some(tokens);
-        next.discovery = Some(pending.discovery.clone());
-        next.pending_scope = None;
-        if pending.registered {
-            next.client = Some(pending.client.clone());
-        }
-        self.blocking_save(next.clone()).await?;
+        let _flight = self.gate.lock().await;
+        let discovery = pending.discovery.clone();
+        let client = if pending.registered {
+            Some(pending.client.clone())
+        } else {
+            None
+        };
+        let next = self
+            .blocking(move |this| {
+                let _guard = this.store.lock_refresh().map_err(McpOAuthError::Failed)?;
+                let mut next = this
+                    .load_bound_state()?
+                    .unwrap_or_else(|| this.empty_state());
+                next.tokens = Some(tokens);
+                next.discovery = Some(discovery);
+                next.pending_scope = None;
+                if let Some(client) = client {
+                    next.client = Some(client);
+                }
+                this.save_bound_state(&next)?;
+                Ok(next)
+            })
+            .await?;
         self.adopt(Some(&next));
         *lock_mutex(&self.challenge) = None;
         Ok(summary)
@@ -752,8 +783,12 @@ impl McpAuth {
 
     /// Deletes the stored credentials. `true` when there were some.
     pub async fn logout(self: &Arc<Self>) -> Result<bool, McpOAuthError> {
+        let _flight = self.gate.lock().await;
         let removed = self
-            .blocking(|this| this.store.clear().map_err(McpOAuthError::Failed))
+            .blocking(|this| {
+                let _guard = this.store.lock_refresh().map_err(McpOAuthError::Failed)?;
+                this.store.clear().map_err(McpOAuthError::Failed)
+            })
             .await?;
         self.adopt(None);
         *lock_mutex(&self.challenge) = None;

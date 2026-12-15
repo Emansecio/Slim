@@ -23,16 +23,15 @@ use crate::provider::{image_limits, ProviderContentBlock};
 
 /// Text the model sees inline per result. The runtime's own per-result
 /// allowance (16 KiB by default) applies on top, plus the artifact pointer.
-pub(in crate::runtime) const MCP_INLINE_TEXT_BYTES: usize = 14 * 1024;
+pub(in crate::runtime) const MCP_INLINE_TEXT_BYTES: usize = 10 * 1024;
 /// Largest text stored as an artifact; the rest is cut (marked).
 const MCP_FULL_TEXT_BYTES: usize = 8 * 1024 * 1024;
-/// Images sent inline per result, and their base64 size. Small on purpose:
-/// the context accounting counts every base64 character of a request as
-/// text, so one large image could push a request past the context window,
-/// and a result stays in the history until compaction removes it.
-const MAX_INLINE_IMAGES: usize = 2;
-const MAX_INLINE_IMAGE_BASE64: usize = 192 * 1024;
-const MAX_INLINE_IMAGE_BASE64_TOTAL: usize = 320 * 1024;
+/// Images sent inline per result and their base64 byte ceilings.
+/// `request_estimate.rs` discounts base64 bytes and charges a fixed attachment
+/// token budget per image block.
+const MAX_INLINE_IMAGES: usize = 4;
+const MAX_INLINE_IMAGE_BASE64: usize = 4 * 1024 * 1024;
+const MAX_INLINE_IMAGE_BASE64_TOTAL: usize = 6 * 1024 * 1024;
 /// Binary parts stored as artifacts per result.
 const MAX_STORED_BLOBS: usize = 8;
 const MAX_URI_CHARS: usize = 1024;
@@ -41,11 +40,22 @@ const MAX_DESCRIPTION_CHARS: usize = 512;
 const MAX_MIME_CHARS: usize = 128;
 
 /// Where binary parts go; without a store they are only described.
-#[derive(Default)]
 pub(in crate::runtime) struct RenderEnv<'a> {
     pub(in crate::runtime) store: Option<&'a ArtifactStore>,
     /// Registered secrets, removed from any text stored here.
     pub(in crate::runtime) secrets: &'a [String],
+    /// Whether the active provider adapter accepts images in tool results.
+    pub(in crate::runtime) accepts_tool_result_images: bool,
+}
+
+impl Default for RenderEnv<'_> {
+    fn default() -> Self {
+        Self {
+            store: None,
+            secrets: &[],
+            accepts_tool_result_images: true,
+        }
+    }
 }
 
 /// One rendered MCP result.
@@ -193,7 +203,9 @@ impl<'a> Collector<'a> {
             Some(uri) => format!("image {} ({mime})", clean_text(uri, MAX_URI_CHARS)),
             None => format!("image {mime}"),
         };
-        let reason = if self.media.len() >= MAX_INLINE_IMAGES {
+        let reason = if !self.env.accepts_tool_result_images {
+            Err("this provider does not accept images in tool results")
+        } else if self.media.len() >= MAX_INLINE_IMAGES {
             Err("too many images in one result")
         } else if self.inline_base64.saturating_add(data.len()) > MAX_INLINE_IMAGE_BASE64_TOTAL {
             Err("the images of this result are too large to send inline")
@@ -203,7 +215,7 @@ impl<'a> Collector<'a> {
         match reason {
             Ok(block) => {
                 self.inline_base64 += data.len();
-                let size = image_limits::decode_base64(data).map_or(0, |bytes| bytes.len());
+                let size = image_limits::decoded_base64_len(data);
                 self.media.push(block);
                 self.parts
                     .push(format!("[{subject}, {}]", format_size(size as u64)));
@@ -375,6 +387,126 @@ pub(in crate::runtime) fn render_call_tool_result(
     rendered
 }
 
+/// Refreshes `base` against `mcp`'s current sensitive values (post-call OAuth
+/// rotations) without cloning when nothing new was added.
+pub(in crate::runtime) fn merge_mcp_secrets<'a>(
+    base: &'a [String],
+    mcp: Option<&crate::mcp::McpManager>,
+) -> std::borrow::Cow<'a, [String]> {
+    let Some(manager) = mcp else {
+        return std::borrow::Cow::Borrowed(base);
+    };
+    let current = manager.sensitive_values_shared();
+    if current.is_empty()
+        || current
+            .iter()
+            .all(|secret| secret.is_empty() || base.iter().any(|existing| existing == secret))
+    {
+        return std::borrow::Cow::Borrowed(base);
+    }
+    let mut merged = base.to_vec();
+    for secret in current.iter() {
+        if !secret.is_empty() && !merged.iter().any(|existing| existing == secret) {
+            merged.push(secret.clone());
+        }
+    }
+    std::borrow::Cow::Owned(merged)
+}
+
+/// Async version of [`render_call_tool_result`] that merges post-call OAuth
+/// secrets and offloads disk spills (`ArtifactStore::put`) via `spawn_blocking`.
+pub(in crate::runtime) async fn render_call_tool_result_offloaded(
+    value: Value,
+    server: &str,
+    tool: &str,
+    store: Option<ArtifactStore>,
+    base_secrets: &[String],
+    mcp: Option<&crate::mcp::McpManager>,
+    accepts_tool_result_images: bool,
+) -> Rendered {
+    let secrets = merge_mcp_secrets(base_secrets, mcp);
+    if let Some(store) = store {
+        let server_owned = server.to_owned();
+        let tool_owned = tool.to_owned();
+        let secrets_owned = secrets.into_owned();
+        let value_fallback = value.clone();
+        let secrets_fallback = secrets_owned.clone();
+        match tokio::task::spawn_blocking(move || {
+            let env = RenderEnv {
+                store: Some(&store),
+                secrets: &secrets_owned,
+                accepts_tool_result_images,
+            };
+            render_call_tool_result(&value, &server_owned, &tool_owned, &env)
+        })
+        .await
+        {
+            Ok(rendered) => rendered,
+            Err(_) => {
+                let env = RenderEnv {
+                    store: None,
+                    secrets: &secrets_fallback,
+                    accepts_tool_result_images,
+                };
+                render_call_tool_result(&value_fallback, server, tool, &env)
+            }
+        }
+    } else {
+        let env = RenderEnv {
+            store: None,
+            secrets: secrets.as_ref(),
+            accepts_tool_result_images,
+        };
+        render_call_tool_result(&value, server, tool, &env)
+    }
+}
+
+/// Async version of [`render_read_resource_result`] that merges post-call OAuth
+/// secrets and offloads disk spills (`ArtifactStore::put`) via `spawn_blocking`.
+pub(in crate::runtime) async fn render_read_resource_result_offloaded(
+    value: Value,
+    uri: &str,
+    store: Option<ArtifactStore>,
+    base_secrets: &[String],
+    mcp: Option<&crate::mcp::McpManager>,
+    accepts_tool_result_images: bool,
+) -> Rendered {
+    let secrets = merge_mcp_secrets(base_secrets, mcp);
+    if let Some(store) = store {
+        let uri_owned = uri.to_owned();
+        let secrets_owned = secrets.into_owned();
+        let value_fallback = value.clone();
+        let secrets_fallback = secrets_owned.clone();
+        match tokio::task::spawn_blocking(move || {
+            let env = RenderEnv {
+                store: Some(&store),
+                secrets: &secrets_owned,
+                accepts_tool_result_images,
+            };
+            render_read_resource_result(&value, &uri_owned, &env)
+        })
+        .await
+        {
+            Ok(rendered) => rendered,
+            Err(_) => {
+                let env = RenderEnv {
+                    store: None,
+                    secrets: &secrets_fallback,
+                    accepts_tool_result_images,
+                };
+                render_read_resource_result(&value_fallback, uri, &env)
+            }
+        }
+    } else {
+        let env = RenderEnv {
+            store: None,
+            secrets: secrets.as_ref(),
+            accepts_tool_result_images,
+        };
+        render_read_resource_result(&value, uri, &env)
+    }
+}
+
 /// Renders the result of `resources/read`: several contents are labelled by
 /// their URIs; an empty result says so.
 pub(in crate::runtime) fn render_read_resource_result(
@@ -467,21 +599,21 @@ pub(in crate::runtime) fn limit_text(text: String, store: Option<&ArtifactStore>
             artifact: None,
         };
     }
-    let (stored, cut) = if text.len() > MCP_FULL_TEXT_BYTES {
+    let (stored, cut): (std::borrow::Cow<'_, str>, bool) = if text.len() > MCP_FULL_TEXT_BYTES {
         let mut end = MCP_FULL_TEXT_BYTES;
         while !text.is_char_boundary(end) {
             end -= 1;
         }
         (
-            format!(
+            std::borrow::Cow::Owned(format!(
                 "{}\n[output cut at {} MiB]",
                 &text[..end],
                 MCP_FULL_TEXT_BYTES / (1024 * 1024)
-            ),
+            )),
             true,
         )
     } else {
-        (text.clone(), false)
+        (std::borrow::Cow::Borrowed(text.as_str()), false)
     };
     let artifact = store.and_then(|store| store.put("mcp-output", stored.as_bytes()).ok());
     // The pointer is part of the text: the runtime allots a result exactly
@@ -632,9 +764,10 @@ mod tests {
         let env = RenderEnv {
             store: Some(&store),
             secrets: &[],
+            ..RenderEnv::default()
         };
         let value = json!({"content": [
-            {"type": "image", "mimeType": "image/png", "data": png(4096, 4096)},
+            {"type": "image", "mimeType": "image/png", "data": png(image_limits::INLINE_IMAGE_MAX_DIMENSION + 1, image_limits::INLINE_IMAGE_MAX_DIMENSION + 1)},
             {"type": "image", "mimeType": "image/svg+xml", "data": "PHN2Zy8+"},
             {"type": "image", "mimeType": "image/png", "data": "not base64!"},
         ]});
@@ -674,6 +807,7 @@ mod tests {
         let env = RenderEnv {
             store: Some(&store),
             secrets: &[],
+            ..RenderEnv::default()
         };
         let value = json!({"content": [
             {"type": "resource", "resource": {"uri": "file:///a.txt", "text": "plain"}},
@@ -892,6 +1026,37 @@ mod tests {
             serde_json::from_slice(&store.read(&handle).unwrap()).expect("valid JSON");
         assert_eq!(stored["rows"].as_array().unwrap().len(), 2000);
         assert!(limited.inline.len() <= MCP_INLINE_TEXT_BYTES);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn images_fail_fast_when_provider_rejects_tool_result_images() {
+        let (root, store) = store();
+        let env = RenderEnv {
+            store: Some(&store),
+            secrets: &[],
+            accepts_tool_result_images: false,
+        };
+        // Even an image whose dimensions would otherwise exceed the inline limit
+        // fails fast on provider support without triggering dimension checks.
+        let value = json!({"content": [
+            {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": png(image_limits::INLINE_IMAGE_MAX_DIMENSION + 1, image_limits::INLINE_IMAGE_MAX_DIMENSION + 1)
+            }
+        ]});
+        let rendered = render_call_tool_result(&value, "s", "t", &env);
+        assert!(rendered.media.is_empty());
+        assert_eq!(rendered.blobs.len(), 1);
+        assert!(
+            rendered
+                .text
+                .contains("not sent inline (this provider does not accept images in tool results)"),
+            "{}",
+            rendered.text
+        );
+        assert!(rendered.text.contains("artifact id=mcp-image-"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

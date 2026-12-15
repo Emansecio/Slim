@@ -32,6 +32,7 @@ const MAX_LIST_SERVERS: usize = 64;
 const MAX_LIST_TOOLS_PER_SERVER: usize = 32;
 const MAX_DESCRIBE_BYTES: usize = 16 * 1024;
 const MAX_TOOLS_PAGES: usize = 8;
+const MAX_TOOLS_CURSOR_BYTES: usize = 4096;
 /// Pauses before the retries of an HTTP connect that failed transiently
 /// (network error, 408, 429, 5xx except 501). stdio connects are not retried.
 const CONNECT_RETRY_DELAYS: [Duration; 2] =
@@ -77,6 +78,18 @@ fn drop_detached<T: Send + 'static>(value: T) {
     std::thread::spawn(move || drop(value));
 }
 
+fn drop_detached_opt<T: Send + 'static>(value: Option<T>) {
+    if let Some(value) = value {
+        drop_detached(value);
+    }
+}
+
+fn drop_detached_vec<T: Send + 'static>(values: Vec<T>) {
+    if !values.is_empty() {
+        drop_detached(values);
+    }
+}
+
 /// Owns every configured MCP server and its lazily established connection.
 const MCP_READONLY_CACHE_MAX_ENTRIES: usize = 256;
 const MCP_READONLY_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -97,7 +110,7 @@ pub fn read_only_cache_stats() -> (u64, u64) {
 struct McpCallCacheKey {
     server: String,
     tool: String,
-    args_hash: String,
+    args_hash: [u8; 32],
     generation: u64,
 }
 
@@ -215,6 +228,47 @@ impl McpToolCallCache {
     }
 }
 
+#[derive(Default)]
+struct CachedMcpSecrets {
+    generation: Option<u64>,
+    values: Arc<[String]>,
+}
+
+fn empty_secrets_arc() -> Arc<[String]> {
+    static EMPTY: std::sync::OnceLock<Arc<[String]>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from(Vec::<String>::new())))
+}
+
+fn entry_has_static_secrets(entry: &ServerEntry) -> bool {
+    entry.spec.transport.sensitive_values().next().is_some()
+        || entry
+            .spec
+            .options
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.client_secret.as_ref())
+            .is_some()
+}
+
+fn scan_server_secret_flags(
+    servers: &BTreeMap<String, Arc<ServerEntry>>,
+) -> (bool, bool) {
+    let mut has_static = false;
+    let mut has_oauth = false;
+    for entry in servers.values() {
+        if !has_static && entry_has_static_secrets(entry) {
+            has_static = true;
+        }
+        if !has_oauth && entry.spec.options.auth.is_some() {
+            has_oauth = true;
+        }
+        if has_static && has_oauth {
+            break;
+        }
+    }
+    (has_static, has_oauth)
+}
+
 /// Manages the lifecycle and RPC calls of configured MCP servers.
 ///
 /// Nothing is spawned or connected at construction: the first `list_tools`,
@@ -229,6 +283,12 @@ pub struct McpManager {
     parent: Option<Arc<McpManager>>,
     servers: Arc<RwLock<BTreeMap<String, Arc<ServerEntry>>>>,
     revision: AtomicU64,
+    /// Monotonic counter bumped whenever configured server secrets or OAuth
+    /// tokens change so callers can skip cloning unchanged secret lists.
+    secrets_generation: AtomicU64,
+    has_static_secrets: AtomicBool,
+    has_oauth: AtomicBool,
+    cached_secrets: Mutex<CachedMcpSecrets>,
     /// Where servers' `notifications/message` log entries go, if anywhere.
     log: Option<Arc<McpLog>>,
     /// Woken on every state change (`revision` bump) for waiters.
@@ -266,6 +326,11 @@ struct ServerEntry {
     catalog_digest: Mutex<Option<[u8; 32]>>,
     connection: tokio::sync::Mutex<Option<Arc<dyn McpConnection>>>,
     generation: AtomicU64,
+    /// True only when injected in-process by the host (`insert_connection`).
+    in_process_host: bool,
+    /// Bumped before and after non-read-only calls so in-flight read-only calls
+    /// do not cache stale responses after a concurrent write.
+    mutation_epoch: AtomicU64,
     /// A background connect for this entry was scheduled and has not ended.
     startup_pending: AtomicBool,
 }
@@ -281,7 +346,7 @@ impl Drop for StartupGuard {
     fn drop(&mut self) {
         self.entry.startup_pending.store(false, Ordering::Release);
         if let Some(manager) = self.manager.upgrade() {
-            manager.bump();
+            manager.bump_for(&self.entry.spec.name);
         }
     }
 }
@@ -292,16 +357,21 @@ impl McpManager {
         cwd: PathBuf,
         resolver: ExecutableResolver,
     ) -> Self {
-        let servers = specs
+        let servers: BTreeMap<String, Arc<ServerEntry>> = specs
             .into_values()
             .map(|spec| (spec.name.clone(), Arc::new(ServerEntry::new(spec))))
             .collect();
+        let (has_static, has_oauth) = scan_server_secret_flags(&servers);
         Self {
             cwd,
             resolver,
             parent: None,
             servers: Arc::new(RwLock::new(servers)),
             revision: AtomicU64::new(0),
+            secrets_generation: AtomicU64::new(1),
+            has_static_secrets: AtomicBool::new(has_static),
+            has_oauth: AtomicBool::new(has_oauth),
+            cached_secrets: Mutex::new(CachedMcpSecrets::default()),
             log: None,
             changed: tokio::sync::Notify::new(),
             startup_cancel: Mutex::new(None),
@@ -326,6 +396,10 @@ impl McpManager {
             parent: Some(Arc::clone(&parent)),
             servers: Arc::new(RwLock::new(BTreeMap::new())),
             revision: AtomicU64::new(0),
+            secrets_generation: AtomicU64::new(1),
+            has_static_secrets: AtomicBool::new(false),
+            has_oauth: AtomicBool::new(false),
+            cached_secrets: Mutex::new(CachedMcpSecrets::default()),
             log: parent.log.clone(),
             changed: tokio::sync::Notify::new(),
             startup_cancel: Mutex::new(None),
@@ -481,10 +555,17 @@ impl McpManager {
             catalog_digest: Mutex::new(None),
             connection: tokio::sync::Mutex::new(Some(connection)),
             generation: AtomicU64::new(0),
+            in_process_host: true,
+            mutation_epoch: AtomicU64::new(0),
             startup_pending: AtomicBool::new(false),
             spec,
         });
-        write_lock(&self.servers).insert(entry.spec.name.clone(), entry);
+        {
+            let mut servers = write_lock(&self.servers);
+            servers.insert(entry.spec.name.clone(), entry);
+            self.update_secret_flags_locked(&servers);
+        }
+        self.bump_secrets();
         self.bump();
     }
 
@@ -512,19 +593,119 @@ impl McpManager {
         local.wrapping_add(parent)
     }
 
+    fn update_secret_flags_locked(&self, servers: &BTreeMap<String, Arc<ServerEntry>>) {
+        let (has_static, has_oauth) = scan_server_secret_flags(servers);
+        self.has_static_secrets.store(has_static, Ordering::Release);
+        self.has_oauth.store(has_oauth, Ordering::Release);
+    }
+
+    fn has_any_static_secrets(&self) -> bool {
+        self.has_static_secrets.load(Ordering::Acquire)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.has_any_static_secrets())
+    }
+
+    fn has_any_oauth(&self) -> bool {
+        self.has_oauth.load(Ordering::Acquire)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.has_any_oauth())
+    }
+
+    fn bump_secrets(&self) {
+        self.secrets_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn raw_secrets_generation(&self) -> u64 {
+        let mut acc = 0xcbf2_9ce4_8422_2325_u64;
+        let mut mix = |value: u64| {
+            acc ^= value;
+            acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(self.secrets_generation.load(Ordering::Acquire));
+        if self.has_oauth.load(Ordering::Acquire) {
+            for (index, entry) in read_lock(&self.servers).values().enumerate() {
+                if let Some(handle) = &entry.spec.options.auth {
+                    mix(index as u64 + 1);
+                    mix(handle.0.secrets_generation());
+                }
+            }
+        }
+        if let Some(parent) = &self.parent {
+            mix(parent.raw_secrets_generation());
+        }
+        acc
+    }
+
+    /// Monotonic generation for configured and OAuth sensitive values.
+    /// Reads only atomic counters even when OAuth handles are configured.
+    pub fn secrets_generation(&self) -> u64 {
+        self.raw_secrets_generation()
+    }
+
+    /// Shared snapshot of sensitive values across all servers; skips walking
+    /// the server table and cloning strings when unchanged.
+    pub fn sensitive_values_shared(&self) -> Arc<[String]> {
+        if !self.has_any_oauth() && !self.has_any_static_secrets() {
+            return empty_secrets_arc();
+        }
+        let gen = self.raw_secrets_generation();
+        {
+            let cached = lock_mutex(&self.cached_secrets);
+            if cached.generation == Some(gen) {
+                return Arc::clone(&cached.values);
+            }
+        }
+        let mut values = collect_sensitive_values(&self.servers);
+        if let Some(parent) = &self.parent {
+            values.extend(parent.sensitive_values_shared().iter().cloned());
+        }
+        let shared: Arc<[String]> = Arc::from(values);
+        let mut cached = lock_mutex(&self.cached_secrets);
+        if cached.generation == Some(gen) {
+            return Arc::clone(&cached.values);
+        }
+        cached.generation = Some(gen);
+        cached.values = Arc::clone(&shared);
+        shared
+    }
+
     /// Configured header/env values across all servers; callers register them
     /// for redaction so secrets never reach prompts, events, or logs.
     pub fn sensitive_values(&self) -> Vec<String> {
-        let mut values = collect_sensitive_values(&self.servers);
-        if let Some(parent) = &self.parent {
-            values.extend(parent.sensitive_values());
+        let shared = self.sensitive_values_shared();
+        if shared.is_empty() {
+            Vec::new()
+        } else {
+            shared.to_vec()
         }
-        values
     }
 
     fn bump(&self) {
         self.revision.fetch_add(1, Ordering::Relaxed);
         self.changed.notify_waiters();
+    }
+
+    fn bump_for(&self, server: &str) {
+        self.bump();
+        if let Some(parent) = &self.parent {
+            if !read_lock(&self.servers).contains_key(server) {
+                parent.bump();
+            }
+        }
+    }
+
+    fn resource_cache_for(&self, server: &str) -> &resources::ResourceCache {
+        if read_lock(&self.servers).contains_key(server) {
+            &self.resource_cache
+        } else if let Some(parent) = &self.parent {
+            parent.resource_cache_for(server)
+        } else {
+            &self.resource_cache
+        }
     }
 
     /// How long the first model request waits for direct-exposure servers
@@ -609,7 +790,7 @@ impl McpManager {
     }
 
     /// Direct-exposure servers whose background connect has not ended.
-    fn pending_direct_servers(&self) -> Vec<String> {
+    fn pending_direct_servers_scoped(&self, include_parent: bool) -> Vec<String> {
         let mut pending: Vec<String> = read_lock(&self.servers)
             .values()
             .filter(|entry| {
@@ -621,10 +802,12 @@ impl McpManager {
             })
             .map(|entry| entry.spec.name.clone())
             .collect();
-        if let Some(parent) = &self.parent {
-            for name in parent.pending_direct_servers() {
-                if !pending.contains(&name) {
-                    pending.push(name);
+        if include_parent {
+            if let Some(parent) = &self.parent {
+                for name in parent.pending_direct_servers_scoped(true) {
+                    if !pending.contains(&name) {
+                        pending.push(name);
+                    }
                 }
             }
         }
@@ -638,34 +821,49 @@ impl McpManager {
     /// run, not every run. Gateway servers are never waited for here; a call
     /// that names one waits for that server alone.
     pub async fn wait_for_direct_servers(&self, timeout: Duration) -> McpStartupWait {
-        if let Some(parent) = &self.parent {
-            let report = Box::pin(parent.wait_for_direct_servers(timeout)).await;
-            if read_lock(&self.servers).values().all(|e| {
-                !e.spec.options.has_direct_tools() || !e.startup_pending.load(Ordering::Acquire)
-            }) {
-                self.startup_wait_spent.store(true, Ordering::Release);
-                return report;
-            }
-        }
         if self.startup_wait_spent.load(Ordering::Acquire) {
             return McpStartupWait::default();
         }
+        let wait_parent = self
+            .parent
+            .as_ref()
+            .is_some_and(|parent| !parent.startup_wait_spent.load(Ordering::Acquire));
         let deadline = tokio::time::Instant::now() + timeout;
         let report = loop {
-            let notified = self.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let pending = self.pending_direct_servers();
+            let local_notified = self.changed.notified();
+            tokio::pin!(local_notified);
+            local_notified.as_mut().enable();
+            let parent_notified = if wait_parent {
+                self.parent.as_deref().map(|parent| parent.changed.notified())
+            } else {
+                None
+            };
+            tokio::pin!(parent_notified);
+            if let Some(parent_wait) = parent_notified.as_mut().as_pin_mut() {
+                parent_wait.enable();
+            }
+            let pending = self.pending_direct_servers_scoped(wait_parent);
             if pending.is_empty() {
                 break McpStartupWait::default();
             }
             tokio::select! {
-                () = &mut notified => {}
+                () = &mut local_notified => {}
+                () = async {
+                    match parent_notified.as_mut().as_pin_mut() {
+                        Some(parent_wait) => parent_wait.await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
                 () = tokio::time::sleep_until(deadline) => {
                     break McpStartupWait { still_connecting: pending };
                 }
             }
         };
+        if wait_parent {
+            if let Some(parent) = &self.parent {
+                parent.startup_wait_spent.store(true, Ordering::Release);
+            }
+        }
         self.startup_wait_spent.store(true, Ordering::Release);
         report
     }
@@ -723,8 +921,18 @@ impl McpManager {
             self.bump();
             return;
         }
-        let mut replaced: Vec<Arc<ServerEntry>> = Vec::new();
+        let existing_specs: BTreeMap<String, McpServerSpec> = read_lock(&self.servers)
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.spec.clone()))
+            .collect();
         let mut problems = Vec::new();
+        let mut prepared = BTreeMap::new();
+        for (name, spec) in &specs {
+            if !existing_specs.get(name).is_some_and(|old| old == spec) {
+                prepared.insert(name.clone(), self.new_entry(spec.clone(), &mut problems));
+            }
+        }
+        let mut replaced: Vec<Arc<ServerEntry>> = Vec::new();
         {
             let mut servers = write_lock(&self.servers);
             let current: Vec<String> = servers.keys().cloned().collect();
@@ -732,9 +940,10 @@ impl McpManager {
                 match specs.get(name) {
                     Some(spec) if servers[name].spec == *spec => {}
                     Some(spec) => {
-                        if let Some(old) =
-                            servers.insert(name.clone(), self.new_entry(spec.clone(), &mut problems))
-                        {
+                        let next = prepared.remove(name).unwrap_or_else(|| {
+                            Arc::new(ServerEntry::new(spec.clone()))
+                        });
+                        if let Some(old) = servers.insert(name.clone(), next) {
                             replaced.push(old);
                         }
                     }
@@ -747,11 +956,15 @@ impl McpManager {
             }
             for (name, spec) in specs {
                 if !servers.contains_key(&name) {
-                    let entry = self.new_entry(spec, &mut problems);
+                    let entry = prepared
+                        .remove(&name)
+                        .unwrap_or_else(|| Arc::new(ServerEntry::new(spec)));
                     servers.insert(name, entry);
                 }
             }
+            self.update_secret_flags_locked(&servers);
         }
+        self.bump_secrets();
         self.log_cache_problems(problems);
         {
             let mut cache = lock_mutex(&self.tool_call_cache);
@@ -762,7 +975,7 @@ impl McpManager {
         for old in &replaced {
             old.retire();
         }
-        drop_detached(replaced);
+        drop_detached_vec(replaced);
         self.bump();
     }
 
@@ -842,9 +1055,40 @@ impl McpManager {
                             tools: Arc::clone(&tools),
                         },
                     );
-                    self.bump();
+                    self.bump_for(&entry.spec.name);
                 }
                 McpRequestOutcome::Completed(Ok(tools))
+            }
+            McpRequestOutcome::OutcomeUncertain {
+                interruption: McpInterruption::ConnectionClosed,
+                ..
+            } if !cancellation.is_cancelled() => {
+                let _ = connection.close_for_cleanup().await;
+                self.disconnect_if_generation(&entry, generation, &connection)
+                    .await;
+                let (reconnected, reconnected_generation) = match self
+                    .ensure_connected_cancellable(&entry, cancellation)
+                    .await
+                    .pass()
+                {
+                    Ok(reconnected) => reconnected,
+                    Err(outcome) => return outcome,
+                };
+                let slot = entry.connection.lock().await;
+                if entry.generation.load(Ordering::Acquire) == reconnected_generation
+                    && slot
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &reconnected))
+                {
+                    match &*read_lock(&entry.status) {
+                        McpServerStatus::Ready { tools } => {
+                            McpRequestOutcome::Completed(Ok(Arc::clone(tools)))
+                        }
+                        _ => McpRequestOutcome::Completed(Err(McpError::Closed)),
+                    }
+                } else {
+                    McpRequestOutcome::Completed(Err(McpError::Closed))
+                }
             }
             McpRequestOutcome::OutcomeUncertain {
                 interruption,
@@ -1095,12 +1339,10 @@ impl McpManager {
         // Never cache session-private overlays (e.g. in-process `slim_swarm::board_read`
         // advances cursors even though it sets `read_only_hint = true`).
         let is_session_overlay = self.parent.is_some();
-        let tool_cacheable = !is_session_overlay
-            && progress.is_none()
-            && self.is_tool_cacheable_read_only(&entry, tool);
-        let cache_key = if tool_cacheable {
-            let args_json = canonical_json_string(&arguments);
-            let args_hash = crate::tools::digest_bytes(b"slim-mcp-ro-v1", args_json.as_bytes());
+        let is_read_only = !is_session_overlay && self.is_tool_cacheable_read_only(&entry, tool);
+        let cache_key = if is_read_only {
+            let mutation_epoch = entry.mutation_epoch.load(Ordering::Acquire);
+            let args_hash = hash_canonical_json(&arguments);
             let key = McpCallCacheKey {
                 server: server.to_owned(),
                 tool: tool.to_owned(),
@@ -1111,9 +1353,10 @@ impl McpManager {
                 return McpRequestOutcome::Completed(Ok(cached));
             }
             MCP_READONLY_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
-            Some(key)
+            Some((key, mutation_epoch))
         } else {
             if !is_session_overlay {
+                entry.mutation_epoch.fetch_add(1, Ordering::AcqRel);
                 lock_mutex(&self.tool_call_cache).invalidate_server(server);
             }
             None
@@ -1130,9 +1373,18 @@ impl McpManager {
         let settled = self
             .settle_request(&entry, generation, &connection, outcome)
             .await;
-        if let (Some(key), McpRequestOutcome::Completed(Ok(value))) = (cache_key, &settled) {
+        if !is_session_overlay && !is_read_only {
+            entry.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+            lock_mutex(&self.tool_call_cache).invalidate_server(server);
+        }
+        if let (Some((key, read_epoch)), McpRequestOutcome::Completed(Ok(value))) =
+            (cache_key, &settled)
+        {
             if value.get("isError").and_then(Value::as_bool) != Some(true) {
-                lock_mutex(&self.tool_call_cache).insert(key, value.clone());
+                let mut cache = lock_mutex(&self.tool_call_cache);
+                if entry.mutation_epoch.load(Ordering::Acquire) == read_epoch {
+                    cache.insert(key, value.clone());
+                }
             }
         }
         settled
@@ -1195,18 +1447,18 @@ impl McpManager {
                 }
             }
             // The server rejected the call before running it and the user
-            // has to sign in: the entry shows it and the next use starts a
-            // fresh connection (which may find new credentials).
+            // has to sign in: the entry shows it only if this is still the
+            // active generation, and the next use starts a fresh connection.
             McpRequestOutcome::Completed(Err(McpError::AuthRequired(reason))) => {
-                self.disconnect_if_generation(entry, generation, connection)
-                    .await;
-                Self::set_status(
+                self.disconnect_if_generation_with_status(
                     entry,
-                    McpServerStatus::NeedsAuth {
+                    generation,
+                    connection,
+                    Some(McpServerStatus::NeedsAuth {
                         reason: reason.clone(),
-                    },
-                );
-                self.bump();
+                    }),
+                )
+                .await;
                 McpRequestOutcome::Completed(Err(McpError::AuthRequired(reason)))
             }
             result => result,
@@ -1224,26 +1476,40 @@ impl McpManager {
     }
 
     pub async fn disconnect(&self, name: &str) -> Result<(), McpError> {
+        if self.parent.is_some() && !read_lock(&self.servers).contains_key(name) {
+            return Err(McpError::Blocked(format!(
+                "cannot disconnect shared parent MCP server {name} from session overlay"
+            )));
+        }
         let entry = self.entry(name)?;
         entry.generation.fetch_add(1, Ordering::AcqRel);
         let taken = {
             let mut slot = entry.connection.lock().await;
-            slot.take()
+            let taken = slot.take();
+            Self::set_status(&entry, entry.idle_status());
+            taken
         };
         if let Some(connection) = &taken {
             connection.end_session().await;
         }
-        drop_detached(taken);
-        Self::set_status(&entry, entry.idle_status());
-        self.bump();
+        drop_detached_opt(taken);
+        self.bump_for(name);
         Ok(())
     }
 
     pub fn remove(&self, name: &str) -> bool {
-        let removed = write_lock(&self.servers).remove(name);
+        let removed = {
+            let mut servers = write_lock(&self.servers);
+            let removed = servers.remove(name);
+            if removed.is_some() {
+                self.update_secret_flags_locked(&servers);
+            }
+            removed
+        };
         if let Some(entry) = removed {
             entry.retire();
             drop_detached(entry);
+            self.bump_secrets();
             self.bump();
             true
         } else {
@@ -1254,9 +1520,15 @@ impl McpManager {
     /// Live-add or replace one server (from `/mcp add` or config edits). An
     /// identical spec keeps its warm connection.
     pub fn upsert(&self, spec: McpServerSpec) {
-        let replaced;
-        let mut problems = Vec::new();
+        if read_lock(&self.servers)
+            .get(&spec.name)
+            .is_some_and(|existing| existing.spec == spec)
         {
+            return;
+        }
+        let mut problems = Vec::new();
+        let new_entry = self.new_entry(spec.clone(), &mut problems);
+        let replaced = {
             let mut servers = write_lock(&self.servers);
             if servers
                 .get(&spec.name)
@@ -1264,13 +1536,16 @@ impl McpManager {
             {
                 return;
             }
-            replaced = servers.insert(spec.name.clone(), self.new_entry(spec, &mut problems));
-        }
+            let prev = servers.insert(spec.name.clone(), new_entry);
+            self.update_secret_flags_locked(&servers);
+            prev
+        };
         self.log_cache_problems(problems);
         if let Some(old) = replaced {
             old.retire();
             drop_detached(old);
         }
+        self.bump_secrets();
         self.bump();
     }
 
@@ -1284,17 +1559,21 @@ impl McpManager {
             cancellation.cancel();
         }
         let entries: Vec<Arc<ServerEntry>> = read_lock(&self.servers).values().cloned().collect();
-        let mut taken_connections = Vec::new();
-        for entry in entries {
+        for entry in &entries {
             entry.generation.fetch_add(1, Ordering::AcqRel);
-            let taken = entry
-                .connection
-                .try_lock()
-                .ok()
-                .and_then(|mut slot| slot.take());
-            taken_connections.extend(taken);
-            Self::set_status(&entry, entry.idle_status());
         }
+        let taken_connections: Vec<Arc<dyn McpConnection>> = futures_util::future::join_all(
+            entries.into_iter().map(|entry| async move {
+                let mut slot = entry.connection.lock().await;
+                let taken = slot.take();
+                Self::set_status(&entry, entry.idle_status());
+                taken
+            }),
+        )
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
         lock_mutex(&self.tool_call_cache).clear();
         self.bump();
         // once: each is bounded to a second, so shutdown waits for the
@@ -1305,7 +1584,7 @@ impl McpManager {
                 .map(|connection| connection.end_session()),
         )
         .await;
-        drop_detached(taken_connections);
+        drop_detached_vec(taken_connections);
     }
 
     async fn ensure_connected_cancellable(
@@ -1318,12 +1597,12 @@ impl McpManager {
         }
         if !entry.spec.enabled {
             Self::set_status(entry, McpServerStatus::Disabled);
-            self.bump();
+            self.bump_for(&entry.spec.name);
             return McpRequestOutcome::Completed(Err(McpError::Disabled(entry.spec.name.clone())));
         }
         if let Some(block) = entry.spec.options.block.as_ref() {
             Self::set_status(entry, idle_status(&entry.spec));
-            self.bump();
+            self.bump_for(&entry.spec.name);
             return McpRequestOutcome::Completed(Err(McpError::Blocked(blocked_message(
                 &entry.spec.name,
                 block,
@@ -1344,12 +1623,12 @@ impl McpManager {
             if !connection.is_closed() {
                 return McpRequestOutcome::Completed(Ok((Arc::clone(connection), generation)));
             }
-            drop_detached(slot.take());
+            drop_detached_opt(slot.take());
             entry.generation.fetch_add(1, Ordering::AcqRel);
             generation = entry.generation.load(Ordering::Acquire);
         }
         Self::set_status(entry, McpServerStatus::Connecting);
-        self.bump();
+        self.bump_for(&entry.spec.name);
         match connect_cancellable(
             &entry.spec,
             &self.cwd,
@@ -1371,7 +1650,7 @@ impl McpManager {
                     let cleanup = connection.close_for_cleanup().await;
                     if entry.generation.load(Ordering::Acquire) == generation {
                         Self::set_status(entry, McpServerStatus::Disconnected);
-                        self.bump();
+                        self.bump_for(&entry.spec.name);
                     }
                     return McpRequestOutcome::InterruptedBeforeSend {
                         interruption: McpInterruption::Cancelled,
@@ -1382,13 +1661,13 @@ impl McpManager {
                 Self::set_status(entry, McpServerStatus::Ready { tools });
                 *write_lock(&entry.handshake) = Some(handshake);
                 *slot = Some(Arc::clone(&connection));
-                self.bump();
+                self.bump_for(&entry.spec.name);
                 McpRequestOutcome::Completed(Ok((connection, generation)))
             }
             McpRequestOutcome::Completed(Err(error)) => {
                 if entry.generation.load(Ordering::Acquire) == generation {
                     Self::set_status(entry, failure_status(&error));
-                    self.bump();
+                    self.bump_for(&entry.spec.name);
                 }
                 McpRequestOutcome::Completed(Err(error))
             }
@@ -1398,7 +1677,7 @@ impl McpManager {
             } => {
                 if entry.generation.load(Ordering::Acquire) == generation {
                     Self::set_status(entry, McpServerStatus::Disconnected);
-                    self.bump();
+                    self.bump_for(&entry.spec.name);
                 }
                 McpRequestOutcome::InterruptedBeforeSend {
                     interruption,
@@ -1411,7 +1690,7 @@ impl McpManager {
             } => {
                 if entry.generation.load(Ordering::Acquire) == generation {
                     Self::set_status(entry, McpServerStatus::Disconnected);
-                    self.bump();
+                    self.bump_for(&entry.spec.name);
                 }
                 // Discovery retains handshake uncertainty. The call path
                 // separately records that tools/call has not been sent yet.
@@ -1429,6 +1708,17 @@ impl McpManager {
         generation: u64,
         connection: &Arc<dyn McpConnection>,
     ) {
+        self.disconnect_if_generation_with_status(entry, generation, connection, None)
+            .await;
+    }
+
+    async fn disconnect_if_generation_with_status(
+        &self,
+        entry: &Arc<ServerEntry>,
+        generation: u64,
+        connection: &Arc<dyn McpConnection>,
+        status: Option<McpServerStatus>,
+    ) {
         let mut slot = entry.connection.lock().await;
         if entry.generation.load(Ordering::Acquire) != generation
             || !slot
@@ -1439,22 +1729,24 @@ impl McpManager {
         }
         let taken = slot.take();
         entry.generation.fetch_add(1, Ordering::AcqRel);
-        Self::set_status(entry, entry.idle_status());
-        self.bump();
+        Self::set_status(entry, status.unwrap_or_else(|| entry.idle_status()));
+        self.bump_for(&entry.spec.name);
         drop(slot);
-        drop_detached(taken);
+        drop_detached_opt(taken);
     }
 
     async fn reconnect_entry(
         &self,
         entry: &Arc<ServerEntry>,
     ) -> Result<Arc<dyn McpConnection>, McpError> {
-        {
+        let taken = {
             let mut slot = entry.connection.lock().await;
-            drop_detached(slot.take());
+            let taken = slot.take();
             entry.generation.fetch_add(1, Ordering::AcqRel);
-        }
-        Self::set_status(entry, entry.idle_status());
+            Self::set_status(entry, entry.idle_status());
+            taken
+        };
+        drop_detached_opt(taken);
         self.ensure_connected_cancellable(entry, McpCancellation::new())
             .await
             .map(|(connection, _)| connection)
@@ -1463,6 +1755,13 @@ impl McpManager {
 }
 
 impl McpManager {
+    /// Flushes any queued background MCP log entries to disk.
+    pub fn flush_logs(&self) {
+        if let Some(log) = &self.log {
+            log.flush();
+        }
+    }
+
     /// OAuth state machine of an HTTP server that signs in with OAuth; the
     /// host drives `/mcp login` and `/mcp logout` through it.
     pub fn auth_handle(&self, server: &str) -> Option<Arc<McpAuth>> {
@@ -1494,6 +1793,8 @@ impl ServerEntry {
             catalog_digest: Mutex::new(None),
             connection: tokio::sync::Mutex::new(None),
             generation: AtomicU64::new(0),
+            in_process_host: false,
+            mutation_epoch: AtomicU64::new(0),
             startup_pending: AtomicBool::new(false),
             spec,
         }
@@ -1546,9 +1847,96 @@ fn idle_status(spec: &McpServerSpec) -> McpServerStatus {
     }
 }
 
+const MAX_SIGNATURE_PARAMS: usize = 5;
+
+fn simplify_type_name(ty: &str, schema: &Value) -> String {
+    match ty {
+        "string" => "string".to_owned(),
+        "number" => "number".to_owned(),
+        "integer" => "int".to_owned(),
+        "boolean" => "bool".to_owned(),
+        "object" => "object".to_owned(),
+        "null" => "null".to_owned(),
+        "array" => match schema.get("items").filter(|items| items.is_object()) {
+            Some(items) => {
+                let inner = simplify_schema_type(items);
+                if inner == "any" {
+                    "array".to_owned()
+                } else {
+                    format!("{inner}[]")
+                }
+            }
+            None => "array".to_owned(),
+        },
+        _ => "any".to_owned(),
+    }
+}
+
+fn simplify_schema_type(schema: &Value) -> String {
+    if schema.get("enum").is_some() {
+        return "enum".to_owned();
+    }
+    if schema.get("anyOf").is_some()
+        || schema.get("oneOf").is_some()
+        || schema.get("allOf").is_some()
+    {
+        return "union".to_owned();
+    }
+    match schema.get("type") {
+        Some(Value::String(ty)) => simplify_type_name(ty, schema),
+        Some(Value::Array(types)) => {
+            let parts: Vec<String> = types
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|ty| simplify_type_name(ty, schema))
+                .collect();
+            if parts.is_empty() {
+                "any".to_owned()
+            } else {
+                parts.join("|")
+            }
+        }
+        _ => "any".to_owned(),
+    }
+}
+
+fn format_tool_signature(tool: &McpToolSummary) -> String {
+    let required: Vec<&str> = tool
+        .schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if required.is_empty() {
+        return tool.name.clone();
+    }
+    let properties = tool.schema.get("properties").and_then(Value::as_object);
+    let shown = required.len().min(MAX_SIGNATURE_PARAMS);
+    let mut params: Vec<String> = required[..shown]
+        .iter()
+        .map(|name| {
+            let ty = properties
+                .and_then(|props| props.get(*name))
+                .map_or_else(|| "any".to_owned(), simplify_schema_type);
+            format!("{name}: {ty}")
+        })
+        .collect();
+    if required.len() > MAX_SIGNATURE_PARAMS {
+        params.push(format!("+{} more", required.len() - MAX_SIGNATURE_PARAMS));
+    }
+    format!("{}({})", tool.name, params.join(", "))
+}
+
 fn render_tools_page(tools: &[McpToolSummary], offset: usize) -> String {
     let mut lines = Vec::new();
     for tool in tools.iter().skip(offset).take(MAX_LIST_TOOLS_PER_SERVER) {
+        let signature = format_tool_signature(tool);
         match &tool.description {
             Some(description) => {
                 let short = description.lines().next().unwrap_or("");
@@ -1557,9 +1945,9 @@ fn render_tools_page(tools: &[McpToolSummary], offset: usize) -> String {
                 } else {
                     short.to_owned()
                 };
-                lines.push(format!("{} — {}", tool.name, short));
+                lines.push(format!("{signature} — {short}"));
             }
-            None => lines.push(tool.name.clone()),
+            None => lines.push(signature),
         }
     }
     let next_offset = offset.saturating_add(lines.len());
@@ -1927,7 +2315,7 @@ async fn fetch_tools_pages_cancellable(
         match response
             .get("nextCursor")
             .and_then(Value::as_str)
-            .filter(|next| !next.is_empty())
+            .filter(|next| !next.is_empty() && next.len() <= MAX_TOOLS_CURSOR_BYTES)
         {
             Some(next)
                 if summaries.len() < MAX_TOOLS_PER_SERVER
@@ -1941,25 +2329,64 @@ async fn fetch_tools_pages_cancellable(
     McpRequestOutcome::Completed(Ok(Arc::new(summaries)))
 }
 
-fn canonical_json_string(value: &Value) -> String {
-    fn sort_value(v: &Value) -> Value {
+struct DigestWriter<'a>(&'a mut sha2::Sha256);
+
+impl std::io::Write for DigestWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_canonical_json(value: &Value) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    fn feed(hasher: &mut Sha256, v: &Value) {
         match v {
-            Value::Object(map) => {
-                let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort();
-                let mut sorted = serde_json::Map::with_capacity(map.len());
-                for k in keys {
-                    if let Some(val) = map.get(k) {
-                        sorted.insert(k.clone(), sort_value(val));
-                    }
-                }
-                Value::Object(sorted)
+            Value::Null => hasher.update(b"n"),
+            Value::Bool(true) => hasher.update(b"T"),
+            Value::Bool(false) => hasher.update(b"F"),
+            Value::Number(num) => {
+                hasher.update(b"N");
+                let _ = serde_json::to_writer(DigestWriter(hasher), num);
+                hasher.update(b";");
             }
-            Value::Array(items) => Value::Array(items.iter().map(sort_value).collect()),
-            other => other.clone(),
+            Value::String(text) => {
+                hasher.update(b"S");
+                hasher.update((text.len() as u64).to_le_bytes());
+                hasher.update(text.as_bytes());
+            }
+            Value::Array(items) => {
+                hasher.update(b"A");
+                hasher.update((items.len() as u64).to_le_bytes());
+                for item in items {
+                    feed(hasher, item);
+                }
+            }
+            Value::Object(map) => {
+                hasher.update(b"O");
+                hasher.update((map.len() as u64).to_le_bytes());
+                let mut entries: Vec<(&str, &Value)> =
+                    map.iter().map(|(k, val)| (k.as_str(), val)).collect();
+                entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                for (k, val) in entries {
+                    hasher.update((k.len() as u64).to_le_bytes());
+                    hasher.update(k.as_bytes());
+                    feed(hasher, val);
+                }
+            }
         }
     }
-    sort_value(value).to_string()
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"slim-mcp-ro-v2");
+    feed(&mut hasher, value);
+    hasher.finalize().into()
 }
 
 fn merge_cleanup(first: McpCleanupStatus, second: McpCleanupStatus) -> McpCleanupStatus {
@@ -2034,9 +2461,639 @@ mod tests {
             "web",
             &json!({"data": "Authorization: Bearer late-access-token / late-refresh-token"}),
         );
+        manager.flush_logs();
         let written = std::fs::read_to_string(&path).expect("log written");
         let _ = std::fs::remove_dir_all(&directory);
         assert!(!written.contains("late-"), "{written}");
         assert!(written.contains("[REDACTED]"), "{written}");
+    }
+
+    fn summary(name: &str, description: Option<&str>, schema: Value) -> McpToolSummary {
+        McpToolSummary {
+            name: name.to_owned(),
+            description: description.map(str::to_owned),
+            schema,
+            output_schema: None,
+            read_only_hint: false,
+            destructive_hint: false,
+            idempotent_hint: false,
+        }
+    }
+
+    #[test]
+    fn render_tools_page_formats_required_param_signatures_and_omits_empty_parens() {
+        let tools = vec![
+            summary(
+                "create_issue",
+                Some("Create a repository issue"),
+                json!({
+                    "type": "object",
+                    "required": ["repo", "count", "ratio", "draft"],
+                    "properties": {
+                        "repo": { "type": "string" },
+                        "count": { "type": "integer" },
+                        "ratio": { "type": "number" },
+                        "draft": { "type": "boolean" },
+                        "optional_body": { "type": "string" }
+                    }
+                }),
+            ),
+            summary(
+                "list_repos",
+                Some("List repositories"),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "visibility": { "type": "string" }
+                    }
+                }),
+            ),
+            summary(
+                "ping",
+                None,
+                json!({
+                    "type": "object",
+                    "required": []
+                }),
+            ),
+        ];
+
+        let rendered = render_tools_page(&tools, 0);
+        assert_eq!(
+            rendered,
+            concat!(
+                "create_issue(repo: string, count: int, ratio: number, draft: bool) — Create a repository issue\n",
+                "list_repos — List repositories\n",
+                "ping"
+            )
+        );
+    }
+
+    #[test]
+    fn render_tools_page_handles_nullable_enum_union_array_and_caps_params() {
+        let tools = vec![
+            summary(
+                "complex_types",
+                Some("Handle rich JSON Schema types"),
+                json!({
+                    "type": "object",
+                    "required": ["target", "mode", "payload", "tags", "raw"],
+                    "properties": {
+                        "target": { "type": ["string", "null"] },
+                        "mode": { "type": "string", "enum": ["fast", "thorough"] },
+                        "payload": { "anyOf": [{ "type": "string" }, { "type": "object" }] },
+                        "tags": { "type": "array", "items": { "type": "string" } },
+                        "raw": {}
+                    }
+                }),
+            ),
+            summary(
+                "many_required",
+                Some("Has seven required params"),
+                json!({
+                    "type": "object",
+                    "required": ["p1", "p2", "p3", "p4", "p5", "p6", "p7"],
+                    "properties": {
+                        "p1": { "type": "string" },
+                        "p2": { "type": "integer" },
+                        "p3": { "oneOf": [{ "type": "string" }] },
+                        "p4": { "allOf": [{ "type": "object" }] },
+                        "p5": { "type": "array" },
+                        "p6": { "type": "boolean" },
+                        "p7": { "type": "number" }
+                    }
+                }),
+            ),
+        ];
+
+        let rendered = render_tools_page(&tools, 0);
+        assert_eq!(
+            rendered,
+            concat!(
+                "complex_types(target: string|null, mode: enum, payload: union, tags: string[], raw: any) — Handle rich JSON Schema types\n",
+                "many_required(p1: string, p2: int, p3: union, p4: union, p5: array, +2 more) — Has seven required params"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_cache_hits_even_when_progress_sink_is_provided() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingConn {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl McpConnection for CountingConn {
+            async fn request(&self, _method: &str, _params: Value) -> Result<Value, McpError> {
+                let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+                Ok(json!({"content": [{"type": "text", "text": format!("call-{n}")}]}))
+            }
+
+            async fn request_with_progress(
+                &self,
+                _method: &str,
+                _params: Value,
+                _cancellation: McpCancellation,
+                progress: Option<McpProgressSink>,
+            ) -> McpRequestOutcome<Value> {
+                let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Some(sink) = progress {
+                    sink(crate::mcp::McpProgress {
+                        progress: 1.0,
+                        total: Some(1.0),
+                        message: Some(format!("step-{n}")),
+                    });
+                }
+                McpRequestOutcome::Completed(Ok(
+                    json!({"content": [{"type": "text", "text": format!("call-{n}")}]}),
+                ))
+            }
+
+            async fn notify(&self, _method: &str, _params: Value) {}
+
+            fn is_closed(&self) -> bool {
+                false
+            }
+        }
+
+        let conn = Arc::new(CountingConn {
+            calls: AtomicUsize::new(0),
+        });
+        let manager = McpManager::new(
+            BTreeMap::new(),
+            PathBuf::from("."),
+            ExecutableResolver::default(),
+        );
+        let spec = McpServerSpec::new(
+            "docs",
+            McpTransport::Stdio {
+                command: "controlled-test-connection".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        );
+        manager.insert_connection(
+            spec,
+            conn.clone(),
+            vec![
+                McpToolSummary {
+                    name: "lookup".into(),
+                    description: Some("Read-only lookup".into()),
+                    schema: json!({"type": "object"}),
+                    output_schema: None,
+                    read_only_hint: true,
+                    destructive_hint: false,
+                    idempotent_hint: true,
+                },
+                McpToolSummary {
+                    name: "mutate".into(),
+                    description: Some("Mutating write".into()),
+                    schema: json!({"type": "object"}),
+                    output_schema: None,
+                    read_only_hint: false,
+                    destructive_hint: false,
+                    idempotent_hint: false,
+                },
+            ],
+        );
+
+        let progress_count = Arc::new(AtomicUsize::new(0));
+        let make_sink = || -> McpProgressSink {
+            let counter = Arc::clone(&progress_count);
+            Arc::new(move |_| {
+                counter.fetch_add(1, Ordering::AcqRel);
+            })
+        };
+
+        let (hits_before, _) = read_only_cache_stats();
+        let first = manager
+            .call_with_progress(
+                "docs",
+                "lookup",
+                json!({"q": "rust"}),
+                McpCancellation::new(),
+                Some(make_sink()),
+            )
+            .await
+            .into_result()
+            .expect("first lookup succeeds");
+        assert_eq!(conn.calls.load(Ordering::Acquire), 1);
+        assert_eq!(progress_count.load(Ordering::Acquire), 1);
+
+        // Repeated read-only call with a progress sink hits cache immediately
+        // without calling the transport or emitting progress events.
+        let second = manager
+            .call_with_progress(
+                "docs",
+                "lookup",
+                json!({"q": "rust"}),
+                McpCancellation::new(),
+                Some(make_sink()),
+            )
+            .await
+            .into_result()
+            .expect("cached lookup succeeds");
+        assert_eq!(second, first);
+        assert_eq!(conn.calls.load(Ordering::Acquire), 1);
+        assert_eq!(progress_count.load(Ordering::Acquire), 1);
+        let (hits_after, _) = read_only_cache_stats();
+        assert!(hits_after > hits_before, "expected cache hit count to grow");
+
+        // A mutating call on the same server invalidates cached entries.
+        let _ = manager
+            .call_with_progress(
+                "docs",
+                "mutate",
+                json!({}),
+                McpCancellation::new(),
+                Some(make_sink()),
+            )
+            .await
+            .into_result()
+            .expect("mutate succeeds");
+        assert_eq!(conn.calls.load(Ordering::Acquire), 2);
+
+        let third = manager
+            .call_with_progress(
+                "docs",
+                "lookup",
+                json!({"q": "rust"}),
+                McpCancellation::new(),
+                Some(make_sink()),
+            )
+            .await
+            .into_result()
+            .expect("post-invalidation lookup succeeds");
+        assert_ne!(third, first);
+        assert_eq!(conn.calls.load(Ordering::Acquire), 3);
+        assert_eq!(progress_count.load(Ordering::Acquire), 3);
+    }
+
+    #[tokio::test]
+    async fn secrets_generation_tracks_static_and_oauth_changes() {
+        let mut env = BTreeMap::new();
+        env.insert("API_TOKEN".into(), "secret-1".into());
+        let spec = McpServerSpec::new(
+            "api",
+            McpTransport::Stdio {
+                command: "echo".into(),
+                args: Vec::new(),
+                env,
+            },
+        );
+        let manager = McpManager::new(
+            BTreeMap::from([("api".into(), spec)]),
+            PathBuf::from("."),
+            ExecutableResolver::default(),
+        );
+        let gen1 = manager.secrets_generation();
+        let snap1 = manager.sensitive_values_shared();
+        let gen2 = manager.secrets_generation();
+        let snap2 = manager.sensitive_values_shared();
+        assert_eq!(gen1, gen2);
+        assert!(Arc::ptr_eq(&snap1, &snap2));
+        assert_eq!(snap1.as_ref(), &["secret-1".to_owned()]);
+
+        // Upserting a server with an OAuth handle bumps generation and detects token updates.
+        let url = "https://oauth.example.com/rpc";
+        let store = Arc::new(MemoryOAuthStore::new());
+        let auth = McpAuth::new("web", url, McpOAuthSpec::default(), store.clone()).unwrap();
+        let mut oauth_spec = McpServerSpec::new(
+            "web",
+            McpTransport::Http {
+                url: url.into(),
+                headers: BTreeMap::new(),
+            },
+        );
+        oauth_spec.options.auth = Some(McpAuthHandle(auth.clone()));
+        manager.upsert(oauth_spec);
+        let gen3 = manager.secrets_generation();
+        assert_ne!(gen3, gen2);
+
+        store
+            .save(&McpOAuthState {
+                server_url: auth.server_url().to_owned(),
+                tokens: Some(OAuthTokens {
+                    access_token: "fresh-oauth-token".into(),
+                    refresh_token: None,
+                    scope: None,
+                    expires_at_ms: None,
+                }),
+                ..McpOAuthState::default()
+            })
+            .unwrap();
+        auth.prepare().await;
+        let gen4 = manager.secrets_generation();
+        assert_ne!(gen4, gen3);
+        assert!(manager
+            .sensitive_values_shared()
+            .contains(&"fresh-oauth-token".to_owned()));
+        assert_eq!(manager.secrets_generation(), gen4);
+        assert!(manager.remove("web"));
+        assert_ne!(manager.secrets_generation(), gen4);
+    }
+
+    #[tokio::test]
+    async fn disconnect_all_waits_for_locked_connection_instead_of_leaking() {
+        struct TrackedConn {
+            ended: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl McpConnection for TrackedConn {
+            async fn request(&self, _method: &str, _params: Value) -> Result<Value, McpError> {
+                Ok(json!({}))
+            }
+            async fn request_with_progress(
+                &self,
+                _method: &str,
+                _params: Value,
+                _cancellation: McpCancellation,
+                _progress: Option<McpProgressSink>,
+            ) -> McpRequestOutcome<Value> {
+                McpRequestOutcome::Completed(Ok(json!({})))
+            }
+            async fn notify(&self, _method: &str, _params: Value) {}
+            fn is_closed(&self) -> bool {
+                false
+            }
+            async fn end_session(&self) {
+                self.ended.store(true, Ordering::Release);
+            }
+        }
+
+        let ended = Arc::new(AtomicBool::new(false));
+        let conn = Arc::new(TrackedConn {
+            ended: Arc::clone(&ended),
+        });
+        let manager = Arc::new(McpManager::new(
+            BTreeMap::new(),
+            PathBuf::from("."),
+            ExecutableResolver::default(),
+        ));
+        manager.insert_connection(
+            McpServerSpec::new(
+                "srv",
+                McpTransport::Stdio {
+                    command: "tracked".into(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+            ),
+            conn,
+            Vec::new(),
+        );
+        let entry = manager.entry("srv").expect("entry");
+        let guard = entry.connection.lock().await;
+        let manager_task = Arc::clone(&manager);
+        let handle = tokio::spawn(async move {
+            manager_task.disconnect_all().await;
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!ended.load(Ordering::Acquire));
+        drop(guard);
+        handle.await.expect("disconnect_all");
+        assert!(
+            ended.load(Ordering::Acquire),
+            "disconnect_all must wait for locked connection instead of skipping via try_lock"
+        );
+        assert!(matches!(
+            manager.statuses()[0].status,
+            McpServerStatus::Disconnected
+        ));
+    }
+
+    #[tokio::test]
+    async fn in_flight_readonly_call_does_not_cache_across_concurrent_mutation() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RacingConn {
+            ro_calls: AtomicUsize,
+            read_started: tokio::sync::Notify,
+            allow_read_finish: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl McpConnection for RacingConn {
+            async fn request(&self, _method: &str, _params: Value) -> Result<Value, McpError> {
+                Ok(json!({}))
+            }
+            async fn request_with_progress(
+                &self,
+                _method: &str,
+                params: Value,
+                _cancellation: McpCancellation,
+                _progress: Option<McpProgressSink>,
+            ) -> McpRequestOutcome<Value> {
+                if params["name"] == "read" {
+                    let n = self.ro_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                    if n == 1 {
+                        self.read_started.notify_one();
+                        self.allow_read_finish.notified().await;
+                    }
+                    McpRequestOutcome::Completed(Ok(
+                        json!({"content": [{"type": "text", "text": format!("v{n}")}]}),
+                    ))
+                } else {
+                    McpRequestOutcome::Completed(Ok(json!({"content": []})))
+                }
+            }
+            async fn notify(&self, _method: &str, _params: Value) {}
+            fn is_closed(&self) -> bool {
+                false
+            }
+        }
+
+        let conn = Arc::new(RacingConn {
+            ro_calls: AtomicUsize::new(0),
+            read_started: tokio::sync::Notify::new(),
+            allow_read_finish: tokio::sync::Notify::new(),
+        });
+        let manager = Arc::new(McpManager::new(
+            BTreeMap::new(),
+            PathBuf::from("."),
+            ExecutableResolver::default(),
+        ));
+        manager.insert_connection(
+            McpServerSpec::new(
+                "docs",
+                McpTransport::Stdio {
+                    command: "racing".into(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+            ),
+            conn.clone(),
+            vec![
+                McpToolSummary {
+                    name: "read".into(),
+                    description: None,
+                    schema: json!({"type": "object"}),
+                    output_schema: None,
+                    read_only_hint: true,
+                    destructive_hint: false,
+                    idempotent_hint: true,
+                },
+                McpToolSummary {
+                    name: "write".into(),
+                    description: None,
+                    schema: json!({"type": "object"}),
+                    output_schema: None,
+                    read_only_hint: false,
+                    destructive_hint: false,
+                    idempotent_hint: false,
+                },
+            ],
+        );
+
+        let reader_mgr = Arc::clone(&manager);
+        let read_task = tokio::spawn(async move {
+            reader_mgr.call("docs", "read", json!({})).await.expect("r1")
+        });
+        conn.read_started.notified().await;
+        manager.call("docs", "write", json!({})).await.expect("write");
+        conn.allow_read_finish.notify_one();
+        let _ = read_task.await.expect("join");
+
+        let second = manager.call("docs", "read", json!({})).await.expect("r2");
+        assert_eq!(conn.ro_calls.load(Ordering::Acquire), 2);
+        assert_eq!(second["content"][0]["text"], "v2");
+    }
+
+    #[tokio::test]
+    async fn stale_auth_required_does_not_overwrite_newer_reconnection() {
+        struct DummyConn;
+        #[async_trait::async_trait]
+        impl McpConnection for DummyConn {
+            async fn request(&self, _method: &str, _params: Value) -> Result<Value, McpError> {
+                Ok(json!({}))
+            }
+            async fn request_with_progress(
+                &self,
+                _method: &str,
+                _params: Value,
+                _cancellation: McpCancellation,
+                _progress: Option<McpProgressSink>,
+            ) -> McpRequestOutcome<Value> {
+                McpRequestOutcome::Completed(Ok(json!({})))
+            }
+            async fn notify(&self, _method: &str, _params: Value) {}
+            fn is_closed(&self) -> bool {
+                false
+            }
+        }
+
+        let old_conn: Arc<dyn McpConnection> = Arc::new(DummyConn);
+        let new_conn: Arc<dyn McpConnection> = Arc::new(DummyConn);
+        let manager = McpManager::new(
+            BTreeMap::new(),
+            PathBuf::from("."),
+            ExecutableResolver::default(),
+        );
+        let spec = McpServerSpec::new(
+            "srv",
+            McpTransport::Stdio {
+                command: "dummy".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        );
+        manager.insert_connection(spec, Arc::clone(&new_conn), Vec::new());
+        let entry = manager.entry("srv").expect("entry");
+        // Current entry is at generation 0 with `new_conn`; pass stale `old_conn`.
+        let _ = manager
+            .settle_request(
+                &entry,
+                0,
+                &old_conn,
+                McpRequestOutcome::Completed(Err(McpError::AuthRequired("expired".into()))),
+            )
+            .await;
+        assert!(matches!(
+            manager.statuses()[0].status,
+            McpServerStatus::Ready { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn wait_for_direct_servers_wakes_on_parent_change_with_single_timeout() {
+        let mut spec = McpServerSpec::new(
+            "direct",
+            McpTransport::Stdio {
+                command: "direct".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        );
+        spec.options.exposure = McpExposure::Direct;
+        let parent = Arc::new(McpManager::new(
+            BTreeMap::from([("direct".into(), spec)]),
+            PathBuf::from("."),
+            ExecutableResolver::default(),
+        ));
+        let entry = parent.entry("direct").expect("entry");
+        entry.startup_pending.store(true, Ordering::Release);
+        let overlay = McpManager::with_session_overlays(Arc::clone(&parent));
+
+        let parent_clone = Arc::clone(&parent);
+        let entry_clone = Arc::clone(&entry);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            entry_clone.startup_pending.store(false, Ordering::Release);
+            parent_clone.bump();
+        });
+        let started = std::time::Instant::now();
+        let wait = overlay
+            .wait_for_direct_servers(Duration::from_millis(400))
+            .await;
+        assert!(wait.still_connecting.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "overlay should wake immediately on parent.changed instead of polling to timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_next_cursor_stops_tools_pagination() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct HugeCursorConn {
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl McpConnection for HugeCursorConn {
+            async fn request(&self, _method: &str, _params: Value) -> Result<Value, McpError> {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                Ok(json!({
+                    "tools": [{"name": "a", "inputSchema": {"type": "object"}}],
+                    "nextCursor": "x".repeat(MAX_TOOLS_CURSOR_BYTES + 1),
+                }))
+            }
+            async fn request_with_progress(
+                &self,
+                method: &str,
+                params: Value,
+                _cancellation: McpCancellation,
+                _progress: Option<McpProgressSink>,
+            ) -> McpRequestOutcome<Value> {
+                McpRequestOutcome::Completed(self.request(method, params).await)
+            }
+            async fn notify(&self, _method: &str, _params: Value) {}
+            fn is_closed(&self) -> bool {
+                false
+            }
+        }
+        let conn = HugeCursorConn {
+            calls: AtomicUsize::new(0),
+        };
+        let tools = fetch_tools_pages_cancellable(&conn, McpCancellation::new())
+            .await
+            .into_result()
+            .expect("page 1 accepted");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(conn.calls.load(Ordering::Acquire), 1);
     }
 }

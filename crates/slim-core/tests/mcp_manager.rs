@@ -1584,3 +1584,32 @@ fn session_overlays_isolate_swarm_servers_and_share_readonly_call_cache() {
         );
     });
 }
+
+#[test]
+fn session_overlay_blocks_parent_disconnect_and_shares_resource_staleness() {
+    let parent = Arc::new(McpManager::new(
+        BTreeMap::new(),
+        PathBuf::from("."),
+        ExecutableResolver::default(),
+    ));
+    let shared_conn = FakeConnection::new();
+    parent.insert_connection(
+        stdio_spec("docs"),
+        Arc::clone(&shared_conn) as Arc<dyn McpConnection>,
+        Vec::new(),
+    );
+    let session_a = McpManager::with_session_overlays(Arc::clone(&parent));
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    rt.block_on(async {
+        let err = session_a
+            .disconnect("docs")
+            .await
+            .expect_err("overlay must not disconnect shared parent server");
+        assert!(matches!(err, McpError::Blocked(_)), "{err:?}");
+        assert!(matches!(
+            parent.statuses()[0].status,
+            McpServerStatus::Ready { .. }
+        ));
+    });
+}

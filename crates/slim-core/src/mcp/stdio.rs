@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Barrier, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::sync::Notify;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, Notify};
+use tokio::task::JoinHandle;
 
 use crate::mcp::client::{parse_progress, ClientContext, McpProgress, McpProgressSink};
 use crate::mcp::spec::{
@@ -322,9 +322,12 @@ impl RequestState {
 }
 
 struct ProcessResources {
-    child: Child,
+    #[cfg(not(windows))]
+    child: tokio::process::Child,
     #[cfg(unix)]
     pid: u32,
+    #[cfg(windows)]
+    child: std::process::Child,
     #[cfg(windows)]
     job: crate::process::windows_job::Job,
 }
@@ -334,12 +337,13 @@ struct CloseControl {
     admission_gate: Mutex<()>,
     pending: PendingMap,
     resources: Mutex<Option<ProcessResources>>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
     cleanup: Mutex<Option<McpCleanupStatus>>,
     cleanup_started_at: Mutex<Option<Instant>>,
     cleanup_notify: Notify,
     /// Wakes the writer on close; taken (and dropped) by the first `close_once`.
-    writer_wake: Mutex<Option<mpsc::SyncSender<OutboundMessage>>>,
+    writer_wake: Mutex<Option<mpsc::Sender<OutboundMessage>>>,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 struct RequestGuard {
@@ -380,17 +384,35 @@ impl CloseControl {
         }
         fail_pending(&self.pending);
         let resources = lock_mutex(&self.resources).take();
-        let threads = std::mem::take(&mut *lock_mutex(&self.threads));
+        let tasks = std::mem::take(&mut *lock_mutex(&self.tasks));
         let close = Arc::clone(self);
-        std::thread::spawn(move || {
-            let confirmed = reap_transport(resources, threads);
-            *lock_mutex(&close.cleanup) = Some(if confirmed {
-                McpCleanupStatus::Confirmed
-            } else {
-                McpCleanupStatus::Unconfirmed
+        let runtime = self
+            .runtime
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = runtime {
+            drop(handle.spawn(async move {
+                let confirmed = reap_transport_async(resources, tasks).await;
+                *lock_mutex(&close.cleanup) = Some(if confirmed {
+                    McpCleanupStatus::Confirmed
+                } else {
+                    McpCleanupStatus::Unconfirmed
+                });
+                close.cleanup_notify.notify_waiters();
+            }));
+        } else {
+            // Fallback when dropped after the Tokio runtime has already shut down:
+            // still terminate and reap the child process tree synchronously off-caller.
+            std::thread::spawn(move || {
+                let confirmed = reap_transport_sync_fallback(resources, tasks);
+                *lock_mutex(&close.cleanup) = Some(if confirmed {
+                    McpCleanupStatus::Confirmed
+                } else {
+                    McpCleanupStatus::Unconfirmed
+                });
+                close.cleanup_notify.notify_waiters();
             });
-            close.cleanup_notify.notify_waiters();
-        });
+        }
     }
 
     async fn wait_cleanup(&self) -> McpCleanupStatus {
@@ -421,8 +443,121 @@ impl CloseControl {
     }
 }
 
-fn reap_transport(resources: Option<ProcessResources>, mut threads: Vec<JoinHandle<()>>) -> bool {
+async fn reap_transport_async(
+    resources: Option<ProcessResources>,
+    mut tasks: Vec<JoinHandle<()>>,
+) -> bool {
     let mut confirmed = true;
+    if let Some(mut resources) = resources {
+        #[cfg(windows)]
+        if resources.job.terminate().is_err() {
+            confirmed = false;
+        }
+        #[cfg(unix)]
+        if crate::process::terminate_process_tree(resources.pid).is_err() {
+            confirmed = false;
+        }
+
+        #[cfg(not(windows))]
+        let mut exited = match tokio::time::timeout(REAPER_WAIT_LIMIT, resources.child.wait()).await
+        {
+            Ok(Ok(_)) => true,
+            Ok(Err(_)) => {
+                confirmed = false;
+                false
+            }
+            Err(_) => false,
+        };
+
+        #[cfg(windows)]
+        let mut exited = {
+            let deadline = Instant::now() + REAPER_WAIT_LIMIT;
+            let mut done = false;
+            while Instant::now() < deadline {
+                match resources.child.try_wait() {
+                    Ok(Some(_)) => {
+                        done = true;
+                        break;
+                    }
+                    Ok(None) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    Err(_) => {
+                        confirmed = false;
+                        break;
+                    }
+                }
+            }
+            done
+        };
+
+        #[cfg(unix)]
+        if exited {
+            crate::process::live_groups::unregister(resources.pid as i32);
+        }
+
+        if !exited {
+            #[cfg(not(windows))]
+            {
+                let _ = resources.child.start_kill();
+                if matches!(
+                    tokio::time::timeout(REAPER_WAIT_LIMIT, resources.child.wait()).await,
+                    Ok(Ok(_))
+                ) {
+                    exited = true;
+                    #[cfg(unix)]
+                    crate::process::live_groups::unregister(resources.pid as i32);
+                }
+            }
+            #[cfg(windows)]
+            {
+                let _ = resources.child.kill();
+                let kill_deadline = Instant::now() + REAPER_WAIT_LIMIT;
+                while Instant::now() < kill_deadline {
+                    match resources.child.try_wait() {
+                        Ok(Some(_)) => {
+                            exited = true;
+                            break;
+                        }
+                        Ok(None) => tokio::time::sleep(Duration::from_millis(10)).await,
+                        Err(_) => break,
+                    }
+                }
+            }
+            if !exited {
+                confirmed = false;
+            }
+        }
+    } else {
+        confirmed = false;
+    }
+
+    let deadline = tokio::time::Instant::now() + REAPER_WAIT_LIMIT;
+    for mut task in tasks.drain(..) {
+        if task.is_finished() {
+            if task.await.is_err() {
+                confirmed = false;
+            }
+            continue;
+        }
+        match tokio::time::timeout_at(deadline, &mut task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => confirmed = false,
+            Err(_) => {
+                task.abort();
+                confirmed = false;
+            }
+        }
+    }
+    confirmed
+}
+
+fn reap_transport_sync_fallback(
+    resources: Option<ProcessResources>,
+    tasks: Vec<JoinHandle<()>>,
+) -> bool {
+    let mut confirmed = true;
+    for task in &tasks {
+        task.abort();
+    }
     if let Some(mut resources) = resources {
         #[cfg(windows)]
         if resources.job.terminate().is_err() {
@@ -453,6 +588,9 @@ fn reap_transport(resources: Option<ProcessResources>, mut threads: Vec<JoinHand
             crate::process::live_groups::unregister(resources.pid as i32);
         }
         if !exited {
+            #[cfg(not(windows))]
+            let _ = resources.child.start_kill();
+            #[cfg(windows)]
             let _ = resources.child.kill();
             let kill_deadline = Instant::now() + REAPER_WAIT_LIMIT;
             while Instant::now() < kill_deadline {
@@ -465,6 +603,10 @@ fn reap_transport(resources: Option<ProcessResources>, mut threads: Vec<JoinHand
                     Err(_) => break,
                 }
             }
+            #[cfg(unix)]
+            if exited {
+                crate::process::live_groups::unregister(resources.pid as i32);
+            }
             if !exited {
                 confirmed = false;
             }
@@ -472,36 +614,44 @@ fn reap_transport(resources: Option<ProcessResources>, mut threads: Vec<JoinHand
     } else {
         confirmed = false;
     }
-
-    let deadline = Instant::now() + REAPER_WAIT_LIMIT;
-    while threads.iter().any(|thread| !thread.is_finished()) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    for thread in threads.drain(..) {
-        if thread.is_finished() {
-            if thread.join().is_err() {
-                confirmed = false;
-            }
-        } else {
-            confirmed = false;
-        }
-    }
     confirmed
 }
 
-/// Newline-delimited JSON-RPC over a child process' stdio pipes. One writer
-/// thread owns stdin (FIFO ordering), one reader thread demultiplexes by id,
-/// one thread keeps a bounded stderr tail for diagnostics. Dropping the
-/// connection terminates the whole process tree (Job Object on Windows,
+/// Newline-delimited JSON-RPC over a child process' stdio pipes. One async
+/// writer task owns stdin (FIFO ordering), one async reader task demultiplexes
+/// by id, one async task keeps a bounded stderr tail for diagnostics. Dropping
+/// the connection terminates the whole process tree (Job Object on Windows,
 /// process group kill elsewhere).
 pub(crate) struct StdioConnection {
-    outbound: mpsc::SyncSender<OutboundMessage>,
+    outbound: mpsc::Sender<OutboundMessage>,
     close: Arc<CloseControl>,
     next_id: AtomicU64,
     context: Arc<ClientContext>,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
     stdout_noise: Arc<Mutex<String>>,
     timeout: Duration,
+}
+
+/// Shared dedicated async I/O runtime for all stdio MCP child processes.
+/// Using one long-lived runtime avoids spawning 3 OS threads + a 4-thread
+/// `Barrier` per MCP server while ensuring warm connections outlive ephemeral
+/// caller runtimes (e.g. `Runtime::new().block_on(...)` across turns).
+fn mcp_io_runtime() -> Result<&'static tokio::runtime::Runtime, McpError> {
+    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    match RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("slim-mcp-io")
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(message) => Err(McpError::Protocol(format!(
+            "failed to start MCP stdio async runtime: {message}"
+        ))),
+    }
 }
 
 impl StdioConnection {
@@ -514,6 +664,7 @@ impl StdioConnection {
         resolver: &ExecutableResolver,
         context: Arc<ClientContext>,
     ) -> Result<Arc<Self>, McpError> {
+        let runtime = mcp_io_runtime()?.handle().clone();
         // `./server` and `bin/server` are relative to the server's working
         // directory, where the child runs, not to wherever Slim was started.
         let relative = Path::new(command);
@@ -528,86 +679,151 @@ impl StdioConnection {
                 format!("executable not found: {command}"),
             ))
         })?;
-        let mut process = Command::new(program);
-        process
-            .args(args)
-            .current_dir(cwd)
-            .envs(env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            process.process_group(0);
-        }
-        #[cfg(windows)]
-        let (mut child, job) = crate::process::windows_job::Job::spawn(&mut process)?;
-        #[cfg(not(windows))]
-        let mut child = process.spawn()?;
-        #[cfg(unix)]
-        let pid = child.id();
-        let stdin = child.stdin.take().ok_or_else(|| {
-            McpError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "mcp stdio stdin unavailable",
-            ))
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            McpError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "mcp stdio stdout unavailable",
-            ))
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            McpError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "mcp stdio stderr unavailable",
-            ))
-        })?;
 
-        // Like tool children, the server's group must not outlive Slim when a
-        // terminating signal skips destructors; the reaper unregisters it.
-        #[cfg(unix)]
-        crate::process::live_groups::register(pid as i32);
-        let (outbound_tx, outbound_rx) =
-            mpsc::sync_channel::<OutboundMessage>(OUTBOUND_QUEUE_CAPACITY);
+        #[cfg(not(windows))]
+        let (resources, stdin, stdout, stderr) = {
+            let _reactor_guard = runtime.enter();
+            let mut process = tokio::process::Command::new(program);
+            process
+                .args(args)
+                .current_dir(cwd)
+                .envs(env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(unix)]
+            process.process_group(0);
+            let mut child = process.spawn()?;
+            #[cfg(unix)]
+            let pid = child.id().ok_or_else(|| {
+                McpError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "mcp stdio child pid unavailable",
+                ))
+            })?;
+            let stdin = child.stdin.take().ok_or_else(|| {
+                McpError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "mcp stdio stdin unavailable",
+                ))
+            })?;
+            let stdout = child.stdout.take().ok_or_else(|| {
+                McpError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "mcp stdio stdout unavailable",
+                ))
+            })?;
+            let stderr = child.stderr.take().ok_or_else(|| {
+                McpError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "mcp stdio stderr unavailable",
+                ))
+            })?;
+            // Like tool children, the server's group must not outlive Slim when a
+            // terminating signal skips destructors; the reaper unregisters it.
+            #[cfg(unix)]
+            crate::process::live_groups::register(pid as i32);
+            (
+                ProcessResources {
+                    child,
+                    #[cfg(unix)]
+                    pid,
+                },
+                stdin,
+                stdout,
+                stderr,
+            )
+        };
+
+        #[cfg(windows)]
+        let (resources, stdin, stdout, stderr) = {
+            let mut process = std::process::Command::new(program);
+            process
+                .args(args)
+                .current_dir(cwd)
+                .envs(env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let (mut child, job) = crate::process::windows_job::Job::spawn(&mut process)?;
+            let stdin = child.stdin.take().ok_or_else(|| {
+                McpError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "mcp stdio stdin unavailable",
+                ))
+            })?;
+            let stdout = child.stdout.take().ok_or_else(|| {
+                McpError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "mcp stdio stdout unavailable",
+                ))
+            })?;
+            let stderr = child.stderr.take().ok_or_else(|| {
+                McpError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "mcp stdio stderr unavailable",
+                ))
+            })?;
+            (ProcessResources { child, job }, stdin, stdout, stderr)
+        };
+
+        let (outbound_tx, outbound_rx) = mpsc::channel::<OutboundMessage>(OUTBOUND_QUEUE_CAPACITY);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let close = Arc::new(CloseControl {
             closed: AtomicBool::new(false),
             admission_gate: Mutex::new(()),
             pending,
-            resources: Mutex::new(Some(ProcessResources {
-                child,
-                #[cfg(unix)]
-                pid,
-                #[cfg(windows)]
-                job,
-            })),
-            threads: Mutex::new(Vec::new()),
+            resources: Mutex::new(Some(resources)),
+            tasks: Mutex::new(Vec::new()),
             cleanup: Mutex::new(Some(McpCleanupStatus::NotRequired)),
             cleanup_started_at: Mutex::new(None),
             cleanup_notify: Notify::new(),
             writer_wake: Mutex::new(Some(outbound_tx.clone())),
+            runtime: Some(runtime.clone()),
         });
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
         let stdout_noise = Arc::new(Mutex::new(String::new()));
-        let start = Arc::new(Barrier::new(4));
 
-        let threads = vec![
-            spawn_writer(stdin, outbound_rx, Arc::clone(&close), Arc::clone(&start)),
+        #[cfg(not(windows))]
+        let tasks = vec![
+            spawn_writer(&runtime, stdin, outbound_rx, Arc::clone(&close)),
             spawn_reader(
+                &runtime,
                 stdout,
                 Arc::clone(&close),
                 Arc::clone(&context),
                 Arc::clone(&stdout_noise),
                 outbound_tx.clone(),
-                Arc::clone(&start),
             ),
-            spawn_stderr_reader(stderr, Arc::clone(&stderr_tail), Arc::clone(&start)),
+            spawn_stderr_reader(&runtime, stderr, Arc::clone(&stderr_tail)),
         ];
-        *lock_mutex(&close.threads) = threads;
-        start.wait();
+
+        #[cfg(windows)]
+        let tasks = vec![
+            spawn_blocking_writer(&runtime, stdin, outbound_rx, Arc::clone(&close)),
+            spawn_blocking_reader(
+                &runtime,
+                stdout,
+                Arc::clone(&close),
+                Arc::clone(&context),
+                Arc::clone(&stdout_noise),
+                outbound_tx.clone(),
+            ),
+            spawn_blocking_stderr_reader(&runtime, stderr, Arc::clone(&stderr_tail)),
+        ];
+
+        let abandoned = {
+            let mut slot = lock_mutex(&close.tasks);
+            if close.closed.load(Ordering::Acquire) {
+                tasks
+            } else {
+                *slot = tasks;
+                Vec::new()
+            }
+        };
+        for task in abandoned {
+            task.abort();
+        }
 
         Ok(Arc::new(Self {
             outbound: outbound_tx,
@@ -684,10 +900,10 @@ impl StdioConnection {
             remove_pending(&self.close.pending, id, &state);
             drop(guard);
             return match error {
-                mpsc::TrySendError::Full(_) => McpRequestOutcome::Completed(Err(
+                mpsc::error::TrySendError::Full(_) => McpRequestOutcome::Completed(Err(
                     McpError::Protocol("outbound queue full".into()),
                 )),
-                mpsc::TrySendError::Disconnected(_) => match interruption {
+                mpsc::error::TrySendError::Closed(_) => match interruption {
                     InterruptedRequest::BeforeSend(_) | InterruptedRequest::AlreadyTerminal => {
                         McpRequestOutcome::Completed(Err(self.closed_error()))
                     }
@@ -885,22 +1101,21 @@ impl Drop for StdioConnection {
     }
 }
 
-fn spawn_writer(
-    mut stdin: impl Write + Send + 'static,
-    outbound_rx: mpsc::Receiver<OutboundMessage>,
+fn spawn_writer<W: AsyncWrite + Unpin + Send + 'static>(
+    runtime: &tokio::runtime::Handle,
+    mut stdin: W,
+    mut outbound_rx: mpsc::Receiver<OutboundMessage>,
     close: Arc<CloseControl>,
-    start: Arc<Barrier>,
 ) -> JoinHandle<()> {
-    std::thread::spawn(move || {
-        start.wait();
+    runtime.spawn(async move {
         // One buffer per writer: message plus newline go out in a single write.
         let mut frame = Vec::with_capacity(4096);
         loop {
-            // Blocks without polling: `close_once` sends `Close`, and dropping
+            // Suspends without polling: `close_once` sends `Close`, and dropping
             // every sender disconnects.
-            let message = match outbound_rx.recv() {
-                Ok(OutboundMessage::Close) | Err(_) => break,
-                Ok(message) => message,
+            let message = match outbound_rx.recv().await {
+                Some(OutboundMessage::Close) | None => break,
+                Some(message) => message,
             };
             if close.closed.load(Ordering::Acquire) {
                 break;
@@ -936,10 +1151,7 @@ fn spawn_writer(
                 break;
             }
             frame.push(b'\n');
-            let failed = stdin
-                .write_all(&frame)
-                .and_then(|_| stdin.flush())
-                .is_err();
+            let failed = stdin.write_all(&frame).await.is_err() || stdin.flush().await.is_err();
             if frame.capacity() > MAX_RETAINED_FRAME {
                 frame = Vec::with_capacity(4096);
             }
@@ -958,20 +1170,19 @@ fn spawn_writer(
     })
 }
 
-fn spawn_reader(
-    mut stdout: impl Read + Send + 'static,
+fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
+    runtime: &tokio::runtime::Handle,
+    mut stdout: R,
     close: Arc<CloseControl>,
     context: Arc<ClientContext>,
     stdout_noise: Arc<Mutex<String>>,
-    outbound: mpsc::SyncSender<OutboundMessage>,
-    start: Arc<Barrier>,
+    outbound: mpsc::Sender<OutboundMessage>,
 ) -> JoinHandle<()> {
-    std::thread::spawn(move || {
-        start.wait();
+    runtime.spawn(async move {
         let mut framer = JsonLineFramer::default();
         let mut chunk = vec![0u8; READ_CHUNK_BYTES];
         loop {
-            let read = match stdout.read(&mut chunk) {
+            let read = match stdout.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(read) => read,
             };
@@ -999,6 +1210,137 @@ fn spawn_reader(
     })
 }
 
+#[cfg(windows)]
+fn spawn_blocking_writer(
+    runtime: &tokio::runtime::Handle,
+    mut stdin: std::process::ChildStdin,
+    mut outbound_rx: mpsc::Receiver<OutboundMessage>,
+    close: Arc<CloseControl>,
+) -> JoinHandle<()> {
+    use std::io::Write;
+    runtime.spawn_blocking(move || {
+        let mut frame = Vec::with_capacity(4096);
+        loop {
+            let message = match outbound_rx.blocking_recv() {
+                Some(OutboundMessage::Close) | None => break,
+                Some(message) => message,
+            };
+            if close.closed.load(Ordering::Acquire) {
+                break;
+            }
+            let mut written_ack = None;
+            let (message, request) = match message {
+                OutboundMessage::Request(envelope) => {
+                    let admitted = {
+                        let _admission = lock_mutex(&close.admission_gate);
+                        envelope.state.admit_send(
+                            envelope.deadline,
+                            envelope.timeout,
+                            &envelope.cancellation,
+                            &close.closed,
+                        )
+                    };
+                    if !admitted {
+                        remove_pending(&close.pending, envelope.id, &envelope.state);
+                        continue;
+                    }
+                    (envelope.message, Some(envelope.state))
+                }
+                OutboundMessage::Notification(message) => (message, None),
+                OutboundMessage::Flushed(message, ack) => {
+                    written_ack = Some(ack);
+                    (message, None)
+                }
+                OutboundMessage::Close => break,
+            };
+            frame.clear();
+            if serde_json::to_writer(&mut frame, &message).is_err() {
+                close.close_once();
+                break;
+            }
+            frame.push(b'\n');
+            let failed = stdin.write_all(&frame).and_then(|_| stdin.flush()).is_err();
+            if frame.capacity() > MAX_RETAINED_FRAME {
+                frame = Vec::with_capacity(4096);
+            }
+            if failed {
+                close.close_once();
+                break;
+            }
+            if let Some(request) = request {
+                request.mark_awaiting();
+            }
+            if let Some(ack) = written_ack {
+                let _ = ack.send(());
+            }
+        }
+        close.close_once();
+    })
+}
+
+#[cfg(windows)]
+fn spawn_blocking_reader(
+    runtime: &tokio::runtime::Handle,
+    mut stdout: std::process::ChildStdout,
+    close: Arc<CloseControl>,
+    context: Arc<ClientContext>,
+    stdout_noise: Arc<Mutex<String>>,
+    outbound: mpsc::Sender<OutboundMessage>,
+) -> JoinHandle<()> {
+    use std::io::Read;
+    runtime.spawn_blocking(move || {
+        let mut framer = JsonLineFramer::default();
+        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+        loop {
+            let read = match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            let extends = chunk[..read]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .unwrap_or(read);
+            if framer.pending_bytes() + extends > MAX_MESSAGE_BYTES {
+                break;
+            }
+            for line in framer.push(&chunk[..read]) {
+                match line {
+                    FramedLine::Message(message) => {
+                        dispatch_inbound(message, &close.pending, &context, &outbound);
+                    }
+                    FramedLine::Noise(noise) => {
+                        *lock_mutex(&stdout_noise) = noise;
+                    }
+                }
+            }
+        }
+        close.close_once();
+    })
+}
+
+#[cfg(windows)]
+fn spawn_blocking_stderr_reader(
+    runtime: &tokio::runtime::Handle,
+    mut stderr: std::process::ChildStderr,
+    tail: Arc<Mutex<VecDeque<u8>>>,
+) -> JoinHandle<()> {
+    use std::io::Read;
+    runtime.spawn_blocking(move || {
+        let mut chunk = [0u8; 4096];
+        while let Ok(read) = stderr.read(&mut chunk) {
+            if read == 0 {
+                break;
+            }
+            let mut tail = lock_mutex(&tail);
+            tail.extend(&chunk[..read]);
+            let excess = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+            if excess > 0 {
+                tail.drain(..excess);
+            }
+        }
+    })
+}
+
 /// Adds `_meta.progressToken` to request params, keeping any existing
 /// `_meta` members.
 fn attach_progress_token(params: &mut Value, token: u64) {
@@ -1018,7 +1360,7 @@ fn dispatch_inbound(
     mut message: Value,
     pending: &PendingMap,
     context: &Arc<ClientContext>,
-    outbound: &mpsc::SyncSender<OutboundMessage>,
+    outbound: &mpsc::Sender<OutboundMessage>,
 ) {
     if let Some(id) = message.get("id") {
         if let Some(method) = message.get("method") {
@@ -1073,15 +1415,14 @@ fn dispatch_inbound(
     context.on_notification(method, params);
 }
 
-fn spawn_stderr_reader(
-    mut stderr: impl Read + Send + 'static,
+fn spawn_stderr_reader<R: AsyncRead + Unpin + Send + 'static>(
+    runtime: &tokio::runtime::Handle,
+    mut stderr: R,
     tail: Arc<Mutex<VecDeque<u8>>>,
-    start: Arc<Barrier>,
 ) -> JoinHandle<()> {
-    std::thread::spawn(move || {
-        start.wait();
+    runtime.spawn(async move {
         let mut chunk = [0u8; 4096];
-        while let Ok(read) = stderr.read(&mut chunk) {
+        while let Ok(read) = stderr.read(&mut chunk).await {
             if read == 0 {
                 break;
             }
@@ -1117,6 +1458,9 @@ fn remove_pending(pending: &PendingMap, id: u64, expected: &Arc<RequestState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
 
     fn request_state(timeout: Duration, cancellation: McpCancellation) -> Arc<RequestState> {
         Arc::new(RequestState::new(
@@ -1132,16 +1476,17 @@ mod tests {
             admission_gate: Mutex::new(()),
             pending,
             resources: Mutex::new(None),
-            threads: Mutex::new(Vec::new()),
+            tasks: Mutex::new(Vec::new()),
             cleanup: Mutex::new(Some(McpCleanupStatus::NotRequired)),
             cleanup_started_at: Mutex::new(None),
             cleanup_notify: Notify::new(),
             writer_wake: Mutex::new(None),
+            runtime: tokio::runtime::Handle::try_current().ok(),
         })
     }
 
     fn connection(
-        outbound: mpsc::SyncSender<OutboundMessage>,
+        outbound: mpsc::Sender<OutboundMessage>,
         close: Arc<CloseControl>,
         timeout: Duration,
     ) -> StdioConnection {
@@ -1159,56 +1504,69 @@ mod tests {
     #[derive(Clone, Default)]
     struct RecordingWriter(Arc<Mutex<Vec<u8>>>);
 
-    impl Write for RecordingWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
             lock_mutex(&self.0).extend_from_slice(bytes);
-            Ok(bytes.len())
+            Poll::Ready(Ok(bytes.len()))
         }
 
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
     }
 
     struct BlockingWriter {
-        entered: Option<mpsc::SyncSender<()>>,
-        release: mpsc::Receiver<()>,
-        blocked: bool,
+        entered: Option<tokio::sync::oneshot::Sender<()>>,
+        release: Option<tokio::sync::oneshot::Receiver<()>>,
         written: Arc<Mutex<Vec<u8>>>,
     }
 
-    impl Write for BlockingWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if !self.blocked {
-                self.blocked = true;
-                self.entered
-                    .take()
-                    .expect("single write entry")
-                    .send(())
-                    .map_err(|_| {
-                        std::io::Error::new(
+    impl AsyncWrite for BlockingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+            }
+            if let Some(release) = self.release.as_mut() {
+                match Pin::new(release).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(())) => {
+                        self.release = None;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        return Poll::Ready(Err(std::io::Error::new(
                             std::io::ErrorKind::BrokenPipe,
-                            "write-entry receiver dropped",
-                        )
-                    })?;
-                self.release.recv().map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "write-release sender dropped",
-                    )
-                })?;
+                            "write-release sender dropped",
+                        )));
+                    }
+                }
             }
             lock_mutex(&self.written).extend_from_slice(bytes);
-            Ok(bytes.len())
+            Poll::Ready(Ok(bytes.len()))
         }
 
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
     }
 
-    #[test]
-    fn cancellation_while_writer_is_held_prevents_admission_and_write() {
+    #[tokio::test]
+    async fn cancellation_while_writer_is_held_prevents_admission_and_write() {
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let close = close_control(Arc::clone(&pending));
         let cancellation = McpCancellation::new();
@@ -1216,16 +1574,9 @@ mod tests {
         let state = request_state(timeout, cancellation.clone());
         lock_mutex(&pending).insert(1, Arc::clone(&state));
         let bytes = Arc::new(Mutex::new(Vec::new()));
-        let (outbound, receiver) = mpsc::sync_channel(1);
-        let barrier = Arc::new(Barrier::new(2));
-        let writer = spawn_writer(
-            RecordingWriter(Arc::clone(&bytes)),
-            receiver,
-            Arc::clone(&close),
-            Arc::clone(&barrier),
-        );
+        let (outbound, receiver) = mpsc::channel(1);
         outbound
-            .send(OutboundMessage::Request(RequestEnvelope {
+            .try_send(OutboundMessage::Request(RequestEnvelope {
                 id: 1,
                 deadline: Instant::now() + Duration::from_secs(10),
                 timeout: Duration::from_secs(10),
@@ -1233,12 +1584,17 @@ mod tests {
                 state: Arc::clone(&state),
                 cancellation: cancellation.clone(),
             }))
-            .expect("queue request while writer is barrier-held");
+            .expect("queue request before writer polls");
 
         cancellation.cancel();
-        barrier.wait();
+        let writer = spawn_writer(
+            &tokio::runtime::Handle::current(),
+            RecordingWriter(Arc::clone(&bytes)),
+            receiver,
+            Arc::clone(&close),
+        );
         drop(outbound);
-        writer.join().expect("writer exits after queue disconnect");
+        writer.await.expect("writer exits after queue disconnect");
 
         assert!(lock_mutex(&bytes).is_empty());
         assert!(lock_mutex(&pending).is_empty());
@@ -1251,8 +1607,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn queued_request_expiring_while_notification_write_is_blocked_is_discarded() {
+    #[tokio::test]
+    async fn queued_request_expiring_while_notification_write_is_blocked_is_discarded() {
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let close = close_control(Arc::clone(&pending));
         let timeout = Duration::from_secs(7);
@@ -1261,31 +1617,29 @@ mod tests {
         let state = Arc::new(RequestState::new(deadline, timeout, cancellation.clone()));
         lock_mutex(&pending).insert(2, Arc::clone(&state));
         let bytes = Arc::new(Mutex::new(Vec::new()));
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
-        let (outbound, receiver) = mpsc::sync_channel(2);
-        let barrier = Arc::new(Barrier::new(2));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (outbound, receiver) = mpsc::channel(2);
         let writer = spawn_writer(
+            &tokio::runtime::Handle::current(),
             BlockingWriter {
                 entered: Some(entered_tx),
-                release: release_rx,
-                blocked: false,
+                release: Some(release_rx),
                 written: Arc::clone(&bytes),
             },
             receiver,
             Arc::clone(&close),
-            Arc::clone(&barrier),
         );
         let notification = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
         outbound
-            .send(OutboundMessage::Notification(notification.clone()))
+            .try_send(OutboundMessage::Notification(notification.clone()))
             .expect("queue notification before the request");
-        barrier.wait();
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("writer entered within timeout")
             .expect("writer is blocked while writing the notification");
         outbound
-            .send(OutboundMessage::Request(RequestEnvelope {
+            .try_send(OutboundMessage::Request(RequestEnvelope {
                 id: 2,
                 deadline,
                 timeout,
@@ -1296,21 +1650,14 @@ mod tests {
             .expect("queue request with a future absolute deadline");
 
         let until_deadline = deadline.saturating_duration_since(Instant::now());
-        let (deadline_tx, deadline_rx) = mpsc::sync_channel::<()>(1);
-        assert_eq!(
-            deadline_rx.recv_timeout(until_deadline),
-            Err(mpsc::RecvTimeoutError::Timeout),
-            "the request deadline should expire while the notification write is blocked"
-        );
-        drop(deadline_tx);
+        tokio::time::sleep(until_deadline + Duration::from_millis(15)).await;
         release_tx.send(()).expect("release notification write");
         drop(outbound);
         writer
-            .join()
+            .await
             .expect("writer exits after draining the expired request");
 
-        let expected = serde_json::to_vec(&notification).expect("serialize notification");
-        let mut expected = expected;
+        let mut expected = serde_json::to_vec(&notification).expect("serialize notification");
         expected.push(b'\n');
         assert_eq!(
             *lock_mutex(&bytes),
@@ -1327,35 +1674,33 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn queued_cancellation_batch_returns_pending_and_writer_queue_to_baseline() {
+    #[tokio::test]
+    async fn queued_cancellation_batch_returns_pending_and_writer_queue_to_baseline() {
         const CANCELLED_REQUESTS: usize = 8;
 
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let close = close_control(Arc::clone(&pending));
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
-        let (outbound, receiver) = mpsc::sync_channel(CANCELLED_REQUESTS + 1);
-        let barrier = Arc::new(Barrier::new(2));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (outbound, receiver) = mpsc::channel(CANCELLED_REQUESTS + 1);
         let written = Arc::new(Mutex::new(Vec::new()));
         let writer = spawn_writer(
+            &tokio::runtime::Handle::current(),
             BlockingWriter {
                 entered: Some(entered_tx),
-                release: release_rx,
-                blocked: false,
+                release: Some(release_rx),
                 written: Arc::clone(&written),
             },
             receiver,
             Arc::clone(&close),
-            Arc::clone(&barrier),
         );
         let notification = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
         outbound
-            .send(OutboundMessage::Notification(notification.clone()))
+            .try_send(OutboundMessage::Notification(notification.clone()))
             .expect("queue notification to hold writer");
-        barrier.wait();
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("writer entered within timeout")
             .expect("writer is blocked in notification write");
 
         let mut requests = Vec::with_capacity(CANCELLED_REQUESTS);
@@ -1366,7 +1711,7 @@ mod tests {
             let state = request_state(timeout, cancellation.clone());
             lock_mutex(&pending).insert(id, Arc::clone(&state));
             outbound
-                .send(OutboundMessage::Request(RequestEnvelope {
+                .try_send(OutboundMessage::Request(RequestEnvelope {
                     id,
                     deadline: Instant::now() + timeout,
                     timeout,
@@ -1392,8 +1737,8 @@ mod tests {
         release_tx.send(()).expect("release notification write");
         drop(outbound);
         writer
-            .join()
-            .expect("writer thread is joined after queue drains");
+            .await
+            .expect("writer task is joined after queue drains");
 
         let mut expected = serde_json::to_vec(&notification).expect("serialize notification");
         expected.push(b'\n');
@@ -1414,31 +1759,29 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cancellation_after_sending_admission_is_outcome_uncertain() {
+    #[tokio::test]
+    async fn cancellation_after_sending_admission_is_outcome_uncertain() {
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let close = close_control(Arc::clone(&pending));
         let cancellation = McpCancellation::new();
         let timeout = Duration::from_secs(10);
         let state = request_state(timeout, cancellation.clone());
         lock_mutex(&pending).insert(3, Arc::clone(&state));
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
-        let (outbound, receiver) = mpsc::sync_channel(1);
-        let barrier = Arc::new(Barrier::new(2));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (outbound, receiver) = mpsc::channel(1);
         let writer = spawn_writer(
+            &tokio::runtime::Handle::current(),
             BlockingWriter {
                 entered: Some(entered_tx),
-                release: release_rx,
-                blocked: false,
+                release: Some(release_rx),
                 written: Arc::new(Mutex::new(Vec::new())),
             },
             receiver,
             Arc::clone(&close),
-            Arc::clone(&barrier),
         );
         outbound
-            .send(OutboundMessage::Request(RequestEnvelope {
+            .try_send(OutboundMessage::Request(RequestEnvelope {
                 id: 3,
                 deadline: Instant::now() + Duration::from_secs(10),
                 timeout: Duration::from_secs(10),
@@ -1446,10 +1789,10 @@ mod tests {
                 state: Arc::clone(&state),
                 cancellation: cancellation.clone(),
             }))
-            .expect("queue request before releasing writer");
-        barrier.wait();
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
+            .expect("queue request before writer admission");
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("writer entered within timeout")
             .expect("writer crossed admission and entered write");
 
         let phase = lock_mutex(&state.phase);
@@ -1463,7 +1806,7 @@ mod tests {
 
         release_tx.send(()).expect("release blocked writer");
         drop(outbound);
-        writer.join().expect("writer exits after queue disconnect");
+        writer.await.expect("writer exits after queue disconnect");
         assert!(matches!(
             state.take_terminal(),
             Some(McpRequestOutcome::OutcomeUncertain {
@@ -1492,7 +1835,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":7,"result":{"ok":true}}),
             &pending,
             &ClientContext::detached(),
-            &mpsc::sync_channel(1).0,
+            &mpsc::channel(1).0,
         );
         cancellation.cancel();
 
@@ -1522,7 +1865,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":8,"result":{"late":true}}),
             &pending,
             &ClientContext::detached(),
-            &mpsc::sync_channel(1).0,
+            &mpsc::channel(1).0,
         );
 
         assert!(lock_mutex(&pending).is_empty());
@@ -1549,7 +1892,7 @@ mod tests {
         new_state.mark_awaiting();
         lock_mutex(&pending).insert(12, Arc::clone(&new_state));
         let context = ClientContext::detached();
-        let (outbound, _receiver) = mpsc::sync_channel(1);
+        let (outbound, _receiver) = mpsc::channel(1);
 
         dispatch_inbound(
             json!({"jsonrpc":"2.0","id":11,"result":{"old":true}}),
@@ -1613,31 +1956,27 @@ mod tests {
 
     #[tokio::test]
     async fn close_once_is_bounded_and_reaper_joins_blocked_writer_after_release() {
-        use std::future::Future;
-
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let close = close_control(Arc::clone(&pending));
         let cancellation = McpCancellation::new();
         let timeout = Duration::from_secs(10);
         let state = request_state(timeout, cancellation.clone());
         lock_mutex(&pending).insert(21, Arc::clone(&state));
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
-        let (outbound, receiver) = mpsc::sync_channel(1);
-        let barrier = Arc::new(Barrier::new(2));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (outbound, receiver) = mpsc::channel(1);
         let writer = spawn_writer(
+            &tokio::runtime::Handle::current(),
             BlockingWriter {
                 entered: Some(entered_tx),
-                release: release_rx,
-                blocked: false,
+                release: Some(release_rx),
                 written: Arc::new(Mutex::new(Vec::new())),
             },
             receiver,
             Arc::clone(&close),
-            Arc::clone(&barrier),
         );
         outbound
-            .send(OutboundMessage::Request(RequestEnvelope {
+            .try_send(OutboundMessage::Request(RequestEnvelope {
                 id: 21,
                 deadline: Instant::now() + timeout,
                 timeout,
@@ -1646,26 +1985,26 @@ mod tests {
                 cancellation,
             }))
             .expect("queue request before writer admission");
-        barrier.wait();
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("writer entered within timeout")
             .expect("writer is blocked after admitting the request");
         assert!(matches!(&*lock_mutex(&state.phase), RequestPhase::Sending));
 
-        let (writer_joined_tx, writer_joined_rx) = mpsc::sync_channel(1);
-        let joiner = std::thread::spawn(move || {
-            let joined = writer.join().is_ok();
+        let (writer_joined_tx, writer_joined_rx) = tokio::sync::oneshot::channel();
+        let joiner = tokio::spawn(async move {
+            let joined = writer.await.is_ok();
             let _ = writer_joined_tx.send(joined);
         });
-        lock_mutex(&close.threads).push(joiner);
+        lock_mutex(&close.tasks).push(joiner);
 
-        let (close_returned_tx, close_returned_rx) = mpsc::sync_channel(1);
+        let (close_returned_tx, close_returned_rx) = std::sync::mpsc::sync_channel(1);
         let close_for_thread = Arc::clone(&close);
         let close_thread = std::thread::spawn(move || {
             close_for_thread.close_once();
             let _ = close_returned_tx.send(());
         });
-        let (second_close_tx, second_close_rx) = mpsc::sync_channel(1);
+        let (second_close_tx, second_close_rx) = std::sync::mpsc::sync_channel(1);
         let close_for_second_thread = Arc::clone(&close);
         let second_close_thread = std::thread::spawn(move || {
             close_for_second_thread.close_once();
@@ -1695,14 +2034,15 @@ mod tests {
             .is_ok_and(|cleanup| !matches!(*cleanup, Some(McpCleanupStatus::Confirmed)));
         let mut cleanup = Box::pin(close.wait_cleanup());
         let cleanup_pending_while_writer_held =
-            std::future::poll_fn(|context| std::task::Poll::Ready(cleanup.as_mut().poll(context)))
+            std::future::poll_fn(|context| Poll::Ready(cleanup.as_mut().poll(context)))
                 .await
                 .is_pending();
 
         release_tx.send(()).expect("release the admitted writer");
         drop(outbound);
-        assert!(writer_joined_rx
-            .recv_timeout(Duration::from_secs(2))
+        assert!(tokio::time::timeout(Duration::from_secs(2), writer_joined_rx)
+            .await
+            .expect("joiner completed in time")
             .expect("joiner observed writer termination"));
         close_thread.join().expect("close_once caller exits");
         second_close_thread
@@ -1720,36 +2060,32 @@ mod tests {
         // close_control has no child resource, so status stays Unconfirmed
         // even though the writer JoinHandle was collected successfully.
         assert_eq!(cleanup.await, McpCleanupStatus::Unconfirmed);
-        assert!(lock_mutex(&close.threads).is_empty());
+        assert!(lock_mutex(&close.tasks).is_empty());
     }
 
     #[tokio::test]
     async fn aborting_enqueued_request_future_drops_guard_and_reaps_sending_writer() {
-        use std::future::Future;
-
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let close = close_control(Arc::clone(&pending));
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
-        let (outbound, receiver) = mpsc::sync_channel(1);
-        let barrier = Arc::new(Barrier::new(2));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (outbound, receiver) = mpsc::channel(1);
         let writer = spawn_writer(
+            &tokio::runtime::Handle::current(),
             BlockingWriter {
                 entered: Some(entered_tx),
-                release: release_rx,
-                blocked: false,
+                release: Some(release_rx),
                 written: Arc::new(Mutex::new(Vec::new())),
             },
             receiver,
             Arc::clone(&close),
-            Arc::clone(&barrier),
         );
-        let (writer_joined_tx, writer_joined_rx) = mpsc::sync_channel(1);
-        let joiner = std::thread::spawn(move || {
-            let joined = writer.join().is_ok();
+        let (writer_joined_tx, writer_joined_rx) = tokio::sync::oneshot::channel();
+        let joiner = tokio::spawn(async move {
+            let joined = writer.await.is_ok();
             let _ = writer_joined_tx.send(joined);
         });
-        lock_mutex(&close.threads).push(joiner);
+        lock_mutex(&close.tasks).push(joiner);
 
         let connection = Arc::new(connection(
             outbound,
@@ -1767,14 +2103,10 @@ mod tests {
                 )
                 .await
         });
-        barrier.wait();
-        tokio::task::spawn_blocking(move || {
-            entered_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("request crossed Sending and entered the blocked write");
-        })
-        .await
-        .expect("writer-entry waiter exits");
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("writer entered within timeout")
+            .expect("request crossed Sending and entered the blocked write");
 
         let state = lock_mutex(&pending)
             .get(&1)
@@ -1800,13 +2132,14 @@ mod tests {
         ));
         let mut cleanup = Box::pin(close.wait_cleanup());
         let cleanup_pending =
-            std::future::poll_fn(|context| std::task::Poll::Ready(cleanup.as_mut().poll(context)))
+            std::future::poll_fn(|context| Poll::Ready(cleanup.as_mut().poll(context)))
                 .await
                 .is_pending();
 
         release_tx.send(()).expect("release the in-flight writer");
-        assert!(writer_joined_rx
-            .recv_timeout(Duration::from_secs(2))
+        assert!(tokio::time::timeout(Duration::from_secs(2), writer_joined_rx)
+            .await
+            .expect("joiner completed in time")
             .expect("RequestGuard cleanup joined the writer"));
         assert_eq!(cleanup.await, McpCleanupStatus::Unconfirmed);
         assert!(cleanup_pending);
@@ -1816,7 +2149,7 @@ mod tests {
     async fn full_outbound_queue_returns_explicit_error_without_leaking_waiter() {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let close = close_control(Arc::clone(&pending));
-        let (outbound, receiver) = mpsc::sync_channel(1);
+        let (outbound, mut receiver) = mpsc::channel(1);
         let retained = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
         outbound
             .try_send(OutboundMessage::Notification(retained.clone()))
@@ -1868,21 +2201,19 @@ mod tests {
     async fn aborting_queued_request_inner_future_removes_pending_without_closing_transport() {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let close = close_control(Arc::clone(&pending));
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
-        let (outbound, receiver) = mpsc::sync_channel(2);
-        let barrier = Arc::new(Barrier::new(2));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (outbound, receiver) = mpsc::channel(2);
         let written = Arc::new(Mutex::new(Vec::new()));
         let writer = spawn_writer(
+            &tokio::runtime::Handle::current(),
             BlockingWriter {
                 entered: Some(entered_tx),
-                release: release_rx,
-                blocked: false,
+                release: Some(release_rx),
                 written: Arc::clone(&written),
             },
             receiver,
             Arc::clone(&close),
-            Arc::clone(&barrier),
         );
         let connection = Arc::new(connection(
             outbound.clone(),
@@ -1897,14 +2228,10 @@ mod tests {
         connection
             .notify("notifications/initialized", json!({}))
             .await;
-        barrier.wait();
-        tokio::task::spawn_blocking(move || {
-            entered_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("writer entered the notification write");
-        })
-        .await
-        .expect("writer-entry waiter exits");
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("writer entered within timeout")
+            .expect("writer entered the notification write");
 
         let request_connection = Arc::clone(&connection);
         let request = tokio::spawn(async move {
@@ -1995,12 +2322,10 @@ mod tests {
 
         drop(connection);
         drop(outbound);
-        tokio::task::spawn_blocking(move || writer.join().expect("writer exits after close"))
-            .await
-            .expect("writer-join waiter exits");
+        writer.await.expect("writer exits after close");
 
         assert_eq!(
-            *written.try_lock().expect("writer thread has been joined"),
+            *written.try_lock().expect("writer task has been joined"),
             expected,
             "aborted Queued request must not write tools/call"
         );
@@ -2073,17 +2398,15 @@ mod tests {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let close = close_control(pending);
         let bytes = Arc::new(Mutex::new(Vec::new()));
-        let (outbound, receiver) = mpsc::sync_channel(4);
+        let (outbound, receiver) = mpsc::channel(4);
         // As `connect` wires it: closing wakes the writer blocked on `recv`.
         *lock_mutex(&close.writer_wake) = Some(outbound.clone());
-        let barrier = Arc::new(Barrier::new(2));
         let writer = spawn_writer(
+            &tokio::runtime::Handle::current(),
             RecordingWriter(Arc::clone(&bytes)),
             receiver,
             Arc::clone(&close),
-            Arc::clone(&barrier),
         );
-        barrier.wait();
         let connection = connection(outbound, Arc::clone(&close), Duration::from_secs(5));
 
         connection
@@ -2106,7 +2429,7 @@ mod tests {
         connection
             .send_cancelled(43, &McpInterruption::Cancelled)
             .await;
-        writer.join().expect("writer exits once closed");
+        writer.await.expect("writer exits once closed");
         assert_eq!(lock_mutex(&bytes).len(), before);
     }
 }

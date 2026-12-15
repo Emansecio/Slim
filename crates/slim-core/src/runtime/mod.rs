@@ -253,6 +253,9 @@ pub struct Runtime {
     /// `None` inside means discovery failed; callers fall back to direct
     /// discovery, which owns the error messages.
     skill_discovery_cache: Option<(PathBuf, Option<DiscoveryResult>)>,
+    /// Memoized discovery failure message for the active `cwd`, avoiding
+    /// repeated synchronous disk retries on broken roots.
+    skill_discovery_error: Option<(PathBuf, String)>,
     /// Optional skill discovery inherited from a parent runtime (e.g. ad-hoc
     /// subagents) so the first loop run skips redundant disk scanning.
     preseeded_skill_discovery: Option<(PathBuf, Option<DiscoveryResult>)>,
@@ -293,6 +296,8 @@ pub struct Runtime {
     /// avoiding O(total_events) rescans on every turn.
     known_artifact_ids: std::collections::HashSet<String>,
     known_artifact_scan_offset: usize,
+    known_artifact_restored_synced: bool,
+    subagent_artifact_scan_offset: usize,
     /// Optional session-persistent sticky routing (`x-codex-turn-state` and
     /// `previous_response_id` delta chain) shared across user turns.
     turn_routing: Option<crate::provider::TurnRouting>,
@@ -395,6 +400,7 @@ impl Runtime {
             codemode: codemode::CodeMode::default(),
             token_estimator: AdaptiveTokenEstimator::default(),
             skill_discovery_cache: None,
+            skill_discovery_error: None,
             preseeded_skill_discovery: None,
             preseeded_workspace_snapshot: None,
             presentation_sources: std::collections::HashMap::new(),
@@ -414,6 +420,8 @@ impl Runtime {
             speculative_cancel: None,
             known_artifact_ids: std::collections::HashSet::new(),
             known_artifact_scan_offset: 0,
+            known_artifact_restored_synced: false,
+            subagent_artifact_scan_offset: 0,
             turn_routing: None,
             model_override: None,
             deep_reasoning: false,
@@ -447,11 +455,18 @@ impl Runtime {
         self.speculative_prepared.clear();
     }
 
-    pub(super) fn collect_known_artifact_ids(&mut self) -> std::collections::HashSet<String> {
+    pub(super) fn sync_known_artifact_ids_state(&mut self) {
         let events = self.app.events();
         if events.len() < self.known_artifact_scan_offset {
             self.known_artifact_ids = self.restored_artifact_ids.clone();
             self.known_artifact_scan_offset = 0;
+            self.known_artifact_restored_synced = true;
+        }
+        if !self.known_artifact_restored_synced {
+            for id in &self.restored_artifact_ids {
+                self.known_artifact_ids.insert(id.clone());
+            }
+            self.known_artifact_restored_synced = true;
         }
         for event in &events[self.known_artifact_scan_offset..] {
             if let crate::EventKind::ArtifactStored { id, .. } = &event.kind {
@@ -459,6 +474,10 @@ impl Runtime {
             }
         }
         self.known_artifact_scan_offset = events.len();
+    }
+
+    pub(super) fn collect_known_artifact_ids(&mut self) -> std::collections::HashSet<String> {
+        self.sync_known_artifact_ids_state();
         self.known_artifact_ids.clone()
     }
 
@@ -472,6 +491,7 @@ impl Runtime {
     pub fn restore_artifact_ids(&mut self, ids: &[String]) {
         self.restored_artifact_ids = ids.iter().cloned().collect();
         self.known_artifact_ids.extend(ids.iter().cloned());
+        self.known_artifact_restored_synced = true;
     }
 
     /// Attaches a session-scoped `TurnRouting` so sticky routing headers and

@@ -201,17 +201,52 @@ pub(crate) fn specs_from_config(
     config: &McpConfig,
     workspace: &Path,
     trusted: bool,
-    source: &dyn ValueSource,
+    source: &(dyn ValueSource + Sync),
 ) -> McpLoad {
     let home = home_directory();
     let mut load = McpLoad {
         startup_wait: config.startup_wait(),
         ..McpLoad::default()
     };
-    for (name, server) in &config.servers {
-        let Some((spec, block)) =
-            build_spec(name, server, workspace, trusted, source, home.as_deref())
-        else {
+    let active_count = config
+        .servers
+        .values()
+        .filter(|server| server.enabled && !(server.origin == McpOrigin::Project && !trusted))
+        .count();
+    let built: Vec<(String, Option<(McpServerSpec, Option<McpServerBlock>)>)> = if active_count > 1 {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = config
+                .servers
+                .iter()
+                .map(|(name, server)| {
+                    let home = home.as_deref();
+                    scope.spawn(move || {
+                        (
+                            name.clone(),
+                            build_spec(name, server, workspace, trusted, source, home),
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        })
+    } else {
+        config
+            .servers
+            .iter()
+            .map(|(name, server)| {
+                (
+                    name.clone(),
+                    build_spec(name, server, workspace, trusted, source, home.as_deref()),
+                )
+            })
+            .collect()
+    };
+    for (name, maybe_spec) in built {
+        let Some((spec, block)) = maybe_spec else {
             continue;
         };
         match block {
@@ -219,9 +254,21 @@ pub(crate) fn specs_from_config(
             Some(McpServerBlock::Invalid(error)) => load.invalid.push((name.clone(), error)),
             None => {}
         }
-        load.specs.insert(name.clone(), spec);
+        load.specs.insert(name, spec);
     }
     load
+}
+
+/// Async version of [`load_mcp`] that runs potentially slow `!command`
+/// interpolations off the Tokio runtime worker pool.
+pub(crate) async fn load_mcp_async(
+    workspace: PathBuf,
+    session_trust: bool,
+    host: Option<PathBuf>,
+) -> Result<McpLoad, String> {
+    tokio::task::spawn_blocking(move || load_mcp(&workspace, session_trust, host.as_deref()))
+        .await
+        .map_err(|error| format!("MCP load task failed: {error}"))?
 }
 
 /// Loads layered config for `workspace`, applies the trust decision and

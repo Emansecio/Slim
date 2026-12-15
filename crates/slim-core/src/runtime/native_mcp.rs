@@ -5,12 +5,12 @@ use crate::mcp::{McpProgress, McpProgressSink};
 
 pub(super) mod render;
 mod resources;
-use render::{limit_text, render_call_tool_result, RenderEnv, Rendered};
+use render::{limit_text, render_call_tool_result_offloaded, RenderEnv, Rendered};
 
 pub(super) fn mcp_tool_definition() -> Value {
     let mut definition = json!({
         "name": "mcp",
-        "description": "Discover MCP tools: {list:true} lists servers without connecting; {server,list:true,offset} lists tools lazily; {query,server?,offset?} searches names/descriptions (without server, connected catalogs only); {server,tool,describe:true} returns schemas. {server,tool,arguments:{...}} calls one tool. Use codemode to compose calls and filter structured results before returning a summary.",
+        "description": "MCP gateway: {list:true} servers; {server,list:true,offset?} tools; {query,server?,offset?} search; {server,tool,describe:true} schema; {server,tool,arguments?} call. Prefer codemode for multi-call/filtered MCP.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -38,7 +38,7 @@ const PROGRESS_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_mil
 
 /// Bounded channel feeding progress of one MCP call to the runtime, which
 /// owns the event stream.
-fn progress_channel() -> (McpProgressSink, tokio::sync::mpsc::Receiver<McpProgress>) {
+pub(super) fn progress_channel() -> (McpProgressSink, tokio::sync::mpsc::Receiver<McpProgress>) {
     let (sender, receiver) = tokio::sync::mpsc::channel(PROGRESS_QUEUE_CAPACITY);
     let last_sent = std::sync::Mutex::new(None::<Instant>);
     let sink: McpProgressSink = Arc::new(move |update: McpProgress| {
@@ -67,7 +67,7 @@ fn progress_number(value: f64) -> String {
 }
 
 /// One-line, bounded progress text for the tool progress event.
-fn progress_preview(update: &McpProgress) -> String {
+pub(super) fn progress_preview(update: &McpProgress) -> String {
     let mut preview = match update.total {
         Some(total) if total > 0.0 => format!(
             "progress {}/{} ({:.0}%)",
@@ -175,10 +175,38 @@ pub(super) async fn run_mcp_dispatch_with(
                 .map(Rendered::plain),
             (false, Some(server), Some(tool), false) => {
                 let arguments = Value::Object(args.arguments.unwrap_or_default());
-                let outcome = manager
+                let outcome = match manager
                     .call_with_progress(server, tool, arguments, cancellation.clone(), progress)
                     .await
-                    .map(|value| render_call_tool_result(&value, server, tool, env));
+                {
+                    McpRequestOutcome::Completed(Ok(value)) => McpRequestOutcome::Completed(Ok(
+                        render_call_tool_result_offloaded(
+                            value,
+                            server,
+                            tool,
+                            env.store.cloned(),
+                            env.secrets,
+                            Some(&manager),
+                            env.accepts_tool_result_images,
+                        )
+                        .await,
+                    )),
+                    McpRequestOutcome::Completed(Err(err)) => McpRequestOutcome::Completed(Err(err)),
+                    McpRequestOutcome::InterruptedBeforeSend {
+                        interruption,
+                        cleanup,
+                    } => McpRequestOutcome::InterruptedBeforeSend {
+                        interruption,
+                        cleanup,
+                    },
+                    McpRequestOutcome::OutcomeUncertain {
+                        interruption,
+                        cleanup,
+                    } => McpRequestOutcome::OutcomeUncertain {
+                        interruption,
+                        cleanup,
+                    },
+                };
                 with_usage_hint(&manager, server, tool, outcome, cancellation).await
             }
             _ => McpRequestOutcome::Completed(Err(usage())),
@@ -255,7 +283,12 @@ impl Runtime {
     /// connects lazily on first use; list/describe keep schemas out of the
     /// prompt until the model asks for them. Events use `invocation.name`
     /// (the `mcp` meta-tool), not a per-server tool name.
-    fn mcp_call_allowed(&self, mode: crate::OperatingMode, name: &str, arguments: &str) -> bool {
+    fn mcp_call_allowed_parsed(
+        &self,
+        mode: crate::OperatingMode,
+        name: &str,
+        parsed_gateway_args: Option<&Value>,
+    ) -> bool {
         if mode.allows_mutation() {
             return true;
         }
@@ -270,12 +303,61 @@ impl Runtime {
                 .is_some_and(|(server, _)| self.mcp_readonly_allowlist.contains(&server));
         }
         if name == "mcp" {
-            return serde_json::from_str::<Value>(arguments)
-                .ok()
-                .and_then(|v| v.get("server").and_then(Value::as_str).map(str::to_owned))
-                .is_some_and(|server| self.mcp_readonly_allowlist.contains(&server));
+            return parsed_gateway_args
+                .and_then(|v| v.get("server").and_then(Value::as_str))
+                .is_some_and(|server| self.mcp_readonly_allowlist.contains(server));
         }
         false
+    }
+
+    /// Registers any new secrets held by `self.mcp`, skipping work completely
+    /// when `secrets_generation()` matches `last_gen` or when no secrets exist.
+    pub(super) fn sync_mcp_secrets_from(&mut self, last_gen: Option<u64>) -> Option<u64> {
+        let manager = self.mcp.clone()?;
+        let current_gen = manager.secrets_generation();
+        if last_gen == Some(current_gen) {
+            return Some(current_gen);
+        }
+        let values = manager.sensitive_values_shared();
+        for value in values.iter() {
+            if !value.is_empty() && !self.sensitive_values.0.iter().any(|item| item == value) {
+                self.register_sensitive_value(value.clone());
+            }
+        }
+        Some(current_gen)
+    }
+
+    /// Checks whether a call is allowed by `mode` / `mcp_readonly_allowlist`
+    /// without reparsing gateway JSON arguments.
+    pub(super) fn is_mcp_call_allowed(
+        &self,
+        mode: crate::OperatingMode,
+        name: &str,
+        arguments: &str,
+    ) -> bool {
+        let parsed = (name == "mcp")
+            .then(|| serde_json::from_str::<Value>(arguments).ok())
+            .flatten();
+        self.mcp_call_allowed_parsed(mode, name, parsed.as_ref())
+    }
+
+    pub(super) fn promote_mcp_direct_tool(&mut self, name: &str, parsed_gateway_args: Option<&Value>) {
+        if is_direct_mcp_call(name) {
+            self.promoted_direct_mcp_tools.insert(name.to_owned());
+        } else if name == "mcp" {
+            if let (Some(parsed), Some(manager)) = (parsed_gateway_args, self.mcp.as_ref()) {
+                if let (Some(srv), Some(tl)) = (
+                    parsed.get("server").and_then(Value::as_str),
+                    parsed.get("tool").and_then(Value::as_str),
+                ) {
+                    for direct in manager.direct_tools().iter() {
+                        if direct.server == srv && direct.tool == tl {
+                            self.promoted_direct_mcp_tools.insert(direct.name.clone());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(super) async fn execute_mcp(
@@ -294,13 +376,21 @@ impl Runtime {
             .unwrap_or_default();
         let mut blobs = Vec::new();
         let store = self.artifact_store.clone();
-        self.refresh_mcp_secrets();
+        let secrets_gen = self.sync_mcp_secrets_from(None);
         let secrets = self.sensitive_values.0.clone();
-        let mut result = if self.mcp_call_allowed(mode, invocation.name, invocation.arguments) {
+        let parsed_gateway_args = (invocation.name == "mcp")
+            .then(|| serde_json::from_str::<Value>(invocation.arguments).ok())
+            .flatten();
+        let mut result = if self.mcp_call_allowed_parsed(
+            mode,
+            invocation.name,
+            parsed_gateway_args.as_ref(),
+        ) {
             let (sink, mut updates) = progress_channel();
             let env = RenderEnv {
                 store: store.as_ref(),
                 secrets: &secrets,
+                accepts_tool_result_images: self.accepts_tool_result_images,
             };
             let dispatch = run_mcp_route(
                 self.mcp.clone(),
@@ -335,29 +425,10 @@ impl Runtime {
             if let Some(error) = progress_error {
                 return Err(error);
             }
-            self.refresh_mcp_secrets();
+            self.sync_mcp_secrets_from(secrets_gen);
             let (result, created) = result;
             blobs = created;
-            if is_direct_mcp_call(invocation.name) {
-                self.promoted_direct_mcp_tools
-                    .insert(invocation.name.to_owned());
-            } else if invocation.name == "mcp" {
-                if let (Ok(parsed), Some(manager)) = (
-                    serde_json::from_str::<Value>(invocation.arguments),
-                    self.mcp.as_ref(),
-                ) {
-                    if let (Some(srv), Some(tl)) = (
-                        parsed.get("server").and_then(Value::as_str),
-                        parsed.get("tool").and_then(Value::as_str),
-                    ) {
-                        for direct in manager.direct_tools().iter() {
-                            if direct.server == srv && direct.tool == tl {
-                                self.promoted_direct_mcp_tools.insert(direct.name.clone());
-                            }
-                        }
-                    }
-                }
-            }
+            self.promote_mcp_direct_tool(invocation.name, parsed_gateway_args.as_ref());
             result
         } else {
             ToolResult::fail(
@@ -365,14 +436,17 @@ impl Runtime {
                 format!("{} is only available in Auto mode", invocation.name),
             )
         };
-        let is_resource_listing = invocation.name == "mcp"
-            && serde_json::from_str::<Value>(invocation.arguments)
-                .ok()
-                .is_some_and(|v| {
-                    v.get("resources").and_then(Value::as_bool) == Some(true)
-                        || v.get("resource_templates").and_then(Value::as_bool) == Some(true)
-                });
-        blobs.extend(self.bound_mcp_output(&mut result, !is_resource_listing));
+        if result.success {
+            register_mcp_image_paths_async(&self.tools, &result.output).await;
+        }
+        let is_resource_listing = parsed_gateway_args.as_ref().is_some_and(|v| {
+            v.get("resources").and_then(Value::as_bool) == Some(true)
+                || v.get("resource_templates").and_then(Value::as_bool) == Some(true)
+        });
+        blobs.extend(
+            self.bound_mcp_output_async(&mut result, !is_resource_listing)
+                .await,
+        );
         for handle in blobs {
             let carrier = ToolResult {
                 artifact: Some(handle),
@@ -394,7 +468,7 @@ impl Runtime {
         next_seq: &mut u64,
     ) -> Result<Vec<(usize, ToolResult)>, ProviderError> {
         self.ensure_not_cancelled()?;
-        self.refresh_mcp_secrets();
+        let secrets_gen = self.sync_mcp_secrets_from(None);
         let manager = self.mcp.clone();
         let store = self.artifact_store.clone();
         let secrets = self.sensitive_values.0.clone();
@@ -414,7 +488,7 @@ impl Runtime {
             let inv = ToolInvocation::provider(batch_id, call);
             let started_at = self.begin_tool(inv, next_seq)?;
             begun_list.push((pos, idx, started_at));
-            if !self.mcp_call_allowed(mode, &call.name, &call.arguments) {
+            if !self.is_mcp_call_allowed(mode, &call.name, &call.arguments) {
                 outcomes[pos] = Some((
                     ToolResult::fail(&call.name, format!("{} is only available in Auto mode", call.name)),
                     Vec::new(),
@@ -429,6 +503,7 @@ impl Runtime {
             let env = RenderEnv {
                 store: store.as_ref(),
                 secrets: &secrets,
+                accepts_tool_result_images: self.accepts_tool_result_images,
             };
             let mut completed = futures_util::stream::iter(runnable.into_iter().map(
                 |(pos, name, arguments)| {
@@ -453,7 +528,7 @@ impl Runtime {
             while let Some((pos, outcome)) = completed.next().await {
                 outcomes[pos] = Some(outcome);
             }
-            self.refresh_mcp_secrets();
+            self.sync_mcp_secrets_from(secrets_gen);
         }
 
         let mut results = Vec::with_capacity(indices.len());
@@ -461,7 +536,10 @@ impl Runtime {
             let (mut result, mut blobs) = outcomes[pos]
                 .take()
                 .unwrap_or_else(|| (ToolResult::fail(&calls[idx].name, "mcp call did not complete"), Vec::new()));
-            blobs.extend(self.bound_mcp_output(&mut result, true));
+            if result.success {
+                register_mcp_image_paths_async(&self.tools, &result.output).await;
+            }
+            blobs.extend(self.bound_mcp_output_async(&mut result, true).await);
             for handle in blobs {
                 let carrier = ToolResult {
                     artifact: Some(handle),
@@ -476,56 +554,21 @@ impl Runtime {
         Ok(results)
     }
 
-    /// Applies the inline budget to a result's text: the redacted text is
-    /// stored whole and the model sees its head and tail with the artifact's
-    /// pointer. Redaction comes first so the stored copy holds no secrets.
-    /// Returns the artifact, which the caller announces.
-    fn bound_mcp_output(
+    /// Applies the inline budget to a result's text, offloading `ArtifactStore::put`
+    /// to a blocking worker when disk I/O is needed. Redaction comes first so the
+    /// stored copy holds no secrets. Returns the artifact, which the caller announces.
+    pub(super) async fn bound_mcp_output_async(
         &self,
         result: &mut ToolResult,
         allow_json_distill: bool,
     ) -> Option<ArtifactHandle> {
-        let redacted = self.redact_sensitive(&result.output);
-        if allow_json_distill {
-            if let Some(distilled) = super::distill::distill_json_for_model(&redacted) {
-                let raw_artifact = self
-                    .artifact_store
-                    .as_ref()
-                    .and_then(|store| store.put("mcp-output", redacted.as_bytes()).ok());
-                let saved_pct = 100usize.saturating_sub(
-                    distilled
-                        .distilled_bytes
-                        .saturating_mul(100)
-                        .checked_div(distilled.original_bytes.max(1))
-                        .unwrap_or(100),
-                );
-                let mut annotated = if let Some(handle) = &raw_artifact {
-                    format!(
-                        "[distilled {}: {} -> {} bytes (-{saved_pct}%); full JSON in artifact id={}]\n{}",
-                        distilled.kind,
-                        distilled.original_bytes,
-                        distilled.distilled_bytes,
-                        handle.id,
-                        distilled.text
-                    )
-                } else {
-                    format!(
-                        "[distilled {}: {} -> {} bytes (-{saved_pct}%)]\n{}",
-                        distilled.kind,
-                        distilled.original_bytes,
-                        distilled.distilled_bytes,
-                        distilled.text
-                    )
-                };
-                let limited = limit_text(annotated, None);
-                annotated = limited.inline;
-                result.output = annotated;
-                return raw_artifact;
-            }
-        }
-        let limited = limit_text(redacted, self.artifact_store.as_ref());
-        result.output = limited.inline;
-        limited.artifact
+        bound_mcp_output_with_store(
+            &self.sensitive_values.0,
+            self.artifact_store.clone(),
+            result,
+            allow_json_distill,
+        )
+        .await
     }
 
     /// Surfaces one server progress update as a transient, redacted tool
@@ -552,8 +595,225 @@ impl Runtime {
     }
 }
 
+/// Applies the inline budget to an MCP result's text, offloading any
+/// `ArtifactStore::put` call off the async worker thread.
+pub(super) async fn bound_mcp_output_with_store(
+    sensitive_values: &[String],
+    store: Option<ArtifactStore>,
+    result: &mut ToolResult,
+    allow_json_distill: bool,
+) -> Option<ArtifactHandle> {
+    let redacted = super::redact_values(sensitive_values, &result.output);
+    if allow_json_distill {
+        if let Some(distilled) = super::distill::distill_json_for_model(&redacted) {
+            let raw_artifact = if let Some(store) = store {
+                let bytes = redacted.into_bytes();
+                tokio::task::spawn_blocking(move || store.put("mcp-output", &bytes).ok())
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let saved_pct = 100usize.saturating_sub(
+                distilled
+                    .distilled_bytes
+                    .saturating_mul(100)
+                    .checked_div(distilled.original_bytes.max(1))
+                    .unwrap_or(100),
+            );
+            let annotated = if let Some(handle) = &raw_artifact {
+                format!(
+                    "[distilled {}: {} -> {} bytes (-{saved_pct}%); full JSON in artifact id={}]\n{}",
+                    distilled.kind,
+                    distilled.original_bytes,
+                    distilled.distilled_bytes,
+                    handle.id,
+                    distilled.text
+                )
+            } else {
+                format!(
+                    "[distilled {}: {} -> {} bytes (-{saved_pct}%)]\n{}",
+                    distilled.kind,
+                    distilled.original_bytes,
+                    distilled.distilled_bytes,
+                    distilled.text
+                )
+            };
+            let limited = limit_text(annotated, None);
+            result.output = limited.inline;
+            return raw_artifact;
+        }
+    }
+    if redacted.len() <= render::MCP_INLINE_TEXT_BYTES || store.is_none() {
+        let limited = limit_text(redacted, None);
+        result.output = limited.inline;
+        return limited.artifact;
+    }
+    let store = store.expect("checked Some above");
+    match tokio::task::spawn_blocking(move || limit_text(redacted, Some(&store))).await {
+        Ok(limited) => {
+            result.output = limited.inline;
+            limited.artifact
+        }
+        Err(_) => {
+            let limited = limit_text(super::redact_values(sensitive_values, &result.output), None);
+            result.output = limited.inline;
+            None
+        }
+    }
+}
+
+fn has_mcp_image_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("gif")
+                || ext.eq_ignore_ascii_case("webp")
+                || ext.eq_ignore_ascii_case("bmp")
+        })
+}
+
+/// Extracts candidate absolute local file paths or `file://` URIs whose
+/// extension matches a supported image format, without touching the filesystem.
+fn collect_mcp_image_candidates(output: &str) -> Vec<String> {
+    if (!output.contains('/') && !output.contains('\\') && !output.contains("file://"))
+        || !output.contains('.')
+    {
+        return Vec::new();
+    }
+    let mut candidates = std::collections::HashSet::new();
+    let mut consider = |raw: &str| {
+        if candidates.len() >= 128 {
+            return;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 4096 {
+            return;
+        }
+        let path_str = decode_file_uri_path(trimmed).unwrap_or_else(|| trimmed.to_owned());
+        if Path::new(&path_str).is_absolute() && has_mcp_image_extension(&path_str) {
+            candidates.insert(path_str);
+            return;
+        }
+        let cleaned = trimmed.trim_end_matches(['.', ':']);
+        if cleaned != trimmed
+            && Path::new(cleaned).is_absolute()
+            && has_mcp_image_extension(cleaned)
+        {
+            candidates.insert(cleaned.to_owned());
+        }
+    };
+
+    for quote in ['"', '\'', '`'] {
+        let mut rest = output;
+        while let Some(start) = rest.find(quote) {
+            let after_start = &rest[start + quote.len_utf8()..];
+            let Some(end) = after_start.find(quote) else {
+                break;
+            };
+            let inner = &after_start[..end];
+            if !inner.contains('\n') && !inner.contains('\r') {
+                if quote == '"' && inner.contains('\\') {
+                    if let Ok(unescaped) = serde_json::from_str::<String>(&format!("\"{inner}\"")) {
+                        consider(&unescaped);
+                    }
+                }
+                consider(inner);
+            }
+            rest = &after_start[end + quote.len_utf8()..];
+        }
+    }
+
+    let mut rest = output;
+    while let Some(idx) = rest.find("file://") {
+        let slice = &rest[idx..];
+        let end = slice
+            .find(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '"' | '\'' | '`' | '<' | '>' | '[' | ']' | '{' | '}' | ',' | ';'
+                    )
+            })
+            .unwrap_or(slice.len());
+        consider(&slice[..end]);
+        rest = &slice[end.max(7)..];
+    }
+
+    for token in output.split(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+            )
+    }) {
+        consider(token);
+    }
+
+    candidates.into_iter().collect()
+}
+
+/// Scans rendered MCP tool output for absolute local file paths or `file://`
+/// URIs referencing existing PNG/JPEG/GIF/WebP/BMP files, filtering by image
+/// extension before probing disk off the async worker.
+pub(super) async fn register_mcp_image_paths_async(tools: &ToolRegistry, output: &str) {
+    let candidates = collect_mcp_image_candidates(output);
+    if candidates.is_empty() {
+        return;
+    }
+    let tools = tools.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        for candidate in candidates {
+            let _ = tools.allow_mcp_image_path(Path::new(&candidate));
+        }
+    })
+    .await;
+}
+
+fn decode_file_uri_path(raw: &str) -> Option<String> {
+    let rest = raw
+        .strip_prefix("file://localhost")
+        .or_else(|| raw.strip_prefix("file://"))?;
+    let path_part = rest.split(['?', '#']).next()?;
+    if !path_part.starts_with('/') {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(path_part.len());
+    let raw_bytes = path_part.as_bytes();
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%' && i + 2 < raw_bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (raw_bytes[i + 1] as char).to_digit(16),
+                (raw_bytes[i + 2] as char).to_digit(16),
+            ) {
+                bytes.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(raw_bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    #[cfg(windows)]
+    {
+        let stripped = decoded.strip_prefix('/').unwrap_or(&decoded);
+        if stripped.as_bytes().get(1) == Some(&b':') {
+            return Some(stripped.to_owned());
+        }
+    }
+    Some(decoded)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::render::render_call_tool_result;
     use super::*;
     use std::sync::atomic::AtomicBool;
 
@@ -1038,6 +1298,7 @@ mod tests {
         let env = RenderEnv {
             store: Some(&store),
             secrets: &secrets,
+            ..RenderEnv::default()
         };
         let (_, blobs) = run_mcp_dispatch_with(
             Some(manager),
@@ -1075,6 +1336,7 @@ mod tests {
         let env = RenderEnv {
             store: Some(&store),
             secrets: &[],
+            ..RenderEnv::default()
         };
         let (result, blobs) = run_mcp_dispatch_with(
             Some(manager.clone()),
@@ -1284,5 +1546,149 @@ mod tests {
         );
         assert!(!rendered.success);
         assert_eq!(rendered.text, "tool failed");
+    }
+
+    #[tokio::test]
+    async fn execute_mcp_allowlists_observed_image_paths_and_honors_provider_image_support() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ws = std::env::temp_dir().join(format!("slim-rt-mcp-ws-{}-{nonce}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("slim-rt-mcp-out-{}-{nonce}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(10u32.to_be_bytes());
+        png.extend(12u32.to_be_bytes());
+        let shot = outside.join("screen shot.png");
+        let sibling = outside.join("other.png");
+        std::fs::write(&shot, &png).unwrap();
+        std::fs::write(&sibling, &png).unwrap();
+
+        let file_uri = format!(
+            "file://{}",
+            shot.to_string_lossy().replace(' ', "%20")
+        );
+        let inline_b64 = crate::provider::encode_standard_base64(&png);
+        let server = ScriptedConnection::new(move |method, params| match (method, params["name"].as_str()) {
+            ("tools/call", Some("shot_path")) => Ok(json!({
+                "content": [
+                    {"type": "text", "text": format!("Saved screenshot at \"{file_uri}\"")}
+                ]
+            })),
+            ("tools/call", Some("shot_inline")) => Ok(json!({
+                "content": [
+                    {"type": "image", "mimeType": "image/png", "data": inline_b64}
+                ]
+            })),
+            _ => unreachable!(),
+        });
+        let manager = manager_with(vec![("browser", server)]);
+
+        let mut runtime = Runtime::new();
+        runtime.mcp = Some(manager);
+
+        let args_path = json!({"server": "browser", "tool": "shot_path", "arguments": {}}).to_string();
+        let (mcp_out, _) = runtime
+            .execute_mcp(
+                crate::OperatingMode::Auto,
+                ToolInvocation {
+                    batch_id: "b1",
+                    call_id: "c1",
+                    name: "mcp",
+                    arguments: &args_path,
+                },
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(mcp_out.success, "{}", mcp_out.output);
+
+        // Observed MCP image path outside workspace can now be read via native `read`.
+        let read_ok = runtime.tools.execute(
+            crate::OperatingMode::Auto,
+            &ws,
+            "read",
+            &json!({"path": shot.to_string_lossy()}).to_string(),
+        );
+        assert!(read_ok.success, "{}", read_ok.output);
+        assert_eq!(read_ok.media.len(), 1);
+
+        // Unobserved sibling file in the exact same temp directory stays rejected.
+        let read_sibling = runtime.tools.execute(
+            crate::OperatingMode::Auto,
+            &ws,
+            "read",
+            &json!({"path": sibling.to_string_lossy()}).to_string(),
+        );
+        assert!(!read_sibling.success, "{}", read_sibling.output);
+
+        // When provider rejects tool-result images, MCP inline image fails fast.
+        runtime.set_accepts_tool_result_images(false);
+        let args_inline =
+            json!({"server": "browser", "tool": "shot_inline", "arguments": {}}).to_string();
+        let (inline_rejected, _) = runtime
+            .execute_mcp(
+                crate::OperatingMode::Auto,
+                ToolInvocation {
+                    batch_id: "b2",
+                    call_id: "c2",
+                    name: "mcp",
+                    arguments: &args_inline,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(inline_rejected.success, "{}", inline_rejected.output);
+        assert!(inline_rejected.media.is_empty());
+        assert!(
+            inline_rejected
+                .output
+                .contains("this provider does not accept images in tool results"),
+            "{}",
+            inline_rejected.output
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn image_candidate_collector_filters_by_image_extension_before_disk_probing() {
+        let output = r#"{"url":"https://example.com/api/v1/items","src":"/Users/dev/app/main.rs","cfg":"/etc/hosts","json":"/tmp/data.json","img1":"/tmp/shot.png","img2":"file:///tmp/my%20pic.WEBP","img3":"/tmp/banner.JPEG."}"#;
+        let candidates = collect_mcp_image_candidates(output);
+        assert!(candidates.contains(&"/tmp/shot.png".to_owned()), "{candidates:?}");
+        assert!(candidates.contains(&"/tmp/my pic.WEBP".to_owned()), "{candidates:?}");
+        assert!(candidates.contains(&"/tmp/banner.JPEG".to_owned()), "{candidates:?}");
+        assert!(
+            !candidates.iter().any(|c| c.ends_with(".rs") || c.ends_with(".json") || c.ends_with("hosts")),
+            "non-image paths must be filtered out before touching disk: {candidates:?}"
+        );
+        // Output with no image paths yields zero candidates.
+        assert!(collect_mcp_image_candidates("{\"path\":\"/usr/local/bin/slim\",\"files\":[\"/a/b/c.txt\"]}").is_empty());
+    }
+
+    #[tokio::test]
+    async fn bound_mcp_output_always_redacts_and_bounds_even_without_store() {
+        let mut huge = "prefix-".to_owned();
+        huge.push_str(&"a".repeat(20 * 1024));
+        huge.push_str("secret-token-xyz");
+        let mut result = ToolResult::ok("mcp", huge);
+        let artifact = bound_mcp_output_with_store(
+            &["secret-token-xyz".to_owned()],
+            None,
+            &mut result,
+            false,
+        )
+        .await;
+        assert!(artifact.is_none());
+        assert!(!result.output.contains("secret-token-xyz"));
+        assert!(result.output.len() <= render::MCP_INLINE_TEXT_BYTES + 256);
     }
 }

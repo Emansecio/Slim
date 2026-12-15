@@ -813,3 +813,42 @@ async fn two_processes_refreshing_a_rotating_token_spend_it_once() {
     assert_eq!(stored.tokens.unwrap().access_token, "at-1");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn login_honors_precancelled_watch_and_ignores_false_resets() {
+    struct TestNoBrowser;
+    impl BrowserLauncher for TestNoBrowser {
+        fn open(&self, _url: &str) -> Result<(), OAuthError> {
+            Ok(())
+        }
+    }
+    let world = World::new();
+    let store = Arc::new(slim_core::mcp::MemoryOAuthStore::new());
+    let auth = Arc::new(
+        McpAuth::new("srv", &world.mcp_url(), McpOAuthSpec::default(), store).unwrap(),
+    );
+    let (cancel_tx, cancel_rx) = watch::channel(true);
+    let err = login(
+        &auth,
+        LoginOptions {
+            timeout: Duration::from_secs(5),
+            browser: Arc::new(TestNoBrowser),
+            notify: Arc::new(|_| {}),
+            pasted: None,
+            cancel: cancel_rx,
+        },
+    )
+    .await
+    .expect_err("already-cancelled watch must cancel immediately");
+    assert_eq!(err, LoginError::Cancelled);
+    drop(cancel_tx);
+
+    let (_tx2, mut rx2) = watch::channel(false);
+    let _ = _tx2.send(false);
+    // Sending `false` must not trigger `wait_cancelled`.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), wait_cancelled(&mut rx2))
+            .await
+            .is_err()
+    );
+}

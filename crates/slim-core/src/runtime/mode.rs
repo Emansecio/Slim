@@ -15,27 +15,39 @@ pub(super) const CHANNEL_MARKER: &str = "\n\nHarness channel:";
 
 const PROJECTION_CACHE_BYTES: usize = 1024 * 1024;
 const PROJECTION_CACHE_ENTRIES: usize = 64;
-/// Smaller `write`, `patch` or `codemode` arguments are not worth eliding.
-const MIN_ELIDED_WRITE_BYTES: usize = 1536;
-const MIN_ELIDED_PATCH_BYTES: usize = 1536;
-const MIN_ELIDED_CODEMODE_BYTES: usize = 384;
+/// Smaller `write`, `patch`, `subagent`, `mcp` or `codemode` arguments are not worth eliding.
+const MIN_ELIDED_WRITE_BYTES: usize = 512;
+const MIN_ELIDED_PATCH_BYTES: usize = 512;
+const MIN_ELIDED_SUBAGENT_BYTES: usize = 512;
+const MIN_ELIDED_MCP_BYTES: usize = 512;
+const MIN_ELIDED_CODEMODE_BYTES: usize = 96;
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+type ProjectionCacheKey = (String, u64, usize);
 
 struct CachedWrite {
-    id: String,
-    arguments: String,
     receipt: String,
     projected: String,
 }
 
 impl CachedWrite {
-    fn bytes(&self) -> usize {
-        self.id.len() + self.arguments.len() + self.receipt.len() + self.projected.len()
+    fn bytes(&self, key_id_len: usize) -> usize {
+        key_id_len + self.receipt.len() + self.projected.len()
     }
 }
 
 #[derive(Default)]
 pub(super) struct WriteProjectionCache {
-    entries: Vec<CachedWrite>,
+    entries: std::collections::HashMap<ProjectionCacheKey, CachedWrite>,
     bytes: usize,
 }
 
@@ -45,22 +57,30 @@ impl WriteProjectionCache {
         self.bytes = 0;
     }
 
-    fn insert(&mut self, id: &str, arguments: &str, receipt: String, projected: &str) {
-        let bytes = id.len() + arguments.len() + receipt.len() + projected.len();
+    fn get(&self, id: &str, args_hash: u64, args_len: usize) -> Option<&CachedWrite> {
+        self.entries.get(&(id.to_owned(), args_hash, args_len))
+    }
+
+    fn insert(&mut self, id: &str, args_hash: u64, args_len: usize, receipt: String, projected: &str) {
+        let bytes = id.len() + receipt.len() + projected.len();
         // Keep entries reused by the next forward scan; FIFO would thrash when
-        // the history exceeds the cap. Check capacity before copying arguments.
+        // the history exceeds the cap. Check capacity before inserting.
         if self.entries.len() >= PROJECTION_CACHE_ENTRIES
             || self.bytes + bytes > PROJECTION_CACHE_BYTES
         {
             return;
         }
+        let key = (id.into(), args_hash, args_len);
+        if let Some(prev) = self.entries.insert(
+            key,
+            CachedWrite {
+                receipt,
+                projected: projected.into(),
+            },
+        ) {
+            self.bytes = self.bytes.saturating_sub(prev.bytes(id.len()));
+        }
         self.bytes += bytes;
-        self.entries.push(CachedWrite {
-            id: id.into(),
-            arguments: arguments.into(),
-            receipt,
-            projected: projected.into(),
-        });
     }
 }
 
@@ -122,6 +142,13 @@ impl ChannelFrame {
             .or_else(|| messages.iter().rposition(|message| message.role == "user"))
     }
 
+    /// Whether the most recent prior anchor already carried `text` verbatim.
+    pub(super) fn matches_latest_prior(&self, text: &str) -> bool {
+        self.prior
+            .last()
+            .is_some_and(|(_, prior_text)| prior_text == text)
+    }
+
     /// The exact text the overlay appends to this frame's anchor.
     pub(super) fn applied_text(&self, mode: crate::OperatingMode, can_ask: bool) -> String {
         let mut text = channel_stanza(mode, can_ask).to_owned();
@@ -134,7 +161,7 @@ impl ChannelFrame {
             text.push_str(block);
         }
         if self.subagents && mode != crate::OperatingMode::Code {
-            text.push_str("\n\nAd-hoc subagents: you may call `subagent` (up to 6 concurrently in one turn or with `background: true`) to parallelize independent analyses, exploration, audits, or edits using the conversation's active model (`model_tier` defaults to `\"same\"`; opt into `\"fast\"` or `\"deep\"`, `isolation: \"worktree\"`, `output_format`, `max_result_chars`, `fork_context: true`, `max_tokens`, `timeout_ms`). Use `subagent_control` to check status, wait, pause, resume (even after completion with `id` + `message` preserving transcript/cache), message (`steer`/`queue`), or cancel.");
+            text.push_str("\n\nAd-hoc subagents: call `subagent` (<=6 parallel) and `subagent_control` to parallelize independent work.");
         }
         text
     }
@@ -152,6 +179,7 @@ impl<'a> ChannelOverlay<'a> {
     /// Applies the channel stanza and MCP awareness block at the frame's
     /// message (Code/Auto), stripping prior stale stanzas and restoring them on
     /// drop. Without a usable anchor the newest user message carries them.
+    #[cfg(test)]
     pub(super) fn apply_with_mcp(
         messages: &'a mut [ProviderMessage],
         mode: crate::OperatingMode,
@@ -159,7 +187,18 @@ impl<'a> ChannelOverlay<'a> {
         cache: Option<&mut WriteProjectionCache>,
         frame: &ChannelFrame,
     ) -> Self {
-        let original_arguments = project_completed_writes(messages, cache);
+        Self::apply_with_mcp_and_cache_policy(messages, mode, can_ask, cache, frame, true)
+    }
+
+    pub(super) fn apply_with_mcp_and_cache_policy(
+        messages: &'a mut [ProviderMessage],
+        mode: crate::OperatingMode,
+        can_ask: bool,
+        cache: Option<&mut WriteProjectionCache>,
+        frame: &ChannelFrame,
+        allow_delayed_elision: bool,
+    ) -> Self {
+        let original_arguments = project_completed_writes(messages, cache, allow_delayed_elision);
         let current = frame.current_anchor(messages);
         let targets = frame
             .prior
@@ -170,10 +209,16 @@ impl<'a> ChannelOverlay<'a> {
             .map(|(index, text)| (*index, text.as_str()))
             .collect::<Vec<_>>();
         let current_text = frame.applied_text(mode, can_ask);
-        let mut applied = Vec::with_capacity(targets.len() + 1);
+        // If the most recent prior anchor already carries the exact same stanza
+        // (same mode, ask_question availability, MCP block, and subagent flag),
+        // avoid re-appending an identical copy on follow-up user turns while
+        // keeping every prior anchor intact for prompt-cache stability.
+        let current_needed = current
+            .filter(|_| targets.last().map(|(_, text)| *text) != Some(current_text.as_str()));
+        let mut applied = Vec::with_capacity(targets.len() + usize::from(current_needed.is_some()));
         for (index, text) in targets
             .into_iter()
-            .chain(current.map(|index| (index, current_text.as_str())))
+            .chain(current_needed.map(|index| (index, current_text.as_str())))
         {
             let content = &mut messages[index].content;
             if let Some(at) = content.find(CHANNEL_MARKER) {
@@ -206,23 +251,126 @@ impl Drop for ChannelOverlay<'_> {
     }
 }
 
+struct ToolResultIndex<'a> {
+    by_call: std::collections::HashMap<(&'a str, &'a str), Vec<(usize, &'a str)>>,
+    assistant_after: Vec<usize>,
+}
+
+impl<'a> ToolResultIndex<'a> {
+    fn build(messages: &'a [ProviderMessage]) -> Self {
+        let mut by_call: std::collections::HashMap<(&'a str, &'a str), Vec<(usize, &'a str)>> =
+            std::collections::HashMap::new();
+        for (idx, message) in messages.iter().enumerate() {
+            if message.role == "tool" {
+                if let (Some(name), Some(call_id)) =
+                    (message.name.as_deref(), message.tool_call_id.as_deref())
+                {
+                    by_call
+                        .entry((name, call_id))
+                        .or_default()
+                        .push((idx, message.content.as_str()));
+                }
+            }
+        }
+        let mut assistant_after = vec![0usize; messages.len()];
+        let mut seen_assistants = 0usize;
+        for idx in (0..messages.len()).rev() {
+            assistant_after[idx] = seen_assistants;
+            if messages[idx].role == "assistant" {
+                seen_assistants += 1;
+            }
+        }
+        Self {
+            by_call,
+            assistant_after,
+        }
+    }
+}
+
+fn is_projectable_mcp_name(name: &str) -> bool {
+    name == "mcp" || name.starts_with("mcp__")
+}
+
+fn mcp_result_succeeded(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    if trimmed.is_empty() || trimmed.contains("\"isError\":true") {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.starts_with("error:")
+        && !lower.starts_with("invalid ")
+        && !lower.starts_with("mcp ")
+        && !lower.starts_with("mcp tool")
+        && !lower.starts_with("failed")
+        && !lower.starts_with("refused")
+        && !lower.starts_with("denied")
+        && !lower.starts_with("timeout")
+        && !lower.starts_with("timed out")
+}
+
+fn tool_result_matches_success(call_name: &str, content: &str, receipt: &str) -> bool {
+    match call_name {
+        "write" => content.starts_with("written ") && content.contains(receipt),
+        "patch" => content.starts_with("patched "),
+        "subagent" => {
+            let lower = content.trim_start().to_ascii_lowercase();
+            let header_line = lower.lines().next().unwrap_or("");
+            !lower.is_empty()
+                && !lower.starts_with("error:")
+                && !lower.starts_with("invalid ")
+                && !lower.starts_with("argumentos inválidos")
+                && !lower.starts_with("argumentos invalidos")
+                && !lower.starts_with("subagent failed")
+                && !lower.starts_with("subagents are not")
+                && !lower.starts_with("subagents cannot")
+                && !lower.starts_with("subagentes não ")
+                && !lower.starts_with("subagentes nao ")
+                && !lower.starts_with("subagentes indisponíveis")
+                && !lower.starts_with("subagentes indisponiveis")
+                && !(lower.starts_with("subagente ") && header_line.contains("desapareceu"))
+                && !(header_line.starts_with("[subagent ")
+                    && (header_line.contains("] falhou")
+                        || header_line.contains("] cancelado")
+                        || header_line.contains("] interrompido")
+                        || header_line.contains("] espera interrompida")))
+        }
+        "codemode" | "batch_code" => {
+            !content.starts_with("codemode failed after ")
+                && !content.starts_with("batch_code failed after ")
+                && !content.starts_with("codemode is not available ")
+                && !content.starts_with("batch_code is disabled")
+        }
+        name if is_projectable_mcp_name(name) => mcp_result_succeeded(content),
+        _ => false,
+    }
+}
+
 // Change only the provider view, never the transcript, journal or execution input.
 // Require the native success receipt to match the payload; errors and incomplete
 // calls must retain their content for recovery. Small writes are not worth eliding.
 fn project_completed_writes(
     messages: &mut [ProviderMessage],
     mut cache: Option<&mut WriteProjectionCache>,
+    allow_delayed_elision: bool,
 ) -> Vec<(usize, usize, String)> {
     if let Some(cache) = &mut cache {
         reconcile_cache(cache, messages);
     }
+    let result_index = ToolResultIndex::build(messages);
     let mut replacements = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         if message.role != "assistant" {
             continue;
         }
         for (call_index, call) in message.tool_calls.iter().enumerate() {
-            if let Some(projected) = project_call(messages, index, call, cache.as_deref_mut()) {
+            if let Some(projected) = project_call_indexed(
+                messages,
+                Some(&result_index),
+                index,
+                call,
+                cache.as_deref_mut(),
+                allow_delayed_elision,
+            ) {
                 replacements.push((index, call_index, projected));
             }
         }
@@ -238,63 +386,81 @@ fn project_completed_writes(
 
 /// Compaction or revised history must free capacity for current writes.
 fn reconcile_cache(cache: &mut WriteProjectionCache, messages: &[ProviderMessage]) {
-    cache.entries.retain(|entry| {
-        messages.iter().any(|message| {
-            message.tool_calls.iter().any(|call| {
-                call.id == entry.id
-                    && call.arguments.len() == entry.arguments.len()
-                    && call.arguments == entry.arguments
-            })
-        })
-    });
-    cache.bytes = cache.entries.iter().map(CachedWrite::bytes).sum();
+    if cache.entries.is_empty() {
+        return;
+    }
+    let mut present: std::collections::HashSet<(&str, u64, usize)> =
+        std::collections::HashSet::with_capacity(cache.entries.len());
+    for message in messages {
+        if message.role != "assistant" {
+            continue;
+        }
+        for call in &message.tool_calls {
+            present.insert((
+                call.id.as_str(),
+                fnv1a_64(call.arguments.as_bytes()),
+                call.arguments.len(),
+            ));
+        }
+    }
+    cache
+        .entries
+        .retain(|(id, hash, len), _| present.contains(&(id.as_str(), *hash, *len)));
+    cache.bytes = cache
+        .entries
+        .iter()
+        .map(|((id, _, _), entry)| entry.bytes(id.len()))
+        .sum();
 }
 
-/// The elided arguments for a completed large `write` or `codemode` call (in
-/// `messages[index]`), or `None` when it must stay verbatim. A fresh
-/// projection is remembered in `cache`.
-fn project_call(
+/// The elided arguments for a completed large `write`, `patch`, `subagent`,
+/// `codemode`, or `mcp` call (in `messages[index]`), or `None` when it must
+/// stay verbatim. A fresh projection is remembered in `cache`.
+fn project_call_indexed(
     messages: &[ProviderMessage],
+    result_index: Option<&ToolResultIndex<'_>>,
     index: usize,
     call: &ProviderToolCall,
     cache: Option<&mut WriteProjectionCache>,
+    allow_delayed_elision: bool,
 ) -> Option<String> {
     use sha2::{Digest, Sha256};
     let min_bytes = match call.name.as_str() {
         "write" => MIN_ELIDED_WRITE_BYTES,
         "patch" => MIN_ELIDED_PATCH_BYTES,
+        "subagent" => MIN_ELIDED_SUBAGENT_BYTES,
         "codemode" | "batch_code" => MIN_ELIDED_CODEMODE_BYTES,
+        name if is_projectable_mcp_name(name) => MIN_ELIDED_MCP_BYTES,
         _ => return None,
     };
     if call.arguments.len() <= min_bytes {
         return None;
     }
     let succeeded = |receipt: &str| {
-        messages[index + 1..].iter().any(|result| {
-            result.role == "tool"
-                && result.name.as_deref() == Some(call.name.as_str())
-                && result.tool_call_id.as_deref() == Some(call.id.as_str())
-                && match call.name.as_str() {
-                    "write" => {
-                        result.content.starts_with("written ") && result.content.contains(receipt)
-                    }
-                    "patch" => result.content.starts_with("patched "),
-                    "codemode" | "batch_code" => {
-                        !result.content.starts_with("codemode failed after ")
-                            && !result.content.starts_with("batch_code failed after ")
-                            && !result.content.starts_with("codemode is not available ")
-                            && !result.content.starts_with("batch_code is disabled")
-                    }
-                    _ => false,
-                }
-        })
+        if let Some(idx) = result_index {
+            idx.by_call
+                .get(&(call.name.as_str(), call.id.as_str()))
+                .is_some_and(|entries| {
+                    entries.iter().any(|&(msg_idx, content)| {
+                        msg_idx > index
+                            && tool_result_matches_success(call.name.as_str(), content, receipt)
+                    })
+                })
+        } else {
+            messages[index + 1..].iter().any(|result| {
+                result.role == "tool"
+                    && result.name.as_deref() == Some(call.name.as_str())
+                    && result.tool_call_id.as_deref() == Some(call.id.as_str())
+                    && tool_result_matches_success(call.name.as_str(), &result.content, receipt)
+            })
+        }
     };
-    if let Some(entry) = cache.as_deref().and_then(|cache| {
-        cache
-            .entries
-            .iter()
-            .find(|entry| entry.id == call.id && entry.arguments == call.arguments)
-    }) {
+    let args_hash = fnv1a_64(call.arguments.as_bytes());
+    let args_len = call.arguments.len();
+    if let Some(entry) = cache
+        .as_deref()
+        .and_then(|cache| cache.get(&call.id, args_hash, args_len))
+    {
         // A cached projection is not a cached success: check the receipt again.
         return succeeded(&entry.receipt).then(|| entry.projected.clone());
     }
@@ -312,10 +478,26 @@ fn project_call(
                 return None;
             }
             arguments["content"] = serde_json::Value::String(format!(
-                "[successful write content elided; bytes={}; sha256={hash}; read the file if needed]",
+                "[successful write content elided; bytes={}; sha256={hash}]",
                 content.len()
             ));
             (receipt, arguments.to_string())
+        }
+        "subagent" => {
+            if !succeeded("") {
+                return None;
+            }
+            let prompt = arguments.get("prompt")?.as_str()?;
+            if prompt.len() <= MIN_ELIDED_SUBAGENT_BYTES {
+                return None;
+            }
+            let hash = format!("{:x}", Sha256::digest(prompt.as_bytes()));
+            arguments["prompt"] = serde_json::Value::String(format!(
+                "[completed subagent brief elided; bytes={}; sha256={}]",
+                prompt.len(),
+                &hash[..12]
+            ));
+            (String::new(), arguments.to_string())
         }
         "patch" => {
             if !succeeded("") {
@@ -346,33 +528,123 @@ fn project_call(
             (String::new(), arguments.to_string())
         }
         "codemode" | "batch_code" => {
-            if !succeeded("") {
+            let tool_label = call.name.as_str();
+            let is_completed = succeeded("");
+            let is_superseded_failure = allow_delayed_elision
+                && !is_completed
+                && {
+                    let has_failure = if let Some(idx) = result_index {
+                        idx.by_call
+                            .get(&(tool_label, call.id.as_str()))
+                            .is_some_and(|entries| {
+                                entries.iter().any(|&(msg_idx, content)| {
+                                    msg_idx > index
+                                        && (content.starts_with("codemode failed after ")
+                                            || content.starts_with("batch_code failed after "))
+                                })
+                            })
+                    } else {
+                        messages[index + 1..].iter().any(|result| {
+                            result.role == "tool"
+                                && result.name.as_deref() == Some(tool_label)
+                                && result.tool_call_id.as_deref() == Some(call.id.as_str())
+                                && (result.content.starts_with("codemode failed after ")
+                                    || result.content.starts_with("batch_code failed after "))
+                        })
+                    };
+                    let assistant_turns_after = result_index
+                        .and_then(|idx| idx.assistant_after.get(index).copied())
+                        .unwrap_or_else(|| {
+                            messages[index + 1..]
+                                .iter()
+                                .filter(|m| m.role == "assistant")
+                                .count()
+                        });
+                    has_failure && assistant_turns_after >= 2
+                };
+            if !is_completed && !is_superseded_failure {
                 return None;
             }
             let code = arguments.get("code")?.as_str()?;
-            let hash = format!("{:x}", Sha256::digest(code.as_bytes()));
-            let summary = crate::tools::summarize_tool_arguments_for(call.name.as_str(), &call.arguments)
-                .replace("*/", "* /")
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_owned();
-            let tool_label = call.name.as_str();
-            let note = if summary.is_empty() {
+            let raw_summary =
+                crate::tools::summarize_tool_arguments_for(tool_label, &call.arguments)
+                    .replace("*/", "* /")
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+            let summary: String = raw_summary.chars().take(48).collect();
+            let note = if is_superseded_failure {
                 format!(
-                    "[completed {tool_label} program elided; bytes={}; sha256={}; not executable — write new JS code on the next call, never resend this marker]",
+                    "[superseded failed {tool_label} program elided ({}B; never resend this marker)]",
                     code.len(),
-                    &hash[..12]
+                )
+            } else if summary.is_empty() {
+                format!(
+                    "[completed {tool_label} program elided ({}B; never resend this marker)]",
+                    code.len(),
                 )
             } else {
                 format!(
-                    "[completed {tool_label} program elided; bytes={}; sha256={}; first={summary}; not executable — write new JS code on the next call, never resend this marker]",
+                    "[completed {tool_label} program elided ({}B; first={summary}; never resend this marker)]",
                     code.len(),
-                    &hash[..12]
                 )
             };
             arguments["code"] = serde_json::Value::String(note);
             (String::new(), arguments.to_string())
+        }
+        name if is_projectable_mcp_name(name) => {
+            if !succeeded("") {
+                return None;
+            }
+            let obj = arguments.as_object_mut()?;
+            let hash = format!("{:x}", Sha256::digest(call.arguments.as_bytes()));
+            if name == "mcp" {
+                let action = obj.get("action").and_then(serde_json::Value::as_str);
+                if matches!(action, Some("list" | "describe" | "status")) {
+                    return None;
+                }
+                if !obj.contains_key("arguments") {
+                    return None;
+                }
+                obj.insert(
+                    "arguments".into(),
+                    serde_json::Value::String(format!(
+                        "[completed mcp arguments elided; bytes={}; sha256={}]",
+                        call.arguments.len(),
+                        &hash[..12]
+                    )),
+                );
+                (String::new(), arguments.to_string())
+            } else {
+                let mut elided_any = false;
+                for (key, value) in obj.iter_mut() {
+                    if matches!(
+                        key.as_str(),
+                        "path" | "id" | "server" | "tool" | "action" | "name" | "key"
+                    ) {
+                        continue;
+                    }
+                    let serialized_len = match value {
+                        serde_json::Value::String(s) => s.len(),
+                        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                            value.to_string().len()
+                        }
+                        _ => 0,
+                    };
+                    if serialized_len > 128 {
+                        *value = serde_json::Value::String(format!(
+                            "[completed mcp payload elided; bytes={serialized_len}; sha256={}]",
+                            &hash[..12]
+                        ));
+                        elided_any = true;
+                    }
+                }
+                if !elided_any {
+                    return None;
+                }
+                (String::new(), arguments.to_string())
+            }
         }
         _ => return None,
     };
@@ -380,7 +652,7 @@ fn project_call(
         return None;
     }
     if let Some(cache) = cache {
-        cache.insert(&call.id, &call.arguments, receipt, &projected);
+        cache.insert(&call.id, args_hash, args_len, receipt, &projected);
     }
     Some(projected)
 }
@@ -392,7 +664,7 @@ pub(super) fn wire_argument_bytes(
     index: usize,
     call: &ProviderToolCall,
 ) -> usize {
-    project_call(messages, index, call, None)
+    project_call_indexed(messages, None, index, call, None, false)
         .map_or(call.arguments.len(), |projected| projected.len())
 }
 
@@ -420,25 +692,25 @@ macro_rules! shell_note {
 pub(super) fn channel_stanza(mode: crate::OperatingMode, can_ask: bool) -> &'static str {
     match (mode, can_ask) {
         (crate::OperatingMode::Auto, true) => {
-            concat!("\n\nHarness channel: Auto, interactive. Act on the request without asking. Use ask_question only before irreversible loss of data the request does not cover, production or external writes it does not cover, exposing secrets, or a material decision the request and code cannot settle.", shell_note!())
+            concat!("\n\nHarness channel: Auto, interactive. Act without asking. Batch multi-file read/search/disjoint edits via batch_code. Use ask_question only before uncovered irreversible data loss, external/prod writes, secret exposure, or unresolvable decisions.", shell_note!())
         }
         (crate::OperatingMode::Auto, false) => {
-            concat!("\n\nHarness channel: Auto, unattended. No interactive pause (ask_question is not available). Take the most reasonable reading and finish the work. Skip only irreversible loss of data the request does not cover, production or external writes it does not cover, and exposing secrets; report what you skipped and why.", shell_note!())
+            concat!("\n\nHarness channel: Auto, unattended. Batch multi-file read/search/disjoint edits via batch_code. ask_question is not available; pick the best reading and finish. Skip only uncovered irreversible data loss, external/prod writes, or secret exposure and report why.", shell_note!())
         }
         (crate::OperatingMode::Code, true) => {
-            concat!("\n\nHarness channel: Code, interactive. Full access, exercised through programs: each step is one codemode call whose JavaScript reads, searches, edits, runs shell and calls MCP tools, loops, branches and runs independent calls in parallel with Promise.all, then returns only the distilled result. Use ask_question only before irreversible loss of data the request does not cover, production or external writes it does not cover, exposing secrets, or a material decision the request and code cannot settle.", shell_note!())
+            concat!("\n\nHarness channel: Code, interactive. Act via codemode: combine search+read+patch+check in 1 cell (Promise.all), call finish(concise_answer) once checks pass to skip a closing turn, and return distilled summaries. Use ask_question only before irreversible loss, prod writes, secrets, or unresolvable decisions.", shell_note!())
         }
         (crate::OperatingMode::Code, false) => {
-            concat!("\n\nHarness channel: Code, unattended. Full access, exercised through programs: each step is one codemode call whose JavaScript reads, searches, edits, runs shell and calls MCP tools, loops, branches and runs independent calls in parallel with Promise.all, then returns only the distilled result. No interactive pause (ask_question is not available). Skip only irreversible loss of data the request does not cover, production or external writes it does not cover, and exposing secrets; report what you skipped and why.", shell_note!())
+            concat!("\n\nHarness channel: Code, unattended. Act via codemode: combine search+read+patch+check in 1 cell (Promise.all), call finish(concise_answer) once checks pass to skip a closing turn, and return distilled summaries. ask_question is not available; skip only irreversible loss, prod writes, or secrets and report why.", shell_note!())
         }
         (crate::OperatingMode::Plan, _) => {
-            "\n\nHarness channel: Plan. Inspect and report only. Workspace mutations, shell, todo, skill and ask_question are not available."
+            "\n\nHarness channel: Plan. Inspect and report only; mutations, shell, todo, skill and ask_question unavailable."
         }
         (crate::OperatingMode::ReadOnly, true) => {
-            "\n\nHarness channel: Read-only, interactive. Inspect without mutating the workspace. Use ask_question for undiscoverable architecture/safety/data/behavior decisions. write, patch, shell, todo and skill are not available."
+            "\n\nHarness channel: Read-only, interactive. Inspect only; Use ask_question for undiscoverable decisions. write, patch, shell, todo and skill unavailable."
         }
         (crate::OperatingMode::ReadOnly, false) => {
-            "\n\nHarness channel: Read-only. Inspect without mutating the workspace. write, patch, shell, todo, skill and ask_question are not available."
+            "\n\nHarness channel: Read-only. Inspect only; write, patch, shell, todo, skill and ask_question unavailable."
         }
     }
 }
@@ -458,15 +730,47 @@ const CODE_MODE_DIRECT_TOOLS: [&str; 8] = [
     "subagent_control",
 ];
 
+/// Prefix for in-process Swarm coordination MCP tools (`slim_swarm`) allowed
+/// directly in Code mode so Swarm workers can run in Code mode while keeping
+/// all other direct MCP tools routed through `codemode`.
+pub(super) const CODE_MODE_ALLOWED_DIRECT_MCP_PREFIX: &str = "mcp__slim_swarm__";
+
+pub(super) fn is_code_mode_allowed_direct_mcp(name: &str) -> bool {
+    name.starts_with(CODE_MODE_ALLOWED_DIRECT_MCP_PREFIX)
+        && name.len() > CODE_MODE_ALLOWED_DIRECT_MCP_PREFIX.len()
+}
+
 /// Refusal for a provider call that Code mode does not accept directly.
 /// `None` in every other mode and for the tools Code mode advertises.
 pub(super) fn code_mode_direct_refusal(mode: crate::OperatingMode, name: &str) -> Option<String> {
-    (mode == crate::OperatingMode::Code && !CODE_MODE_DIRECT_TOOLS.contains(&name)).then(|| {
+    (mode == crate::OperatingMode::Code
+        && !CODE_MODE_DIRECT_TOOLS.contains(&name)
+        && !is_code_mode_allowed_direct_mcp(name))
+    .then(|| {
         format!(
             "{} is not callable directly in Code mode; call it from a codemode program: slim.<tool>(args) for native tools, tools.call('mcp.server.tool', args) for MCP",
             name.chars().take(64).collect::<String>()
         )
     })
+}
+
+/// Like [`code_mode_direct_refusal`], but verifies `mcp__slim_swarm__*` actually
+/// resolves to an in-process host `slim_swarm` server on `mcp`.
+pub(super) fn code_mode_direct_refusal_for(
+    mode: crate::OperatingMode,
+    name: &str,
+    mcp: Option<&crate::mcp::McpManager>,
+) -> Option<String> {
+    if mode == crate::OperatingMode::Code
+        && is_code_mode_allowed_direct_mcp(name)
+        && !mcp.is_some_and(|manager| manager.is_code_mode_direct_tool(name))
+    {
+        return Some(format!(
+            "{} is not callable directly in Code mode; call it from a codemode program: slim.<tool>(args) for native tools, tools.call('mcp.server.tool', args) for MCP",
+            name.chars().take(64).collect::<String>()
+        ));
+    }
+    code_mode_direct_refusal(mode, name)
 }
 
 /// Refusal when the model mimics prior Code-mode history and calls `codemode`
@@ -582,7 +886,7 @@ mod tests {
             .arguments
             .contains("content elided"));
         drop(view);
-        messages = cached_write_fixture(40);
+        messages = cached_write_fixture(80);
         drop(super::ChannelOverlay::apply(
             &mut messages,
             OperatingMode::Auto,
@@ -594,12 +898,14 @@ mod tests {
         let bytes = cache.bytes;
         cache.insert(
             "oversized",
-            &"x".repeat(super::PROJECTION_CACHE_BYTES),
+            super::fnv1a_64(b"oversized"),
+            9,
             "ok".into(),
-            "short",
+            &"x".repeat(super::PROJECTION_CACHE_BYTES),
         );
         assert_eq!(cache.bytes, bytes);
-        let retained: Vec<_> = cache.entries.iter().map(|entry| entry.id.clone()).collect();
+        let retained: std::collections::HashSet<_> =
+            cache.entries.keys().map(|(id, _, _)| id.clone()).collect();
         drop(super::ChannelOverlay::apply(
             &mut messages,
             OperatingMode::Auto,
@@ -609,13 +915,27 @@ mod tests {
         assert_eq!(
             cache
                 .entries
-                .iter()
-                .map(|entry| &entry.id)
-                .collect::<Vec<_>>(),
-            retained.iter().collect::<Vec<_>>()
+                .keys()
+                .map(|(id, _, _)| id.clone())
+                .collect::<std::collections::HashSet<_>>(),
+            retained
         );
         // A compacted history releases old entries and admits the remaining ones.
-        messages.drain(1..61);
+        let mut drained = std::collections::HashSet::new();
+        for msg in &messages {
+            for c in &msg.tool_calls {
+                if retained.contains(&c.id) {
+                    drained.insert(c.id.clone());
+                }
+            }
+        }
+        messages.retain(|msg| {
+            !msg.tool_calls.iter().any(|c| drained.contains(&c.id))
+                && !msg
+                    .tool_call_id
+                    .as_ref()
+                    .is_some_and(|id| drained.contains(id))
+        });
         drop(super::ChannelOverlay::apply(
             &mut messages,
             OperatingMode::Auto,
@@ -624,12 +944,89 @@ mod tests {
         ));
         assert!(cache
             .entries
-            .iter()
-            .all(|entry| !retained.contains(&entry.id)));
+            .keys()
+            .all(|(id, _, _)| !retained.contains(id)));
         assert!(!cache.entries.is_empty());
         cache.clear();
         assert!(cache.entries.is_empty());
         assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn mcp_write_arguments_are_elided_after_success_and_preserved_on_error() {
+        use crate::provider::{ProviderMessage, ProviderToolCall};
+        let big_payload = "line of content\n".repeat(80);
+        let direct_args = serde_json::json!({
+            "path": "notes.md",
+            "content": big_payload,
+        })
+        .to_string();
+        let dispatch_args = serde_json::json!({
+            "action": "call",
+            "server": "docs",
+            "tool": "update_page",
+            "arguments": {"id": "p1", "body": big_payload},
+        })
+        .to_string();
+        let mut messages = vec![
+            ProviderMessage::user("update docs"),
+            ProviderMessage::assistant(
+                "",
+                vec![
+                    ProviderToolCall {
+                        id: "mcp-ok".into(),
+                        name: "mcp__docs__write_note".into(),
+                        arguments: direct_args.clone(),
+                    },
+                    ProviderToolCall {
+                        id: "mcp-err".into(),
+                        name: "mcp__docs__write_note".into(),
+                        arguments: direct_args.clone(),
+                    },
+                    ProviderToolCall {
+                        id: "mcp-dispatch".into(),
+                        name: "mcp".into(),
+                        arguments: dispatch_args.clone(),
+                    },
+                ],
+            ),
+            ProviderMessage::tool("mcp__docs__write_note", "mcp-ok", "updated ok"),
+            ProviderMessage::tool("mcp__docs__write_note", "mcp-err", "Error: permission denied"),
+            ProviderMessage::tool("mcp", "mcp-dispatch", "{\"ok\":true}"),
+        ];
+        let mut cache = super::WriteProjectionCache::default();
+        let overlay = super::ChannelOverlay::apply(
+            &mut messages,
+            OperatingMode::Auto,
+            false,
+            Some(&mut cache),
+        );
+        let calls = &overlay.view()[1].tool_calls;
+        assert!(
+            calls[0].arguments.contains("completed mcp payload elided"),
+            "direct MCP success should elide large payload: {}",
+            calls[0].arguments
+        );
+        assert!(
+            calls[0].arguments.contains("notes.md"),
+            "direct MCP should keep path key: {}",
+            calls[0].arguments
+        );
+        assert_eq!(
+            calls[1].arguments, direct_args,
+            "failed MCP call must keep verbatim arguments for recovery"
+        );
+        assert!(
+            calls[2]
+                .arguments
+                .contains("completed mcp arguments elided"),
+            "mcp dispatch success should elide arguments: {}",
+            calls[2].arguments
+        );
+        assert!(calls[2].arguments.contains("update_page"));
+        drop(overlay);
+        assert_eq!(messages[1].tool_calls[0].arguments, direct_args);
+        assert_eq!(messages[1].tool_calls[2].arguments, dispatch_args);
     }
 
     #[test]
@@ -952,6 +1349,10 @@ mod tests {
                 assert_eq!(code_mode_direct_refusal(mode, name), None, "{mode:?}");
             }
         }
+        assert_eq!(code_mode_direct_refusal(OperatingMode::Code, "mcp__slim_swarm__board_post"), None);
+        assert_eq!(code_mode_direct_refusal(OperatingMode::Code, "mcp__slim_swarm__team"), None);
+        assert!(code_mode_direct_refusal(OperatingMode::Code, "mcp__slim_swarm__").is_some());
+        assert!(code_mode_direct_refusal(OperatingMode::Code, "mcp__slim_swarm_evil__x").is_some());
         let long = "x".repeat(500);
         let refusal = code_mode_direct_refusal(OperatingMode::Code, &long).unwrap();
         assert!(refusal.starts_with(&"x".repeat(64)));
@@ -1139,5 +1540,135 @@ mod tests {
         assert_eq!(overlay.view()[1].tool_calls[1].arguments, fail_args);
         drop(overlay);
         assert_eq!(messages[1].tool_calls[0].arguments, ok_args);
+    }
+
+    #[test]
+    fn identical_channel_stanza_is_not_duplicated_across_runs_and_subagent_briefs_elide() {
+        use crate::provider::{ProviderMessage, ProviderToolCall};
+        let brief = "Investigate every caller and report exact file:line findings. ".repeat(20);
+        let sub_args = serde_json::json!({"role": "Audit callers", "prompt": brief}).to_string();
+        let mut messages = vec![
+            ProviderMessage::user("first prompt"),
+            ProviderMessage::assistant(
+                "",
+                vec![ProviderToolCall {
+                    id: "sa-1".into(),
+                    name: "subagent".into(),
+                    arguments: sub_args.clone(),
+                }],
+            ),
+            ProviderMessage::tool("subagent", "sa-1", "Found 3 callers in src/lib.rs."),
+            ProviderMessage::assistant("done", Vec::new()),
+            ProviderMessage::user("second prompt"),
+        ];
+        let first_frame =
+            super::ChannelFrame::new(&messages[..1], Some("MCP servers: fs".into()))
+                .with_subagents(true);
+        let first_text = first_frame.applied_text(OperatingMode::Auto, true);
+        let second_frame = super::ChannelFrame::with_prior(
+            &messages,
+            Some("MCP servers: fs".into()),
+            vec![(0, first_text)],
+        )
+        .with_subagents(true);
+        let overlay = super::ChannelOverlay::apply_with_mcp(
+            &mut messages,
+            OperatingMode::Auto,
+            true,
+            None,
+            &second_frame,
+        );
+        // Prior anchor keeps the stanza once; identical follow-up user turn does not repeat it.
+        assert!(overlay.view()[0].content.contains("Harness channel: Auto"));
+        assert!(!overlay.view()[4].content.contains("Harness channel"));
+        // Completed subagent prompt argument is elided while keeping role intact.
+        let projected = &overlay.view()[1].tool_calls[0].arguments;
+        assert!(projected.contains("completed subagent brief elided"), "{projected}");
+        assert!(projected.contains("Audit callers"), "{projected}");
+        assert!(!projected.contains("Investigate every caller"));
+        drop(overlay);
+        assert_eq!(messages[1].tool_calls[0].arguments, sub_args);
+    }
+
+    #[test]
+    fn failed_or_cancelled_portuguese_subagent_results_are_not_elided() {
+        for failure in [
+            "[subagent sub-1 · Audit] falhou: timeout na API",
+            "[subagent sub-1 · Audit] cancelado (Cancelado)",
+            "[subagent sub-1 · Audit] espera interrompida/cancelada enquanto status=Running · Lendo",
+            "Argumentos inválidos: missing field `prompt`",
+            "Subagentes não podem criar sub-subagentes (profundidade máxima = 1).",
+            "Subagentes não estão habilitados nesta execução.",
+            "Subagente sub-1 desapareceu.",
+        ] {
+            assert!(
+                !super::tool_result_matches_success("subagent", failure, ""),
+                "failed subagent output must not be treated as success: {failure}"
+            );
+        }
+        assert!(super::tool_result_matches_success(
+            "subagent",
+            "[subagent sub-1 · Audit · 2 passos · 410 ms]\nO teste falhou antes mas agora passou.",
+            ""
+        ));
+        assert!(super::tool_result_matches_success(
+            "subagent",
+            "Subagente sub-1 iniciado em segundo plano.",
+            ""
+        ));
+    }
+
+    #[test]
+    fn superseded_failed_codemode_arguments_elide_after_two_assistant_turns() {
+        use crate::provider::{ProviderMessage, ProviderToolCall};
+        let fail_code = format!("const bad = true;\n{}", "// pad\n".repeat(120));
+        let mut messages = vec![
+            ProviderMessage::user("run"),
+            ProviderMessage::assistant(
+                "",
+                vec![ProviderToolCall {
+                    id: "f1".into(),
+                    name: "codemode".into(),
+                    arguments: serde_json::json!({"code": fail_code}).to_string(),
+                }],
+            ),
+            ProviderMessage::tool("codemode", "f1", "codemode failed after 0 tool call(s).\nError: syntax"),
+            ProviderMessage::assistant(
+                "",
+                vec![ProviderToolCall {
+                    id: "ok1".into(),
+                    name: "codemode".into(),
+                    arguments: serde_json::json!({"code": "return 1;"}).to_string(),
+                }],
+            ),
+            ProviderMessage::tool("codemode", "ok1", "1"),
+            ProviderMessage::assistant("recovered", Vec::new()),
+        ];
+        let overlay = super::ChannelOverlay::apply(&mut messages, OperatingMode::Code, false, None);
+        let projected = &overlay.view()[1].tool_calls[0].arguments;
+        assert!(
+            projected.contains("superseded failed codemode program elided"),
+            "{projected}"
+        );
+        assert!(!projected.contains("// pad"));
+        drop(overlay);
+
+        // When prompt caching is active (`allow_delayed_elision = false`), failed
+        // codemode arguments stay verbatim instead of busting KV-cache 2 turns later.
+        let frame = super::ChannelFrame::new(&messages, None);
+        let cached_overlay = super::ChannelOverlay::apply_with_mcp_and_cache_policy(
+            &mut messages,
+            OperatingMode::Code,
+            false,
+            None,
+            &frame,
+            false,
+        );
+        assert!(
+            cached_overlay.view()[1].tool_calls[0]
+                .arguments
+                .contains("// pad"),
+            "active prompt cache must keep superseded failed codemode verbatim"
+        );
     }
 }

@@ -11,16 +11,16 @@
 //! entries (`ui://`) are left out. Like every `mcp` action these run in Auto
 //! mode only.
 
-use super::render::{render_read_resource_result, RenderEnv, Rendered};
+use super::render::{render_read_resource_result_offloaded, RenderEnv, Rendered};
 use super::*;
 use crate::mcp::McpResourcePage;
 
 const MAX_URI_BYTES: usize = 4096;
 const MAX_CURSOR_BYTES: usize = 4096;
-/// A listing the model sees stays valid JSON within this size: entries that
-/// do not fit are left out (counted in `omitted`) and the complete listing
-/// is stored as an artifact.
-const LISTING_INLINE_BYTES: usize = 12 * 1024;
+/// A listing the model sees stays valid JSON within `MCP_INLINE_TEXT_BYTES`:
+/// entries that do not fit are left out (counted in `omitted`) and the
+/// complete listing is stored as an artifact.
+const LISTING_INLINE_BYTES: usize = render::MCP_INLINE_TEXT_BYTES;
 /// Room kept for the `omitted` and `complete` fields.
 const LISTING_RESERVE_BYTES: usize = 512;
 
@@ -138,9 +138,62 @@ fn fit_listing(mut payload: Value, key: &str, env: &RenderEnv<'_>) -> Rendered {
             blobs.push(handle);
         }
     }
+    while payload.to_string().len() > LISTING_INLINE_BYTES {
+        let popped = payload
+            .get_mut(key)
+            .and_then(Value::as_array_mut)
+            .and_then(Vec::pop)
+            .is_some();
+        if !popped {
+            break;
+        }
+        payload["omitted"] = json!(payload["omitted"].as_u64().unwrap_or(0) + 1);
+    }
     let mut rendered = Rendered::plain(payload.to_string());
     rendered.blobs = blobs;
     rendered
+}
+
+async fn fit_listing_offloaded(
+    payload: Value,
+    key: &'static str,
+    env: &RenderEnv<'_>,
+    manager: &McpManager,
+) -> Rendered {
+    let secrets = render::merge_mcp_secrets(env.secrets, Some(manager));
+    if let Some(store) = env.store.cloned() {
+        let secrets_owned = secrets.into_owned();
+        let accepts_tool_result_images = env.accepts_tool_result_images;
+        let payload_fallback = payload.clone();
+        let secrets_fallback = secrets_owned.clone();
+        match tokio::task::spawn_blocking(move || {
+            let sync_env = RenderEnv {
+                store: Some(&store),
+                secrets: &secrets_owned,
+                accepts_tool_result_images,
+            };
+            fit_listing(payload, key, &sync_env)
+        })
+        .await
+        {
+            Ok(rendered) => rendered,
+            Err(_) => {
+                let sync_env = RenderEnv {
+                    store: None,
+                    secrets: &secrets_fallback,
+                    accepts_tool_result_images,
+                };
+                fit_listing(payload_fallback, key, &sync_env)
+            }
+        }
+    } else {
+        let sync_env = RenderEnv {
+            store: None,
+            secrets: secrets.as_ref(),
+            accepts_tool_result_images: env.accepts_tool_result_images,
+        };
+        fit_listing(payload, key, &sync_env)
+    }
 }
 
 fn page_payload(server: &str, templates: bool, page: McpResourcePage) -> Value {
@@ -259,7 +312,7 @@ async fn list_merged(
     if !targets.not_connected.is_empty() {
         payload.insert("notConnected".into(), json!(targets.not_connected));
     }
-    McpRequestOutcome::Completed(Ok(fit_listing(Value::Object(payload), key, env)))
+    McpRequestOutcome::Completed(Ok(fit_listing_offloaded(Value::Object(payload), key, env, manager).await))
 }
 
 pub(super) async fn dispatch(
@@ -288,25 +341,74 @@ pub(super) async fn dispatch(
                     .resources_page_cancellable(&server, cursor.as_deref(), cancellation)
                     .await
             };
-            page.map(|page| {
-                let key = if templates {
-                    "resourceTemplates"
-                } else {
-                    "resources"
-                };
-                fit_listing(page_payload(&server, templates, page), key, env)
-            })
+            match page {
+                McpRequestOutcome::Completed(Ok(page)) => {
+                    let key = if templates {
+                        "resourceTemplates"
+                    } else {
+                        "resources"
+                    };
+                    McpRequestOutcome::Completed(Ok(
+                        fit_listing_offloaded(page_payload(&server, templates, page), key, env, manager)
+                            .await,
+                    ))
+                }
+                McpRequestOutcome::Completed(Err(err)) => McpRequestOutcome::Completed(Err(err)),
+                McpRequestOutcome::InterruptedBeforeSend {
+                    interruption,
+                    cleanup,
+                } => McpRequestOutcome::InterruptedBeforeSend {
+                    interruption,
+                    cleanup,
+                },
+                McpRequestOutcome::OutcomeUncertain {
+                    interruption,
+                    cleanup,
+                } => McpRequestOutcome::OutcomeUncertain {
+                    interruption,
+                    cleanup,
+                },
+            }
         }
-        ResourceAction::Read { server, uri } => manager
-            .read_resource_cancellable(&server, &uri, cancellation)
-            .await
-            .map(|value| render_read_resource_result(&value, &uri, env)),
+        ResourceAction::Read { server, uri } => {
+            match manager
+                .read_resource_cancellable(&server, &uri, cancellation)
+                .await
+            {
+                McpRequestOutcome::Completed(Ok(value)) => McpRequestOutcome::Completed(Ok(
+                    render_read_resource_result_offloaded(
+                        value,
+                        &uri,
+                        env.store.cloned(),
+                        env.secrets,
+                        Some(manager),
+                        env.accepts_tool_result_images,
+                    )
+                    .await,
+                )),
+                McpRequestOutcome::Completed(Err(err)) => McpRequestOutcome::Completed(Err(err)),
+                McpRequestOutcome::InterruptedBeforeSend {
+                    interruption,
+                    cleanup,
+                } => McpRequestOutcome::InterruptedBeforeSend {
+                    interruption,
+                    cleanup,
+                },
+                McpRequestOutcome::OutcomeUncertain {
+                    interruption,
+                    cleanup,
+                } => McpRequestOutcome::OutcomeUncertain {
+                    interruption,
+                    cleanup,
+                },
+            }
+        }
     }
 }
 
 /// Adds the resource actions to the `mcp` tool definition.
 pub(super) fn extend_tool_definition(definition: &mut Value) {
-    const NOTE: &str = " Resources: {resources:true,server?,cursor?} lists resources and {resource_templates:true,server?,cursor?} lists templates (without server: every connected server, with per-server errors); {server,uri} reads one resource. Images are shown; binary and oversized results are stored as artifacts.";
+    const NOTE: &str = " Resources: {resources|resource_templates:true,server?,cursor?} list; {server,uri} read.";
     if let Some(description) = definition.get_mut("description") {
         if let Some(text) = description.as_str() {
             *description = Value::String(format!("{text}{NOTE}"));
@@ -474,7 +576,7 @@ mod tests {
         assert!(definition["description"]
             .as_str()
             .unwrap()
-            .contains("{server,uri} reads one resource"));
+            .contains("{server,uri} read."));
         // Stable across calls: the definition is part of the cached prompt.
         assert_eq!(definition, mcp_tool_definition());
     }

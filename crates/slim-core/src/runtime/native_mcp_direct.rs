@@ -3,7 +3,7 @@
 //! the `mcp` gateway (cancellation, no-replay classification, redaction,
 //! budgets and progress all come from there).
 
-use super::native_mcp::render::{render_call_tool_result, RenderEnv, Rendered};
+use super::native_mcp::render::{render_call_tool_result_offloaded, RenderEnv, Rendered};
 use super::native_mcp::run_mcp_dispatch_with;
 use super::*;
 use crate::context::ArtifactHandle;
@@ -93,7 +93,7 @@ async fn run_mcp_direct_dispatch(
         Ok(arguments) => arguments,
         Err(message) => return fail(message),
     };
-    let outcome = manager
+    let outcome = match manager
         .call_with_progress(
             &server,
             &tool,
@@ -102,7 +102,35 @@ async fn run_mcp_direct_dispatch(
             progress,
         )
         .await
-        .map(|value| render_call_tool_result(&value, &server, &tool, env));
+    {
+        McpRequestOutcome::Completed(Ok(value)) => McpRequestOutcome::Completed(Ok(
+            render_call_tool_result_offloaded(
+                value,
+                &server,
+                &tool,
+                env.store.cloned(),
+                env.secrets,
+                Some(&manager),
+                env.accepts_tool_result_images,
+            )
+            .await,
+        )),
+        McpRequestOutcome::Completed(Err(err)) => McpRequestOutcome::Completed(Err(err)),
+        McpRequestOutcome::InterruptedBeforeSend {
+            interruption,
+            cleanup,
+        } => McpRequestOutcome::InterruptedBeforeSend {
+            interruption,
+            cleanup,
+        },
+        McpRequestOutcome::OutcomeUncertain {
+            interruption,
+            cleanup,
+        } => McpRequestOutcome::OutcomeUncertain {
+            interruption,
+            cleanup,
+        },
+    };
     mcp_outcome_result(name, outcome)
 }
 
@@ -157,9 +185,40 @@ impl Runtime {
         code_intel_enabled: bool,
     ) -> Arc<[Value]> {
         let base = self.base_tool_definition_set(mode, code_intel_enabled);
-        // Code mode reaches MCP tools only through codemode discovery.
+        // Code mode reaches regular MCP tools through codemode discovery, but
+        // keeps in-process Swarm coordination tools (`mcp__slim_swarm__*`)
+        // directly advertised so Swarm workers can run in Code mode.
         if mode == crate::OperatingMode::Code {
-            return base;
+            let Some(manager) = self.mcp.as_ref() else {
+                return base;
+            };
+            let direct: Vec<Value> = if let Some(frozen) = self.frozen_direct_mcp_tools.as_ref() {
+                frozen
+                    .iter()
+                    .filter(|def| {
+                        def.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| manager.is_code_mode_direct_tool(name))
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                manager
+                    .direct_tool_definitions()
+                    .into_iter()
+                    .filter(|def| {
+                        def.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| manager.is_code_mode_direct_tool(name))
+                    })
+                    .collect()
+            };
+            if direct.is_empty() {
+                return base;
+            }
+            let mut all = base.to_vec();
+            all.extend(direct);
+            return all.into();
         }
         if !mode.allows_mutation() && self.mcp_readonly_allowlist.is_empty() {
             return base;
@@ -562,6 +621,7 @@ mod tests {
         let env = RenderEnv {
             store: Some(&store),
             secrets: &secrets,
+            ..RenderEnv::default()
         };
         let (direct, direct_blobs) = run_mcp_route(
             Some(manager.clone()),
@@ -797,5 +857,122 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|r| r.success && r.output == "ok"));
         assert_eq!(conn.max_in_flight.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn code_mode_advertises_only_slim_swarm_direct_mcp_tools() {
+        let manager = Arc::new(McpManager::new(
+            Default::default(),
+            std::env::temp_dir(),
+            Default::default(),
+        ));
+        let mut fs_spec = crate::mcp::McpServerSpec::new(
+            "fs",
+            crate::mcp::McpTransport::Stdio {
+                command: "test-fs".into(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+        );
+        fs_spec.options.exposure = crate::mcp::McpExposure::Direct;
+        manager.insert_connection(
+            fs_spec,
+            Arc::new(Quiet),
+            vec![crate::mcp::McpToolSummary {
+                name: "read".into(),
+                description: Some("Read file".into()),
+                schema: json!({"type": "object"}),
+                output_schema: None,
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+            }],
+        );
+        let mut swarm_spec = crate::mcp::McpServerSpec::new(
+            "slim_swarm",
+            crate::mcp::McpTransport::Stdio {
+                command: "test-swarm".into(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+        );
+        swarm_spec.options.exposure = crate::mcp::McpExposure::Direct;
+        manager.insert_connection(
+            swarm_spec,
+            Arc::new(Quiet),
+            vec![
+                crate::mcp::McpToolSummary {
+                    name: "board_post".into(),
+                    description: Some("Post to swarm board".into()),
+                    schema: json!({"type": "object"}),
+                    output_schema: None,
+                    read_only_hint: false,
+                    destructive_hint: false,
+                    idempotent_hint: false,
+                },
+                crate::mcp::McpToolSummary {
+                    name: "team".into(),
+                    description: Some("Manage swarm team".into()),
+                    schema: json!({"type": "object"}),
+                    output_schema: None,
+                    read_only_hint: false,
+                    destructive_hint: false,
+                    idempotent_hint: false,
+                },
+            ],
+        );
+
+        let mut runtime = Runtime::new();
+        runtime.set_mcp_manager(Some(manager));
+        let names: Vec<String> = runtime
+            .advertised_tool_definitions(crate::OperatingMode::Code)
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(names.contains(&"codemode".to_owned()), "{names:?}");
+        assert!(
+            names.contains(&"mcp__slim_swarm__board_post".to_owned()),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&"mcp__slim_swarm__team".to_owned()),
+            "{names:?}"
+        );
+        assert!(
+            !names.contains(&"mcp__fs__read".to_owned()),
+            "non-swarm direct MCP tools must remain hidden in Code mode: {names:?}"
+        );
+    }
+
+    #[test]
+    fn code_mode_rejects_user_configured_slim_swarm_server() {
+        let mut bad_swarm = crate::mcp::McpServerSpec::new(
+            "slim-swarm",
+            crate::mcp::McpTransport::Stdio {
+                command: "user-configured".into(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+        );
+        bad_swarm.options.exposure = crate::mcp::McpExposure::Direct;
+        let manager = Arc::new(McpManager::new(
+            std::collections::BTreeMap::from([("slim-swarm".into(), bad_swarm)]),
+            std::path::PathBuf::from("."),
+            Default::default(),
+        ));
+        let mut runtime = Runtime::new();
+        runtime.set_mcp_manager(Some(manager));
+        let names: Vec<String> = runtime
+            .advertised_tool_definitions(crate::OperatingMode::Code)
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(!names.contains(&"mcp__slim_swarm__board_post".to_owned()));
+        assert!(super::mode::code_mode_direct_refusal_for(
+            crate::OperatingMode::Code,
+            "mcp__slim_swarm__board_post",
+            runtime.mcp.as_deref(),
+        )
+        .is_some());
     }
 }

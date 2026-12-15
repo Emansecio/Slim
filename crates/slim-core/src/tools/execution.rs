@@ -9,8 +9,10 @@ use crate::codeintel::DEFAULT_CODE_INTEL_LIMIT;
 use crate::OperatingMode;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 const MAX_SHELL_YIELD_MS: u64 = 10_000;
@@ -27,11 +29,13 @@ pub(crate) enum ToolPresentationSource {
     },
     List {
         prefix: String,
+        full_len: usize,
         page: super::list::ListPage,
         display_root: PathBuf,
     },
     Search {
         prefix: String,
+        full: String,
         page: super::search::SearchBatchPage,
         display_root: PathBuf,
     },
@@ -116,12 +120,8 @@ impl ToolPresentationSource {
     pub(crate) fn full_len(&self) -> usize {
         match self {
             Self::Read { full, .. } => full.len(),
-            Self::List {
-                page, display_root, ..
-            } => page.present(usize::MAX, display_root).text.len(),
-            Self::Search {
-                page, display_root, ..
-            } => page.present(usize::MAX, display_root).text.len(),
+            Self::List { full_len, .. } => *full_len,
+            Self::Search { full, .. } => full.len(),
             Self::CodeIntel { presentation, .. } => presentation.full.len(),
         }
     }
@@ -145,15 +145,21 @@ impl ToolPresentationSource {
                 prefix,
                 page,
                 display_root,
+                ..
             } => present_prefixed(prefix, budget, |remaining| {
                 page.present(remaining.max_bytes, display_root)
             }),
             Self::Search {
                 prefix,
+                full,
                 page,
                 display_root,
             } => present_prefixed(prefix, budget, |remaining| {
-                page.present(remaining.max_bytes, display_root)
+                if full.len() <= remaining.max_bytes {
+                    ToolPresentation::complete(full.clone())
+                } else {
+                    page.present(remaining.max_bytes, display_root)
+                }
             }),
             Self::CodeIntel {
                 prefix,
@@ -256,14 +262,17 @@ fn present_read_records(
         }
         text
     };
-    let full = render(records.len());
-    if full.len() <= budget.max_bytes {
-        return ToolPresentation {
-            text: full,
-            delivered_records: records.len(),
-            complete: next_offset.is_none(),
-            oversized_record: false,
-        };
+    let total_raw: usize = records.iter().map(String::len).sum();
+    if total_raw <= budget.max_bytes {
+        let full = render(records.len());
+        if full.len() <= budget.max_bytes {
+            return ToolPresentation {
+                text: full,
+                delivered_records: records.len(),
+                complete: next_offset.is_none(),
+                oversized_record: false,
+            };
+        }
     }
     // The probes need only the length a prefix would render to: record bytes
     // are summed once and the notice is formatted alone, instead of building
@@ -514,8 +523,29 @@ pub(crate) fn present_unstructured(
         );
     }
     if matches!(name, "shell" | "codemode" | "batch_code") {
-        let head_target = budget.max_bytes / 2 + budget.max_bytes % 2;
-        let tail_target = budget.max_bytes.saturating_sub(head_target);
+        // Account for the truncation marker bytes up front so the presented
+        // output never exceeds `budget.max_bytes`.
+        let max_marker_len = format!(
+            "\n[truncated {} bytes by result limit; model sees first {} and last {} bytes]\n",
+            output.len(),
+            budget.max_bytes,
+            budget.max_bytes
+        )
+        .len();
+        let content_budget = budget.max_bytes.saturating_sub(max_marker_len);
+        if content_budget == 0 {
+            let short_notice = "[truncated by result limit]";
+            if short_notice.len() <= budget.max_bytes {
+                return ToolPresentation::bounded(short_notice.to_owned(), 0, false);
+            }
+            let mut end = budget.max_bytes.min(output.len());
+            while end > 0 && !output.is_char_boundary(end) {
+                end -= 1;
+            }
+            return ToolPresentation::bounded(output[..end].to_owned(), 0, false);
+        }
+        let head_target = content_budget / 2 + content_budget % 2;
+        let tail_target = content_budget.saturating_sub(head_target);
         let mut head_end = head_target.min(output.len());
         while head_end > 0 && !output.is_char_boundary(head_end) {
             head_end -= 1;
@@ -550,6 +580,41 @@ pub(crate) fn present_unstructured(
 pub(crate) enum DependencyKind {
     File,
     Directory,
+}
+
+impl DependencyKind {
+    pub(crate) const fn as_debug_bytes(self) -> &'static [u8] {
+        match self {
+            Self::File => b"File",
+            Self::Directory => b"Directory",
+        }
+    }
+}
+
+fn fmt_u64_stack(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    &buf[idx..]
+}
+
+fn fmt_u128_stack(mut value: u128, buf: &mut [u8; 39]) -> &[u8] {
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    &buf[idx..]
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -600,6 +665,19 @@ impl FastStamp {
         })
     }
 
+    pub(crate) fn from_cached_version(version: &crate::project_index::CachedFileVersion) -> Self {
+        Self {
+            kind: DependencyKind::File,
+            len: version.len,
+            modified_nanos: version
+                .modified
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos()),
+            file_id: version.fast_stamp_file_id(),
+            operation_digest: None,
+        }
+    }
+
     pub(crate) fn observed_directory(entry_count: usize, digest: String) -> Self {
         Self {
             kind: DependencyKind::Directory,
@@ -611,14 +689,13 @@ impl FastStamp {
     }
 
     pub(crate) fn digest(&self) -> String {
+        let mut len_buf = [0u8; 20];
+        let mut mod_buf = [0u8; 39];
         hash_fields(&[
             b"slim-fast-stamp-v1",
-            format!("{:?}", self.kind).as_bytes(),
-            self.len.to_string().as_bytes(),
-            self.modified_nanos
-                .unwrap_or_default()
-                .to_string()
-                .as_bytes(),
+            self.kind.as_debug_bytes(),
+            fmt_u64_stack(self.len, &mut len_buf),
+            fmt_u128_stack(self.modified_nanos.unwrap_or_default(), &mut mod_buf),
             self.file_id.as_deref().unwrap_or("").as_bytes(),
             self.operation_digest.as_deref().unwrap_or("").as_bytes(),
         ])
@@ -631,13 +708,12 @@ impl FastStamp {
         if self.modified_nanos.is_none() && self.file_id.is_none() {
             return None;
         }
+        let mut len_buf = [0u8; 20];
+        let mut mod_buf = [0u8; 39];
         Some(hash_fields(&[
             b"slim-fast-file-identity-v1",
-            self.len.to_string().as_bytes(),
-            self.modified_nanos
-                .unwrap_or_default()
-                .to_string()
-                .as_bytes(),
+            fmt_u64_stack(self.len, &mut len_buf),
+            fmt_u128_stack(self.modified_nanos.unwrap_or_default(), &mut mod_buf),
             self.file_id.as_deref().unwrap_or("").as_bytes(),
         ]))
     }
@@ -661,6 +737,44 @@ pub(crate) fn dependency_key(kind: DependencyKind, path: &Path) -> String {
 impl DependencyObservation {
     pub(crate) fn key(&self) -> String {
         dependency_key(self.stamp.kind, &self.path)
+    }
+
+    pub(crate) fn stamp_matches_fast(&self) -> bool {
+        if self.stamp.kind == DependencyKind::File {
+            let Ok(metadata) = std::fs::metadata(&self.path) else {
+                return false;
+            };
+            let Some(expected_file_id) = self.stamp.file_id.as_deref() else {
+                return false;
+            };
+            let Some(expected_modified) = self.stamp.modified_nanos else {
+                return false;
+            };
+            if metadata.len() != self.stamp.len {
+                return false;
+            }
+            let modified_nanos = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos());
+            if modified_nanos != Some(expected_modified) {
+                return false;
+            }
+            if let Some(matches) = metadata_matches_file_id(&metadata, expected_file_id) {
+                return matches;
+            }
+            return self.stamp_matches();
+        }
+        let Ok(metadata) = std::fs::metadata(&self.path) else {
+            return false;
+        };
+        let modified_nanos = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos());
+        modified_nanos == self.stamp.modified_nanos && self.stamp.modified_nanos.is_some()
     }
 
     pub(crate) fn stamp_matches(&self) -> bool {
@@ -817,6 +931,7 @@ impl PreparedToolInvocation {
         self.structural_rejection = self.spec.is_some();
     }
 
+    #[cfg(test)]
     pub(crate) fn new(
         mode: OperatingMode,
         cwd: &Path,
@@ -836,18 +951,47 @@ impl PreparedToolInvocation {
         raw_arguments: &str,
         native_spec: Option<ToolOperationalSpec>,
     ) -> Self {
-        let parsed_arguments = serde_json::from_str::<Value>(raw_arguments)
-            .map_err(|error| format!("invalid tool arguments: {error}"));
-        Self::from_workspace_value(mode, cwd, workspace, name, parsed_arguments, native_spec)
+        Self::from_workspace_with_mcp_images(
+            mode,
+            cwd,
+            workspace,
+            name,
+            raw_arguments,
+            native_spec,
+            None,
+        )
     }
 
-    pub(crate) fn from_workspace_value(
+    pub(crate) fn from_workspace_with_mcp_images(
+        mode: OperatingMode,
+        cwd: &Path,
+        workspace: &Result<PathBuf, String>,
+        name: &str,
+        raw_arguments: &str,
+        native_spec: Option<ToolOperationalSpec>,
+        allowed_mcp_images: Option<&Mutex<HashSet<PathBuf>>>,
+    ) -> Self {
+        let parsed_arguments = serde_json::from_str::<Value>(raw_arguments)
+            .map_err(|error| format!("invalid tool arguments: {error}"));
+        Self::from_workspace_value_with_mcp_images(
+            mode,
+            cwd,
+            workspace,
+            name,
+            parsed_arguments,
+            native_spec,
+            allowed_mcp_images,
+        )
+    }
+
+    pub(crate) fn from_workspace_value_with_mcp_images(
         mode: OperatingMode,
         cwd: &Path,
         workspace: &Result<PathBuf, String>,
         name: &str,
         parsed_arguments: Result<Value, String>,
         native_spec: Option<ToolOperationalSpec>,
+        allowed_mcp_images: Option<&Mutex<HashSet<PathBuf>>>,
     ) -> Self {
         let (canonical_workspace, workspace_error) = match workspace {
             Ok(workspace) => (workspace.clone(), None),
@@ -870,6 +1014,7 @@ impl PreparedToolInvocation {
                 &mut arguments,
                 &mut target_paths,
                 &mut admission_notes,
+                allowed_mcp_images,
             ) {
                 error = Some(message);
                 structural_rejection =
@@ -898,29 +1043,8 @@ impl PreparedToolInvocation {
         // Identity and operational classification are derived only after the
         // admission/typing pass.  This keeps clamped, filtered and aliased
         // values aligned across execution, scheduling and fingerprints.
-        let effective_arguments = canonical_json(&arguments);
         let spec = effective_spec(native_spec, name, &arguments);
-        let canonical_fingerprint = spec.map_or_else(
-            || {
-                hash_fields(&[
-                    b"slim-prepared-call-v1",
-                    name.as_bytes(),
-                    effective_arguments.as_bytes(),
-                ])
-            },
-            |spec| {
-                hash_fields(&[
-                    b"slim-prepared-call-v1",
-                    name.as_bytes(),
-                    effective_arguments.as_bytes(),
-                    format!("{:?}", spec.effect_class).as_bytes(),
-                    format!("{:?}", spec.cacheability).as_bytes(),
-                    format!("{:?}", spec.volatility).as_bytes(),
-                    format!("{:?}", spec.dependency_scope).as_bytes(),
-                    format!("{:?}", spec.replay_policy).as_bytes(),
-                ])
-            },
-        );
+        let canonical_fingerprint = hash_prepared_call(name, &arguments, spec);
         // Only calls with a known operational contract can be classified as a
         // deterministic rejection. Unknown/external envelopes retain the
         // existing unclassifiable path even when their JSON is malformed.
@@ -1056,8 +1180,38 @@ pub(crate) fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
 }
 
 pub(crate) fn canonical_workspace(cwd: &Path) -> Result<PathBuf, String> {
-    cwd.canonicalize()
-        .map_err(|error| format!("workspace root cannot be resolved: {error}"))
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, RwLock};
+    const MAX_ENTRIES: usize = 64;
+    static CACHE: LazyLock<RwLock<HashMap<PathBuf, PathBuf>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
+    let key = if cwd.is_absolute() {
+        cwd.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(root) => root.join(cwd),
+            Err(_) => {
+                return cwd
+                    .canonicalize()
+                    .map_err(|error| format!("workspace root cannot be resolved: {error}"));
+            }
+        }
+    };
+    if let Ok(guard) = CACHE.read() {
+        if let Some(hit) = guard.get(&key) {
+            return Ok(hit.clone());
+        }
+    }
+    let resolved = key
+        .canonicalize()
+        .map_err(|error| format!("workspace root cannot be resolved: {error}"))?;
+    if let Ok(mut guard) = CACHE.write() {
+        if guard.len() >= MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, resolved.clone());
+    }
+    Ok(resolved)
 }
 
 fn absolute_fallback(cwd: &Path) -> PathBuf {
@@ -1074,12 +1228,28 @@ fn is_unclassifiable_preparation_error(message: &str) -> bool {
         || message == "path escapes the workspace"
 }
 
+fn resolve_allowed_mcp_image_path(
+    path: &str,
+    allowed_mcp_images: Option<&Mutex<HashSet<PathBuf>>>,
+) -> Option<PathBuf> {
+    let allowlist = allowed_mcp_images?;
+    let raw = Path::new(path);
+    if !raw.is_absolute() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(raw).ok()?;
+    super::lock_mutex(allowlist)
+        .contains(&canonical)
+        .then_some(canonical)
+}
+
 fn materialize_defaults_and_paths(
     tool_name: &str,
     cwd: &Path,
     arguments: &mut Value,
     target_paths: &mut Vec<PathBuf>,
     admission_notes: &mut Vec<String>,
+    allowed_mcp_images: Option<&Mutex<HashSet<PathBuf>>>,
 ) -> Result<(), String> {
     let object = arguments
         .as_object_mut()
@@ -1265,7 +1435,23 @@ fn materialize_defaults_and_paths(
                 "absolute path inside the workspace; used as a workspace-relative path".into(),
             );
         }
-        let normalized = resolve_workspace_path_from_root(cwd, spelled.as_deref().unwrap_or(path))?;
+        let normalized = match resolve_workspace_path_from_root(cwd, spelled.as_deref().unwrap_or(path))
+        {
+            Ok(normalized) => normalized,
+            Err(workspace_err) => {
+                if tool_name == "read" {
+                    if let Some(canonical) =
+                        resolve_allowed_mcp_image_path(path, allowed_mcp_images)
+                    {
+                        canonical
+                    } else {
+                        return Err(workspace_err);
+                    }
+                } else {
+                    return Err(workspace_err);
+                }
+            }
+        };
         target_paths.push(normalized.clone());
         object.insert("path".into(), Value::String(path_identity(&normalized)));
     }
@@ -1857,6 +2043,22 @@ fn typed_arguments(
             if outline && (!ranges.is_empty() || !symbols.is_empty()) {
                 return Err("read `outline: true` cannot be combined with `ranges` or `symbols`".into());
             }
+            let out_of_workspace = target_paths
+                .first()
+                .is_some_and(|target| !target.starts_with(canonical_workspace));
+            if out_of_workspace
+                && (offset != 1
+                    || max_lines.is_some()
+                    || outline
+                    || raw
+                    || !ranges.is_empty()
+                    || !symbols.is_empty())
+            {
+                return Err(
+                    "out-of-workspace MCP image files only support direct image reads without offset, max_lines, outline, raw, ranges, or symbols"
+                        .into(),
+                );
+            }
             Ok(PreparedToolArguments::Read {
                 offset,
                 max_lines,
@@ -2133,14 +2335,16 @@ fn typed_arguments(
                 args
             };
             admit_shell_command(&command, args.as_deref(), admission_notes)?;
-            let stdin = arguments
-                .get("stdin")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let no_cache = arguments
-                .get("no_cache")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let stdin = match arguments.get("stdin").filter(|v| !v.is_null()) {
+                None => false,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => return Err("shell argument `stdin` must be a boolean".into()),
+            };
+            let no_cache = match arguments.get("no_cache").filter(|v| !v.is_null()) {
+                None => false,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => return Err("shell argument `no_cache` must be a boolean".into()),
+            };
             Ok(PreparedToolArguments::Shell {
                 command,
                 args,
@@ -2195,6 +2399,9 @@ fn prepare_then_run(
             if object.contains_key("yield_ms") {
                 return Err("then_run waits for completion; yield_ms is not allowed".into());
             }
+            if object.contains_key("background") {
+                return Err("then_run waits for completion; background is not allowed".into());
+            }
             // `final` is the run's closing answer, read by the agent loop
             // (`then_run_final_answer`); the shell call itself never sees it.
             let final_answer = match object.get("final") {
@@ -2230,19 +2437,28 @@ fn prepare_then_run(
         command,
         args,
         timeout_ms,
+        stdin,
+        no_cache,
         ..
     } = &prepared.arguments
     else {
         return Err("then_run must be a shell argument object".into());
     };
-    arguments["then_run"] = serde_json::json!({
+    let mut normalized_then_run = serde_json::json!({
         "command": command,
         "args": args,
         "timeout_ms": timeout_ms,
     });
-    if let Some(final_answer) = final_answer {
-        arguments["then_run"]["final"] = Value::String(final_answer);
+    if *stdin {
+        normalized_then_run["stdin"] = Value::Bool(true);
     }
+    if *no_cache {
+        normalized_then_run["no_cache"] = Value::Bool(true);
+    }
+    if let Some(final_answer) = final_answer {
+        normalized_then_run["final"] = Value::String(final_answer);
+    }
+    arguments["then_run"] = normalized_then_run;
     admission_notes.extend(
         prepared
             .admission_notes
@@ -2531,7 +2747,7 @@ fn has_search_query(object: &serde_json::Map<String, Value>) -> bool {
     object
         .get("query")
         .and_then(Value::as_str)
-        .is_some_and(|query| !query.trim().is_empty())
+        .is_some_and(|query| !query.is_empty())
 }
 
 fn has_search_patterns(object: &serde_json::Map<String, Value>) -> bool {
@@ -2539,9 +2755,10 @@ fn has_search_patterns(object: &serde_json::Map<String, Value>) -> bool {
         .get("patterns")
         .and_then(Value::as_array)
         .is_some_and(|patterns| {
-            patterns
-                .iter()
-                .any(|pattern| pattern.as_str().is_some_and(|text| !text.trim().is_empty()))
+            !patterns.is_empty()
+                && patterns
+                    .iter()
+                    .any(|pattern| pattern.as_str().is_some_and(|text| !text.is_empty()))
         })
 }
 
@@ -2589,7 +2806,7 @@ fn allowlisted_validation(arguments: &Value) -> bool {
     let Some(command) = arguments.get("command").and_then(Value::as_str) else {
         return false;
     };
-    let args: Option<Vec<String>> = match arguments.get("args").filter(|value| !value.is_null()) {
+    let args: Option<Vec<&str>> = match arguments.get("args").filter(|value| !value.is_null()) {
         Some(value) => {
             let Some(arr) = value.as_array() else {
                 return false;
@@ -2599,49 +2816,74 @@ fn allowlisted_validation(arguments: &Value) -> bool {
                 let Some(s) = item.as_str() else {
                     return false;
                 };
-                out.push(s.to_owned());
+                out.push(s);
             }
             Some(out)
         }
         None => None,
     };
-    super::validation_cache::normalized_cacheable_validation(command, args.as_deref()).is_some()
+    super::validation_cache::normalized_cacheable_validation_strs(command, args.as_deref())
+        .is_some()
 }
 
-fn canonical_json(value: &Value) -> String {
-    fn write_value(value: &Value, output: &mut String) {
-        match value {
-            Value::Object(object) => {
-                output.push('{');
-                let mut keys = object.keys().collect::<Vec<_>>();
-                keys.sort_unstable();
-                for (index, key) in keys.into_iter().enumerate() {
-                    if index > 0 {
-                        output.push(',');
-                    }
-                    output.push_str(&serde_json::to_string(key).expect("JSON key serializes"));
-                    output.push(':');
-                    write_value(&object[key], output);
-                }
-                output.push('}');
+/// Streams canonicalized JSON arguments directly into SHA-256 without
+/// allocating or JSON-escaping large `write`/`patch` string bodies.
+fn hash_prepared_call(
+    name: &str,
+    arguments: &Value,
+    spec: Option<ToolOperationalSpec>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hash_field(&mut hasher, b"slim-prepared-call-v2");
+    hash_field(&mut hasher, name.as_bytes());
+    hash_canonical_value(&mut hasher, arguments);
+    if let Some(spec) = spec {
+        hash_field(&mut hasher, spec.effect_class.as_debug_bytes());
+        hash_field(&mut hasher, spec.cacheability.as_debug_bytes());
+        hash_field(&mut hasher, spec.volatility.as_debug_bytes());
+        hash_field(&mut hasher, spec.dependency_scope.as_debug_bytes());
+        hash_field(&mut hasher, spec.replay_policy.as_debug_bytes());
+    }
+    hex_digest(hasher.finalize())
+}
+
+fn hash_canonical_value(hasher: &mut Sha256, value: &Value) {
+    match value {
+        Value::Null => hasher.update([0u8]),
+        Value::Bool(false) => hasher.update([1u8]),
+        Value::Bool(true) => hasher.update([2u8]),
+        Value::Number(num) => {
+            hasher.update([3u8]);
+            if let Some(v) = num.as_u64() {
+                let mut buf = [0u8; 20];
+                hash_field(hasher, fmt_u64_stack(v, &mut buf));
+            } else {
+                let s = num.to_string();
+                hash_field(hasher, s.as_bytes());
             }
-            Value::Array(values) => {
-                output.push('[');
-                for (index, value) in values.iter().enumerate() {
-                    if index > 0 {
-                        output.push(',');
-                    }
-                    write_value(value, output);
-                }
-                output.push(']');
+        }
+        Value::String(text) => {
+            hasher.update([4u8]);
+            hash_field(hasher, text.as_bytes());
+        }
+        Value::Array(values) => {
+            hasher.update([5u8]);
+            hasher.update(u64::try_from(values.len()).unwrap_or(u64::MAX).to_be_bytes());
+            for item in values {
+                hash_canonical_value(hasher, item);
             }
-            _ => output.push_str(&serde_json::to_string(value).expect("JSON value serializes")),
+        }
+        Value::Object(object) => {
+            hasher.update([6u8]);
+            hasher.update(u64::try_from(object.len()).unwrap_or(u64::MAX).to_be_bytes());
+            let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for key in keys {
+                hash_field(hasher, key.as_bytes());
+                hash_canonical_value(hasher, &object[key]);
+            }
         }
     }
-
-    let mut output = String::new();
-    write_value(value, &mut output);
-    output
 }
 
 pub(crate) fn path_identity(path: &Path) -> String {
@@ -2801,12 +3043,33 @@ fn metadata_file_identity(metadata: &Metadata) -> Option<String> {
 }
 
 #[cfg(unix)]
+fn metadata_matches_file_id(metadata: &Metadata, expected: &str) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let mut dev_buf = [0u8; 20];
+    let mut ino_buf = [0u8; 20];
+    let dev = fmt_u64_stack(metadata.dev(), &mut dev_buf);
+    let ino = fmt_u64_stack(metadata.ino(), &mut ino_buf);
+    let expected = expected.as_bytes();
+    Some(
+        expected.len() == dev.len() + 1 + ino.len()
+            && expected[..dev.len()] == *dev
+            && expected[dev.len()] == b':'
+            && expected[dev.len() + 1..] == *ino,
+    )
+}
+
+#[cfg(unix)]
 fn file_identity(_file: &File, metadata: &Metadata) -> Option<String> {
     metadata_file_identity(metadata)
 }
 
 #[cfg(windows)]
 fn metadata_file_identity(_metadata: &Metadata) -> Option<String> {
+    None
+}
+
+#[cfg(not(unix))]
+fn metadata_matches_file_id(_metadata: &Metadata, _expected: &str) -> Option<bool> {
     None
 }
 
@@ -4162,5 +4425,170 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn zero_alloc_hash_fields_match_debug_formatting_exactly() {
+        for kind in [DependencyKind::File, DependencyKind::Directory] {
+            assert_eq!(kind.as_debug_bytes(), format!("{kind:?}").as_bytes());
+        }
+        for v in [
+            ToolEffectClass::SnapshotRead,
+            ToolEffectClass::WorkspaceMutation,
+            ToolEffectClass::Validation,
+            ToolEffectClass::Interaction,
+            ToolEffectClass::InternalState,
+            ToolEffectClass::PotentiallyVolatile,
+        ] {
+            assert_eq!(v.as_debug_bytes(), format!("{v:?}").as_bytes());
+        }
+        for v in [ToolCacheability::None, ToolCacheability::Evidence] {
+            assert_eq!(v.as_debug_bytes(), format!("{v:?}").as_bytes());
+        }
+        for v in [
+            ToolVolatility::Stable,
+            ToolVolatility::ObservedWorkspace,
+            ToolVolatility::ExternalInput,
+            ToolVolatility::Internal,
+            ToolVolatility::Volatile,
+        ] {
+            assert_eq!(v.as_debug_bytes(), format!("{v:?}").as_bytes());
+        }
+        for v in [
+            ToolDependencyScope::TargetFile,
+            ToolDependencyScope::ImmediateDirectory,
+            ToolDependencyScope::ObservedWorkspace,
+            ToolDependencyScope::Interaction,
+            ToolDependencyScope::Internal,
+            ToolDependencyScope::Unknown,
+        ] {
+            assert_eq!(v.as_debug_bytes(), format!("{v:?}").as_bytes());
+        }
+        for v in [ToolReplayPolicy::Never, ToolReplayPolicy::EquivalentEvidence] {
+            assert_eq!(v.as_debug_bytes(), format!("{v:?}").as_bytes());
+        }
+
+        for (len, modified_nanos) in [
+            (0u64, None),
+            (42u64, Some(0u128)),
+            (u64::MAX, Some(u128::MAX)),
+            (123_456_789, Some(1_700_000_000_123_456_789)),
+        ] {
+            let stamp = FastStamp {
+                kind: DependencyKind::File,
+                len,
+                modified_nanos,
+                file_id: Some("7:99".into()),
+                operation_digest: Some("deadbeef".into()),
+            };
+            let expected_digest = hash_fields(&[
+                b"slim-fast-stamp-v1",
+                format!("{:?}", stamp.kind).as_bytes(),
+                stamp.len.to_string().as_bytes(),
+                stamp.modified_nanos.unwrap_or_default().to_string().as_bytes(),
+                stamp.file_id.as_deref().unwrap_or("").as_bytes(),
+                stamp.operation_digest.as_deref().unwrap_or("").as_bytes(),
+            ]);
+            assert_eq!(stamp.digest(), expected_digest);
+            let expected_cmp = hash_fields(&[
+                b"slim-fast-file-identity-v1",
+                stamp.len.to_string().as_bytes(),
+                stamp.modified_nanos.unwrap_or_default().to_string().as_bytes(),
+                stamp.file_id.as_deref().unwrap_or("").as_bytes(),
+            ]);
+            assert_eq!(stamp.comparison_digest().as_deref(), Some(expected_cmp.as_str()));
+        }
+    }
+
+    #[test]
+    fn streaming_prepared_fingerprint_is_canonical_for_large_write_and_fast_stamp_matches() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "slim-exec-stream-fp-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("large.txt");
+        let body = "line with \"quotes\" and \\backslashes\\\n".repeat(4_000);
+        std::fs::write(&file, &body).unwrap();
+
+        let registry = crate::tools::ToolRegistry::default();
+        let args_a = serde_json::json!({ "path": "large.txt", "content": body }).to_string();
+        let args_b = format!(
+            "{{\"content\":{},\"path\":\"large.txt\"}}",
+            serde_json::to_string(&body).unwrap()
+        );
+        let args_c =
+            serde_json::json!({ "path": "large.txt", "content": format!("{body}!") }).to_string();
+        let prep_a = registry.prepare_invocation(OperatingMode::Auto, &root, "write", &args_a);
+        let prep_b = registry.prepare_invocation(OperatingMode::Auto, &root, "write", &args_b);
+        let prep_c = registry.prepare_invocation(OperatingMode::Auto, &root, "write", &args_c);
+        assert_eq!(prep_a.canonical_fingerprint, prep_b.canonical_fingerprint);
+        assert_ne!(prep_a.canonical_fingerprint, prep_c.canonical_fingerprint);
+
+        // Verify fast stamp check matches unchanged file and detects synchronous overwrite.
+        let opened = File::open(&file).unwrap();
+        let meta = opened.metadata().unwrap();
+        let dep = DependencyObservation {
+            path: file.clone(),
+            stamp: FastStamp::from_file(DependencyKind::File, &opened, &meta, None),
+        };
+        drop(opened);
+        assert!(dep.stamp_matches_fast());
+        std::fs::write(&file, "short\n").unwrap();
+        assert!(!dep.stamp_matches_fast());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unstructured_budget_shell_bool_validation_then_run_and_whitespace_patterns() {
+        // NT-13: shell/codemode truncation must stay strictly within budget.max_bytes.
+        let big = "line of output\n".repeat(400);
+        for max_bytes in [32usize, 80, 140, 500] {
+            let p = present_unstructured("shell", &big, PresentationBudget { max_bytes });
+            assert!(
+                p.text.len() <= max_bytes,
+                "max_bytes={max_bytes} exceeded with len={}: {}",
+                p.text.len(),
+                p.text
+            );
+        }
+
+        // NT-14: shell rejects non-bool stdin/no_cache; then_run rejects background and preserves stdin/no_cache.
+        let canon = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let registry = crate::tools::ToolRegistry::default();
+        let bad_stdin = registry.prepare_invocation(
+            OperatingMode::Auto,
+            &canon,
+            "shell",
+            r#"{"command":"echo hi","stdin":"yes"}"#,
+        );
+        assert!(bad_stdin.error.is_some());
+        let bad_then_run = registry.prepare_invocation(
+            OperatingMode::Auto,
+            &canon,
+            "write",
+            r#"{"path":"x.txt","content":"hi","then_run":{"command":"echo hi","background":true}}"#,
+        );
+        assert!(bad_then_run.error.is_some());
+
+        // NT-15: whitespace-only search query & patterns accepted consistently.
+        let p_ws_q = registry.prepare_invocation(
+            OperatingMode::Auto,
+            &canon,
+            "search",
+            r#"{"query":"    "}"#,
+        );
+        assert!(p_ws_q.error.is_none(), "{:?}", p_ws_q.error);
+        let p_ws_p = registry.prepare_invocation(
+            OperatingMode::Auto,
+            &canon,
+            "search",
+            r#"{"patterns":["\t"]}"#,
+        );
+        assert!(p_ws_p.error.is_none(), "{:?}", p_ws_p.error);
     }
 }

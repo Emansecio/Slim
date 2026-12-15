@@ -31,11 +31,11 @@ impl Runtime {
                         Err(_) => {
                             ToolResult::fail(invocation.name, "invalid interaction request id")
                         }
-                        Ok(request_id) => match route.register(request_id.clone()) {
+                        Ok(base_id) => match route.register_unique(base_id) {
                             Err(error) => {
                                 ToolResult::fail(invocation.name, format!("ask_question: {error}"))
                             }
-                            Ok(pending) => {
+                            Ok((request_id, pending)) => {
                                 push_runtime_event(
                                     &mut self.app,
                                     &mut seq,
@@ -47,13 +47,22 @@ impl Runtime {
                                     },
                                 )?;
 
-                                let received = if let Some(cancellation) = cancellation {
+                                let received = if let Some(cancellation) = cancellation.as_ref() {
                                     tokio::select! {
-                                        answer = pending.receive() => Some(answer),
+                                        biased;
                                         _ = cancellation.cancelled() => None,
+                                        answer = pending.receive() => Some(answer),
                                     }
                                 } else {
                                     Some(pending.receive().await)
+                                };
+                                let received = if cancellation
+                                    .as_ref()
+                                    .is_some_and(CancellationToken::is_cancelled)
+                                {
+                                    None
+                                } else {
+                                    received
                                 };
 
                                 match received {
@@ -111,10 +120,110 @@ impl Runtime {
                 }
             },
         };
-        if self.is_cancelled() {
-            result.success = false;
-        }
         self.finish_tool(invocation, &mut result, started_at, &mut seq, None)?;
         Ok((result, seq))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ask_question_disambiguates_reused_call_ids_across_turns() {
+        let (route, responder) = crate::interaction_route();
+        let mut runtime = Runtime::new();
+        runtime.set_interaction_route(route);
+
+        let responder_task = tokio::spawn({
+            let responder = responder.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                responder
+                    .answer(
+                        InteractionRequestId::new("call_0").unwrap(),
+                        crate::QuestionAnswer::custom("first").unwrap(),
+                    )
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                responder
+                    .answer(
+                        InteractionRequestId::new("call_0:2").unwrap(),
+                        crate::QuestionAnswer::custom("second").unwrap(),
+                    )
+                    .unwrap();
+            }
+        });
+
+        let args = r#"{"question":"Pick one?"}"#;
+        let (first, seq) = runtime
+            .execute_ask_question(
+                ToolInvocation {
+                    batch_id: "b1",
+                    call_id: "call_0",
+                    name: "ask_question",
+                    arguments: args,
+                },
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(first.success, "{}", first.output);
+
+        let (second, _) = runtime
+            .execute_ask_question(
+                ToolInvocation {
+                    batch_id: "b2",
+                    call_id: "call_0",
+                    name: "ask_question",
+                    arguments: args,
+                },
+                seq,
+            )
+            .await
+            .unwrap();
+        assert!(second.success, "{}", second.output);
+        assert!(second.output.contains("second"));
+        responder_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ask_question_cancelled_before_ack_does_not_emit_accepted_true() {
+        let (route, responder) = crate::interaction_route();
+        let cancel = CancellationToken::new();
+        let mut runtime = Runtime::new();
+        runtime.set_interaction_route(route);
+        runtime.set_cancellation_token(cancel.clone());
+
+        let (tx_ready, rx_ready) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = tx_ready.send(());
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            cancel.cancel();
+            let _ = responder.answer(
+                InteractionRequestId::new("call_race").unwrap(),
+                crate::QuestionAnswer::custom("late").unwrap(),
+            );
+        });
+        let _ = rx_ready.await;
+
+        let (result, _) = runtime
+            .execute_ask_question(
+                ToolInvocation {
+                    batch_id: "b1",
+                    call_id: "call_race",
+                    name: "ask_question",
+                    arguments: r#"{"question":"Continue?"}"#,
+                },
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.output.contains("cancelled"), "{}", result.output);
+        assert!(!runtime.app.events().iter().any(|e| matches!(
+            e.kind,
+            crate::EventKind::InteractionAcknowledged { accepted: true, .. }
+        )));
     }
 }

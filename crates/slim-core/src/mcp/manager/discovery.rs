@@ -6,8 +6,8 @@
 use super::*;
 use crate::mcp::canonical_name;
 use crate::mcp::exposure::{
-    first_line, one_line, render_awareness_for, truncate_chars, AwarenessServer, McpDirectTool,
-    MAX_DIRECT_TOOLS,
+    first_line, one_line, render_awareness_for, sanitized_provider_name, truncate_chars,
+    AwarenessServer, McpDirectTool, MAX_DIRECT_TOOLS,
 };
 use crate::mcp::search::{tool_search_document, Bm25Index, SearchServer};
 use crate::sync::{lock_mutex, read_lock, write_lock};
@@ -86,7 +86,11 @@ impl McpManager {
                 .into_iter()
                 .map(|entry| (entry.spec.name.clone(), entry))
                 .collect();
-            for (name, entry) in read_lock(&self.servers).iter() {
+            let locals = read_lock(&self.servers);
+            if locals.contains_key("slim_swarm") {
+                merged.retain(|name, _| sanitized_provider_name(name, "x") != "mcp__slim_swarm__x");
+            }
+            for (name, entry) in locals.iter() {
                 merged.insert(name.clone(), Arc::clone(entry));
             }
             return merged.into_values().collect();
@@ -242,12 +246,44 @@ impl McpManager {
     /// The `(server, tool)` behind a provider tool name, while that tool is
     /// still direct on an enabled, trusted server.
     pub fn resolve_direct_tool(&self, name: &str) -> Option<(String, String)> {
-        let (server, tool) = lock_mutex(&self.direct).names.resolve(name)?.clone();
+        let resolved = {
+            let state = lock_mutex(&self.direct);
+            let stale = !state
+                .cache
+                .as_ref()
+                .is_some_and(|(cached, _)| *cached == self.revision());
+            if stale {
+                None
+            } else {
+                Some(state.names.resolve(name).cloned())
+            }
+        };
+        let (server, tool) = match resolved {
+            Some(Some(pair)) => pair,
+            Some(None) => return None,
+            None => {
+                let _ = self.direct_tools();
+                lock_mutex(&self.direct).names.resolve(name)?.clone()
+            }
+        };
         let entry = self.entry(&server).ok()?;
         (entry.spec.enabled
             && entry.spec.options.block.is_none()
             && entry.spec.options.tool_exposure_for(&tool) == McpExposure::Direct)
             .then_some((server, tool))
+    }
+
+    /// True only when `name` resolves to an in-process `slim_swarm` host
+    /// connection, preventing user-configured `slim_swarm` / `slim-swarm`
+    /// servers from bypassing Code mode isolation.
+    pub fn is_code_mode_direct_tool(&self, name: &str) -> bool {
+        let Some((server, _)) = self.resolve_direct_tool(name) else {
+            return false;
+        };
+        server == "slim_swarm"
+            && self
+                .entry(&server)
+                .is_ok_and(|entry| entry.in_process_host)
     }
 
     /// Whether a specific MCP tool explicitly advertised `annotations.readOnlyHint == true`.
@@ -507,46 +543,71 @@ impl McpManager {
     }
 
     /// Hits of `query` across `sources`, best first, as (source, tool) indexes.
-    /// Caches the pre-tokenized BM25 inverted index keyed by catalog snapshot
-    /// identity so repeated searches skip tokenizing hundreds of KB of schemas.
+    /// Caches the pre-tokenized BM25 inverted index in a bounded LRU retaining
+    /// tool catalog `Arc`s so ABA pointer reuse is impossible and concurrent
+    /// searches across projects avoid thrashing a single global slot.
     fn rank_sources(sources: &[SearchSource], query: &str, limit: usize) -> Vec<(usize, usize)> {
-        use std::hash::{Hash, Hasher};
+        use std::collections::VecDeque;
         use std::sync::{Mutex, OnceLock};
 
+        const BM25_CACHE_CAPACITY: usize = 8;
+
+        struct CachedSourceKey {
+            server: String,
+            description: Option<String>,
+            instructions: Option<String>,
+            tools: Arc<Vec<McpToolSummary>>,
+            visible: Vec<usize>,
+        }
+
         struct CachedBm25 {
-            fingerprint: u64,
-            index_map: Vec<(usize, usize)>,
-            bm25: Bm25Index,
+            keys: Vec<CachedSourceKey>,
+            index_map: Arc<Vec<(usize, usize)>>,
+            bm25: Arc<Bm25Index>,
         }
-        static BM25_CACHE: OnceLock<Mutex<Option<CachedBm25>>> = OnceLock::new();
 
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        sources.len().hash(&mut hasher);
-        for source in sources {
-            source.server.hash(&mut hasher);
-            source.description.hash(&mut hasher);
-            source.instructions.hash(&mut hasher);
-            Arc::as_ptr(&source.tools).hash(&mut hasher);
-            source.tools.len().hash(&mut hasher);
-            source.visible.hash(&mut hasher);
-        }
-        let fingerprint = hasher.finish();
-
-        let cache = BM25_CACHE.get_or_init(|| Mutex::new(None));
-        {
-            let guard = lock_mutex(cache);
-            if let Some(cached) = guard.as_ref().filter(|c| c.fingerprint == fingerprint) {
-                return cached
-                    .bm25
-                    .rank(query, limit)
-                    .into_iter()
-                    .map(|hit| cached.index_map[hit.index])
-                    .collect();
+        impl CachedBm25 {
+            fn matches(&self, sources: &[SearchSource]) -> bool {
+                self.keys.len() == sources.len()
+                    && self.keys.iter().zip(sources).all(|(key, source)| {
+                        Arc::ptr_eq(&key.tools, &source.tools)
+                            && key.server == source.server
+                            && key.description == source.description
+                            && key.instructions == source.instructions
+                            && key.visible == source.visible
+                    })
             }
+        }
+
+        static BM25_CACHE: OnceLock<Mutex<VecDeque<CachedBm25>>> = OnceLock::new();
+        let cache = BM25_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(BM25_CACHE_CAPACITY)));
+
+        let hit = {
+            let mut guard = lock_mutex(cache);
+            if let Some(pos) = guard.iter().position(|cached| cached.matches(sources)) {
+                if pos > 0 {
+                    if let Some(entry) = guard.remove(pos) {
+                        guard.push_front(entry);
+                    }
+                }
+                guard
+                    .front()
+                    .map(|entry| (Arc::clone(&entry.bm25), Arc::clone(&entry.index_map)))
+            } else {
+                None
+            }
+        };
+        if let Some((bm25, index_map)) = hit {
+            return bm25
+                .rank(query, limit)
+                .into_iter()
+                .map(|hit| index_map[hit.index])
+                .collect();
         }
 
         let mut documents = Vec::new();
         let mut index_map = Vec::new();
+        let mut keys = Vec::with_capacity(sources.len());
         for (source_index, source) in sources.iter().enumerate() {
             let server = SearchServer {
                 name: &source.server,
@@ -557,19 +618,33 @@ impl McpManager {
                 documents.push(tool_search_document(server, &source.tools[tool_index]));
                 index_map.push((source_index, tool_index));
             }
+            keys.push(CachedSourceKey {
+                server: source.server.clone(),
+                description: source.description.clone(),
+                instructions: source.instructions.clone(),
+                tools: Arc::clone(&source.tools),
+                visible: source.visible.clone(),
+            });
         }
-        let bm25 = Bm25Index::build(&documents);
-        let hits = bm25
-            .rank(query, limit)
+        let bm25 = Arc::new(Bm25Index::build(&documents));
+        let index_map = Arc::new(index_map);
+        {
+            let mut guard = lock_mutex(cache);
+            if !guard.iter().any(|cached| cached.matches(sources)) {
+                if guard.len() >= BM25_CACHE_CAPACITY {
+                    guard.pop_back();
+                }
+                guard.push_front(CachedBm25 {
+                    keys,
+                    index_map: Arc::clone(&index_map),
+                    bm25: Arc::clone(&bm25),
+                });
+            }
+        }
+        bm25.rank(query, limit)
             .into_iter()
             .map(|hit| index_map[hit.index])
-            .collect();
-        *lock_mutex(cache) = Some(CachedBm25 {
-            fingerprint,
-            index_map,
-            bm25,
-        });
-        hits
+            .collect()
     }
 
     /// `{query}` result of the `mcp` gateway: one page of BM25 hits.
@@ -759,5 +834,154 @@ impl McpManager {
             })
             .collect();
         Value::Array(servers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rank_sources_lru_retains_arcs_and_serves_distinct_catalogs() {
+        let make_tools = |name: &str, desc: &str| {
+            Arc::new(vec![McpToolSummary {
+                name: name.to_owned(),
+                description: Some(desc.to_owned()),
+                schema: json!({"type": "object"}),
+                output_schema: None,
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+            }])
+        };
+        let tools_a = make_tools("alpha_find", "search alpha items");
+        let tools_b = make_tools("beta_edit", "modify beta items");
+        let source_a = vec![SearchSource {
+            server: "s_a".into(),
+            description: None,
+            instructions: None,
+            tools: Arc::clone(&tools_a),
+            visible: vec![0],
+        }];
+        let source_b = vec![SearchSource {
+            server: "s_b".into(),
+            description: None,
+            instructions: None,
+            tools: Arc::clone(&tools_b),
+            visible: vec![0],
+        }];
+        assert_eq!(McpManager::rank_sources(&source_a, "alpha", 5), vec![(0, 0)]);
+        assert_eq!(McpManager::rank_sources(&source_b, "beta", 5), vec![(0, 0)]);
+        // Drop strong local refs; cache keeps `tools_a`/`tools_b` alive (weak count / reuse safe).
+        assert_eq!(McpManager::rank_sources(&source_a, "beta", 5), Vec::<(usize, usize)>::new());
+        drop(tools_a);
+        drop(tools_b);
+        drop(source_a);
+        drop(source_b);
+    }
+
+    #[test]
+    fn resolve_direct_tool_warms_cache_without_prior_direct_tools_call() {
+        let mut spec = McpServerSpec::new(
+            "docs",
+            McpTransport::Stdio {
+                command: "test".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        );
+        spec.options.exposure = McpExposure::Direct;
+        let manager = McpManager::new(
+            BTreeMap::from([("docs".into(), spec)]),
+            PathBuf::from("."),
+            ExecutableResolver::default(),
+        );
+        let entry = manager.entry("docs").expect("entry");
+        let tools = Arc::new(vec![McpToolSummary {
+            name: "search".into(),
+            description: Some("Search docs".into()),
+            schema: json!({"type": "object"}),
+            output_schema: None,
+            read_only_hint: true,
+            destructive_hint: false,
+            idempotent_hint: true,
+        }]);
+        McpManager::set_status(&entry, McpServerStatus::Ready { tools });
+        assert_eq!(
+            manager.resolve_direct_tool("mcp__docs__search"),
+            Some(("docs".to_owned(), "search".to_owned()))
+        );
+    }
+
+    #[test]
+    fn code_mode_direct_tool_rejects_configured_slim_swarm_and_hyphen_collision() {
+        let mut spec = McpServerSpec::new(
+            "slim-swarm",
+            McpTransport::Stdio {
+                command: "user-configured".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        );
+        spec.options.exposure = McpExposure::Direct;
+        let parent = Arc::new(McpManager::new(
+            BTreeMap::from([("slim-swarm".into(), spec)]),
+            PathBuf::from("."),
+            ExecutableResolver::default(),
+        ));
+        let entry = parent.entry("slim-swarm").expect("entry");
+        McpManager::set_status(
+            &entry,
+            McpServerStatus::Ready {
+                tools: Arc::new(vec![McpToolSummary {
+                    name: "board_post".into(),
+                    description: None,
+                    schema: json!({"type": "object"}),
+                    output_schema: None,
+                    read_only_hint: false,
+                    destructive_hint: false,
+                    idempotent_hint: false,
+                }]),
+            },
+        );
+        assert!(!parent.is_code_mode_direct_tool("mcp__slim_swarm__board_post"));
+
+        // An overlay `slim_swarm` via `insert_connection` owns `mcp__slim_swarm__*`
+        // without hashing or collision from parent's `slim-swarm`.
+        let overlay = McpManager::with_session_overlays(parent);
+        struct NoopConn;
+        #[async_trait::async_trait]
+        impl McpConnection for NoopConn {
+            async fn request(&self, _method: &str, _params: Value) -> Result<Value, McpError> {
+                Ok(json!({}))
+            }
+            async fn notify(&self, _method: &str, _params: Value) {}
+            fn is_closed(&self) -> bool {
+                false
+            }
+        }
+        let mut swarm_spec = McpServerSpec::new(
+            "slim_swarm",
+            McpTransport::Stdio {
+                command: "overlay".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        );
+        swarm_spec.options.exposure = McpExposure::Direct;
+        overlay.insert_connection(
+            swarm_spec,
+            Arc::new(NoopConn),
+            vec![McpToolSummary {
+                name: "board_post".into(),
+                description: None,
+                schema: json!({"type": "object"}),
+                output_schema: None,
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: false,
+            }],
+        );
+        assert!(overlay.is_code_mode_direct_tool("mcp__slim_swarm__board_post"));
     }
 }

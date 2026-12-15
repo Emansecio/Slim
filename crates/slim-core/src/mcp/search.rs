@@ -48,7 +48,6 @@ fn stem(term: &str) -> String {
 /// Lowercase terms, split at camelCase boundaries and non-alphanumerics,
 /// without stop words, singularized.
 pub fn tokenize(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
     let mut terms = Vec::new();
     let mut current = String::new();
     let mut flush = |current: &mut String| {
@@ -60,14 +59,16 @@ pub fn tokenize(text: &str) -> Vec<String> {
             terms.push(stem(&term));
         }
     };
-    for (index, &character) in chars.iter().enumerate() {
+    let mut chars = text.chars().peekable();
+    let mut previous: Option<char> = None;
+    while let Some(character) = chars.next() {
         if !character.is_alphanumeric() {
             flush(&mut current);
+            previous = Some(character);
             continue;
         }
         if character.is_uppercase() {
-            let previous = index.checked_sub(1).map(|at| chars[at]);
-            let next = chars.get(index + 1).copied();
+            let next = chars.peek().copied();
             // `fooBar` -> foo bar; `HTTPServer` -> http server.
             let after_lower =
                 previous.is_some_and(|prev| prev.is_lowercase() || prev.is_ascii_digit());
@@ -77,7 +78,10 @@ pub fn tokenize(text: &str) -> Vec<String> {
                 flush(&mut current);
             }
         }
-        current.extend(character.to_lowercase());
+        for lower in character.to_lowercase() {
+            current.push(lower);
+        }
+        previous = Some(character);
     }
     flush(&mut current);
     terms

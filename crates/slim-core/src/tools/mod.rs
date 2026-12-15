@@ -535,48 +535,73 @@ struct CachedEvidence {
     cached_at: Instant,
     last_used: u64,
     dep_identities: Vec<String>,
+    read_complete_digest: Option<(PathBuf, FastStamp, [u8; 32])>,
     outcome: Arc<ToolExecutionOutcome>,
 }
 
-/// Computes a fast FNV-1a snapshot of direct entries (names, lengths, and mtime nanos)
-/// inside observed directories (capped at 64 entries) so `ObservedWorkspace` cache
-/// lookups detect external `fs::write` edits immediately without waiting for async
-/// FSEvents callbacks.
+/// Computes a fast FNV-1a snapshot of entries (names, lengths, mtime nanos, and
+/// kind) across observed directories and non-skipped subdirectories (capped at
+/// 256 entries) so `ObservedWorkspace` cache lookups detect external edits inside
+/// subdirectories immediately without waiting for async FSEvents callbacks.
 fn observed_workspace_snapshot_hash(workspace: &Path, outcome: &ToolExecutionOutcome) -> Option<u64> {
+    use std::collections::{HashSet, VecDeque};
     use std::hash::{Hash, Hasher};
-    let mut dirs = Vec::with_capacity(outcome.receipt.dependencies.len() + 1);
-    dirs.push(workspace);
+    const MAX_SNAPSHOT_ENTRIES: usize = 256;
+
+    let mut queue = VecDeque::with_capacity(outcome.receipt.dependencies.len() + 1);
+    let mut visited = HashSet::new();
+    queue.push_back(workspace.to_path_buf());
     for dep in &outcome.receipt.dependencies {
         if dep.stamp.kind == DependencyKind::Directory && dep.path != workspace {
-            dirs.push(&dep.path);
+            queue.push_back(dep.path.clone());
         }
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let mut count = 0_usize;
-    for dir in dirs {
+    while let Some(dir) = queue.pop_front() {
+        if !visited.insert(dir.clone()) {
+            continue;
+        }
         dir.hash(&mut hasher);
-        let dir_meta = std::fs::metadata(dir).ok()?;
+        let dir_meta = std::fs::symlink_metadata(&dir).ok()?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            continue;
+        }
         let dir_mtime = dir_meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos());
         dir_mtime.hash(&mut hasher);
-        let rd = std::fs::read_dir(dir).ok()?;
-        let mut entries: Vec<(std::ffi::OsString, u64, Option<u128>)> = Vec::new();
+        let rd = std::fs::read_dir(&dir).ok()?;
+        let mut entries: Vec<(std::ffi::OsString, u64, Option<u128>, bool)> = Vec::new();
         for item in rd {
             count += 1;
-            if count > 64 {
+            if count > MAX_SNAPSHOT_ENTRIES {
                 return None;
             }
             let entry = item.ok()?;
-            let meta = entry.metadata().ok()?;
+            let name = entry.file_name();
+            let is_skipped = name
+                .to_str()
+                .is_some_and(|s| SKIP_DIR_NAMES.contains(&s));
+            let file_type = entry.file_type().ok();
+            let is_symlink = file_type.is_some_and(|ft| ft.is_symlink());
+            let is_sub_dir = file_type.is_some_and(|ft| ft.is_dir() && !ft.is_symlink());
+            let meta = if is_symlink {
+                std::fs::symlink_metadata(entry.path()).ok()?
+            } else {
+                entry.metadata().ok()?
+            };
             let mtime = meta
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_nanos());
-            entries.push((entry.file_name(), meta.len(), mtime));
+            entries.push((name, meta.len(), mtime, is_sub_dir));
+            if is_sub_dir && !is_skipped {
+                queue.push_back(entry.path());
+            }
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         entries.hash(&mut hasher);
@@ -1556,9 +1581,17 @@ impl ToolRegistry {
                 )
             }
         };
-        let shell_ran_opaque = prepared.name == "shell"
+        let fused_shell_opaque = fused_shell.as_ref().is_some_and(|boxed| {
+            let (shell_prepared, _) = boxed.as_ref();
+            process.is_some()
+                && !crate::runtime::speculative::is_allowlisted_readonly_shell_prepared(
+                    shell_prepared,
+                )
+        });
+        let shell_ran_opaque = (prepared.name == "shell"
             && process.is_some()
-            && !crate::runtime::speculative::is_allowlisted_readonly_shell_prepared(prepared);
+            && !crate::runtime::speculative::is_allowlisted_readonly_shell_prepared(prepared))
+            || fused_shell_opaque;
         let changed = effects_uncertain || mutations.iter().any(MutationObservation::changed);
         let revision_after = if changed || shell_ran_opaque {
             self.services
@@ -1625,15 +1658,8 @@ impl ToolRegistry {
                 &written,
             );
         }
-        if shell_ran_opaque && !effects_uncertain && !changed {
+        if shell_ran_opaque {
             self.invalidate_after_opaque_shell(&prepared.canonical_workspace);
-        } else if shell_ran_opaque {
-            for daemon in crate::project_index::existing_all_for_path(&prepared.canonical_workspace) {
-                daemon.invalidate_workspace();
-            }
-            if let Some(daemon) = crate::project_index::existing_for_workspace(&prepared.canonical_workspace) {
-                daemon.invalidate_workspace();
-            }
         }
         if (outcome.result.success
             || effects_uncertain
@@ -1712,7 +1738,7 @@ impl ToolRegistry {
         let current_revision = observed_workspace.then(|| self.workspace_revision());
         // Retain the candidate first so cache misses do zero index-daemon or
         // filesystem work, and release the shared cache before validating.
-        let (outcome, entry_fs_epoch, observed_snapshot_hash, cached_at) = {
+        let (outcome, entry_fs_epoch, observed_snapshot_hash, cached_at, read_complete_digest) = {
             let mut cache = lock_mutex(&self.services.evidence_cache);
             let entry = cache.get_touch(&prepared.canonical_fingerprint)?;
             let rev_matches = match current_revision {
@@ -1727,8 +1753,22 @@ impl ToolRegistry {
                 entry.fs_epoch,
                 entry.observed_snapshot_hash,
                 entry.cached_at,
+                entry.read_complete_digest.clone(),
             )
         };
+        match outcome.receipt.presentation.as_ref() {
+            Some(ToolPresentationSource::Search { page, .. }) if page.next_cursor.is_some() => {
+                if !self.services.search.has_live_snapshot(&page.snapshot_id) {
+                    return None;
+                }
+            }
+            Some(ToolPresentationSource::List { page, .. }) if page.next_cursor.is_some() => {
+                if !self.services.list.has_live_snapshot(&page.snapshot_id) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
         let (watcher_active, fs_epoch_matches) = if observed_workspace {
             let daemon = crate::project_index::existing_for_path(&prepared.canonical_workspace)
                 .or_else(|| crate::project_index::for_workspace(&prepared.canonical_workspace).ok());
@@ -1789,6 +1829,13 @@ impl ToolRegistry {
         {
             return None;
         }
+        if let Some((ref path, ref stamp, digest)) = read_complete_digest {
+            if self.services.read.complete_digest(path).is_none() {
+                self.services
+                    .read
+                    .remember_complete_digest_with_stamp(path, stamp, digest);
+            }
+        }
         Some(reused_evidence((*outcome).clone()))
     }
 
@@ -1844,6 +1891,20 @@ impl ToolRegistry {
         } else {
             None
         };
+        let read_complete_digest = if prepared.name == "read" && outcome.receipt.dependencies.len() == 1
+        {
+            let dep = &outcome.receipt.dependencies[0];
+            (dep.stamp.kind == DependencyKind::File)
+                .then(|| {
+                    self.services
+                        .read
+                        .complete_digest(&dep.path)
+                        .map(|digest| (dep.path.clone(), dep.stamp.clone(), digest))
+                })
+                .flatten()
+        } else {
+            None
+        };
         let entry = CachedEvidence {
             fingerprint: prepared.canonical_fingerprint.clone(),
             workspace_revision,
@@ -1853,6 +1914,7 @@ impl ToolRegistry {
             cached_at: Instant::now(),
             last_used: 0,
             dep_identities,
+            read_complete_digest,
             outcome: Arc::new(outcome.clone()),
         };
         let mut cache = lock_mutex(&self.services.evidence_cache);
@@ -2023,10 +2085,22 @@ impl ToolRegistry {
                 message: "path escapes the workspace".into(),
             }));
         }
-        if let Some(image_result) =
-            self.try_read_image(&path, &prepared.canonical_workspace, *outline, ranges, symbols)?
-        {
-            return Ok(image_result);
+        let skip_image_probe = in_workspace
+            && crate::project_index::existing_for_workspace(&prepared.canonical_workspace)
+                .and_then(|daemon| daemon.peek_file_cached(&path))
+                .is_some_and(|cached| {
+                    !cached.has_nul
+                        && crate::provider::image_limits::detect_image_media_type(
+                            &cached.text.as_bytes()[..cached.text.len().min(16)],
+                        )
+                        .is_none()
+                });
+        if !skip_image_probe {
+            if let Some(image_result) =
+                self.try_read_image(&path, &prepared.canonical_workspace, *outline, ranges, symbols)?
+            {
+                return Ok(image_result);
+            }
         }
         if !in_workspace {
             return Err(ToolExecutionError::from(ToolError::InvalidInput {
@@ -2047,39 +2121,24 @@ impl ToolRegistry {
             bytes_read: u64,
         }
         let load_outline_file = || -> Result<LoadedOutlineFile, ToolExecutionError> {
-            if fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
-                if let Ok(daemon) =
-                    crate::project_index::for_workspace(&prepared.canonical_workspace)
+            if in_workspace {
+                if let Some(daemon) =
+                    crate::project_index::existing_for_workspace(&prepared.canonical_workspace)
                 {
-                    if let Ok(file) = fs::File::open(&path) {
-                        if execution::verify_opened_path(&file, &path).is_ok() {
-                            if let Ok(metadata) = file.metadata() {
-                                if metadata.is_file() {
-                                    if let Ok(Some(cached)) =
-                                        daemon.read_file_cached_with_meta(&path, &metadata)
-                                    {
-                                        if !cached.has_nul {
-                                            let dependency = DependencyObservation {
-                                                path: path.clone(),
-                                                stamp: FastStamp::from_file(
-                                                    DependencyKind::File,
-                                                    &file,
-                                                    &metadata,
-                                                    None,
-                                                ),
-                                            };
-                                            let bytes_read = cached.text.len() as u64;
-                                            return Ok(LoadedOutlineFile {
-                                                content: Arc::clone(&cached.text),
-                                                symbols: cached.outline(),
-                                                line_count: cached.line_count(),
-                                                dependency,
-                                                bytes_read,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
+                    if let Some(cached) = daemon.peek_file_cached(&path) {
+                        if !cached.has_nul {
+                            let bytes_read = cached.version.len;
+                            let dependency = DependencyObservation {
+                                path: path.clone(),
+                                stamp: FastStamp::from_cached_version(&cached.version),
+                            };
+                            return Ok(LoadedOutlineFile {
+                                content: Arc::clone(&cached.text),
+                                symbols: cached.outline(),
+                                line_count: cached.line_count(),
+                                dependency,
+                                bytes_read,
+                            });
                         }
                     }
                 }
@@ -2161,19 +2220,15 @@ impl ToolRegistry {
             });
         }
         if !ranges.is_empty() {
+            let pages = self
+                .services
+                .read
+                .read_file_ranges_no_digest(&path, ranges, MAX_READ_LINES_CAP, cancellation)
+                .map_err(map_read_err)?;
             let mut out = String::new();
             let mut deps = Vec::new();
             let mut total_bytes_read = 0u64;
-            for (idx, &(start, end)) in ranges.iter().enumerate() {
-                let count = end
-                    .saturating_sub(start)
-                    .saturating_add(1)
-                    .min(MAX_READ_LINES_CAP);
-                let page = self
-                    .services
-                    .read
-                    .read_file_range_no_digest(&path, start, count, cancellation)
-                    .map_err(map_read_err)?;
+            for (idx, (&(start, end), page)) in ranges.iter().zip(pages.into_iter()).enumerate() {
                 total_bytes_read = total_bytes_read.saturating_add(page.bytes_read);
                 if idx == 0 {
                     deps.push(page.dependency);
@@ -2233,25 +2288,29 @@ impl ToolRegistry {
             .read
             .read_file_range_resolved(&path, *offset, effective_max_lines, false, cancellation)
             .map_err(map_read_err)?;
-        let model_output = self
-            .services
-            .read
-            .maybe_compact_delta(
-                &path,
-                &page.dependency.stamp,
-                page.first_line,
-                &page.records,
-                page.output.len(),
-                *raw || in_code_mode,
-            )
-            .unwrap_or_else(|| page.output.clone());
-        let presentation = Some(ToolPresentationSource::Read {
-            prefix: String::new(),
-            full: page.output,
-            first: page.first_line,
-            records: page.records,
-            next_offset: page.next_offset,
-        });
+        let delta = self.services.read.maybe_compact_delta(
+            &path,
+            &page.dependency.stamp,
+            page.first_line,
+            effective_max_lines,
+            page.next_offset,
+            &page.records,
+            page.output.len(),
+            *raw || in_code_mode,
+        );
+        let (model_output, presentation) = match delta {
+            Some(delta) => (delta, None),
+            None => (
+                page.output.clone(),
+                Some(ToolPresentationSource::Read {
+                    prefix: String::new(),
+                    full: page.output,
+                    first: page.first_line,
+                    records: page.records,
+                    next_offset: page.next_offset,
+                }),
+            ),
+        };
         Ok(ExecutedTool {
             dependencies: vec![page.dependency],
             bytes_read: page.bytes_read,
@@ -2664,7 +2723,7 @@ impl ToolRegistry {
             return prepared_path(prepared);
         };
         if target.starts_with(&prepared.canonical_workspace) {
-            return prepared_path(prepared);
+            return prepared_target_path_inner(&prepared.canonical_workspace, target, true);
         }
         if prepared.name != "read" {
             return Err(ToolError::InvalidInput {
@@ -3159,6 +3218,14 @@ fn prepared_path(prepared: &PreparedToolInvocation) -> Result<PathBuf, ToolError
 }
 
 fn prepared_target_path(canonical_workspace: &Path, target: &Path) -> Result<PathBuf, ToolError> {
+    prepared_target_path_inner(canonical_workspace, target, false)
+}
+
+fn prepared_target_path_inner(
+    canonical_workspace: &Path,
+    target: &Path,
+    allow_slab_cache: bool,
+) -> Result<PathBuf, ToolError> {
     let relative = target
         .strip_prefix(canonical_workspace)
         .map_err(|_| ToolError::InvalidInput {
@@ -3176,7 +3243,7 @@ fn prepared_target_path(canonical_workspace: &Path, target: &Path) -> Result<Pat
     resolve_workspace_path_from_root_inner(
         canonical_workspace,
         &path_identity(relative),
-        Some(None),
+        if allow_slab_cache { None } else { Some(None) },
     )
     .map_err(|message| ToolError::InvalidInput { message })
 }
@@ -5133,6 +5200,121 @@ mod regression_l2_tests {
         assert!(
             registry.try_lookup_cached_evidence(&search_prep).is_none(),
             "stale store_cached_evidence must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn evidence_cache_skips_dead_cursors_detects_subdir_edits_invalidates_then_run_and_restores_digest() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("slim-nt-l8-{}-{nanos}", std::process::id()));
+        let subdir = root.join("nested");
+        fs::create_dir_all(&subdir).unwrap();
+        let nested_file = subdir.join("target.rs");
+        fs::write(&nested_file, "fn before_edit() {}\n").unwrap();
+        let main_file = root.join("main.rs");
+        fs::write(&main_file, "fn main() {}\n").unwrap();
+        let canon = fs::canonicalize(&root).unwrap();
+        let other_file = root.join("other.rs");
+        fs::write(&other_file, "fn unrelated_marker() {}\n").unwrap();
+
+        let registry = ToolRegistry::default();
+
+        // NT-5: Search hitting nested/ is invalidated when nested/target.rs is externally overwritten.
+        let search_prep = registry.prepare_invocation(
+            OperatingMode::Auto,
+            &canon,
+            "search",
+            r#"{"query":"before_edit"}"#,
+        );
+        let s1 = registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
+        assert!(s1.result.output.contains("before_edit"));
+        assert!(registry.try_lookup_cached_evidence(&search_prep).is_some());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&nested_file, "fn after_edit() {}\n").unwrap();
+        assert!(
+            registry.try_lookup_cached_evidence(&search_prep).is_none(),
+            "NT-5: external subdirectory write must invalidate observed_workspace snapshot"
+        );
+
+        // NT-2: Opaque then_run must bump workspace_revision & invalidate ObservedWorkspace evidence
+        // even for files unrelated to the patched file (`other.rs`).
+        let other_prep = registry.prepare_invocation(
+            OperatingMode::Auto,
+            &canon,
+            "search",
+            r#"{"query":"unrelated_marker"}"#,
+        );
+        let s2 = registry.execute_prepared_with_cancellation_and_progress(&other_prep, None, |_| {});
+        assert!(s2.result.output.contains("unrelated_marker"));
+        assert!(registry.try_lookup_cached_evidence(&other_prep).is_some());
+        let rev_before = registry.workspace_revision();
+        let patch_prep = registry.prepare_invocation(
+            OperatingMode::Auto,
+            &canon,
+            "patch",
+            &serde_json::json!({
+                "path": "main.rs",
+                "expected": "fn main() {}",
+                "replacement": "fn main() { let _ = 1; }",
+                "then_run": { "command": "echo opaque_after_patch" }
+            })
+            .to_string(),
+        );
+        let p_out = registry.execute_prepared_with_cancellation_and_progress(&patch_prep, None, |_| {});
+        assert!(p_out.result.success, "{}", p_out.result.output);
+        assert!(registry.workspace_revision() > rev_before, "NT-2: then_run must bump revision");
+        assert!(
+            registry.try_lookup_cached_evidence(&other_prep).is_none(),
+            "NT-2: opaque then_run must invalidate ObservedWorkspace search evidence"
+        );
+
+        // NT-8: If ReadCache entry is evicted while EvidenceLruCache survives, cached read hit restores complete_digest.
+        let read_prep = registry.prepare_invocation(OperatingMode::Auto, &canon, "read", r#"{"path":"main.rs"}"#);
+        let r1 = registry.execute_prepared_with_cancellation_and_progress(&read_prep, None, |_| {});
+        assert!(r1.result.success);
+        let canon_main = fs::canonicalize(&main_file).unwrap();
+        assert!(registry.services.read.complete_digest(&canon_main).is_some());
+        registry.services.read.invalidate(&canon_main);
+        assert!(registry.services.read.complete_digest(&canon_main).is_none());
+        let r2 = registry.execute_prepared_with_cancellation_and_progress(&read_prep, None, |_| {});
+        assert!(r2.result.success);
+        assert!(
+            registry.services.read.complete_digest(&canon_main).is_some(),
+            "NT-8: EvidenceLruCache read hit must restore ReadCache complete_digest"
+        );
+
+        // NT-1: Evicted/expired cursor snapshot in ListService causes EvidenceLruCache to reject cached page.
+        for i in 0..80 {
+            let d = subdir.join(format!("item_{i:02}.txt"));
+            fs::write(&d, format!("item {i}\n")).unwrap();
+        }
+        let list_prep = registry.prepare_invocation(
+            OperatingMode::Auto,
+            &canon,
+            "list",
+            r#"{"path":"nested","max_entries":5}"#,
+        );
+        let l1 = registry.execute_prepared_with_cancellation_and_progress(&list_prep, None, |_| {});
+        assert!(l1.result.output.contains("\"cursor\":"), "{}", l1.result.output);
+        let Some(ToolPresentationSource::List { page, .. }) = l1.receipt.presentation.as_ref() else {
+            panic!("expected list presentation");
+        };
+        assert!(registry.services.list.has_live_snapshot(&page.snapshot_id));
+        // Evict all list snapshots by creating 70 distinct directory list snapshots.
+        for i in 0..70 {
+            let sub = subdir.join(format!("dir_{i:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            let _ = registry.services.list.page(&sub, 1, 5, None, None);
+        }
+        assert!(!registry.services.list.has_live_snapshot(&page.snapshot_id));
+        assert!(
+            registry.try_lookup_cached_evidence(&list_prep).is_none(),
+            "NT-1: cached page referencing evicted cursor snapshot must not be served"
         );
 
         let _ = fs::remove_dir_all(&root);

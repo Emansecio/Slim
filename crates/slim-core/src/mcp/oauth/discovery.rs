@@ -54,7 +54,7 @@ pub(crate) fn check_endpoint(
         )));
     }
     let secure = match url.scheme() {
-        "https" => true,
+        "https" => policy.allow_loopback_http || !is_non_public_host(&url),
         "http" => policy.allow_loopback_http && is_loopback_host(&url),
         _ => false,
     };
@@ -267,6 +267,55 @@ fn path_suffix(url: &Url) -> String {
     path.strip_suffix('/').unwrap_or(path).to_owned()
 }
 
+fn is_non_public_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return is_non_public_ip(ip);
+    }
+    let normalized = bare.trim_end_matches('.');
+    normalized.eq_ignore_ascii_case("localhost")
+        || normalized
+            .to_ascii_lowercase()
+            .ends_with(".localhost")
+}
+
+fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || is_cgnat
+                || octets[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            let segments = v6.segments();
+            let is_doc = segments[0] == 0x2001 && segments[1] == 0x0db8;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || is_doc
+        }
+    }
+}
+
 fn origin_url(url: &Url, path: &str) -> Result<Url, McpOAuthError> {
     let mut origin = url.clone();
     origin.set_path(path);
@@ -306,10 +355,14 @@ async fn discover_protected_resource(
     challenge_url: Option<&Url>,
 ) -> Result<Option<ProtectedResourceMetadata>, McpOAuthError> {
     for candidate in protected_resource_candidates(server, challenge_url)? {
-        match fetch_document(http, &candidate).await {
-            Ok(Ok(document)) => return Ok(Some(ProtectedResourceMetadata::parse(&document)?)),
-            Ok(Err(status)) if is_discovery_miss(status) => continue,
-            Ok(Err(_)) | Err(_) => return Ok(None),
+        match fetch_document(http, &candidate).await? {
+            Ok(document) => return Ok(Some(ProtectedResourceMetadata::parse(&document)?)),
+            Err(status) if is_discovery_miss(status) => continue,
+            Err(status) => {
+                return Err(McpOAuthError::Failed(format!(
+                    "protected resource metadata request failed with HTTP {status}"
+                )));
+            }
         }
     }
     Ok(None)
@@ -367,7 +420,7 @@ pub(crate) fn authorization_server_candidates(issuer: &Url) -> Result<Vec<Url>, 
     Ok(candidates)
 }
 
-fn same_issuer(left: &str, right: &str) -> bool {
+pub(crate) fn same_issuer(left: &str, right: &str) -> bool {
     left.trim_end_matches('/') == right.trim_end_matches('/')
 }
 
@@ -734,5 +787,62 @@ mod tests {
         let cleaned = clean_text(&long, 100);
         assert_eq!(cleaned.chars().count(), 101);
         assert!(cleaned.ends_with('…'));
+    }
+
+    #[test]
+    fn strict_https_rejects_loopback_private_and_link_local_hosts() {
+        for blocked in [
+            "https://127.0.0.1/token",
+            "https://localhost/token",
+            "https://sub.localhost./token",
+            "https://10.0.0.1/token",
+            "https://172.16.5.4/token",
+            "https://192.168.1.10/token",
+            "https://169.254.169.254/latest",
+            "https://100.64.0.1/token",
+            "https://0.0.0.0/token",
+            "https://[::1]/token",
+            "https://[::ffff:127.0.0.1]/token",
+            "https://[fc00::1]/token",
+            "https://[fe80::1]/token",
+        ] {
+            assert!(
+                check_endpoint(blocked, "token", strict()).is_err(),
+                "{blocked} must be rejected when allow_loopback_http is false"
+            );
+            assert!(
+                check_endpoint(blocked, "token", loopback_ok()).is_ok(),
+                "{blocked} should be allowed for local/dev loopback policy"
+            );
+        }
+    }
+
+    #[test]
+    fn discover_protected_resource_propagates_server_errors() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let server = Url::parse(&format!("http://{addr}/mcp")).expect("url");
+        let http = reqwest::Client::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let err = runtime
+            .block_on(discover_protected_resource(&http, &server, None))
+            .expect_err("500 must fail discovery rather than silently fallback");
+        assert!(err.to_string().contains("500"), "{err}");
+        let _ = thread.join();
     }
 }

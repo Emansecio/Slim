@@ -103,13 +103,15 @@ pub fn find_symbol_ranges(symbols: &[OutlineSymbol], names: &[String]) -> Vec<(u
             .collect();
         if matched.is_empty() {
             let lower = query.to_ascii_lowercase();
+            let colon_suffix = format!("::{lower}");
+            let dot_suffix = format!(".{lower}");
             matched = symbols
                 .iter()
                 .filter(|sym| {
                     let sym_lower = sym.name.to_ascii_lowercase();
                     sym_lower == lower
-                        || sym_lower.ends_with(&format!("::{lower}"))
-                        || sym_lower.ends_with(&format!(".{lower}"))
+                        || sym_lower.ends_with(&colon_suffix)
+                        || sym_lower.ends_with(&dot_suffix)
                 })
                 .map(|sym| (sym.start_line, sym.end_line))
                 .collect();
@@ -191,7 +193,14 @@ fn extract_python(lines: &[&str]) -> Vec<OutlineSymbol> {
         signature: String,
     }
     let mut raw = Vec::<Entry>::new();
+    let mut is_docstring = Vec::with_capacity(lines.len());
+    let mut in_triple_quote: Option<&'static [u8]> = None;
     for (idx, line) in lines.iter().enumerate() {
+        let doc_line = update_python_triple_quote_state(line, &mut in_triple_quote);
+        is_docstring.push(doc_line);
+        if doc_line {
+            continue;
+        }
         let trimmed = line.trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -222,6 +231,9 @@ fn extract_python(lines: &[&str]) -> Vec<OutlineSymbol> {
         .map(|(i, entry)| {
             let mut end_line = total;
             for line_idx in entry.start_line..total {
+                if is_docstring[line_idx] {
+                    continue;
+                }
                 let candidate = lines[line_idx];
                 let trimmed = candidate.trim_start();
                 if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -239,6 +251,9 @@ fn extract_python(lines: &[&str]) -> Vec<OutlineSymbol> {
                 }
             }
             while end_line > entry.start_line {
+                if is_docstring[end_line - 1] {
+                    break;
+                }
                 let tail = lines[end_line - 1].trim();
                 if tail.is_empty() || tail.starts_with('#') {
                     end_line -= 1;
@@ -338,10 +353,69 @@ fn extract_toml(lines: &[&str]) -> Vec<OutlineSymbol> {
         .collect()
 }
 
+fn update_python_triple_quote_state(
+    line: &str,
+    in_triple_quote: &mut Option<&'static [u8]>,
+) -> bool {
+    let bytes = line.as_bytes();
+    let started_inside = in_triple_quote.is_some();
+    let mut i = 0usize;
+    let mut single_quote: Option<u8> = None;
+    let mut saw_code_outside_docstring = false;
+    while i < bytes.len() {
+        if let Some(delim) = *in_triple_quote {
+            if bytes[i] == b'\\' {
+                i += if i + 1 < bytes.len() { 2 } else { 1 };
+                continue;
+            }
+            if bytes[i..].starts_with(delim) {
+                *in_triple_quote = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = single_quote {
+            if bytes[i] == b'\\' {
+                i += if i + 1 < bytes.len() { 2 } else { 1 };
+                continue;
+            }
+            if bytes[i] == q {
+                single_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            break;
+        }
+        if bytes[i..].starts_with(b"\"\"\"") {
+            *in_triple_quote = Some(b"\"\"\"");
+            i += 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"'''") {
+            *in_triple_quote = Some(b"'''");
+            i += 3;
+            continue;
+        }
+        if !bytes[i].is_ascii_whitespace() {
+            saw_code_outside_docstring = true;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            single_quote = Some(bytes[i]);
+        }
+        i += 1;
+    }
+    started_inside || (!saw_code_outside_docstring && in_triple_quote.is_some())
+}
+
 #[derive(Default)]
 struct BraceScanState {
     in_block_comment: bool,
     raw_string_hashes: Option<usize>,
+    multiline_quote: Option<u8>,
 }
 
 fn rust_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
@@ -398,13 +472,14 @@ fn count_brace_delta(
     line: &str,
     lang: OutlineLang,
     state: &mut BraceScanState,
-) -> (bool, bool, isize) {
+) -> (bool, bool, isize, bool) {
     let bytes = line.as_bytes();
     let mut i = 0;
     let mut saw_open = false;
     let mut saw_close = false;
     let mut delta = 0isize;
     let mut string_quote: Option<u8> = None;
+    let mut last_code_byte: Option<u8> = None;
 
     while i < bytes.len() {
         if state.in_block_comment {
@@ -428,9 +503,20 @@ fn count_brace_delta(
             i += 1;
             continue;
         }
+        if let Some(q) = state.multiline_quote {
+            if lang != OutlineLang::Go && bytes[i] == b'\\' {
+                i += if i + 1 < bytes.len() { 2 } else { 1 };
+                continue;
+            }
+            if bytes[i] == q {
+                state.multiline_quote = None;
+            }
+            i += 1;
+            continue;
+        }
         if let Some(q) = string_quote {
             if bytes[i] == b'\\' {
-                i += 2;
+                i += if i + 1 < bytes.len() { 2 } else { 1 };
                 continue;
             }
             if bytes[i] == q {
@@ -450,18 +536,30 @@ fn count_brace_delta(
         if lang == OutlineLang::Rust {
             if let Some((next_idx, hashes)) = rust_raw_string_start(bytes, i) {
                 state.raw_string_hashes = Some(hashes);
+                last_code_byte = Some(b'"');
                 i = next_idx;
                 continue;
             }
             if bytes[i] == b'\'' {
+                last_code_byte = Some(b'\'');
                 i = skip_rust_char_or_lifetime(line, i);
                 continue;
             }
         }
+        if bytes[i] == b'`' && matches!(lang, OutlineLang::TsJs | OutlineLang::Go) {
+            last_code_byte = Some(b'`');
+            state.multiline_quote = Some(b'`');
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'`' {
+            last_code_byte = Some(bytes[i]);
             string_quote = Some(bytes[i]);
             i += 1;
             continue;
+        }
+        if !bytes[i].is_ascii_whitespace() {
+            last_code_byte = Some(bytes[i]);
         }
         match bytes[i] {
             b'{' => {
@@ -476,7 +574,7 @@ fn count_brace_delta(
         }
         i += 1;
     }
-    (saw_open, saw_close, delta)
+    (saw_open, saw_close, delta, last_code_byte == Some(b';'))
 }
 
 fn parse_braced_decl(trimmed: &str, lang: Lang, brace_depth: isize) -> Option<(&'static str, String)> {
@@ -749,8 +847,11 @@ fn extract_braced(lines: &[&str], lang: OutlineLang) -> Vec<OutlineSymbol> {
         let line_no = idx + 1;
         let trimmed = line.trim();
         let depth_before = depth;
-        let skip_decl = scan_state.in_block_comment || scan_state.raw_string_hashes.is_some();
-        let (saw_open, _saw_close, delta) = count_brace_delta(line, lang, &mut scan_state);
+        let skip_decl = scan_state.in_block_comment
+            || scan_state.raw_string_hashes.is_some()
+            || scan_state.multiline_quote.is_some();
+        let (saw_open, _saw_close, delta, ended_semicolon) =
+            count_brace_delta(line, lang, &mut scan_state);
 
         if !skip_decl && !trimmed.is_empty() {
             if let Some((kind, name)) = parse_braced_decl(trimmed, lang, depth_before) {
@@ -768,21 +869,16 @@ fn extract_braced(lines: &[&str], lang: OutlineLang) -> Vec<OutlineSymbol> {
         depth += delta;
 
         // If a pending declaration has its `{` on a subsequent line (multi-line signature),
-        // track once it enters its body or abort if `;` terminates a prototype before `{`.
+        // track once it enters its body, or discard if `;` ends the prototype without `{`.
         for item in &mut stack {
-            if !item.saw_open_brace {
-                if saw_open {
-                    item.saw_open_brace = true;
-                } else if trimmed.ends_with(';') && !trimmed.contains('{') && item.start_line == line_no {
-                    item.saw_open_brace = false;
-                }
+            if !item.saw_open_brace && saw_open {
+                item.saw_open_brace = true;
             }
         }
 
-        // Remove single-line forward declarations/signatures ending in `;` with no body.
-        stack.retain(|item| {
-            !(item.start_line == line_no && !item.saw_open_brace && trimmed.ends_with(';'))
-        });
+        if !saw_open && ended_semicolon {
+            stack.retain(|item| item.saw_open_brace);
+        }
 
         while let Some(top) = stack.last() {
             if top.saw_open_brace && depth <= top.target_depth {
@@ -929,6 +1025,69 @@ export class Service {
                 ("method", "run", 3, 5),
                 ("method", "fetchItem", 6, 8),
             ]
+        );
+    }
+
+    #[test]
+    fn outline_handles_multiline_prototypes_go_raw_and_python_docstrings() {
+        let rust_proto = r#"
+pub fn forward_decl(
+    a: i32,
+    b: i32,
+) -> i32;
+
+pub fn actual_impl() -> i32 {
+    7
+}
+"#;
+        let rust_syms = extract_outline(Path::new("proto.rs"), rust_proto);
+        assert_eq!(rust_syms.len(), 1);
+        assert_eq!(rust_syms[0].name, "actual_impl");
+        assert_eq!(rust_syms[0].start_line, 7);
+        assert_eq!(rust_syms[0].end_line, 9);
+
+        let go_src = r#"package main
+
+func first() string {
+	return `multi\n{ fake } \
+line \`
+}
+
+func second() int {
+	return 1
+}
+"#;
+        let go_syms = extract_outline(Path::new("main.go"), go_src);
+        let go_names: Vec<(&str, usize, usize)> = go_syms
+            .iter()
+            .map(|s| (s.name.as_str(), s.start_line, s.end_line))
+            .collect();
+        assert_eq!(go_names, vec![("first", 3, 6), ("second", 8, 10)]);
+
+        let py_src = r#"
+"""
+def fake_in_module_docstring():
+    pass
+"""
+
+def real_fn():
+    """
+def fake_at_col0_docstring():
+    pass
+"""
+    return 1
+
+class RealClass:
+    pass
+"#;
+        let py_syms = extract_outline(Path::new("mod.py"), py_src);
+        let py_names: Vec<(&str, usize, usize)> = py_syms
+            .iter()
+            .map(|s| (s.name.as_str(), s.start_line, s.end_line))
+            .collect();
+        assert_eq!(
+            py_names,
+            vec![("real_fn", 7, 12), ("RealClass", 14, 15)]
         );
     }
 }

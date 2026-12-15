@@ -220,6 +220,11 @@ pub(crate) fn resolve_script_path_with_dir(
     if !canonical_script.starts_with(&canonical_dir) {
         return Err(SkillInvocationError::ScriptOutsideSkill);
     }
+    let meta = std::fs::metadata(&canonical_script)
+        .map_err(|error| SkillInvocationError::Io(error.to_string()))?;
+    if !meta.is_file() {
+        return Err(SkillInvocationError::InvalidScriptPath);
+    }
     Ok((canonical_script, canonical_dir))
 }
 
@@ -241,4 +246,24 @@ pub fn launch_path_for_powershell(canonical: &Path) -> PathBuf {
         return PathBuf::from(rest);
     }
     canonical.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_script_path_rejects_directory_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-skill-dir-script-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        let err = resolve_script_path(&dir, "scripts")
+            .expect_err("directory inside skill must not be accepted as a script");
+        assert!(matches!(err, SkillInvocationError::InvalidScriptPath), "{err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

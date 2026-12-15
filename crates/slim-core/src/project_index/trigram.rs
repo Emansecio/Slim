@@ -67,6 +67,7 @@ pub(crate) struct TrigramIndex {
     /// minified >=65k unique trigrams, or past `TRIGRAM_WARM_MAX_FILES`) mapped
     /// to their workspace-relative path so fast-path & multi-query searches scan them.
     fallback_scan_paths: HashMap<PathBuf, String>,
+    binary_paths: HashMap<PathBuf, String>,
     live_docs: usize,
     tombstones: usize,
     ready: bool,
@@ -106,13 +107,16 @@ impl TrigramIndex {
     ) {
         if bytes.len() > MAX_INDEXED_FILE_BYTES {
             self.remove_path(&abs_path);
-            if !is_binary_bytes(bytes) {
+            if is_binary_bytes(bytes) {
+                self.binary_paths.insert(abs_path, rel_path);
+            } else {
                 self.fallback_scan_paths.insert(abs_path, rel_path);
             }
             return;
         }
         if is_binary_bytes(bytes) {
             self.remove_path(&abs_path);
+            self.binary_paths.insert(abs_path, rel_path);
             return;
         }
         let Some(trigrams) = extract_unique_trigrams(bytes) else {
@@ -136,6 +140,7 @@ impl TrigramIndex {
         trigrams: Vec<[u8; 3]>,
     ) {
         self.fallback_scan_paths.remove(&abs_path);
+        self.binary_paths.remove(&abs_path);
         if let Some(&old_id) = self.path_to_id.get(&abs_path) {
             if let Some(doc) = self.docs.get_mut(old_id as usize) {
                 if doc.alive {
@@ -178,12 +183,22 @@ impl TrigramIndex {
         self.fallback_scan_paths.insert(abs_path, rel_path);
     }
 
+    pub(crate) fn record_binary_path(&mut self, abs_path: PathBuf, rel_path: String) {
+        self.remove_path(&abs_path);
+        self.binary_paths.insert(abs_path, rel_path);
+    }
+
     pub(crate) fn fallback_scan_paths(&self) -> impl Iterator<Item = &PathBuf> {
         self.fallback_scan_paths.keys()
     }
 
+    pub(crate) fn binary_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.binary_paths.keys()
+    }
+
     pub(crate) fn remove_path(&mut self, abs_path: &Path) {
         self.fallback_scan_paths.remove(abs_path);
+        self.binary_paths.remove(abs_path);
         if let Some(old_id) = self.path_to_id.remove(abs_path) {
             if let Some(doc) = self.docs.get_mut(old_id as usize) {
                 if doc.alive {
@@ -210,6 +225,11 @@ impl TrigramIndex {
                 to_remove.push(p.clone());
             }
         }
+        for p in self.binary_paths.keys() {
+            if p == abs_path || p.starts_with(abs_path) {
+                to_remove.push(p.clone());
+            }
+        }
         let mut removed_descendant = false;
         for p in to_remove {
             if p != abs_path {
@@ -222,6 +242,7 @@ impl TrigramIndex {
 
     pub(crate) fn retain_live(&mut self, live: &HashSet<PathBuf>) -> bool {
         self.fallback_scan_paths.retain(|p, _| live.contains(p));
+        self.binary_paths.retain(|p, _| live.contains(p));
         let stale: Vec<PathBuf> = self
             .path_to_id
             .keys()
@@ -595,6 +616,7 @@ impl TrigramIndex {
             path_to_id,
             postings,
             fallback_scan_paths: HashMap::new(),
+            binary_paths: HashMap::new(),
             tombstones: 0,
             ready: false,
             dirty_since_save: 0,

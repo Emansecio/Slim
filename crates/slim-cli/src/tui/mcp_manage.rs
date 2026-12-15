@@ -90,7 +90,7 @@ pub(super) fn refuse_mutation(sink: &EventSink) {
 /// `a` / `/mcp enable|disable <name>`: writes `enabled` into the file that
 /// defines the server (merging into its entry, everything else untouched) and
 /// reloads the live manager.
-pub(super) fn set_enabled(
+pub(super) async fn set_enabled(
     startup: &mut TuiStartup,
     mcp_manager: &mut Option<Arc<McpManager>>,
     seen_revision: &AtomicU64,
@@ -116,7 +116,7 @@ pub(super) fn set_enabled(
         };
         config::upsert_mcp_server_to(&path, name, &update).map(|()| layer)
     }) {
-        Ok(layer) => match reload_mcp(startup, mcp_manager) {
+        Ok(layer) => match reload_mcp(startup, mcp_manager).await {
             Ok(load) => {
                 let mut message = format!("mcp {name}: {verb} (gravado no {layer})");
                 if enabled && load.untrusted.contains(&name.to_owned()) && !load.denied {
@@ -139,7 +139,7 @@ pub(super) fn set_enabled(
 /// `t` / `/mcp trust|untrust [name]`: records the project decision and
 /// reloads. The decision covers the whole project; `name` is validated and
 /// echoed so the notice says what the user pointed at.
-pub(super) fn set_trust(
+pub(super) async fn set_trust(
     startup: &mut TuiStartup,
     mcp_manager: &mut Option<Arc<McpManager>>,
     seen_revision: &AtomicU64,
@@ -170,7 +170,7 @@ pub(super) fn set_trust(
     };
     let message = match crate::mcp::set_project_trust(&workspace, Some(decision)) {
         Ok(_) => {
-            let outcome = reload_mcp(startup, mcp_manager);
+            let outcome = reload_mcp(startup, mcp_manager).await;
             if let Some(manager) = mcp_manager.as_ref() {
                 publish(manager, seen_revision, sink);
             }

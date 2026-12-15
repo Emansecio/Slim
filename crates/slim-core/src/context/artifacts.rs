@@ -1,14 +1,21 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt as UnixMetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
 use crate::tools::digest_bytes;
+
+pub(crate) const MAX_ARTIFACT_READ_BYTES: usize = 64 * 1024 * 1024;
+const MAX_VERIFIED_CACHE_ENTRIES: usize = 8;
+const MAX_VERIFIED_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArtifactHandle {
@@ -25,6 +32,72 @@ pub struct ArtifactStore {
 pub(crate) struct StagedArtifact {
     handle: ArtifactHandle,
     temp_path: Option<PathBuf>,
+}
+
+impl Drop for StagedArtifact {
+    fn drop(&mut self) {
+        if let Some(temp_path) = self.temp_path.take() {
+            let _ = fs::remove_file(temp_path);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ArtifactStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev_ino_ctime: (u64, u64, i64, i64),
+}
+
+impl ArtifactStamp {
+    fn of(metadata: &fs::Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            dev_ino_ctime: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct VerifiedArtifact {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) is_utf8: bool,
+}
+
+impl VerifiedArtifact {
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        if self.is_utf8 {
+            // SAFETY: `is_utf8` was verified with `std::str::from_utf8` when cached.
+            Some(unsafe { std::str::from_utf8_unchecked(&self.bytes) })
+        } else {
+            None
+        }
+    }
+}
+
+struct CachedVerifiedArtifact {
+    path: PathBuf,
+    stamp: ArtifactStamp,
+    artifact: Arc<VerifiedArtifact>,
+}
+
+#[derive(Default)]
+struct VerifiedArtifactCache {
+    entries: VecDeque<CachedVerifiedArtifact>,
+    total_bytes: usize,
+}
+
+fn verified_artifact_cache() -> &'static Mutex<VerifiedArtifactCache> {
+    static CACHE: OnceLock<Mutex<VerifiedArtifactCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VerifiedArtifactCache::default()))
 }
 
 static STAGE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -52,15 +125,22 @@ impl ArtifactStore {
 
     pub(crate) fn stage(&self, label: &str, content: &[u8]) -> io::Result<StagedArtifact> {
         let handle = self.preview(label, content);
-        match fs::symlink_metadata(&handle.path) {
-            Ok(meta) if !meta.file_type().is_file() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "artifact destination is not a regular file",
-                ));
-            }
-            Ok(_) => {
-                let existing = fs::read(&handle.path)?;
+        match open_regular_artifact_nofollow(&handle.path) {
+            Ok(mut file) => {
+                let metadata = file.metadata()?;
+                if metadata.len() != handle.size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "artifact content does not match id",
+                    ));
+                }
+                if metadata.len() > MAX_ARTIFACT_READ_BYTES as u64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "artifact exceeds maximum readable size",
+                    ));
+                }
+                let existing = read_bounded_artifact(&mut file, metadata.len())?;
                 if existing == content {
                     return Ok(StagedArtifact {
                         handle,
@@ -82,11 +162,11 @@ impl ArtifactStore {
                 ".slim-artifact-stage-{}-{sequence}",
                 std::process::id()
             ));
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            match options.open(&candidate) {
                 Ok(mut file) => {
                     if let Err(error) = file.write_all(content) {
                         drop(file);
@@ -106,36 +186,76 @@ impl ArtifactStore {
     }
 
     pub(crate) fn commit_staged(&self, staged: StagedArtifact) -> io::Result<ArtifactHandle> {
-        let Some(temp_path) = staged.temp_path else {
-            return Ok(staged.handle);
+        self.commit_staged_with_linker(staged, |src, dst| fs::hard_link(src, dst))
+    }
+
+    fn commit_staged_with_linker<F>(
+        &self,
+        staged: StagedArtifact,
+        linker: F,
+    ) -> io::Result<ArtifactHandle>
+    where
+        F: FnOnce(&Path, &Path) -> io::Result<()>,
+    {
+        let Some(ref temp_path) = staged.temp_path else {
+            return Ok(staged.handle.clone());
         };
         match self.read(&staged.handle) {
             Ok(_) => {
-                fs::remove_file(temp_path)?;
-                return Ok(staged.handle);
+                return Ok(staged.handle.clone());
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                let _ = fs::remove_file(temp_path);
                 return Err(error);
             }
         }
         // Create the final name only if absent; rename would replace a file
         // another process published between the read above and this step.
-        match fs::hard_link(&temp_path, &staged.handle.path) {
-            Ok(()) => {
-                fs::remove_file(temp_path)?;
-                Ok(staged.handle)
+        match linker(temp_path, &staged.handle.path) {
+            Ok(()) => Ok(staged.handle.clone()),
+            Err(error) => match self.read(&staged.handle) {
+                Ok(_) => Ok(staged.handle.clone()),
+                Err(read_error) if read_error.kind() == io::ErrorKind::NotFound => {
+                    if is_hard_link_fallback_error(&error) {
+                        self.copy_staged_create_new(temp_path, &staged.handle)
+                    } else {
+                        Err(error)
+                    }
+                }
+                Err(read_error) => Err(read_error),
+            },
+        }
+    }
+
+    fn copy_staged_create_new(
+        &self,
+        temp_path: &Path,
+        handle: &ArtifactHandle,
+    ) -> io::Result<ArtifactHandle> {
+        let mut src = fs::File::open(temp_path)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&handle.path) {
+            Ok(mut dst) => {
+                if let Err(copy_err) = io::copy(&mut src, &mut dst) {
+                    drop(dst);
+                    let _ = fs::remove_file(&handle.path);
+                    return Err(copy_err);
+                }
+                if let Err(sync_err) = dst.flush() {
+                    drop(dst);
+                    let _ = fs::remove_file(&handle.path);
+                    return Err(sync_err);
+                }
+                Ok(handle.clone())
             }
-            Err(error) => {
-                let result = match self.read(&staged.handle) {
-                    Ok(_) => Ok(staged.handle),
-                    Err(read_error) if read_error.kind() == io::ErrorKind::NotFound => Err(error),
-                    Err(read_error) => Err(read_error),
-                };
-                let _ = fs::remove_file(temp_path);
-                result
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                self.read(handle)?;
+                Ok(handle.clone())
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -243,35 +363,21 @@ impl ArtifactStore {
             ));
         }
 
-        let metadata = fs::symlink_metadata(&handle.path)?;
-        if !regular_artifact(&metadata) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "artifact is not a regular file",
-            ));
-        }
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        options.custom_flags(libc::O_NOFOLLOW);
-        #[cfg(windows)]
-        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
-        let mut file = options.open(&handle.path)?;
+        let mut file = open_regular_artifact_nofollow(&handle.path)?;
         let metadata = file.metadata()?;
-        if !regular_artifact(&metadata) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "artifact is not a regular file",
-            ));
-        }
         if metadata.len() != handle.size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "artifact size differs from handle",
             ));
         }
-        let mut content = Vec::new();
-        file.read_to_end(&mut content)?;
+        if metadata.len() > MAX_ARTIFACT_READ_BYTES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "artifact exceeds maximum readable size",
+            ));
+        }
+        let content = read_bounded_artifact(&mut file, handle.size)?;
         if content.len() as u64 != handle.size
             || digest_bytes(b"slim-artifact-v1", &content) != expected_digest
         {
@@ -283,33 +389,152 @@ impl ArtifactStore {
         Ok(content)
     }
 
-    /// Resolve an opaque id only within this store, then verify its contents.
-    pub(crate) fn read_id(&self, id: &str) -> io::Result<Vec<u8>> {
-        let (label, digest) = id
-            .rsplit_once('-')
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid artifact id"))?;
-        if label.is_empty()
-            || !label
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            || digest.len() != 64
-            || !digest
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        {
+    /// Resolve an opaque id within this store, reusing a verified entry when the
+    /// underlying regular file stamp has not changed.
+    pub(crate) fn read_id_verified(&self, id: &str) -> io::Result<Arc<VerifiedArtifact>> {
+        let expected_digest = validate_artifact_id(id)?;
+        let path = self.root.join(id);
+        let mut file = open_regular_artifact_nofollow(&path)?;
+        let metadata = file.metadata()?;
+        let size = metadata.len();
+        if size > MAX_ARTIFACT_READ_BYTES as u64 {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid artifact id",
+                io::ErrorKind::InvalidData,
+                "artifact exceeds maximum readable size",
             ));
         }
-        let path = self.root.join(id);
-        let size = fs::symlink_metadata(&path)?.len();
-        self.read(&ArtifactHandle {
-            id: id.to_owned(),
-            path,
-            size,
-        })
+        let stamp = ArtifactStamp::of(&metadata);
+        if let Ok(mut guard) = verified_artifact_cache().lock() {
+            if let Some(pos) = guard
+                .entries
+                .iter()
+                .position(|entry| entry.path == path && entry.stamp == stamp)
+            {
+                if let Some(hit) = guard.entries.remove(pos) {
+                    let artifact = Arc::clone(&hit.artifact);
+                    guard.entries.push_back(hit);
+                    return Ok(artifact);
+                }
+            }
+        }
+        let bytes = read_bounded_artifact(&mut file, size)?;
+        if bytes.len() as u64 != size
+            || digest_bytes(b"slim-artifact-v1", &bytes) != expected_digest
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "artifact content differs from id",
+            ));
+        }
+        let is_utf8 = std::str::from_utf8(&bytes).is_ok();
+        let artifact = Arc::new(VerifiedArtifact { bytes, is_utf8 });
+        if artifact.bytes.len() <= MAX_VERIFIED_CACHE_BYTES {
+            if let Ok(mut guard) = verified_artifact_cache().lock() {
+                guard.entries.retain(|entry| entry.path != path);
+                guard.total_bytes = guard
+                    .entries
+                    .iter()
+                    .map(|entry| entry.artifact.bytes.len())
+                    .sum();
+                let item_len = artifact.bytes.len();
+                while !guard.entries.is_empty()
+                    && (guard.entries.len() >= MAX_VERIFIED_CACHE_ENTRIES
+                        || guard.total_bytes.saturating_add(item_len) > MAX_VERIFIED_CACHE_BYTES)
+                {
+                    if let Some(evicted) = guard.entries.pop_front() {
+                        guard.total_bytes = guard
+                            .total_bytes
+                            .saturating_sub(evicted.artifact.bytes.len());
+                    }
+                }
+                guard.total_bytes = guard.total_bytes.saturating_add(item_len);
+                guard.entries.push_back(CachedVerifiedArtifact {
+                    path,
+                    stamp,
+                    artifact: Arc::clone(&artifact),
+                });
+            }
+        }
+        Ok(artifact)
     }
+}
+
+fn validate_artifact_id(id: &str) -> io::Result<&str> {
+    let (label, digest) = id
+        .rsplit_once('-')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid artifact id"))?;
+    if label.is_empty()
+        || !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        || digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid artifact id",
+        ));
+    }
+    Ok(digest)
+}
+
+fn open_regular_artifact_nofollow(path: &Path) -> io::Result<fs::File> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !regular_artifact(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "artifact is not a regular file",
+        ));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    #[cfg(windows)]
+    options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    let file = options.open(path)?;
+    let opened_meta = file.metadata()?;
+    if !regular_artifact(&opened_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "artifact is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_bounded_artifact(file: &mut fs::File, expected_len: u64) -> io::Result<Vec<u8>> {
+    let cap = usize::try_from(expected_len.min(MAX_ARTIFACT_READ_BYTES as u64)).unwrap_or(0);
+    let mut content = Vec::with_capacity(cap);
+    file.take(MAX_ARTIFACT_READ_BYTES as u64 + 1)
+        .read_to_end(&mut content)?;
+    if content.len() > MAX_ARTIFACT_READ_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "artifact exceeds maximum readable size",
+        ));
+    }
+    Ok(content)
+}
+
+fn is_hard_link_fallback_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::CrossesDevices
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::EXDEV) {
+        return true;
+    }
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(17) {
+        return true;
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -471,5 +696,67 @@ mod tests {
         assert!(store.put("output", b"payload").is_err());
         assert_eq!(std::fs::read(&root).unwrap(), b"preserve");
         std::fs::remove_file(&root).unwrap();
+    }
+
+    #[test]
+    fn staged_artifact_drops_temp_file_and_falls_back_when_hard_link_unsupported() {
+        let root = std::env::temp_dir().join(format!(
+            "slim-artifact-stage-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ArtifactStore::new(&root).unwrap();
+        let staged = store.stage("stage-drop", b"drop me").unwrap();
+        drop(staged);
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "dropping an uncommitted StagedArtifact must clean up its temp file"
+        );
+
+        let staged = store.stage("fallback-copy", b"copy payload").unwrap();
+        let handle = store
+            .commit_staged_with_linker(staged, |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "hard links unsupported",
+                ))
+            })
+            .expect("create_new copy fallback should succeed");
+        assert_eq!(store.read(&handle).unwrap(), b"copy payload");
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            1,
+            "only final artifact file should remain after commit"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_id_verified_caches_unchanged_artifact_and_rejects_corruption() {
+        let root = std::env::temp_dir().join(format!(
+            "slim-artifact-verified-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ArtifactStore::new(&root).unwrap();
+        let handle = store.put("cache-check", b"valid utf8 body").unwrap();
+        let first = store.read_id_verified(&handle.id).unwrap();
+        let second = store.read_id_verified(&handle.id).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(first.as_str(), Some("valid utf8 body"));
+
+        std::fs::write(&handle.path, b"corrupt utf8 body!!").unwrap();
+        assert_eq!(
+            store.read_id_verified(&handle.id).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

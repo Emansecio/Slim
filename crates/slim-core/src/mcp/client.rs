@@ -5,7 +5,8 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -271,13 +272,35 @@ struct McpLogState {
     file: Option<std::fs::File>,
 }
 
-pub struct McpLog {
+const MCP_LOG_QUEUE_CAPACITY: usize = 512;
+
+enum LogCmd {
+    Entry {
+        at: SystemTime,
+        server: String,
+        params: Value,
+    },
+    Flush(SyncSender<()>),
+}
+
+struct LogWorker {
+    tx: SyncSender<LogCmd>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+struct McpLogInner {
     path: PathBuf,
     secrets: RwLock<Vec<String>>,
+    secrets_rev: AtomicU64,
     /// Secrets that change while the process runs (OAuth tokens), asked for
-    /// on every write.
+    /// when formatting entries on the background writer thread.
     secret_source: RwLock<Option<SecretSource>>,
     state: Mutex<McpLogState>,
+}
+
+pub struct McpLog {
+    inner: Arc<McpLogInner>,
+    worker: Mutex<Option<LogWorker>>,
 }
 
 type SecretSource = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
@@ -285,44 +308,125 @@ type SecretSource = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 impl McpLog {
     pub fn new(path: PathBuf) -> Self {
         Self {
-            path,
-            secrets: RwLock::new(Vec::new()),
-            secret_source: RwLock::new(None),
-            state: Mutex::new(McpLogState::default()),
+            inner: Arc::new(McpLogInner {
+                path,
+                secrets: RwLock::new(Vec::new()),
+                secrets_rev: AtomicU64::new(0),
+                secret_source: RwLock::new(None),
+                state: Mutex::new(McpLogState::default()),
+            }),
+            worker: Mutex::new(None),
         }
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.inner.path
     }
 
     /// Replaces the exact values redacted from every entry.
     pub fn set_secrets(&self, mut secrets: Vec<String>) {
         secrets.retain(|secret| !secret.is_empty());
         secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-        *write_lock(&self.secrets) = secrets;
+        *write_lock(&self.inner.secrets) = secrets;
+        self.inner.secrets_rev.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Redacts, besides [`Self::set_secrets`], whatever `source` returns at
-    /// the moment each entry is written.
+    /// the moment each entry is formatted by the background writer.
     pub fn set_secret_source(&self, source: SecretSource) {
-        *write_lock(&self.secret_source) = Some(source);
+        *write_lock(&self.inner.secret_source) = Some(source);
+        self.inner.secrets_rev.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn worker_tx(&self) -> Option<SyncSender<LogCmd>> {
+        let mut slot = lock_mutex(&self.worker);
+        if let Some(worker) = slot.as_ref() {
+            return Some(worker.tx.clone());
+        }
+        let (tx, rx) = mpsc::sync_channel::<LogCmd>(MCP_LOG_QUEUE_CAPACITY);
+        let inner = Arc::clone(&self.inner);
+        let handle = std::thread::Builder::new()
+            .name("mcp-log".to_owned())
+            .spawn(move || {
+                let mut cached_rev = u64::MAX;
+                let mut cached_dynamic: Vec<String> = Vec::new();
+                let mut cached_merged: Vec<String> = Vec::new();
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        LogCmd::Entry { at, server, params } => {
+                            let rev = inner.secrets_rev.load(Ordering::Acquire);
+                            let source = read_lock(&inner.secret_source).clone();
+                            let dynamic = source.map(|src| src()).unwrap_or_default();
+                            if rev != cached_rev || dynamic != cached_dynamic {
+                                let mut merged = read_lock(&inner.secrets).clone();
+                                merged.extend(
+                                    dynamic.iter().filter(|secret| !secret.is_empty()).cloned(),
+                                );
+                                merged.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+                                merged.dedup();
+                                cached_rev = rev;
+                                cached_dynamic = dynamic;
+                                cached_merged = merged;
+                            }
+                            let line = format_log_line(at, &server, &params, &cached_merged);
+                            let _ = inner.append(&line);
+                        }
+                        LogCmd::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        let ret = tx.clone();
+        *slot = Some(LogWorker {
+            tx,
+            handle: Some(handle),
+        });
+        Some(ret)
     }
 
     pub(crate) fn write(&self, server: &str, params: &Value) {
-        let source = read_lock(&self.secret_source).clone();
-        let line = if let Some(source) = source {
-            let mut secrets = read_lock(&self.secrets).clone();
-            secrets.extend(source().into_iter().filter(|secret| !secret.is_empty()));
-            secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-            format_log_line(SystemTime::now(), server, params, &secrets)
-        } else {
-            let secrets = read_lock(&self.secrets);
-            format_log_line(SystemTime::now(), server, params, &secrets)
+        let Some(tx) = self.worker_tx() else {
+            return;
         };
-        let _ = self.append(&line);
+        match tx.try_send(LogCmd::Entry {
+            at: SystemTime::now(),
+            server: server.to_owned(),
+            params: params.clone(),
+        }) {
+            Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
+        }
     }
 
+    /// Waits for all previously queued log entries to be flushed to disk.
+    pub fn flush(&self) {
+        let tx = lock_mutex(&self.worker)
+            .as_ref()
+            .map(|worker| worker.tx.clone());
+        let Some(tx) = tx else {
+            return;
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if tx.send(LogCmd::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+}
+
+impl Drop for McpLog {
+    fn drop(&mut self) {
+        let worker = lock_mutex(&self.worker).take();
+        if let Some(mut worker) = worker {
+            drop(worker.tx);
+            if let Some(handle) = worker.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl McpLogInner {
     fn append(&self, line: &str) -> std::io::Result<()> {
         let mut state = lock_mutex(&self.state);
         if state.size.is_none() {
@@ -738,5 +842,32 @@ mod tests {
         );
         assert_eq!(strip_terminal_controls("tail\u{1b}"), "tail");
         assert_eq!(strip_terminal_controls("naïve ✓ — ok"), "naïve ✓ — ok");
+    }
+
+    #[test]
+    fn mcp_log_async_flush_writes_and_redacts_in_background() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-mcp-log-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let path = dir.join("mcp.log");
+        let log = McpLog::new(path.clone());
+        log.set_secrets(vec!["static-secret".to_owned()]);
+        log.set_secret_source(Arc::new(|| vec!["oauth-dynamic-token".to_owned()]));
+        log.write(
+            "srv",
+            &json!({"level": "info", "data": "a=static-secret b=oauth-dynamic-token"}),
+        );
+        log.flush();
+        let written = std::fs::read_to_string(&path).expect("log written");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(written.contains("a=[REDACTED] b=[REDACTED]"), "{written}");
+        assert!(!written.contains("static-secret"));
+        assert!(!written.contains("oauth-dynamic-token"));
     }
 }

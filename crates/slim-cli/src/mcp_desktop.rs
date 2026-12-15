@@ -8,8 +8,9 @@ use slim_core::mcp::McpExposure;
 
 use crate::config::{
     clear_mcp_disable_override_to, global_config_path, load_layered_for,
-    load_layered_lenient_for, mcp_server_defined_in, project_config_path, remove_mcp_server_from,
-    upsert_mcp_server_to, FileConfig, FileMcpServerConfig, McpConfig, McpOrigin, McpServerConfig,
+    load_layered_lenient_for, mcp_server_defined_in, mcp_server_names_in, project_config_path,
+    remove_mcp_server_from, upsert_mcp_server_to, FileConfig, FileMcpServerConfig, McpConfig,
+    McpOrigin, McpServerConfig,
 };
 use crate::mcp::trust::{TrustDecision, TrustStore};
 
@@ -70,14 +71,27 @@ fn format_target(server: &McpServerConfig) -> (&'static str, String) {
 pub fn mcp_snapshot(workspace: Option<&Path>) -> McpConfigSnapshot {
     let global_path = global_config_path();
     let project_path = workspace.map(project_config_path);
-    let trust_store = TrustStore::default_store().ok();
+    let mut trust_error: Option<String> = None;
+    let trust_store = match TrustStore::default_store() {
+        Ok(store) => Some(store),
+        Err(error) => {
+            if workspace.is_some() {
+                trust_error = Some(error);
+            }
+            None
+        }
+    };
     let trust_path = trust_store.as_ref().map(|s| s.path().to_path_buf());
 
     let (project_trusted, project_denied) = match (workspace, trust_store.as_ref()) {
         (Some(ws), Some(store)) => match store.decision(ws) {
             Ok(Some(TrustDecision::Trusted)) => (true, false),
             Ok(Some(TrustDecision::Denied)) => (false, true),
-            _ => (false, false),
+            Ok(None) => (false, false),
+            Err(error) => {
+                trust_error = Some(error);
+                (false, false)
+            }
         },
         _ => (false, false),
     };
@@ -166,7 +180,7 @@ pub fn mcp_snapshot(workspace: Option<&Path>) -> McpConfigSnapshot {
                 global_path,
                 project_path,
                 trust_path,
-                error: None,
+                error: trust_error,
             }
         }
         Err(error) => McpConfigSnapshot {
@@ -248,13 +262,34 @@ pub fn mcp_add_server(
         ..McpServerConfig::default()
     };
 
+    let mut existing_names = Vec::new();
+    if let Some(global_path) = global_config_path().filter(|p| p.exists()) {
+        existing_names.extend(mcp_server_names_in(&global_path)?);
+    }
+    if let Some(ws) = workspace {
+        let proj = project_config_path(ws);
+        if proj.exists() {
+            existing_names.extend(mcp_server_names_in(&proj)?);
+        }
+    }
+    let norm = name.replace('-', "_");
+    if let Some(conflict) = existing_names
+        .iter()
+        .find(|existing| existing.as_str() != name && existing.replace('-', "_") == norm)
+    {
+        return Err(format!(
+            "mcp.servers.{name}: colide com o servidor \"{conflict}\" (nomes que diferem apenas em '-' e '_' são equivalentes)."
+        ));
+    }
+
     let mut check = McpConfig {
         servers: match workspace {
-            Some(ws) => load_layered_for(ws)
-                .map(|l| l.mcp.servers)
-                .unwrap_or_default(),
+            Some(ws) => load_layered_for(ws)?.mcp.servers,
             None => global_config_path()
-                .and_then(|p| FileConfig::load(&p).ok().flatten())
+                .filter(|p| p.exists())
+                .map(|p| FileConfig::load(&p))
+                .transpose()?
+                .flatten()
                 .map(|cfg| {
                     let mut layered = crate::config::LayeredConfig::default();
                     crate::config::merge_layer(&mut layered, cfg);
@@ -298,8 +333,20 @@ pub fn mcp_ensure_global_server(
     }
     let path = global_config_path()
         .ok_or_else(|| "caminho de configuração global indisponível".to_owned())?;
-    if path.exists() && mcp_server_defined_in(&path, name)? {
-        return Ok(false);
+    if path.exists() {
+        let existing = mcp_server_names_in(&path)?;
+        if existing.iter().any(|item| item == name) {
+            return Ok(false);
+        }
+        let norm = name.replace('-', "_");
+        if let Some(conflict) = existing
+            .iter()
+            .find(|item| item.replace('-', "_") == norm)
+        {
+            return Err(format!(
+                "mcp.servers.{name}: colide com o servidor global \"{conflict}\" (nomes que diferem apenas em '-' e '_' são equivalentes)."
+            ));
+        }
     }
 
     let description = description.filter(|s| !s.trim().is_empty());
@@ -440,5 +487,32 @@ mod tests {
         assert_eq!(entry2.target, "chrome-devtools-mcp");
 
         let _ = mcp_remove_server(None, "chrome-devtools-test", McpScope::Global);
+    }
+
+    #[test]
+    fn mcp_add_server_rejects_hyphen_underscore_collision_even_with_invalid_sibling() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-mcp-collision-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            project_config_path(&dir),
+            "[mcp.servers.foo_bar]\ncommand = \"npx\"\n[mcp.servers.broken_entry]\n",
+        )
+        .unwrap();
+        let err = mcp_add_server(
+            Some(&dir),
+            "foo-bar",
+            Some("echo".into()),
+            Vec::new(),
+            None,
+            false,
+        )
+        .expect_err("hyphen/underscore collision must be rejected");
+        assert!(err.contains("foo_bar"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
