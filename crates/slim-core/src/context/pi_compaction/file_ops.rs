@@ -116,20 +116,28 @@ impl FileOperations {
             if message.role != "assistant" {
                 continue;
             }
-            for call in &message.tool_calls {
+            for (idx, call) in message.tool_calls.iter().enumerate() {
                 let output = tool_outputs.get(call.id.as_str()).copied();
+                let raw_args = message.recorded_tool_call_arguments(idx);
                 if matches!(call.name.as_str(), "codemode" | "batch_code") {
+                    let unavailable = output.is_some_and(|out| {
+                        out.starts_with("codemode is only available ")
+                            || out.starts_with("codemode is not available ")
+                            || out.starts_with("batch_code is disabled ")
+                            || out.starts_with("batch_code is not available ")
+                    });
                     let failed = output.is_some_and(|out| {
                         out.starts_with("codemode failed after ")
                             || out.starts_with("batch_code failed after ")
-                            || out.starts_with("codemode is not available ")
-                    });
-                    if !failed {
+                    }) || unavailable;
+                    if !unavailable {
                         if let Some(out) = output {
                             self.extract_codemode_output(out);
                         }
+                    }
+                    if !failed {
                         if let Ok(serde_json::Value::Object(args)) =
-                            serde_json::from_str::<serde_json::Value>(&call.arguments)
+                            serde_json::from_str::<serde_json::Value>(raw_args)
                         {
                             if let Some(code) = args.get("code").and_then(serde_json::Value::as_str) {
                                 self.extract_codemode_code_ops(code);
@@ -139,7 +147,7 @@ impl FileOperations {
                     continue;
                 }
                 let Ok(serde_json::Value::Object(arguments)) =
-                    serde_json::from_str::<serde_json::Value>(&call.arguments)
+                    serde_json::from_str::<serde_json::Value>(raw_args)
                 else {
                     continue;
                 };
@@ -150,11 +158,22 @@ impl FileOperations {
                 else {
                     continue;
                 };
-                let failed = output.is_some_and(tool_output_looks_failed);
                 match call.name.as_str() {
-                    "read" if !failed => self.add_read(path),
-                    "write" if !failed => self.add_written(path),
-                    "patch" if !failed => self.add_edited(path),
+                    "read" => {
+                        if !output.is_some_and(read_output_looks_failed) {
+                            self.add_read(path);
+                        }
+                    }
+                    "write" => {
+                        if !output.is_some_and(tool_output_looks_failed) {
+                            self.add_written(path);
+                        }
+                    }
+                    "patch" => {
+                        if !output.is_some_and(tool_output_looks_failed) {
+                            self.add_edited(path);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -166,13 +185,30 @@ impl FileOperations {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("written ") {
                 let path = rest.split(';').next().unwrap_or("").trim();
-                if !path.is_empty() && !path.contains(' ') {
+                if looks_like_file_path(path) {
                     self.add_written(path);
                 }
             } else if let Some(rest) = trimmed.strip_prefix("patched ") {
                 let path = rest.split(';').next().unwrap_or("").trim();
-                if !path.is_empty() && !path.contains(' ') {
+                if looks_like_file_path(path) {
                     self.add_edited(path);
+                }
+            } else if let Some(json_str) = trimmed.strip_prefix("applied_effects: ") {
+                if let Ok(effects) = serde_json::from_str::<Vec<serde_json::Value>>(json_str) {
+                    for effect in effects {
+                        let Some(target) = effect.get("target").and_then(serde_json::Value::as_str)
+                        else {
+                            continue;
+                        };
+                        if !looks_like_file_path(target) {
+                            continue;
+                        }
+                        match effect.get("call").and_then(serde_json::Value::as_str) {
+                            Some("slim.write") => self.add_written(target),
+                            Some("slim.patch") => self.add_edited(target),
+                            _ => {}
+                        }
+                    }
                 }
             }
         }
@@ -197,7 +233,7 @@ impl FileOperations {
             let mut idx = 0;
             while let Some(pos) = code[idx..].find(needle) {
                 let after = &code[idx + pos + needle.len()..];
-                let window = &after[..after.floor_char_boundary(512)];
+                let window = call_arg_window(after, 512);
                 match kind {
                     Kind::ReadMany => {
                         let scan = window.find(']').map_or(window, |end| &window[..end]);
@@ -208,6 +244,16 @@ impl FileOperations {
                         }
                     }
                     Kind::Read | Kind::Write | Kind::Edit => {
+                        if let Some((lit, _)) = take_quoted_literal(window.trim_start()) {
+                            if looks_like_file_path(lit) {
+                                match kind {
+                                    Kind::Read => self.add_read(lit),
+                                    Kind::Write => self.add_written(lit),
+                                    Kind::Edit => self.add_edited(lit),
+                                    Kind::ReadMany => {}
+                                }
+                            }
+                        }
                         for lit in scan_path_field_literals(window) {
                             match kind {
                                 Kind::Read => self.add_read(lit),
@@ -241,10 +287,49 @@ impl FileOperations {
     }
 }
 
+/// Slices the argument list immediately after an opening `(` up to its matching
+/// closing `)` (or `max_bytes`, whichever comes first), respecting quoted
+/// strings so later calls in the same CodeMode block do not bleed into this one.
+fn call_arg_window(after: &str, max_bytes: usize) -> &str {
+    let limit = after.floor_char_boundary(max_bytes);
+    let bytes = after.as_bytes();
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < limit {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &after[..i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    &after[..limit]
+}
+
 fn looks_like_file_path(cand: &str) -> bool {
     !cand.is_empty()
         && cand.len() <= 240
-        && !cand.contains(['\n', '\r', ' '])
+        && cand == cand.trim()
+        && !cand.contains(['\n', '\r', '\t'])
         && (cand.contains('/') || cand.contains('.'))
 }
 
@@ -353,6 +438,10 @@ pub fn format_file_operations(read_files: &[String], modified_files: &[String]) 
         return String::new();
     }
     format!("\n\n{}", sections.join("\n\n"))
+}
+
+fn read_output_looks_failed(output: &str) -> bool {
+    output.starts_with("error:") || output.starts_with("Error:")
 }
 
 fn tool_output_looks_failed(output: &str) -> bool {
@@ -788,5 +877,84 @@ mod tests {
         let lists = compute_file_lists(&ops);
         assert_eq!(lists.read_files, vec!["src/alpha.rs", "src/beta.rs"]);
         assert_eq!(lists.modified_files, vec!["src/lib.rs", "src/new.rs"]);
+    }
+
+    #[test]
+    fn lote1_codemode_write_does_not_bleed_into_subsequent_read_and_read_keeps_error_text_and_spaces() {
+        // C3: slim.write followed by slim.read within 512 bytes must keep read-only file in read_files.
+        let mut ops = FileOperations::new();
+        let code = r#"
+            await slim.write({ path: 'src/a.rs', content: 'ok', expected: null });
+            await slim.read({ path: 'Craft Anything/Slim Desktop/src/b.rs' });
+        "#;
+        let messages = vec![
+            ProviderMessage::assistant(
+                "",
+                vec![
+                    ProviderToolCall {
+                        id: "cm-bleed".into(),
+                        name: "codemode".into(),
+                        arguments: serde_json::json!({ "code": code }).to_string(),
+                    },
+                    ProviderToolCall {
+                        id: "r-1".into(),
+                        name: "read".into(),
+                        arguments: r#"{"path":"src/file_ops.rs"}"#.into(),
+                    },
+                ],
+            ),
+            ProviderMessage::tool("codemode", "cm-bleed", "written src/a.rs; ok\n"),
+            // C8: reading a file containing patch-recovery text must not drop it from read_files.
+            ProviderMessage::tool(
+                "read",
+                "r-1",
+                "1: // Current file is below\n2: // Suggested unique expected:\n",
+            ),
+        ];
+        ops.extract_from_history(&messages);
+        let lists = compute_file_lists(&ops);
+        assert_eq!(lists.modified_files, vec!["src/a.rs"]);
+        assert!(lists.read_files.contains(&"Craft Anything/Slim Desktop/src/b.rs".to_owned()), "{lists:?}");
+        assert!(lists.read_files.contains(&"src/file_ops.rs".to_owned()), "{lists:?}");
+    }
+
+    #[test]
+    fn extract_from_history_tracks_failed_cell_applied_effects_and_shorthand_paths() {
+        let mut ops = FileOperations::new();
+        let failed_out = concat!(
+            "codemode failed after 2 tool call(s); stored values and prior tool effects remain, do not replay the cell automatically.\n",
+            "boom\n",
+            r#"applied_effects: [{"call":"slim.write","target":"src/kept.rs","status":"completed"},{"call":"slim.patch","target":"src/edited.rs","status":"completed"}]"#
+        );
+        let short_code = r#"
+            await slim.read('src/shorthand.rs');
+            await slim.write("src/short_w.rs", { content: 'x', expected: null });
+        "#;
+        let messages = vec![
+            ProviderMessage::assistant(
+                "",
+                vec![
+                    ProviderToolCall {
+                        id: "cm-fail".into(),
+                        name: "codemode".into(),
+                        arguments: serde_json::json!({ "code": "await slim.read('src/never_ran.rs');" }).to_string(),
+                    },
+                    ProviderToolCall {
+                        id: "cm-short".into(),
+                        name: "codemode".into(),
+                        arguments: serde_json::json!({ "code": short_code }).to_string(),
+                    },
+                ],
+            ),
+            ProviderMessage::tool("codemode", "cm-fail", failed_out),
+            ProviderMessage::tool("codemode", "cm-short", "ok"),
+        ];
+        ops.extract_from_history(&messages);
+        let lists = compute_file_lists(&ops);
+        assert_eq!(
+            lists.modified_files,
+            vec!["src/edited.rs", "src/kept.rs", "src/short_w.rs"]
+        );
+        assert_eq!(lists.read_files, vec!["src/shorthand.rs"]);
     }
 }

@@ -51,6 +51,15 @@ pub(crate) struct SpeculativeReadEntry {
     pub(crate) handle: tokio::task::JoinHandle<Option<SpeculativeOutcome>>,
 }
 
+pub(crate) struct SpeculativePreparedEntry {
+    pub(crate) mode: crate::OperatingMode,
+    pub(crate) cwd: PathBuf,
+    pub(crate) name: String,
+    pub(crate) arguments: String,
+    pub(crate) revision_before: u64,
+    pub(crate) prepared: Arc<PreparedToolInvocation>,
+}
+
 #[derive(Default)]
 struct JsonObjectTracker {
     started: bool,
@@ -112,7 +121,9 @@ struct StreamingCallBuffer {
     args: String,
     initial_args: Option<String>,
     scanned_offset: usize,
-    in_codemode_list: bool,
+    codemode_list_paren_depth: usize,
+    codemode_list_start: usize,
+    codemode_depth_offset: usize,
     wants_index: bool,
     dispatched: bool,
     tracker: JsonObjectTracker,
@@ -126,7 +137,9 @@ impl StreamingCallBuffer {
             args: String::new(),
             initial_args: None,
             scanned_offset: 0,
-            in_codemode_list: false,
+            codemode_list_paren_depth: 0,
+            codemode_list_start: 0,
+            codemode_depth_offset: 0,
             wants_index: false,
             dispatched: false,
             tracker: JsonObjectTracker::default(),
@@ -144,7 +157,16 @@ pub(super) struct SpeculativeHazardTracker {
 
 impl SpeculativeHazardTracker {
     pub(super) fn on_call_started(&mut self, key: &str, name: &str) {
-        if !matches!(name, "read" | "list" | "search" | "code_intel") {
+        if !matches!(
+            name,
+            "read"
+                | "list"
+                | "search"
+                | "code_intel"
+                | "history_recall"
+                | "todo"
+                | "artifact_read"
+        ) {
             self.open_non_readonly.insert(key.to_owned());
         }
     }
@@ -218,6 +240,8 @@ pub(crate) struct StreamSpeculatorConfig {
     pub(crate) max_read_calls: usize,
     pub(crate) tools: ToolRegistry,
     pub(crate) code_intel: Option<Arc<dyn CodeIntelligence>>,
+    pub(crate) mcp: Option<Arc<super::McpManager>>,
+    pub(crate) subagents_enabled: bool,
     pub(crate) spec_cancel: CancellationToken,
     pub(crate) run_cancel: Option<CancellationToken>,
     pub(crate) sensitive_values: Vec<String>,
@@ -225,6 +249,7 @@ pub(crate) struct StreamSpeculatorConfig {
 
 pub(crate) struct StreamSpeculator {
     cfg: StreamSpeculatorConfig,
+    codemode_ctx: super::codemode::SpeculativeCodeModeContext,
     prewarm_sem: Arc<Semaphore>,
     warmed_paths: HashSet<String>,
     prewarmed_codemode: bool,
@@ -241,7 +266,9 @@ pub(crate) struct StreamSpeculator {
     next_synthetic_chat_slot: u32,
     active_chat_index: Option<u32>,
     hazards: SpeculativeHazardTracker,
+    dispatched_ids: HashSet<String>,
     dispatched: Vec<(String, SpeculativeReadEntry)>,
+    prepared_calls: Vec<(String, SpeculativePreparedEntry)>,
     prewarm_handles: Vec<tokio::task::JoinHandle<()>>,
     aborted_by_secret: bool,
 }
@@ -250,6 +277,7 @@ impl StreamSpeculator {
     pub(super) fn new(cfg: StreamSpeculatorConfig) -> Self {
         Self {
             cfg,
+            codemode_ctx: super::codemode::SpeculativeCodeModeContext::default(),
             prewarm_sem: Arc::new(Semaphore::new(MAX_PREWARM_CONCURRENCY)),
             warmed_paths: HashSet::new(),
             prewarmed_codemode: false,
@@ -261,10 +289,37 @@ impl StreamSpeculator {
             next_synthetic_chat_slot: 10_000,
             active_chat_index: None,
             hazards: SpeculativeHazardTracker::default(),
+            dispatched_ids: HashSet::new(),
             dispatched: Vec::new(),
+            prepared_calls: Vec::new(),
             prewarm_handles: Vec::new(),
             aborted_by_secret: false,
         }
+    }
+
+    fn is_readonly_direct_mcp(&self, name: &str) -> bool {
+        super::native_mcp_direct::is_direct_mcp_call(name)
+            && self
+                .cfg
+                .mcp
+                .as_ref()
+                .is_some_and(|manager| manager.is_direct_tool_read_only(name))
+    }
+
+    pub(super) fn take_prepared(&mut self) -> Vec<(String, SpeculativePreparedEntry)> {
+        if self.aborted_by_secret {
+            self.prepared_calls.clear();
+            return Vec::new();
+        }
+        std::mem::take(&mut self.prepared_calls)
+    }
+
+    pub(super) fn with_codemode_context(
+        mut self,
+        ctx: super::codemode::SpeculativeCodeModeContext,
+    ) -> Self {
+        self.codemode_ctx = ctx;
+        self
     }
 
     pub(super) fn on_event(&mut self, event: &ProviderEvent) {
@@ -274,16 +329,39 @@ impl StreamSpeculator {
         match event {
             // Wire::Responses complete tool call
             ProviderEvent::ToolCallComplete {
+                index,
                 id,
                 name,
                 arguments,
-                ..
             } => {
+                let slot_idx = if self.chat_slots.contains_key(index) {
+                    Some(*index)
+                } else if !id.is_empty() {
+                    self.chat_id_to_slot.get(id).copied()
+                } else {
+                    None
+                };
+                if let Some(slot_idx) = slot_idx {
+                    self.chat_slots.remove(&slot_idx);
+                    self.hazards
+                        .open_non_readonly
+                        .remove(&format!("c:{slot_idx}"));
+                    if self.active_chat_index == Some(slot_idx) {
+                        self.active_chat_index = None;
+                    }
+                } else {
+                    self.hazards.open_non_readonly.remove(&format!("c:{index}"));
+                }
+                if !id.is_empty() && self.dispatched_ids.contains(id) {
+                    return;
+                }
                 self.dispatch_complete_call(id, name, arguments);
             }
             // Wire::Anthropic streaming tool call
             ProviderEvent::ToolCallStart { index, id, name } => {
-                self.hazards.on_call_started(&format!("a:{index}"), name);
+                if !self.is_readonly_direct_mcp(name) {
+                    self.hazards.on_call_started(&format!("a:{index}"), name);
+                }
                 if matches!(name.as_str(), "codemode" | "batch_code") {
                     self.trigger_codemode_prewarm();
                 }
@@ -295,11 +373,26 @@ impl StreamSpeculator {
             }
             ProviderEvent::ToolCallInputDelta { index, partial_json } => {
                 self.last_anthropic_start = None;
-                let Some(buf) = self.anthropic_blocks.get_mut(index) else {
-                    return;
+                let closed = {
+                    let Some(buf) = self.anthropic_blocks.get_mut(index) else {
+                        return;
+                    };
+                    buf.args.push_str(partial_json);
+                    buf.tracker.push(partial_json)
                 };
-                buf.args.push_str(partial_json);
                 self.scan_buffer_for_prewarm_anthropic(*index);
+                if closed {
+                    if let Some(buf) = self.anthropic_blocks.get_mut(index) {
+                        if !buf.dispatched && !buf.id.is_empty() && !buf.name.is_empty() {
+                            buf.dispatched = true;
+                            let id = buf.id.clone();
+                            let name = buf.name.clone();
+                            let args = buf.args.clone();
+                            self.hazards.open_non_readonly.remove(&format!("a:{index}"));
+                            self.dispatch_complete_call(&id, &name, &args);
+                        }
+                    }
+                }
             }
             ProviderEvent::ContentBlockStop { index } => {
                 if self
@@ -370,8 +463,16 @@ impl StreamSpeculator {
                     }
                     if let Some(name_val) = name.as_deref().filter(|s| !s.is_empty()) {
                         slot.name = name_val.to_owned();
-                        self.hazards
-                            .on_call_started(&format!("c:{effective_index}"), name_val);
+                        if !super::native_mcp_direct::is_direct_mcp_call(name_val)
+                            || !self
+                                .cfg
+                                .mcp
+                                .as_ref()
+                                .is_some_and(|manager| manager.is_direct_tool_read_only(name_val))
+                        {
+                            self.hazards
+                                .on_call_started(&format!("c:{effective_index}"), name_val);
+                        }
                         if matches!(name_val, "codemode" | "batch_code") {
                             need_codemode_prewarm = true;
                         }
@@ -496,7 +597,10 @@ impl StreamSpeculator {
     fn trigger_codemode_prewarm(&mut self) {
         if !self.prewarmed_codemode {
             self.prewarmed_codemode = true;
-            super::codemode::prewarm_worker_cell();
+            super::codemode::prewarm_worker_cell_with_flags(
+                self.cfg.code_intel.is_some(),
+                self.cfg.subagents_enabled,
+            );
         }
     }
 
@@ -534,9 +638,8 @@ impl StreamSpeculator {
             if !self.warmed_paths.insert(raw.clone()) {
                 continue;
             }
-            let Ok(abs) = crate::tools::resolve_workspace_path_from_root(canon_ws, raw) else {
-                continue;
-            };
+            let canon_ws_clone = canon_ws.clone();
+            let raw_clone = raw.clone();
             let sem = Arc::clone(&self.prewarm_sem);
             let ws_root = self.cfg.cwd.clone();
             let code_intel = self.cfg.code_intel.clone();
@@ -548,13 +651,19 @@ impl StreamSpeculator {
                 if cancel.is_cancelled() {
                     return;
                 }
-                if let Some(daemon) = crate::project_index::existing_for_path(&abs) {
-                    let abs_slab = abs.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = daemon.read_file_cached(&abs_slab);
-                    })
-                    .await;
-                }
+                let abs = match tokio::task::spawn_blocking(move || {
+                    let abs = crate::tools::resolve_workspace_path_from_root(&canon_ws_clone, &raw_clone)
+                        .ok()?;
+                    if let Some(daemon) = crate::project_index::existing_for_path(&abs) {
+                        let _ = daemon.read_file_cached(&abs);
+                    }
+                    Some(abs)
+                })
+                .await
+                {
+                    Ok(Some(abs)) => abs,
+                    _ => return,
+                };
                 if cancel.is_cancelled() {
                     return;
                 }
@@ -569,6 +678,7 @@ impl StreamSpeculator {
 
     fn dispatch_complete_call(&mut self, id: &str, name: &str, arguments: &str) {
         if id.is_empty() || name.is_empty() {
+            self.hazards.force_barrier();
             return;
         }
         if contains_sensitive(&self.cfg.sensitive_values, name)
@@ -581,8 +691,17 @@ impl StreamSpeculator {
             self.cfg.spec_cancel.cancel();
             return;
         }
+        if !self.dispatched_ids.insert(id.to_owned()) {
+            return;
+        }
+        if matches!(name, "history_recall" | "todo" | "artifact_read") {
+            return;
+        }
         if super::mode::code_mode_direct_refusal(self.cfg.mode, name).is_some() {
             self.hazards.force_barrier();
+            return;
+        }
+        if self.is_readonly_direct_mcp(name) {
             return;
         }
         if matches!(name, "codemode" | "batch_code") {
@@ -592,14 +711,19 @@ impl StreamSpeculator {
             if !cm_paths.is_empty() {
                 self.enqueue_path_prewarms(wants_lsp, &cm_paths);
             }
-            if arguments.contains("slim.grepIndex(") || arguments.contains("slim.graph(") {
+            if arguments.contains("slim.grepIndex(")
+                || arguments.contains("slim.graph(")
+                || arguments.contains("slim.glob(")
+                || arguments.contains("slim.outlineMany(")
+            {
                 self.trigger_index_prewarm();
             }
             let can_speculate_ro = !self.hazards.hard_barrier
                 && self.hazards.open_non_readonly.is_empty()
                 && self.hazards.mutated_paths.is_empty()
                 && self.dispatched.len() < self.cfg.max_read_calls
-                && (name == "batch_code" || self.cfg.mode == crate::OperatingMode::Code);
+                && ((name == "batch_code" && super::codemode::batch_code_enabled())
+                    || (name == "codemode" && self.cfg.mode.allows_mutation()));
             if can_speculate_ro {
                 if let Ok(val) = serde_json::from_str::<Value>(arguments) {
                     if let Some(code) = val.get("code").and_then(Value::as_str) {
@@ -623,10 +747,12 @@ impl StreamSpeculator {
                             let max_read_calls = self.cfg.max_read_calls;
                             let tools = self.cfg.tools.clone();
                             let code_intel = self.cfg.code_intel.clone();
+                            let subagents_enabled = self.cfg.subagents_enabled;
                             let spec_cancel = self.cfg.spec_cancel.clone();
                             let secrets = self.cfg.sensitive_values.clone();
+                            let codemode_ctx = self.codemode_ctx.clone();
                             let handle = tokio::spawn(async move {
-                                super::codemode::run_readonly_speculative_cell(
+                                super::codemode::run_readonly_speculative_cell_with_context(
                                     mode,
                                     cwd,
                                     call_name,
@@ -634,8 +760,10 @@ impl StreamSpeculator {
                                     max_read_calls,
                                     tools,
                                     code_intel,
+                                    subagents_enabled,
                                     spec_cancel,
                                     secrets,
+                                    codemode_ctx,
                                 )
                                 .await
                                 .map(SpeculativeOutcome::CodeMode)
@@ -661,35 +789,41 @@ impl StreamSpeculator {
 
         let is_shell_ro = name == "shell"
             && self.cfg.mode.allows_mutation()
-            && is_allowlisted_readonly_git(arguments);
+            && is_allowlisted_readonly_shell(arguments);
         let is_native_ro = matches!(name, "read" | "list" | "search" | "code_intel");
         if !is_native_ro && !is_shell_ro {
-            if matches!(name, "write" | "patch") {
-                let prepared = self.cfg.tools.prepare_invocation(
+            if matches!(name, "write" | "patch") && !self.hazards.hard_barrier {
+                let revision_before = self.cfg.tools.workspace_revision();
+                let prepared = Arc::new(self.cfg.tools.prepare_invocation(
                     self.cfg.mode,
                     &self.cfg.cwd,
                     name,
                     arguments,
-                );
+                ));
                 self.hazards
                     .record_non_readonly_complete(id, name, Some(&prepared));
+                self.prepared_calls.push((
+                    id.to_owned(),
+                    SpeculativePreparedEntry {
+                        mode: self.cfg.mode,
+                        cwd: self.cfg.cwd.clone(),
+                        name: name.to_owned(),
+                        arguments: arguments.to_owned(),
+                        revision_before,
+                        prepared,
+                    },
+                ));
             } else {
                 self.hazards.record_non_readonly_complete(id, name, None);
             }
             return;
         }
 
-        if self.dispatched.len() >= self.cfg.max_read_calls {
-            return;
-        }
-
-        let prepared = self.cfg.tools.prepare_invocation(
-            self.cfg.mode,
-            &self.cfg.cwd,
-            name,
-            arguments,
-        );
-        if prepared.error.is_some() || !self.hazards.can_speculate(name, &prepared) {
+        if self.dispatched.len() >= self.cfg.max_read_calls
+            || self.hazards.hard_barrier
+            || !self.hazards.open_non_readonly.is_empty()
+            || (!self.hazards.mutated_paths.is_empty() && !matches!(name, "read" | "list"))
+        {
             return;
         }
 
@@ -700,34 +834,105 @@ impl StreamSpeculator {
             .as_ref()
             .and_then(|root| crate::project_index::existing_for_workspace(root))
             .map_or((0, 0), |d| (d.fs_epoch(), d.git_dirty_epoch()));
-        let fingerprint = prepared.canonical_fingerprint.clone();
 
-        if name == "code_intel" {
-            let code_intel = self.cfg.code_intel.clone();
-            let cancel = self.cfg.spec_cancel.clone();
-            let req = super::native_code_intel::prepared_code_intel_request(&prepared);
-            let fp = fingerprint.clone();
-            let handle = tokio::spawn(async move {
-                if cancel.is_cancelled() {
+        // Offload invocation preparation off the async SSE thread for calls that
+        // do not require synchronous Stage-3 path checks (`read`/`list`).
+        if !matches!(name, "read" | "list") {
+            let tools_clone = self.cfg.tools.clone();
+            let mode = self.cfg.mode;
+            let cwd = self.cfg.cwd.clone();
+            let name_owned = name.to_owned();
+            let args_owned = arguments.to_owned();
+            if name == "code_intel" {
+                let code_intel = self.cfg.code_intel.clone();
+                let cancel = self.cfg.spec_cancel.clone();
+                let handle = tokio::spawn(async move {
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    let tools_for_prep = tools_clone;
+                    let prep_res = tokio::task::spawn_blocking(move || {
+                        tools_for_prep.prepare_invocation(mode, cwd, &name_owned, &args_owned)
+                    })
+                    .await
+                    .ok()?;
+                    if prep_res.error.is_some() || cancel.is_cancelled() {
+                        return None;
+                    }
+                    let fp = prep_res.canonical_fingerprint.clone();
+                    let req = super::native_code_intel::prepared_code_intel_request(&prep_res);
+                    let (result, presentation) =
+                        super::native_code_intel::run_code_intel_request(
+                            code_intel,
+                            req,
+                            Some(cancel),
+                        )
+                        .await;
+                    Some(SpeculativeOutcome::CodeIntel {
+                        fingerprint: fp,
+                        result,
+                        presentation,
+                    })
+                });
+                self.dispatched.push((
+                    id.to_owned(),
+                    SpeculativeReadEntry {
+                        fingerprint: String::new(),
+                        revision_before,
+                        fs_epoch_before,
+                        git_dirty_epoch_before,
+                        handle,
+                    },
+                ));
+                return;
+            }
+            let spec_cancel = self.cfg.spec_cancel.clone();
+            let run_cancel = self.cfg.run_cancel.clone();
+            let is_shell = is_shell_ro;
+            let handle = tokio::task::spawn_blocking(move || {
+                if run_cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                    || spec_cancel.is_cancelled()
+                {
                     return None;
                 }
-                let (result, presentation) =
-                    super::native_code_intel::run_code_intel_request(
-                        code_intel,
-                        req,
-                        Some(cancel),
-                    )
-                    .await;
-                Some(SpeculativeOutcome::CodeIntel {
-                    fingerprint: fp,
-                    result,
-                    presentation,
+                let _native_work = run_cancel
+                    .as_ref()
+                    .map(CancellationToken::track_native_work);
+                let prepared = tools_clone.prepare_invocation(mode, cwd, &name_owned, &args_owned);
+                if prepared.error.is_some() {
+                    return None;
+                }
+                if !is_shell
+                    && !prepared
+                        .spec
+                        .is_some_and(|spec| spec.effect_class == ToolEffectClass::SnapshotRead)
+                {
+                    return None;
+                }
+                let fp = prepared.canonical_fingerprint.clone();
+                let outcome = tools_clone.execute_prepared_with_cancellation_and_progress(
+                    &prepared,
+                    Some(&spec_cancel),
+                    |_| {},
+                );
+                Some(if is_shell {
+                    SpeculativeOutcome::ReadOnlyShell {
+                        fingerprint: fp,
+                        outcome,
+                    }
+                } else {
+                    SpeculativeOutcome::Native {
+                        fingerprint: fp,
+                        outcome,
+                    }
                 })
             });
             self.dispatched.push((
                 id.to_owned(),
                 SpeculativeReadEntry {
-                    fingerprint,
+                    fingerprint: String::new(),
                     revision_before,
                     fs_epoch_before,
                     git_dirty_epoch_before,
@@ -737,11 +942,33 @@ impl StreamSpeculator {
             return;
         }
 
+        let prepared = Arc::new(self.cfg.tools.prepare_invocation(
+            self.cfg.mode,
+            &self.cfg.cwd,
+            name,
+            arguments,
+        ));
+        self.prepared_calls.push((
+            id.to_owned(),
+            SpeculativePreparedEntry {
+                mode: self.cfg.mode,
+                cwd: self.cfg.cwd.clone(),
+                name: name.to_owned(),
+                arguments: arguments.to_owned(),
+                revision_before,
+                prepared: Arc::clone(&prepared),
+            },
+        ));
+        if prepared.error.is_some() || !self.hazards.can_speculate(name, &prepared) {
+            return;
+        }
+
+        let fingerprint = prepared.canonical_fingerprint.clone();
+
         let tools_clone = self.cfg.tools.clone();
         let spec_cancel = self.cfg.spec_cancel.clone();
         let run_cancel = self.cfg.run_cancel.clone();
         let fp = fingerprint.clone();
-        let is_shell = is_shell_ro;
         let handle = tokio::task::spawn_blocking(move || {
             if run_cancel
                 .as_ref()
@@ -753,10 +980,9 @@ impl StreamSpeculator {
             let _native_work = run_cancel
                 .as_ref()
                 .map(CancellationToken::track_native_work);
-            if !is_shell
-                && !prepared
-                    .spec
-                    .is_some_and(|spec| spec.effect_class == ToolEffectClass::SnapshotRead)
+            if !prepared
+                .spec
+                .is_some_and(|spec| spec.effect_class == ToolEffectClass::SnapshotRead)
             {
                 return None;
             }
@@ -765,16 +991,9 @@ impl StreamSpeculator {
                 Some(&spec_cancel),
                 |_| {},
             );
-            Some(if is_shell {
-                SpeculativeOutcome::ReadOnlyShell {
-                    fingerprint: fp,
-                    outcome,
-                }
-            } else {
-                SpeculativeOutcome::Native {
-                    fingerprint: fp,
-                    outcome,
-                }
+            Some(SpeculativeOutcome::Native {
+                fingerprint: fp,
+                outcome,
             })
         });
         self.dispatched.push((
@@ -802,23 +1021,81 @@ fn extract_paths_from_buffer(buf: &mut StreamingCallBuffer) -> (bool, Vec<String
 
     if is_codemode {
         let slice = &buf.args[cursor..];
-        if slice.contains("slim.readMany(") || slice.contains("slim.outlineMany(") {
-            buf.in_codemode_list = true;
-        }
         collect_codemode_read_literals(slice, &mut paths);
-        if buf.in_codemode_list {
-            collect_quoted_path_literals(slice, &mut paths);
-            if slice.contains(']') || slice.contains(')') {
-                buf.in_codemode_list = false;
+
+        // Track nested `(` / `)` depth for `slim.readMany(...)` / `slim.outlineMany(...)`
+        // incrementally over newly arrived bytes only (`buf.codemode_depth_offset..`)
+        // so inner brackets like `ranges: [[1,50]]` never prematurely stop Stage-1 prewarming.
+        let mut scan_pos = buf.codemode_depth_offset.min(bytes.len());
+        let mut list_extract_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut active_span_start = (buf.codemode_list_paren_depth > 0)
+            .then_some(cursor.max(buf.codemode_list_start));
+        while scan_pos < bytes.len() {
+            if buf.codemode_list_paren_depth == 0 {
+                let lookback = buf.args.floor_char_boundary(scan_pos.saturating_sub(24));
+                let next_open = ["slim.readMany(", "slim.outlineMany("]
+                    .into_iter()
+                    .filter_map(|needle| {
+                        let mut from = lookback;
+                        while let Some(rel) = buf.args[from..].find(needle) {
+                            let after_paren = from + rel + needle.len();
+                            if after_paren > scan_pos {
+                                return Some(after_paren);
+                            }
+                            from = after_paren;
+                        }
+                        None
+                    })
+                    .min();
+                if let Some(after_paren) = next_open {
+                    buf.codemode_list_paren_depth = 1;
+                    buf.codemode_list_start = after_paren;
+                    active_span_start = Some(after_paren);
+                    scan_pos = after_paren;
+                } else {
+                    scan_pos = bytes.len();
+                }
+            } else {
+                match bytes[scan_pos] {
+                    b'(' => {
+                        buf.codemode_list_paren_depth =
+                            buf.codemode_list_paren_depth.saturating_add(1);
+                    }
+                    b')' => {
+                        buf.codemode_list_paren_depth =
+                            buf.codemode_list_paren_depth.saturating_sub(1);
+                        if buf.codemode_list_paren_depth == 0 {
+                            if let Some(span_start) = active_span_start.take() {
+                                list_extract_ranges.push((span_start, scan_pos));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                scan_pos += 1;
             }
         }
+        if let Some(span_start) = active_span_start {
+            list_extract_ranges.push((span_start, bytes.len()));
+        }
+        buf.codemode_depth_offset = bytes.len();
+        for (start, end) in list_extract_ranges {
+            if start < end {
+                collect_quoted_path_literals(&buf.args[start..end], &mut paths);
+            }
+        }
+
         let wants_lsp = buf.args.contains("slim.code_intel(");
-        if slice.contains("slim.grepIndex(") || slice.contains("slim.graph(") {
+        if slice.contains("slim.grepIndex(")
+            || slice.contains("slim.graph(")
+            || slice.contains("slim.glob(")
+            || slice.contains("slim.outlineMany(")
+        {
             buf.wants_index = true;
         }
         buf.scanned_offset = buf
             .args
-            .floor_char_boundary(buf.args.len().saturating_sub(64));
+            .floor_char_boundary(buf.args.len().saturating_sub(256));
         return (wants_lsp, paths);
     }
 
@@ -941,11 +1218,47 @@ fn collect_codemode_read_literals(snippet: &str, out: &mut Vec<String>) -> bool 
     wants_lsp
 }
 
+pub(crate) fn is_strictly_readonly_codemode_program(code: &str) -> bool {
+    super::codemode::is_strictly_readonly_program(code)
+}
+
+pub(crate) fn is_allowlisted_readonly_shell(args_json: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(args_json) else {
+        return false;
+    };
+    is_allowlisted_readonly_shell_inner(&val, false)
+}
+
+#[allow(dead_code)]
 pub(super) fn is_allowlisted_readonly_git(args_json: &str) -> bool {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(args_json) else {
         return false;
     };
     is_allowlisted_readonly_shell_inner(&val, true)
+}
+
+/// Strictly fail-closed classifier for already-prepared `shell` invocations.
+/// Mirrors `is_allowlisted_readonly_shell_value` without re-parsing JSON.
+pub(crate) fn is_allowlisted_readonly_shell_prepared(
+    prepared: &crate::tools::PreparedToolInvocation,
+) -> bool {
+    if prepared.name != "shell" || prepared.error.is_some() {
+        return false;
+    }
+    let crate::tools::PreparedToolArguments::Shell {
+        command,
+        args,
+        yield_ms,
+        stdin,
+        ..
+    } = &prepared.arguments
+    else {
+        return false;
+    };
+    if *stdin || *yield_ms != crate::tools::DEFAULT_SHELL_YIELD_MS {
+        return false;
+    }
+    is_allowlisted_readonly_shell_parts(command, args.as_deref(), false)
 }
 
 /// Strictly fail-closed classifier for read-only shell commands (git inspection
@@ -967,6 +1280,65 @@ fn is_allowlisted_readonly_shell_inner(val: &Value, git_only: bool) -> bool {
     let Some(command) = obj.get("command").and_then(Value::as_str) else {
         return false;
     };
+    let args_vec: Option<Vec<String>> = if let Some(args) = obj.get("args").and_then(Value::as_array)
+    {
+        let mut collected = Vec::with_capacity(args.len());
+        for a in args {
+            let Some(s) = a.as_str() else {
+                return false;
+            };
+            collected.push(s.to_owned());
+        }
+        Some(collected)
+    } else if obj.get("args").is_some_and(|a| !a.is_null()) {
+        return false;
+    } else {
+        None
+    };
+    is_allowlisted_readonly_shell_parts_with_echo(command, args_vec.as_deref(), git_only, false)
+}
+
+/// Checks explicit `slim.shell({ readonly: true })` requests against the strict
+/// read-only command allowlist, additionally permitting plain `echo` without
+/// shell metacharacters.
+pub(crate) fn is_allowlisted_explicit_readonly_shell_value(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    let Some(command) = obj.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    let args_vec: Option<Vec<String>> = if let Some(arr) = obj.get("args").and_then(Value::as_array) {
+        let mut collected = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(s) = item.as_str() else {
+                return false;
+            };
+            collected.push(s.to_owned());
+        }
+        Some(collected)
+    } else if obj.get("args").is_some_and(|a| !a.is_null()) {
+        return false;
+    } else {
+        None
+    };
+    is_allowlisted_readonly_shell_parts_with_echo(command, args_vec.as_deref(), false, true)
+}
+
+fn is_allowlisted_readonly_shell_parts(
+    command: &str,
+    explicit_args: Option<&[String]>,
+    git_only: bool,
+) -> bool {
+    is_allowlisted_readonly_shell_parts_with_echo(command, explicit_args, git_only, false)
+}
+
+fn is_allowlisted_readonly_shell_parts_with_echo(
+    command: &str,
+    explicit_args: Option<&[String]>,
+    git_only: bool,
+    allow_echo: bool,
+) -> bool {
     let trimmed = command.trim();
     let has_shell_meta = |s: &str| {
         s.chars().any(|c| {
@@ -992,21 +1364,12 @@ fn is_allowlisted_readonly_shell_inner(val: &Value, git_only: bool) -> bool {
             )
         })
     };
-    let (program, tokens): (&str, Vec<&str>) = if let Some(args) =
-        obj.get("args").and_then(Value::as_array)
-    {
+    let (program, tokens): (&str, Vec<&str>) = if let Some(args) = explicit_args {
         if trimmed.contains(char::is_whitespace) {
             return false;
         }
-        let mut collected = Vec::with_capacity(args.len());
-        for a in args {
-            let Some(s) = a.as_str() else {
-                return false;
-            };
-            collected.push(s);
-        }
-        (trimmed, collected)
-    } else if obj.get("args").is_some_and(|a| !a.is_null()) || has_shell_meta(trimmed) {
+        (trimmed, args.iter().map(String::as_str).collect())
+    } else if has_shell_meta(trimmed) {
         return false;
     } else {
         let mut parts = trimmed.split_whitespace();
@@ -1063,7 +1426,17 @@ fn is_allowlisted_readonly_shell_inner(val: &Value, git_only: bool) -> bool {
         return false;
     }
     match program {
-        "pwd" | "which" | "wc" | "ls" | "head" | "tail" | "stat" | "cat" => true,
+        "pwd" | "which" | "wc" | "ls" | "head" | "stat" | "cat" => true,
+        "echo" => allow_echo,
+        "tail" => !tokens.iter().any(|a| {
+            *a == "-f"
+                || *a == "-F"
+                || *a == "--follow"
+                || a.starts_with("--follow=")
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && a[1..].bytes().any(|b| b == b'f' || b == b'F'))
+        }),
         "rg" => !tokens
             .iter()
             .any(|a| *a == "--pre" || a.starts_with("--pre=")),
@@ -1085,6 +1458,8 @@ mod tests {
             max_read_calls: 16,
             tools: ToolRegistry::default(),
             code_intel: None,
+            mcp: None,
+            subagents_enabled: false,
             spec_cancel: CancellationToken::new(),
             run_cancel: None,
             sensitive_values: vec!["TOP_SECRET_CRED".to_owned()],
@@ -1356,5 +1731,220 @@ mod tests {
         );
         assert_eq!(entries[0].0, "call_1");
         assert_eq!(entries[1].0, "call_2");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn codex_delta_followed_by_tool_call_complete_dispatches_once_and_clears_hazard() {
+        let root = TempRoot::new("spec-v2-codex-dedup");
+        std::fs::write(root.join("alpha.txt"), "ALPHA\n").unwrap();
+        std::fs::write(root.join("beta.txt"), "BETA\n").unwrap();
+
+        let mut spec = StreamSpeculator::new(make_cfg(&root, crate::OperatingMode::Auto));
+
+        // Simulate Codex wire: output_item.added + arguments.delta + output_item.done.
+        spec.on_event(&ProviderEvent::ToolCallDelta {
+            index: Some(0),
+            id: Some("call_alpha".into()),
+            name: Some("read".into()),
+            arguments: String::new(),
+        });
+        spec.on_event(&ProviderEvent::ToolCallDelta {
+            index: Some(0),
+            id: None,
+            name: None,
+            arguments: r#"{"path":"alpha.txt"}"#.into(),
+        });
+        spec.on_event(&ProviderEvent::ToolCallComplete {
+            index: 0,
+            id: "call_alpha".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"alpha.txt"}"#.into(),
+        });
+
+        // Non-readonly call whose output_item.added had no delta closing '}' before
+        // output_item.done must clear its "c:1" open_non_readonly entry so a disjoint
+        // read can still speculate (Stage 3).
+        spec.on_event(&ProviderEvent::ToolCallDelta {
+            index: Some(1),
+            id: Some("call_write".into()),
+            name: Some("write".into()),
+            arguments: String::new(),
+        });
+        spec.on_event(&ProviderEvent::ToolCallComplete {
+            index: 1,
+            id: "call_write".into(),
+            name: "write".into(),
+            arguments: r#"{"path":"gamma.txt","content":"GAMMA"}"#.into(),
+        });
+        spec.on_event(&ProviderEvent::ToolCallComplete {
+            index: 2,
+            id: "call_beta".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"beta.txt"}"#.into(),
+        });
+
+        let (entries, _) = spec.finish(true);
+        let ids: Vec<&str> = entries.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["call_alpha", "call_beta"],
+            "Codex ToolCallComplete must deduplicate call_alpha and clear c:1 hazard for call_beta"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn history_recall_does_not_trip_hard_barrier_for_following_reads() {
+        let root = TempRoot::new("spec-v2-history-recall");
+        std::fs::write(root.join("alpha.txt"), "ALPHA\n").unwrap();
+
+        let mut spec = StreamSpeculator::new(make_cfg(&root, crate::OperatingMode::Auto));
+        spec.on_event(&ProviderEvent::ToolCallStart {
+            index: 0,
+            id: "toolu_hist".into(),
+            name: "history_recall".into(),
+        });
+        spec.on_event(&ProviderEvent::ToolCallInputDelta {
+            index: 0,
+            partial_json: r#"{"query":"previous decision"}"#.into(),
+        });
+        spec.on_event(&ProviderEvent::ContentBlockStop { index: 0 });
+
+        spec.on_event(&ProviderEvent::ToolCallStart {
+            index: 1,
+            id: "toolu_read".into(),
+            name: "read".into(),
+        });
+        spec.on_event(&ProviderEvent::ToolCallInputDelta {
+            index: 1,
+            partial_json: r#"{"path":"alpha.txt"}"#.into(),
+        });
+        spec.on_event(&ProviderEvent::ContentBlockStop { index: 1 });
+
+        let (entries, _) = spec.finish(true);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "toolu_read");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn todo_and_artifact_read_do_not_block_following_speculative_reads() {
+        let root = TempRoot::new("spec-v2-todo-artifact-read");
+        std::fs::write(root.join("alpha.txt"), "ALPHA\n").unwrap();
+
+        let mut spec = StreamSpeculator::new(make_cfg(&root, crate::OperatingMode::Auto));
+        spec.on_event(&ProviderEvent::ToolCallStart {
+            index: 0,
+            id: "toolu_todo".into(),
+            name: "todo".into(),
+        });
+        spec.on_event(&ProviderEvent::ToolCallInputDelta {
+            index: 0,
+            partial_json: r#"{"todos":[{"title":"check","status":"in_progress"}]}"#.into(),
+        });
+        spec.on_event(&ProviderEvent::ContentBlockStop { index: 0 });
+
+        spec.on_event(&ProviderEvent::ToolCallStart {
+            index: 1,
+            id: "toolu_art".into(),
+            name: "artifact_read".into(),
+        });
+        spec.on_event(&ProviderEvent::ToolCallInputDelta {
+            index: 1,
+            partial_json: r#"{"id":"art-1"}"#.into(),
+        });
+        spec.on_event(&ProviderEvent::ContentBlockStop { index: 1 });
+
+        spec.on_event(&ProviderEvent::ToolCallStart {
+            index: 2,
+            id: "toolu_read".into(),
+            name: "read".into(),
+        });
+        spec.on_event(&ProviderEvent::ToolCallInputDelta {
+            index: 2,
+            partial_json: r#"{"path":"alpha.txt"}"#.into(),
+        });
+        spec.on_event(&ProviderEvent::ContentBlockStop { index: 2 });
+
+        let (entries, _) = spec.finish(true);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "toolu_read");
+    }
+
+    #[test]
+    fn codemode_prewarm_survives_nested_ranges_brackets_long_paths_and_triggers_index() {
+        let mut buf = StreamingCallBuffer::new("c_nested".into(), "codemode".into());
+        // Chunk 1: `ranges: [[1,50]]` has inner `]` brackets that must NOT close the list.
+        buf.args.push_str(
+            r#"{"code":"await slim.readMany([{path:\"src/first.rs\",ranges:[[1,50]]}"#,
+        );
+        let (_, p1) = extract_paths_from_buffer(&mut buf);
+        assert!(p1.contains(&"src/first.rs".to_owned()), "{p1:?}");
+        assert!(buf.codemode_list_paren_depth > 0);
+
+        // Chunk 2: second element arrives after nested `]]` — must still be extracted!
+        buf.args.push_str(r#", {path:\"src/second.rs\",ranges:[[10,20]]}]); "#);
+        let (_, p2) = extract_paths_from_buffer(&mut buf);
+        assert!(p2.contains(&"src/second.rs".to_owned()), "{p2:?}");
+        assert_eq!(buf.codemode_list_paren_depth, 0);
+
+        // Chunk 3 + 4: long path (>60 chars) split across SSE chunks keeps `slim.read(` prefix.
+        let long_prefix = "crates/slim-core/src/runtime/codemode/very_deep_nested_directory/sub_module";
+        assert!(long_prefix.len() > 64);
+        buf.args.push_str(&format!(r#"await slim.read(\"{long_prefix}"#));
+        let _ = extract_paths_from_buffer(&mut buf);
+        buf.args.push_str(r#"/target_file.rs\"); await slim.glob(\"src/**/*.rs\");"}"#);
+        let (_, p4) = extract_paths_from_buffer(&mut buf);
+        let expected_long = format!("{long_prefix}/target_file.rs");
+        assert!(
+            p4.contains(&expected_long),
+            "expected long split path `{expected_long}` in {p4:?}"
+        );
+        assert!(buf.wants_index, "slim.glob( must trigger index prewarm");
+
+        let mut outline_buf = StreamingCallBuffer::new("c_out".into(), "codemode".into());
+        outline_buf
+            .args
+            .push_str(r#"{"code":"await slim.outlineMany([\"src/a.rs\"]);"}"#);
+        let _ = extract_paths_from_buffer(&mut outline_buf);
+        assert!(
+            outline_buf.wants_index,
+            "slim.outlineMany( must trigger index prewarm"
+        );
+    }
+
+    #[tokio::test]
+    async fn speculator_caches_prepared_invocations_and_allows_auto_mode_codemode() {
+        let root = TempRoot::new("spec-prepared-auto-cm");
+        std::fs::write(root.join("sample.txt"), "ok\n").unwrap();
+        let mut spec = StreamSpeculator::new(make_cfg(&root, crate::OperatingMode::Auto));
+        spec.on_event(&ProviderEvent::ToolCallComplete {
+            index: 0,
+            id: "r1".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"sample.txt"}"#.into(),
+        });
+        spec.on_event(&ProviderEvent::ToolCallComplete {
+            index: 1,
+            id: "cm1".into(),
+            name: "codemode".into(),
+            arguments: r#"{"code":"return await slim.read({path:\"sample.txt\"});"}"#.into(),
+        });
+        let prepared = spec.take_prepared();
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].0, "r1");
+        assert_eq!(prepared[0].1.name, "read");
+        let (entries, _) = spec.finish(true);
+        assert_eq!(entries.len(), 2, "both read and Auto-mode readonly codemode speculate");
+        assert_eq!(entries[0].0, "r1");
+        assert_eq!(entries[1].0, "cm1");
+    }
+
+    #[test]
+    fn readonly_shell_allowlist_blocks_tail_follow() {
+        assert!(!is_allowlisted_readonly_shell(r#"{"command":"tail -f app.log"}"#));
+        assert!(!is_allowlisted_readonly_shell(r#"{"command":"tail -F app.log"}"#));
+        assert!(!is_allowlisted_readonly_shell(r#"{"command":"tail --follow app.log"}"#));
+        assert!(!is_allowlisted_readonly_shell(r#"{"command":"tail -n10f app.log"}"#));
+        assert!(is_allowlisted_readonly_shell(r#"{"command":"tail -n 20 app.log"}"#));
+        assert!(is_allowlisted_readonly_shell(r#"{"command":"cat app.log"}"#));
     }
 }

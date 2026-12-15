@@ -344,6 +344,13 @@ impl RunGuards {
             to: first.saturating_add(wanted).saturating_sub(1),
             numbered: false,
         };
+        if max_lines.is_some_and(|n| u64::try_from(n).unwrap_or(END) <= MAX_READ_LINES) {
+            self.pending.insert(
+                call_id.to_owned(),
+                Pending::Read(Claim { path, stamp, span }),
+            );
+            return None;
+        }
         let Some(span) = fit(span, &path) else {
             return Some(format!("{}: this read would return more than {MAX_READ_LINES} lines. Find the part you need with search, or read up to {MAX_READ_LINES} lines per call with max_lines and offset.", file_name(&path)));
         };
@@ -441,8 +448,22 @@ fn file_name(path: &Path) -> String {
     )
 }
 
-/// The file at `path`, with its current stamp.
+/// The file at `path`, with its current stamp (preferring the warm RAM slab
+/// to avoid synchronous `canonicalize` + `metadata` syscalls).
 fn locate(path: &Path) -> Option<(PathBuf, Stamp)> {
+    if let Some(cached) = crate::project_index::existing_for_path(path)
+        .and_then(|daemon| daemon.peek_file_cached(path))
+    {
+        if !cached.has_nul {
+            return Some((
+                path.to_path_buf(),
+                Stamp {
+                    len: cached.version.len,
+                    modified: cached.version.modified,
+                },
+            ));
+        }
+    }
     let real = std::fs::canonicalize(path).ok()?;
     let metadata = std::fs::metadata(&real)
         .ok()
@@ -457,6 +478,14 @@ fn locate(path: &Path) -> Option<(PathBuf, Stamp)> {
 /// Lines in the file, counted up to `cap`: `cap` stands for at least that
 /// many. `None` when it cannot be read, or is too long to tell.
 fn count_lines(path: &Path, cap: u64) -> Option<u64> {
+    if let Some(cached) = crate::project_index::existing_for_path(path)
+        .and_then(|daemon| daemon.peek_file_cached(path))
+    {
+        if !cached.has_nul {
+            let lines = u64::try_from(cached.line_count()).unwrap_or(u64::MAX);
+            return Some(lines.min(cap));
+        }
+    }
     let mut file = std::fs::File::open(path).ok()?;
     let mut chunk = [0u8; 16 * 1024];
     let (mut lines, mut scanned, mut line_start) = (0u64, 0u64, true);

@@ -167,6 +167,7 @@ impl ArtifactStore {
 
     /// Append-only redacted process log; cursor reads are owned by the job manager.
     pub(crate) fn create_job_log(&self) -> io::Result<(fs::File, PathBuf)> {
+        self.prune_stale_job_logs();
         fs::create_dir_all(&self.root)?;
         loop {
             let id = STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -186,6 +187,38 @@ impl ArtifactStore {
                 Ok(file) => return Ok((file, path)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Removes orphaned `shell-job-<pid>-*.log` spool files whose creating process is gone.
+    pub(crate) fn prune_stale_job_logs(&self) {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return;
+        };
+        let current_pid = std::process::id();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix("shell-job-") else {
+                continue;
+            };
+            let Some(stem) = rest.strip_suffix(".log") else {
+                continue;
+            };
+            let Some((pid_str, _)) = stem.split_once('-') else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            if pid == 0 || pid == current_pid {
+                continue;
+            }
+            if is_process_definitely_gone(pid) {
+                let _ = fs::remove_file(entry.path());
             }
         }
     }
@@ -277,6 +310,25 @@ impl ArtifactStore {
             size,
         })
     }
+}
+
+#[cfg(unix)]
+fn is_process_definitely_gone(pid: u32) -> bool {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: kill(pid, 0) tests PID existence without sending a signal.
+    unsafe {
+        if libc::kill(pid_i32, 0) == 0 {
+            return false;
+        }
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn is_process_definitely_gone(_pid: u32) -> bool {
+    false
 }
 
 fn regular_artifact(metadata: &fs::Metadata) -> bool {

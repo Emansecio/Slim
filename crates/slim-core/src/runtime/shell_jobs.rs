@@ -1,7 +1,8 @@
 //! Session or run owned shell jobs; workers use the existing process executor.
 use super::*;
-use std::collections::BTreeMap;
-use std::io::{Read, Seek, SeekFrom, Write as IoWrite};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Write as IoWrite;
+use std::sync::atomic::AtomicU64;
 use std::sync::MutexGuard;
 use std::time::Duration;
 
@@ -127,10 +128,11 @@ struct Job {
     cancellation: CancellationToken,
     interrupt: Arc<AtomicBool>,
     started: Instant,
-    preview: String,
+    preview: Arc<Mutex<String>>,
     command: String,
     origin: String,
-    output: JobOutput,
+    output: Arc<Mutex<JobOutput>>,
+    output_bytes: Arc<AtomicU64>,
     /// The child's stdin write end while it runs: `Some` only for jobs
     /// launched with `stdin: true`; the inner value stays `None` until the
     /// process spawns and again once `eof` or completion closes it.
@@ -142,41 +144,188 @@ struct Job {
     /// An undelivered completion already claimed by one idle wake: a failed
     /// or cancelled wake never re-arms, so the flag is never cleared.
     wake_claimed: bool,
+    /// Explicitly cancelled by the model via `shell_job cancel` while running:
+    /// UI lifecycle events still close, but no completion wakes the model.
+    suppressed_by_model_cancel: bool,
+    /// Foreground wait elapsed before `execute_managed_shell` yielded this job.
+    foreground_ms: u64,
     done: Option<Done>,
     lost: Option<ShellJobInfo>,
 }
 /// Most output one job may leave on disk.
 const MAX_JOB_LOG_BYTES: u64 = 512 * 1024 * 1024;
+struct SpoolLog(Option<std::io::BufWriter<std::fs::File>>, PathBuf);
+impl SpoolLog {
+    fn new(file: std::fs::File, path: PathBuf) -> Self {
+        Self(
+            Some(std::io::BufWriter::with_capacity(64 * 1024, file)),
+            path,
+        )
+    }
+    fn path(&self) -> &Path {
+        &self.1
+    }
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if let Some(writer) = &mut self.0 {
+            writer.write_all(bytes)?;
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(writer) = &mut self.0 {
+            writer.flush()?;
+        }
+        Ok(())
+    }
+    fn flush_and_clone(&mut self) -> std::io::Result<std::fs::File> {
+        if let Some(writer) = &mut self.0 {
+            writer.flush()?;
+            writer.get_ref().try_clone()
+        } else {
+            Err(std::io::Error::other("spool log closed"))
+        }
+    }
+}
+impl Drop for SpoolLog {
+    fn drop(&mut self) {
+        self.0.take();
+        if !self.1.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.1);
+        }
+    }
+}
 struct JobOutput {
     pending: [Vec<u8>; 2],
     suppress: [bool; 2],
     json_value: [bool; 2],
     text_pending: [String; 2],
     exact_pending: [String; 2],
-    tail: String,
+    tail: VecDeque<u8>,
     bytes: u64,
+    bytes_counter: Arc<AtomicU64>,
     cap: usize,
     secrets: Vec<String>,
+    secret_filter: stream_normalizer::SecretStreamFilter,
     store: Option<ArtifactStore>,
-    log: Option<(std::fs::File, PathBuf)>,
+    log: Option<SpoolLog>,
     error: Option<String>,
+}
+fn deque_char_boundary(buf: &VecDeque<u8>, index: usize) -> bool {
+    if index >= buf.len() {
+        index == buf.len()
+    } else {
+        (buf[index] & 0xc0) != 0x80
+    }
+}
+fn utf8_char_width(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if (first & 0xe0) == 0xc0 {
+        2
+    } else if (first & 0xf0) == 0xe0 {
+        3
+    } else {
+        4
+    }
+}
+fn hold_partial_header_tail(pending: &str, pending_key: Option<usize>) -> usize {
+    static HEADER_COLON_NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let names = HEADER_COLON_NAMES.get_or_init(|| {
+        crate::redaction::SENSITIVE_HEADER_NAMES
+            .iter()
+            .map(|s| format!("{s}:"))
+            .collect()
+    });
+    let max_window = names
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        + 8;
+    // Also step past trailing whitespace/`"` to check complete trailing header names without `:` yet.
+    let trimmed_bytes = pending
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '"')
+        .len();
+    let check_start = trimmed_bytes
+        .min(pending.len())
+        .saturating_sub(max_window);
+    let mut safe_start = check_start;
+    while safe_start > 0 && !pending.is_char_boundary(safe_start) {
+        safe_start -= 1;
+    }
+    let tail = &pending[safe_start..];
+    let lower_tail = tail.to_ascii_lowercase();
+    let mut end = safe_start + stream_normalizer::safe_stream_split(&lower_tail, names);
+    if let Some(at) = pending_key {
+        end = end.min(at);
+    }
+    for name in crate::redaction::SENSITIVE_HEADER_NAMES {
+        if let Some(rel) = lower_tail.rfind(name) {
+            let abs = safe_start + rel;
+            if pending[abs + name.len()..]
+                .chars()
+                .all(|c| c.is_whitespace() || c == '"')
+            {
+                end = end.min(abs);
+            }
+        }
+    }
+    if end > 0 && pending[..end].ends_with('"') {
+        end -= 1;
+    }
+    end
 }
 impl JobOutput {
     fn new(cap: usize, secrets: Vec<String>, store: Option<ArtifactStore>) -> Self {
+        Self::with_bytes_counter(cap, secrets, store, Arc::new(AtomicU64::new(0)))
+    }
+    fn with_bytes_counter(
+        cap: usize,
+        secrets: Vec<String>,
+        store: Option<ArtifactStore>,
+        bytes_counter: Arc<AtomicU64>,
+    ) -> Self {
+        let secret_filter = stream_normalizer::SecretStreamFilter::new(&secrets);
         Self {
             pending: Default::default(),
             text_pending: Default::default(),
             exact_pending: Default::default(),
             suppress: [false; 2],
             json_value: [false; 2],
-            tail: String::new(),
+            tail: VecDeque::new(),
             bytes: 0,
+            bytes_counter,
             cap,
             secrets,
+            secret_filter,
             store,
             log: None,
             error: None,
         }
+    }
+    fn set_secrets(&mut self, secrets: Vec<String>) {
+        self.secret_filter = stream_normalizer::SecretStreamFilter::new(&secrets);
+        self.secrets = secrets;
+    }
+    fn tail_as_str(&mut self) -> &str {
+        let slice = self.tail.make_contiguous();
+        std::str::from_utf8(slice).unwrap_or("")
+    }
+    fn tail_last_non_empty_line(&self) -> Option<String> {
+        let mut owned = Vec::with_capacity(self.tail.len().min(512));
+        let mut iter = self.tail.iter().rev().copied().take(512);
+        while let Some(b) = iter.next() {
+            if b == b'\n' && !owned.iter().all(|c: &u8| c.is_ascii_whitespace()) {
+                break;
+            }
+            owned.push(b);
+        }
+        owned.reverse();
+        let text = String::from_utf8_lossy(&owned);
+        text.lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| line.chars().take(160).collect())
     }
     fn append(&mut self, stream: usize, data: &[u8], eof: bool) -> std::io::Result<()> {
         self.pending[stream].extend_from_slice(data);
@@ -207,42 +356,48 @@ impl JobOutput {
                 }
             }
         }
-        // Fast path: when no credential/JSON key marker appears in complete lines,
-        // flush all complete lines in one pass instead of O(lines^2) per-line drains.
-        if !self.json_value[stream] && !self.suppress[stream] {
-            let pending = &self.text_pending[stream];
-            let end_opt = if eof && !pending.is_empty() {
-                Some(pending.len())
-            } else {
-                pending.rfind('\n').map(|at| at + 1)
-            };
-            if let Some(end) = end_opt {
-                let slice = &pending[..end];
-                if crate::redaction::job_credential_value_start(slice).is_none()
-                    && crate::redaction::job_pending_key_start(slice).is_none()
-                {
-                    let safe = stream_normalizer::take_redacted_stream_chunk(
-                        &mut self.exact_pending[stream],
-                        slice,
-                        &self.secrets,
-                        false,
-                    );
-                    self.text_pending[stream].drain(..end);
-                    self.publish(&safe)?;
+        let mut publish_buf = String::new();
+        let mut consumed = 0usize;
+        loop {
+            let rem = &self.text_pending[stream][consumed..];
+            // Fast path: flush clean complete lines from current cursor without per-line drain.
+            if !self.json_value[stream] && !self.suppress[stream] {
+                let end_opt = if eof && !rem.is_empty() {
+                    Some(rem.len())
+                } else {
+                    rem.rfind('\n').map(|at| at + 1)
+                };
+                if let Some(end) = end_opt {
+                    let slice = &rem[..end];
+                    if crate::redaction::job_credential_value_start(slice).is_none()
+                        && crate::redaction::job_pending_key_start(slice).is_none()
+                    {
+                        let safe = stream_normalizer::take_redacted_stream_chunk_filtered(
+                            &mut self.exact_pending[stream],
+                            slice,
+                            &self.secrets,
+                            &self.secret_filter,
+                            false,
+                        );
+                        publish_buf.push_str(&safe);
+                        consumed += end;
+                        continue;
+                    }
                 }
             }
-        }
-        loop {
-            let pending = &self.text_pending[stream];
+            let rem = &self.text_pending[stream][consumed..];
+            if rem.is_empty() {
+                break;
+            }
             if self.json_value[stream] {
-                let mut parser = serde_json::Deserializer::from_str(pending).into_iter::<Value>();
+                let mut parser = serde_json::Deserializer::from_str(rem).into_iter::<Value>();
                 match parser.next() {
                     Some(Ok(_)) => {
                         let count = parser.byte_offset();
-                        if count == pending.len() && !eof && !pending.ends_with(['"', ']', '}']) {
+                        if count == rem.len() && !eof && !rem.ends_with(['"', ']', '}']) {
                             break;
                         }
-                        self.text_pending[stream].drain(..count);
+                        consumed += count;
                         self.json_value[stream] = false;
                         continue;
                     }
@@ -254,53 +409,53 @@ impl JobOutput {
                     }
                 }
             }
+            let rem = &self.text_pending[stream][consumed..];
             if !self.suppress[stream] {
-                if let Some(at) =
-                    crate::redaction::job_credential_value_start(&self.text_pending[stream])
-                {
-                    let prefix = &self.text_pending[stream][..at];
+                if let Some(at) = crate::redaction::job_credential_value_start(rem) {
+                    let prefix = &rem[..at];
                     if prefix
                         .trim_end()
                         .strip_suffix(':')
                         .is_some_and(|s| s.trim_end().ends_with('"'))
                     {
-                        let safe = format!("{prefix}\"[REDACTED]\"");
-                        self.text_pending[stream].drain(..at);
+                        let safe_field = format!("{prefix}\"[REDACTED]\"");
+                        consumed += at;
                         self.json_value[stream] = true;
-                        let safe = stream_normalizer::take_redacted_stream_chunk(
+                        let safe = stream_normalizer::take_redacted_stream_chunk_filtered(
                             &mut self.exact_pending[stream],
-                            &safe,
+                            &safe_field,
                             &self.secrets,
+                            &self.secret_filter,
                             false,
                         );
-                        self.publish(&safe)?;
+                        publish_buf.push_str(&safe);
                         continue;
                     }
                 }
             }
-            let pending = &self.text_pending[stream];
-            let newline = pending.find('\n').map(|at| at + 1);
+            let rem = &self.text_pending[stream][consumed..];
+            let newline = rem.find('\n').map(|at| at + 1);
             let pending_key = (!eof && !self.suppress[stream])
-                .then(|| crate::redaction::job_pending_key_start(pending))
+                .then(|| crate::redaction::job_pending_key_start(rem))
                 .flatten();
             let count = newline
                 .filter(|count| pending_key.is_none_or(|at| *count <= at))
-                .or_else(|| eof.then_some(pending.len()));
+                .or_else(|| eof.then_some(rem.len()));
             if let Some(count) = count {
                 if count == 0 {
                     break;
                 }
-                let text: String = self.text_pending[stream].drain(..count).collect();
+                let text = &rem[..count];
                 let safe = if self.suppress[stream] {
                     self.suppress[stream] = false;
                     if text.ends_with("\r\n") {
-                        "\r\n".into()
+                        "\r\n".to_owned()
                     } else if text.ends_with('\n') {
-                        "\n".into()
+                        "\n".to_owned()
                     } else {
                         String::new()
                     }
-                } else if let Some(at) = crate::redaction::job_credential_value_start(&text) {
+                } else if let Some(at) = crate::redaction::job_credential_value_start(text) {
                     format!(
                         "{}[REDACTED]{}",
                         &text[..at],
@@ -313,81 +468,64 @@ impl JobOutput {
                         }
                     )
                 } else {
-                    text
+                    text.to_owned()
                 };
-                let safe = stream_normalizer::take_redacted_stream_chunk(
+                consumed += count;
+                let safe = stream_normalizer::take_redacted_stream_chunk_filtered(
                     &mut self.exact_pending[stream],
                     &safe,
                     &self.secrets,
+                    &self.secret_filter,
                     false,
                 );
-                self.publish(&safe)?;
+                publish_buf.push_str(&safe);
             } else {
                 if self.suppress[stream] {
-                    self.text_pending[stream].clear();
+                    consumed = self.text_pending[stream].len();
                     break;
                 }
-                if let Some(at) = crate::redaction::job_credential_value_start(pending) {
-                    let generic = format!("{}[REDACTED]", &pending[..at]);
+                if let Some(at) = crate::redaction::job_credential_value_start(rem) {
+                    let generic = format!("{}[REDACTED]", &rem[..at]);
                     self.suppress[stream] = true;
-                    self.text_pending[stream].clear();
-                    let safe = stream_normalizer::take_redacted_stream_chunk(
+                    consumed = self.text_pending[stream].len();
+                    let safe = stream_normalizer::take_redacted_stream_chunk_filtered(
                         &mut self.exact_pending[stream],
                         &generic,
                         &self.secrets,
+                        &self.secret_filter,
                         false,
                     );
-                    self.publish(&safe)?;
+                    publish_buf.push_str(&safe);
                     break;
                 }
-                // Hold only credential-name prefixes; normal no-newline output is live.
-                static HEADER_COLON_NAMES: std::sync::OnceLock<Vec<String>> =
-                    std::sync::OnceLock::new();
-                let names = HEADER_COLON_NAMES.get_or_init(|| {
-                    crate::redaction::SENSITIVE_HEADER_NAMES
-                        .iter()
-                        .map(|s| format!("{s}:"))
-                        .collect()
-                });
-                let lower = pending.to_ascii_lowercase();
-                let mut end = stream_normalizer::safe_stream_split(&lower, names);
-                if let Some(at) = pending_key {
-                    end = end.min(at);
-                }
-                for name in crate::redaction::SENSITIVE_HEADER_NAMES {
-                    if let Some(at) = lower.rfind(name) {
-                        if lower[at + name.len()..]
-                            .chars()
-                            .all(|c| c.is_whitespace() || c == '"')
-                        {
-                            end = end.min(at);
-                        }
-                    }
-                }
-                // A JSON key being split may include its opening quote; keep it for the heuristic.
-                if end > 0 && pending[..end].ends_with('"') {
-                    end -= 1;
-                }
-                let text: String = self.text_pending[stream].drain(..end).collect();
-                let safe = stream_normalizer::take_redacted_stream_chunk(
+                let end = hold_partial_header_tail(rem, pending_key);
+                let text = &rem[..end];
+                let safe = stream_normalizer::take_redacted_stream_chunk_filtered(
                     &mut self.exact_pending[stream],
-                    &text,
+                    text,
                     &self.secrets,
+                    &self.secret_filter,
                     false,
                 );
-                self.publish(&safe)?;
+                publish_buf.push_str(&safe);
+                consumed += end;
                 break;
             }
         }
+        if consumed > 0 {
+            self.text_pending[stream].drain(..consumed);
+        }
         if eof {
-            let safe = stream_normalizer::take_redacted_stream_chunk(
+            let safe = stream_normalizer::take_redacted_stream_chunk_filtered(
                 &mut self.exact_pending[stream],
                 "",
                 &self.secrets,
+                &self.secret_filter,
                 true,
             );
-            self.publish(&safe)?;
+            publish_buf.push_str(&safe);
         }
+        self.publish(&publish_buf)?;
         if self.text_pending[stream].len() + self.exact_pending[stream].len() > self.cap / 8 {
             return Err(std::io::Error::other(
                 "redaction carry exceeds job memory budget; output stopped safely",
@@ -407,11 +545,14 @@ impl JobOutput {
                 .store
                 .as_ref()
                 .ok_or_else(|| std::io::Error::other("job output needs a log store"))?;
-            let (mut file, path) = store.create_job_log()?;
-            file.write_all(self.tail.as_bytes())?;
-            self.log = Some((file, path));
+            let (file, path) = store.create_job_log()?;
+            let mut spool = SpoolLog::new(file, path);
+            let (front, back) = self.tail.as_slices();
+            spool.write_all(front)?;
+            spool.write_all(back)?;
+            self.log = Some(spool);
         }
-        if let Some((file, _)) = &mut self.log {
+        if let Some(spool) = &mut self.log {
             // A job that never stops writing (a dev server, `yes`) must not
             // fill the disk: at the cap the capture fails, which stops it.
             if self.bytes.saturating_add(text.len() as u64) > MAX_JOB_LOG_BYTES {
@@ -420,10 +561,10 @@ impl JobOutput {
                     MAX_JOB_LOG_BYTES / (1024 * 1024)
                 )));
             }
-            file.seek(SeekFrom::End(0))?;
-            file.write_all(text.as_bytes())?;
+            spool.write_all(text.as_bytes())?;
         }
         self.bytes = self.bytes.saturating_add(text.len() as u64);
+        self.bytes_counter.store(self.bytes, Ordering::Relaxed);
         let budget = self.cap / 2;
         let mut cut = text.len().saturating_sub(budget);
         while !text.is_char_boundary(cut) {
@@ -434,104 +575,174 @@ impl JobOutput {
             .tail
             .len()
             .saturating_add(text.len())
-            .saturating_sub(budget);
-        while !self.tail.is_char_boundary(remove) {
+            .saturating_sub(budget)
+            .min(self.tail.len());
+        while remove < self.tail.len() && !deque_char_boundary(&self.tail, remove) {
             remove += 1;
         }
         self.tail.drain(..remove);
-        self.tail.push_str(text);
-        self.tail.shrink_to(self.cap / 2);
+        self.tail.extend(text.as_bytes());
+        self.tail.shrink_to(budget);
         Ok(())
     }
+    #[cfg(test)]
     fn read(
-        &self,
+        &mut self,
         since: Option<u64>,
         tail: Option<usize>,
         max_bytes: usize,
     ) -> Result<ShellJobOutput, String> {
         self.read_window(since, tail, None, max_bytes)
     }
+    #[cfg(test)]
     fn read_window(
-        &self,
+        &mut self,
         since: Option<u64>,
         tail: Option<usize>,
         before: Option<u64>,
         max_bytes: usize,
     ) -> Result<ShellJobOutput, String> {
-        if since.is_some() && tail.is_some() {
-            return Err("Use either since/offset or tail, not both".into());
-        }
-        let end = before.unwrap_or(self.bytes);
-        if end > self.bytes {
-            return Err("page end exceeds output length".into());
-        }
-        let offset = if tail.is_some() || before.is_some() {
-            end.saturating_sub(max_bytes as u64)
+        let total_bytes = self.bytes;
+        let source = if let Some(spool) = self.log.as_mut() {
+            let file = spool.flush_and_clone().map_err(|e| e.to_string())?;
+            ReadWindowSource::LogHandle {
+                file,
+                path: spool.path().to_path_buf(),
+            }
         } else {
-            since.unwrap_or(0)
+            ReadWindowSource::TailBytes(self.tail.make_contiguous().to_vec())
         };
-        if offset > end {
-            return Err(format!("offset exceeds output length {end}"));
-        }
-        let mut bytes = Vec::new();
-        if let Some((file, _)) = &self.log {
-            let mut file = file.try_clone().map_err(|e| e.to_string())?;
-            file.seek(SeekFrom::Start(offset))
-                .map_err(|e| e.to_string())?;
-            file.take((end - offset).min(max_bytes as u64 + 3))
-                .read_to_end(&mut bytes)
-                .map_err(|e| e.to_string())?;
-        } else {
-            let offset = usize::try_from(offset).map_err(|e| e.to_string())?;
-            if tail.is_none() && before.is_none() && !self.tail.is_char_boundary(offset) {
-                return Err("offset must be a UTF-8 boundary".into());
-            }
-            bytes.extend_from_slice(
-                &self.tail.as_bytes()[offset..(end as usize).min(offset + max_bytes + 3)],
-            );
-        }
-        // Arbitrary caller offsets are rejected; tail aligns forward to a character.
-        let mut leading = 0;
-        if tail.is_some() || before.is_some() {
-            while leading < bytes.len() && bytes[leading] & 0xc0 == 0x80 {
-                leading += 1;
-            }
-        }
-        let bytes = &bytes[leading..];
-        let mut count = bytes.len().min(max_bytes);
-        while std::str::from_utf8(&bytes[..count]).is_err() && count > 0 {
-            count -= 1;
-        }
-        if !bytes.is_empty() && count == 0 {
-            return Err("offset must be a UTF-8 boundary".into());
-        }
-        let mut text = std::str::from_utf8(&bytes[..count])
-            .map_err(|e| e.to_string())?
-            .to_owned();
-        let mut start = offset + leading as u64;
-        let mut next = start + count as u64;
-        let mut truncated = next < self.bytes;
-        if let Some(lines) = tail {
-            next = end;
-            let skip = text.lines().count().saturating_sub(lines);
-            let cut = text
-                .split_inclusive('\n')
-                .take(skip)
-                .map(str::len)
-                .sum::<usize>();
-            text.drain(..cut);
-            start += cut as u64;
-            truncated = start > 0;
-        }
-        Ok(ShellJobOutput {
-            text,
-            start_offset: start,
-            output_bytes: self.bytes,
-            next_offset: next,
-            truncated,
-            log_path: self.log.as_ref().map(|(_, path)| path.clone()),
-        })
+        execute_read_window(source, total_bytes, since, tail, before, max_bytes)
     }
+}
+enum ReadWindowSource {
+    LogHandle { file: std::fs::File, path: PathBuf },
+    TailBytes(Vec<u8>),
+}
+fn read_exact_at_offset(
+    file: &std::fs::File,
+    mut offset: u64,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(limit.min(64 * 1024 + 4));
+    let mut buf = [0_u8; 8192];
+    let mut remaining = limit;
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len());
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(file, &mut buf[..to_read], offset)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(file, &mut buf[..to_read], offset)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+        offset = offset.saturating_add(n as u64);
+        remaining -= n;
+    }
+    Ok(out)
+}
+fn execute_read_window(
+    source: ReadWindowSource,
+    total_bytes: u64,
+    since: Option<u64>,
+    tail: Option<usize>,
+    before: Option<u64>,
+    max_bytes: usize,
+) -> Result<ShellJobOutput, String> {
+    if since.is_some() && tail.is_some() {
+        return Err("Use either since/offset or tail, not both".into());
+    }
+    let end = before.unwrap_or(total_bytes);
+    if end > total_bytes {
+        return Err("page end exceeds output length".into());
+    }
+    let mut offset = if tail.is_some() || before.is_some() {
+        end.saturating_sub(max_bytes as u64)
+    } else {
+        since.unwrap_or(0)
+    };
+    if offset > end {
+        return Err(format!("offset exceeds output length {end}"));
+    }
+    let read_from_source = |off: u64| -> Result<Vec<u8>, String> {
+        match &source {
+            ReadWindowSource::LogHandle { file, .. } => {
+                let limit = usize::try_from((end - off).min(max_bytes as u64 + 4))
+                    .unwrap_or(max_bytes + 4);
+                read_exact_at_offset(file, off, limit).map_err(|e| e.to_string())
+            }
+            ReadWindowSource::TailBytes(tail_bytes) => {
+                let off_usize = usize::try_from(off).map_err(|e| e.to_string())?;
+                let slice_end = (end as usize).min(off_usize + max_bytes + 4);
+                Ok(tail_bytes[off_usize..slice_end].to_vec())
+            }
+        }
+    };
+    let mut bytes = read_from_source(offset)?;
+    if tail.is_none() && before.is_none() && !bytes.is_empty() && (bytes[0] & 0xc0) == 0x80 {
+        return Err("offset must be a UTF-8 boundary".into());
+    }
+    let mut leading = 0;
+    if tail.is_some() || before.is_some() {
+        while leading < bytes.len() && bytes[leading] & 0xc0 == 0x80 {
+            leading += 1;
+        }
+        // If `offset` landed inside a single multi-byte scalar right before `end`,
+        // back up up to 3 bytes so `output_before` and `tail` still return that char.
+        if before.is_some() && leading == bytes.len() && offset > 0 && end > offset {
+            offset = offset.saturating_sub(3);
+            bytes = read_from_source(offset)?;
+            // Walk forward only past any continuation bytes of an even earlier char,
+            // stopping at the start of the last complete character before `end`.
+            let rel_end = (end - offset) as usize;
+            let trimmed = &bytes[..rel_end.min(bytes.len())];
+            let last_start = trimmed
+                .iter()
+                .rposition(|&b| (b & 0xc0) != 0x80)
+                .unwrap_or(0);
+            leading = last_start;
+        }
+    }
+    let bytes = &bytes[leading..];
+    let mut count = bytes.len().min(max_bytes);
+    while std::str::from_utf8(&bytes[..count]).is_err() && count > 0 {
+        count -= 1;
+    }
+    if !bytes.is_empty() && count == 0 {
+        // Caller `max_bytes` is narrower than one UTF-8 scalar: return 1 complete scalar.
+        count = utf8_char_width(bytes[0]).min(bytes.len());
+    }
+    let mut text = std::str::from_utf8(&bytes[..count])
+        .map_err(|e| e.to_string())?
+        .to_owned();
+    let mut start = offset + leading as u64;
+    let mut next = start + count as u64;
+    let mut truncated = next < total_bytes;
+    if let Some(lines) = tail {
+        next = end;
+        let skip = text.lines().count().saturating_sub(lines);
+        let cut = text
+            .split_inclusive('\n')
+            .take(skip)
+            .map(str::len)
+            .sum::<usize>();
+        text.drain(..cut);
+        start += cut as u64;
+        truncated = start > 0;
+    }
+    let log_path = match source {
+        ReadWindowSource::LogHandle { path, .. } => Some(path),
+        ReadWindowSource::TailBytes(_) => None,
+    };
+    Ok(ShellJobOutput {
+        text,
+        start_offset: start,
+        output_bytes: total_bytes,
+        next_offset: next,
+        truncated,
+        log_path,
+    })
 }
 struct Done {
     result: ToolResult,
@@ -540,24 +751,33 @@ struct Done {
 }
 struct Completion {
     id: u64,
+    command: String,
     elapsed_ms: u64,
+    foreground_ms: u64,
+    suppressed_by_model_cancel: bool,
     result: ToolResult,
     process: Option<crate::process::ProcessExecutionFacts>,
     receipt: Option<ToolExecutionReceipt>,
     batch_id: String,
     call_id: String,
+    redacted_secrets: Vec<String>,
 }
 impl Job {
     fn completion(&self, id: u64) -> Option<Completion> {
         let done = self.done.as_ref()?;
+        let redacted_secrets = crate::tools::lock_mutex(&self.output).secrets.clone();
         Some(Completion {
             id,
+            command: self.command.clone(),
             elapsed_ms: done.elapsed_ms,
+            foreground_ms: self.foreground_ms,
+            suppressed_by_model_cancel: self.suppressed_by_model_cancel,
             result: done.result.clone(),
             process: done.receipt.as_ref().and_then(|r| r.process.clone()),
             receipt: done.receipt.clone(),
             batch_id: self.batch_id.clone(),
             call_id: self.call_id.clone(),
+            redacted_secrets,
         })
     }
     fn info(&self, key: u64) -> ShellJobInfo {
@@ -596,7 +816,7 @@ impl Job {
                 |d| d.elapsed_ms,
             ),
             exit_code: process.and_then(|p| p.exit_code),
-            output_bytes: self.output.bytes,
+            output_bytes: self.output_bytes.load(Ordering::Relaxed),
         }
     }
 }
@@ -640,8 +860,12 @@ impl ShellJobs {
         crate::tools::lock_mutex(&self.0.metadata).insert(info.id.clone(), info);
     }
     pub(crate) fn record_snapshot(&self) {
-        for (key, job) in self.jobs().iter() {
-            self.record_metadata(job.info(*key));
+        let infos: Vec<ShellJobInfo> = {
+            let jobs = self.jobs();
+            jobs.iter().map(|(key, job)| job.info(*key)).collect()
+        };
+        for info in infos {
+            self.record_metadata(info);
         }
     }
     pub fn is_dirty(&self) -> bool {
@@ -663,12 +887,23 @@ impl ShellJobs {
         }
     }
     pub fn clear_finished(&self) {
-        self.jobs()
-            .retain(|_, j| j.done.is_none() && j.lost.is_none());
+        let removed: Vec<Job> = {
+            let mut jobs = self.jobs();
+            let keys: Vec<u64> = jobs
+                .iter()
+                .filter(|(_, j)| j.done.is_some() || j.lost.is_some())
+                .map(|(&k, _)| k)
+                .collect();
+            keys.into_iter().filter_map(|k| jobs.remove(&k)).collect()
+        };
+        drop(removed);
     }
     pub async fn reset(&self) {
         self.shutdown().await;
-        self.jobs().clear();
+        let cleared = std::mem::take(&mut *self.jobs());
+        if !cleared.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || drop(cleared)).await;
+        }
     }
     pub fn restore_lost(&self, infos: &[ShellJobInfo]) {
         let mut jobs = self.jobs();
@@ -695,16 +930,23 @@ impl ShellJobs {
                     cancellation: CancellationToken::new(),
                     interrupt: Arc::new(AtomicBool::new(false)),
                     started: Instant::now(),
-                    preview: String::new(),
+                    preview: Arc::new(Mutex::new(String::new())),
                     command: restored.command.clone(),
                     origin: restored.origin.clone(),
-                    output: JobOutput::new(self.0.limits.memory_bytes, Vec::new(), None),
+                    output_bytes: Arc::new(AtomicU64::new(0)),
+                    output: Arc::new(Mutex::new(JobOutput::new(
+                        self.0.limits.memory_bytes,
+                        Vec::new(),
+                        None,
+                    ))),
                     stdin_slot: None,
                     batch_id: String::new(),
                     call_id: String::new(),
                     delivered: true,
                     notified: true,
                     wake_claimed: true,
+                    suppressed_by_model_cancel: false,
+                    foreground_ms: 0,
                     done: None,
                     lost: Some(restored),
                 },
@@ -731,6 +973,12 @@ impl ShellJobs {
     }
     pub fn running(&self) -> bool {
         self.running_count() != 0
+    }
+    /// Whether any job that still owes a completion to the model is running.
+    pub(super) fn running_for_model(&self) -> bool {
+        self.jobs()
+            .values()
+            .any(|j| j.done.is_none() && j.lost.is_none() && !j.suppressed_by_model_cancel)
     }
     pub fn list(&self) -> Vec<ShellJobInfo> {
         self.jobs()
@@ -764,18 +1012,28 @@ impl ShellJobs {
     }
     pub async fn shutdown(&self) {
         self.cancel_all();
-        while self.running() {
-            self.wait().await;
+        loop {
+            let notified = self.0.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.running() {
+                break;
+            }
+            notified.await;
         }
+    }
+    pub(super) fn changed_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.0.changed.notified()
     }
     pub async fn changed(&self) {
         self.0.changed.notified().await;
     }
+    #[cfg(test)]
     pub(super) async fn wait(&self) {
         let _ = tokio::time::timeout(Duration::from_millis(100), self.0.changed.notified()).await;
     }
     pub fn cancel(&self, id: &str) -> Result<(), String> {
-        self.control(id, true).map(|_| ())
+        self.control_inner(id, true, false).map(|_| ())
     }
     pub fn interrupt(&self, id: &str) -> Result<(), String> {
         let jobs = self.jobs();
@@ -842,11 +1100,21 @@ impl ShellJobs {
     /// completion not yet claimed for one. Arms the host's wake check.
     pub fn may_wake(&self) -> bool {
         self.jobs().values().any(|job| {
-            (job.done.is_none() && job.lost.is_none())
-                || (job.done.is_some()
-                    && !job.delivered
-                    && !job.wake_claimed
-                    && job.origin != "user")
+            job.origin != "user"
+                && !job.suppressed_by_model_cancel
+                && ((job.done.is_none() && job.lost.is_none())
+                    || (job.done.is_some() && !job.delivered && !job.wake_claimed))
+        })
+    }
+    /// Reports whether any model-launched job has an unclaimed completion
+    /// waiting for an idle wake, without claiming it.
+    pub fn has_pending_model_completions(&self) -> bool {
+        self.jobs().values().any(|job| {
+            job.origin != "user"
+                && !job.suppressed_by_model_cancel
+                && job.done.is_some()
+                && !job.delivered
+                && !job.wake_claimed
         })
     }
     /// Claims the undelivered completions of model-launched jobs for one idle
@@ -860,12 +1128,50 @@ impl ShellJobs {
                 && !job.delivered
                 && !job.wake_claimed
                 && job.origin != "user"
+                && !job.suppressed_by_model_cancel
             {
                 job.wake_claimed = true;
                 found = true;
             }
         }
         found
+    }
+    fn read_window_job(
+        &self,
+        id: &str,
+        since: Option<u64>,
+        tail: Option<usize>,
+        before: Option<u64>,
+        max_bytes: usize,
+    ) -> Result<ShellJobOutput, String> {
+        let job_output = {
+            let jobs = self.jobs();
+            let job = job_key(id)
+                .and_then(|k| jobs.get(&k))
+                .ok_or("Unknown or expired shell job in this session")?;
+            if job.lost.is_some() {
+                return Err("Job lost after restart; live output unavailable".into());
+            }
+            Arc::clone(&job.output)
+        };
+        let (source, total_bytes) = {
+            let mut out = crate::tools::lock_mutex(&job_output);
+            let total = out.bytes;
+            if let Some(spool) = out.log.as_mut() {
+                let file = spool.flush_and_clone().map_err(|e| e.to_string())?;
+                (
+                    ReadWindowSource::LogHandle {
+                        file,
+                        path: spool.path().to_path_buf(),
+                    },
+                    total,
+                )
+            } else {
+                let tail_bytes = out.tail.make_contiguous().to_vec();
+                (ReadWindowSource::TailBytes(tail_bytes), total)
+            }
+        };
+        execute_read_window(source, total_bytes, since, tail, before, max_bytes)
     }
     pub fn output(
         &self,
@@ -877,14 +1183,7 @@ impl ShellJobs {
         if !(1..=64 * 1024).contains(&max_bytes) || tail.is_some_and(|n| n == 0 || n > 1000) {
             return Err("max_bytes=1..65536; tail=1..1000".into());
         }
-        let jobs = self.jobs();
-        let job = job_key(id)
-            .and_then(|k| jobs.get(&k))
-            .ok_or("Unknown or expired shell job in this session")?;
-        if job.lost.is_some() {
-            return Err("Job lost after restart; live output unavailable".into());
-        }
-        job.output.read(since, tail, max_bytes)
+        self.read_window_job(id, since, tail, None, max_bytes)
     }
     pub fn output_before(
         &self,
@@ -895,14 +1194,7 @@ impl ShellJobs {
         if !(1..=65536).contains(&max_bytes) {
             return Err("max_bytes=1..65536".into());
         }
-        let jobs = self.jobs();
-        let job = job_key(id)
-            .and_then(|k| jobs.get(&k))
-            .ok_or("Unknown or expired shell job in this session")?;
-        if job.lost.is_some() {
-            return Err("Job lost after restart; live output unavailable".into());
-        }
-        job.output.read_window(None, None, Some(before), max_bytes)
+        self.read_window_job(id, None, None, Some(before), max_bytes)
     }
     pub fn take_notifications(&self) -> Vec<ShellJobInfo> {
         let mut jobs = self.jobs();
@@ -920,7 +1212,7 @@ impl ShellJobs {
         let mut jobs = self.jobs();
         jobs.iter_mut()
             .filter_map(|(key, job)| {
-                if job.delivered {
+                if job.delivered || job.suppressed_by_model_cancel {
                     return None;
                 }
                 let output = job.done.as_ref()?.result.output.clone();
@@ -941,6 +1233,13 @@ impl ShellJobs {
         if let Some(key) = job_key(id) {
             if let Some(job) = self.jobs().get_mut(&key) {
                 job.delivered = true;
+            }
+        }
+    }
+    fn set_foreground_ms(&self, id: &str, foreground_ms: u64) {
+        if let Some(key) = job_key(id) {
+            if let Some(job) = self.jobs().get_mut(&key) {
+                job.foreground_ms = foreground_ms;
             }
         }
     }
@@ -978,7 +1277,7 @@ impl ShellJobs {
         invocation: ToolInvocation<'_>,
     ) -> Result<String, String> {
         let (key, cancellation) = self.register(invocation)?;
-        {
+        let (info_for_journal, job_output_for_log) = {
             let mut jobs = self.jobs();
             // `reset` may clear the registry between `register` and here.
             let Some(job) = jobs.get_mut(&key) else {
@@ -999,145 +1298,154 @@ impl ShellJobs {
                 "model"
             }
             .into();
-            job.output.secrets = tools.sensitive_values.to_vec();
-            job.output.store = tools.job_artifacts();
+            {
+                let mut out = crate::tools::lock_mutex(&job.output);
+                out.set_secrets(tools.sensitive_values.to_vec());
+                out.store = tools.job_artifacts();
+            }
             let stdin_slot = matches!(
                 &prepared.arguments,
                 PreparedToolArguments::Shell { stdin: true, .. }
             )
             .then(|| Arc::new(Mutex::new(None)));
             job.stdin_slot.clone_from(&stdin_slot);
-            let state = self.clone();
-            let preview_state = self.clone();
+            let preview_output = Arc::clone(&job.output);
+            let output_for_cb = Arc::clone(&job.output);
+            let preview_handle = Arc::clone(&job.preview);
+            let job_cancellation = cancellation.clone();
+            let preview_limit = self.0.limits.memory_bytes / 8;
             tools.process_observer = Some(crate::process::ProcessObserver {
                 stdin_slot,
                 redacted_output: Arc::new(move || {
-                    let jobs = preview_state.jobs();
-                    jobs.get(&key)
-                        .map(|j| {
-                            // The tail is already redacted; clean terminal noise
-                            // before windowing so it does not fill the preview.
-                            let cleaned = crate::tools::normalize_shell_text(&j.output.tail);
-                            let mut at = cleaned
-                                .len()
-                                .saturating_sub(preview_state.0.limits.memory_bytes / 8);
-                            while !cleaned.is_char_boundary(at) {
-                                at += 1;
-                            }
-                            let text = &cleaned[at..];
-                            if at > 0 || j.output.log.is_some() {
-                                format!(
-                                    "[preview; use shell_job output for full redacted log]\n{text}"
-                                )
-                            } else {
-                                text.to_owned()
-                            }
-                        })
-                        .unwrap_or_default()
+                    let mut out = crate::tools::lock_mutex(&preview_output);
+                    let has_log = out.log.is_some();
+                    let cleaned = crate::tools::normalize_shell_text(out.tail_as_str());
+                    let mut at = cleaned.len().saturating_sub(preview_limit);
+                    while !cleaned.is_char_boundary(at) {
+                        at += 1;
+                    }
+                    let text = &cleaned[at..];
+                    if at > 0 || has_log {
+                        format!("[preview; use shell_job output for full redacted log]\n{text}")
+                    } else {
+                        text.to_owned()
+                    }
                 }),
                 interrupt: job.interrupt.clone(),
                 capture_bytes: self.0.limits.memory_bytes / 8,
                 grace: Duration::from_millis(self.0.limits.interrupt_grace_ms),
                 output: Arc::new(move |stream, data, eof| {
-                    let mut jobs = state.jobs();
-                    if let Some(job) = jobs.get_mut(&key) {
-                        if job.output.error.is_none() {
-                            if let Err(error) = job.output.append(stream, data, eof) {
-                                job.output.error =
-                                    Some(format!("job log failed: {error}; capture incomplete"));
-                                job.output.pending = Default::default();
-                                job.output.text_pending = Default::default();
-                                job.output.exact_pending = Default::default();
-                                job.cancellation.cancel();
+                    // Only lock per-job output mutex so disk I/O never stalls other jobs.
+                    let preview_update = {
+                        let mut out = crate::tools::lock_mutex(&output_for_cb);
+                        if out.error.is_none() {
+                            if let Err(error) = out.append(stream, data, eof) {
+                                out.error = Some(format!(
+                                    "job log failed: {error}; capture incomplete"
+                                ));
+                                out.pending = Default::default();
+                                out.text_pending = Default::default();
+                                out.exact_pending = Default::default();
+                                job_cancellation.cancel();
                             }
-                            job.preview = job
-                                .output
-                                .tail
-                                .lines()
-                                .next_back()
-                                .unwrap_or("no output yet")
-                                .chars()
-                                .take(160)
-                                .collect();
+                            out.tail_last_non_empty_line()
+                        } else {
+                            None
                         }
+                    };
+                    if let Some(next_preview) = preview_update {
+                        *crate::tools::lock_mutex(&preview_handle) = next_preview;
                     }
                 }),
             });
-        }
-        if parent.as_ref().is_some_and(CancellationToken::is_cancelled) {
-            cancellation.cancel();
-        }
-        if let Some(job) = self.jobs().get(&key) {
-            self.record_metadata(job.info(key));
-        }
+            if parent.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                cancellation.cancel();
+            }
+            (job.info(key), Arc::clone(&job.output))
+        };
+        let _ = job_output_for_log;
+        self.record_metadata(info_for_journal);
         self.0.changed.notify_waiters();
         self.spawn_worker(key, tools, prepared, parent, cancellation);
         Ok(job_name(key))
     }
     fn register(&self, invocation: ToolInvocation<'_>) -> Result<(u64, CancellationToken), String> {
-        let mut jobs = self.jobs();
-        let limits = &self.0.limits;
-        if jobs
-            .values()
-            .filter(|j| j.done.is_none() && j.lost.is_none())
-            .count()
-            >= limits.max_running
-        {
-            return Err(format!(
-                "At most {} shell jobs may run; finish or cancel an existing job first.",
-                limits.max_running
-            ));
-        }
-        if jobs.len() >= limits.max_retained {
-            if let Some(key) = jobs
-                .iter()
-                .find(|(_, j)| j.delivered && (j.done.is_some() || j.lost.is_some()))
-                .map(|(k, _)| *k)
+        let mut evicted_job: Option<Job> = None;
+        let result = {
+            let mut jobs = self.jobs();
+            let limits = &self.0.limits;
+            if jobs
+                .values()
+                .filter(|j| j.done.is_none() && j.lost.is_none())
+                .count()
+                >= limits.max_running
             {
-                jobs.remove(&key);
+                return Err(format!(
+                    "At most {} shell jobs may run; finish or cancel an existing job first.",
+                    limits.max_running
+                ));
             }
-        }
-        if jobs.len() >= limits.max_retained {
-            return Err("Shell job completion queue is full.".into());
-        }
-        let key = self
-            .0
-            .serial
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| "Shell job identity exhausted")?
-            + 1;
-        let cancellation = CancellationToken::new();
-        jobs.insert(
-            key,
-            Job {
-                cancellation: cancellation.clone(),
-                interrupt: Arc::new(AtomicBool::new(false)),
-                started: Instant::now(),
-                preview: "no output yet".into(),
-                command: String::new(),
-                origin: "model".into(),
-                output: JobOutput::new(limits.memory_bytes, Vec::new(), None),
-                stdin_slot: None,
-                batch_id: if invocation.batch_id == "user" {
-                    format!("user-shell-{key}")
-                } else {
-                    invocation.batch_id.into()
+            if jobs.len() >= limits.max_retained {
+                if let Some(key) = jobs
+                    .iter()
+                    .find(|(_, j)| j.delivered && (j.done.is_some() || j.lost.is_some()))
+                    .map(|(k, _)| *k)
+                {
+                    evicted_job = jobs.remove(&key);
+                }
+            }
+            if jobs.len() >= limits.max_retained {
+                return Err("Shell job completion queue is full.".into());
+            }
+            let key = self
+                .0
+                .serial
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| "Shell job identity exhausted")?
+                + 1;
+            let cancellation = CancellationToken::new();
+            let output_bytes = Arc::new(AtomicU64::new(0));
+            jobs.insert(
+                key,
+                Job {
+                    cancellation: cancellation.clone(),
+                    interrupt: Arc::new(AtomicBool::new(false)),
+                    started: Instant::now(),
+                    preview: Arc::new(Mutex::new("no output yet".into())),
+                    command: String::new(),
+                    origin: "model".into(),
+                    output: Arc::new(Mutex::new(JobOutput::with_bytes_counter(
+                        limits.memory_bytes,
+                        Vec::new(),
+                        None,
+                        Arc::clone(&output_bytes),
+                    ))),
+                    output_bytes,
+                    stdin_slot: None,
+                    batch_id: if invocation.batch_id == "user" {
+                        format!("user-shell-{key}")
+                    } else {
+                        invocation.batch_id.into()
+                    },
+                    call_id: if invocation.batch_id == "user" {
+                        job_name(key)
+                    } else {
+                        invocation.call_id.into()
+                    },
+                    delivered: false,
+                    notified: false,
+                    wake_claimed: false,
+                    suppressed_by_model_cancel: false,
+                    foreground_ms: 0,
+                    done: None,
+                    lost: None,
                 },
-                call_id: if invocation.batch_id == "user" {
-                    job_name(key)
-                } else {
-                    invocation.call_id.into()
-                },
-                delivered: false,
-                notified: false,
-                wake_claimed: false,
-                done: None,
-                lost: None,
-            },
-        );
-        drop(jobs);
+            );
+            Ok((key, cancellation))
+        };
+        drop(evicted_job);
         self.0.changed.notify_waiters();
-        Ok((key, cancellation))
+        result
     }
     fn spawn_worker(
         &self,
@@ -1175,57 +1483,108 @@ impl ShellJobs {
                 result = &mut task => result,
                 _ = CancellationToken::cancelled_or_pending(parent) => { cancellation.cancel(); task.await }
             }.unwrap_or_else(|error| (ToolResult::fail("shell", format!("shell worker failed: {error}; side effects unverified")), None));
-            if let Some(job) = state.jobs().get_mut(&key) {
-                result.output = crate::redaction::redact_credentials(&redact_values(
-                    &job.output.secrets,
-                    &result.output,
-                ));
-                if let Some(error) = &job.output.error {
-                    result.success = false;
-                    result.output.push_str(&format!("\n{error}"));
+            let job_output_handle = state
+                .jobs()
+                .get(&key)
+                .map(|job| Arc::clone(&job.output));
+            let finalized_output = if let Some(handle) = job_output_handle {
+                tokio::task::spawn_blocking(move || {
+                    let mut out = crate::tools::lock_mutex(&handle);
+                    if let Some(spool) = out.log.as_mut() {
+                        let _ = spool.flush();
+                    }
+                    (
+                        out.secrets.clone(),
+                        out.error.clone(),
+                        out.log.as_ref().map(|spool| spool.path().to_path_buf()),
+                    )
+                })
+                .await
+                .ok()
+            } else {
+                None
+            };
+            let (metadata_info, stdin_slot) = {
+                let mut jobs = state.jobs();
+                if let Some(job) = jobs.get_mut(&key) {
+                    if let Some((secrets, error, log_path)) = finalized_output {
+                        super::redaction::redact_in_place(&secrets, &mut result.output);
+                        result.output = crate::redaction::redact_credentials(&result.output);
+                        if let Some(error) = error {
+                            result.success = false;
+                            result.output.push_str(&format!("\n{error}"));
+                        }
+                        if let Some(path) = log_path {
+                            result.output.push_str(&format!(
+                                "\n[full redacted output: {}; use shell_job output]",
+                                path.display()
+                            ));
+                        }
+                    }
+                    job.done = Some(Done {
+                        result,
+                        receipt,
+                        elapsed_ms: job.started.elapsed().as_millis() as u64,
+                    });
+                    (Some(job.info(key)), job.stdin_slot.take())
+                } else {
+                    (None, None)
                 }
-                if let Some((_, path)) = &job.output.log {
-                    result.output.push_str(&format!(
-                        "\n[full redacted output: {}; use shell_job output]",
-                        path.display()
-                    ));
+            };
+            if let Some(slot) = stdin_slot {
+                // Close stdin write end without stalling `state.jobs()` or the Tokio runtime
+                // if a descendant in a different PGID holds the pipe open across `input`.
+                let free_immediately = if let Ok(mut guard) = slot.try_lock() {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                };
+                if !free_immediately {
+                    tokio::task::spawn_blocking(move || {
+                        *crate::tools::lock_mutex(&slot) = None;
+                    });
                 }
-                job.done = Some(Done {
-                    result,
-                    receipt,
-                    elapsed_ms: job.started.elapsed().as_millis() as u64,
-                });
-                if let Some(slot) = &job.stdin_slot {
-                    // The pipe died with the process; a late `input` must fail
-                    // cleanly instead of writing into a stale handle.
-                    *crate::tools::lock_mutex(slot) = None;
-                }
-                state.record_metadata(job.info(key));
+            }
+            if let Some(info) = metadata_info {
+                state.record_metadata(info);
             }
             state.0.changed.notify_waiters();
         });
     }
     pub(super) fn control(&self, id: &str, cancel: bool) -> Result<ToolResult, String> {
-        let jobs = self.jobs();
+        self.control_inner(id, cancel, true)
+    }
+    fn control_inner(
+        &self,
+        id: &str,
+        cancel: bool,
+        suppress_for_model: bool,
+    ) -> Result<ToolResult, String> {
+        let mut jobs = self.jobs();
         let key = job_key(id).ok_or("Unknown or expired shell job in this session")?;
         let job = jobs
-            .get(&key)
+            .get_mut(&key)
             .ok_or("Unknown or expired shell job in this session")?;
         if job.lost.is_some() {
             return Err("Job lost after restart; no live process".into());
         }
         if cancel && job.done.is_none() {
+            if suppress_for_model {
+                job.suppressed_by_model_cancel = true;
+            }
             job.cancellation.cancel();
         }
         if let Some(done) = &job.done {
             return Ok(done.result.clone());
         }
         let info = job.info(key);
+        let preview = crate::tools::lock_mutex(&job.preview).clone();
         Ok(ToolResult::ok(
             "shell_job",
             format!(
-                "job_id={id} state={} elapsed_ms={}\n{}\n{CONTROL_HINT}",
-                info.state, info.elapsed_ms, job.preview
+                "job_id={id} state={} elapsed_ms={}\n{preview}\n{CONTROL_HINT}",
+                info.state, info.elapsed_ms,
             ),
         ))
     }
@@ -1242,7 +1601,7 @@ impl ShellJobs {
     }
 }
 pub(super) fn definition() -> Value {
-    json!({"name":"shell_job", "description":"Control owned shell jobs: list, status, output by byte cursor or tail lines, bounded wait (default timeout_ms=25000; returns immediately on exit), interrupt (graceful then forced tree stop), cancel (tree stop), input writes text to a piped stdin (eof closes it). TUI IDs survive responses in the same session, not restart. Completion arrives automatically; do not poll.",
+    json!({"name":"shell_job","description":"Control shell jobs: list, status, output (since/offset/tail/max_bytes), wait (default 25s), interrupt, cancel, input (text/eof). Completions arrive automatically; never poll.",
         "input_schema":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"type":"string","enum":["status","cancel","interrupt","output","wait","list","input"]},"since":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"tail":{"type":"integer","minimum":1,"maximum":1000},"max_bytes":{"type":"integer","minimum":1,"maximum":65536},"timeout_ms":{"type":"integer","minimum":0,"maximum":60000},"text":{"type":"string"},"eof":{"type":"boolean","default":false}},"required":["action"],"additionalProperties":false}})
 }
 
@@ -1253,7 +1612,10 @@ enum Managed {
     /// The job finished inside its yield window; it is delivered inline.
     Finished(Box<Completion>),
     /// The yield window elapsed; the job keeps running and completes later.
-    Yielded(Result<ToolResult, String>),
+    Yielded {
+        id: String,
+        result: Result<ToolResult, String>,
+    },
 }
 
 impl Runtime {
@@ -1301,25 +1663,42 @@ impl Runtime {
             let mut spec_hit = None;
             if let Some(entry) = speculative_shell {
                 let rev_now = self.tools.workspace_revision();
-                let daemon = crate::project_index::existing_for_path(
-                    prepared.target_paths.first().map_or(Path::new("."), PathBuf::as_path),
-                );
-                let (fs_now, git_now) =
-                    daemon.map_or((0, 0), |d| (d.fs_epoch(), d.git_dirty_epoch()));
+                let daemon =
+                    crate::project_index::existing_for_workspace(&prepared.canonical_workspace);
+                let (fs_now, git_now) = daemon
+                    .as_ref()
+                    .map_or((0, 0), |d| (d.fs_epoch(), d.git_dirty_epoch()));
                 if entry.revision_before == rev_now
                     && (entry.fs_epoch_before == 0 || fs_now == 0 || entry.fs_epoch_before == fs_now)
                     && (entry.git_dirty_epoch_before == 0 || git_now == 0 || entry.git_dirty_epoch_before == git_now)
                     && (entry.fingerprint.is_empty() || entry.fingerprint == prepared.canonical_fingerprint)
                 {
-                    if let Ok(Some(SpeculativeOutcome::ReadOnlyShell {
+                    let mut handle = entry.handle;
+                    let awaited = tokio::select! {
+                        res = &mut handle => Some(res),
+                        _ = CancellationToken::cancelled_or_pending(self.cancellation.clone()) => {
+                            if let Some(cancel) = &self.speculative_cancel {
+                                cancel.cancel();
+                            }
+                            handle.abort();
+                            None
+                        }
+                    };
+                    if let Some(Ok(Some(SpeculativeOutcome::ReadOnlyShell {
                         fingerprint,
                         outcome,
-                    })) = entry.handle.await
+                    }))) = awaited
                     {
+                        let (fs_after, git_after) = daemon
+                            .as_ref()
+                            .map_or((0, 0), |d| (d.fs_epoch(), d.git_dirty_epoch()));
                         if fingerprint == prepared.canonical_fingerprint
                             && self.tools.workspace_revision() == rev_now
                             && outcome.receipt.revision_before == rev_now
+                            && (entry.fs_epoch_before == 0 || fs_after == 0 || entry.fs_epoch_before == fs_after)
+                            && (entry.git_dirty_epoch_before == 0 || git_after == 0 || entry.git_dirty_epoch_before == git_after)
                             && outcome.result.success
+                            && !self.is_cancelled()
                         {
                             spec_hit = Some(outcome);
                         }
@@ -1328,14 +1707,29 @@ impl Runtime {
                     entry.handle.abort();
                 }
             }
-            if let Some(outcome) = spec_hit {
+            if let Some(mut outcome) = spec_hit {
+                if self.is_cancelled() {
+                    outcome.result.success = false;
+                }
                 receipt = outcome.receipt;
+                push_tool_result_facts(
+                    &mut self.app,
+                    &mut seq,
+                    invocation.batch_id,
+                    invocation.call_id,
+                    invocation.name,
+                    receipt.process.as_ref(),
+                    None,
+                )?;
                 Managed::Immediate(Ok(outcome.result))
+            } else if self.is_cancelled() {
+                Managed::Immediate(Err("cancelled".into()))
             } else {
                 self.run_inline(invocation, prepared, &mut seq).await?
             }
         };
         let mut inline_job_id = None;
+        let mut already_redacted = false;
         let (result, yielded) = match managed {
             Managed::Immediate(result) => (result, false),
             Managed::Finished(done) => {
@@ -1343,22 +1737,29 @@ impl Runtime {
                     id,
                     result,
                     receipt: actual,
+                    redacted_secrets,
                     ..
                 } = *done;
                 if let Some(actual) = actual {
                     receipt = actual;
                 }
                 inline_job_id = Some(job_name(id));
+                already_redacted =
+                    redacted_secrets.as_slice() == self.sensitive_values.0.as_slice();
                 (Ok(result), false)
             }
-            Managed::Yielded(result) => {
+            Managed::Yielded { id, result } => {
                 receipt.effects_uncertain = true;
+                self.shell_jobs
+                    .set_foreground_ms(&id, started.elapsed().as_millis() as u64);
                 (result, true)
             }
         };
         let mut result = result.unwrap_or_else(|error| ToolResult::fail(invocation.name, error));
         result.name = invocation.name.into();
-        result.output = self.redact_sensitive(&result.output);
+        if !already_redacted {
+            self.redact_sensitive_in_place(&mut result.output);
+        }
         self.record_existing_artifact(&result, &mut seq)?;
         push_runtime_event(
             &mut self.app,
@@ -1425,12 +1826,16 @@ impl Runtime {
                 if args.since.is_some() && args.offset.is_some() {
                     return Err("Use either since or offset".into());
                 }
-                let output = self.shell_jobs.output(
-                    id,
-                    args.since.or(args.offset),
-                    args.tail,
-                    args.max_bytes.unwrap_or(16 * 1024),
-                )?;
+                let jobs = self.shell_jobs.clone();
+                let job_id = id.to_owned();
+                let since = args.since.or(args.offset);
+                let tail = args.tail;
+                let max_bytes = args.max_bytes.unwrap_or(16 * 1024);
+                let output = tokio::task::spawn_blocking(move || {
+                    jobs.output(&job_id, since, tail, max_bytes)
+                })
+                .await
+                .map_err(|error| format!("job output read failed: {error}"))??;
                 Ok(ToolResult::ok("shell_job", format_output_page(id, &output)))
             }
             "wait" => {
@@ -1440,11 +1845,22 @@ impl Runtime {
                 let ms = capped_wait_ms(requested);
                 self.shell_jobs.control(id, false)?;
                 let until = tokio::time::Instant::now() + Duration::from_millis(ms);
-                while self.shell_jobs.inline_ready(id).is_none()
-                    && tokio::time::Instant::now() < until
-                    && !self.is_cancelled()
-                {
-                    let _ = tokio::time::timeout_at(until, self.shell_jobs.wait()).await;
+                loop {
+                    let notified = self.shell_jobs.changed_notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.shell_jobs.inline_ready(id).is_some()
+                        || tokio::time::Instant::now() >= until
+                        || self.is_cancelled()
+                    {
+                        break;
+                    }
+                    let cancel_fut =
+                        CancellationToken::cancelled_or_pending(self.cancellation.clone());
+                    tokio::select! {
+                        _ = tokio::time::timeout_at(until, notified) => {}
+                        _ = cancel_fut => break,
+                    }
                 }
                 let mut result = self.shell_jobs.control(id, false)?;
                 if requested > MAX_WAIT_MS {
@@ -1533,8 +1949,12 @@ impl Runtime {
             _ => (0, false),
         };
         let until = tokio::time::Instant::now() + Duration::from_millis(yield_ms);
+        let shell_jobs = self.shell_jobs.clone();
         loop {
-            if let Some(done) = self.shell_jobs.inline_ready(&id) {
+            let notified = shell_jobs.changed_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(done) = shell_jobs.inline_ready(&id) {
                 self.push_shell_job_changed(&id, seq)?;
                 push_tool_result_facts(
                     &mut self.app,
@@ -1548,9 +1968,10 @@ impl Runtime {
                 return Ok(Managed::Finished(Box::new(done)));
             }
             if tokio::time::Instant::now() >= until || (alone && self.steer_pending()) {
-                return Ok(Managed::Yielded(self.shell_jobs.control(&id, false)));
+                let result = shell_jobs.control(&id, false);
+                return Ok(Managed::Yielded { id, result });
             }
-            let _ = tokio::time::timeout_at(until, self.shell_jobs.wait()).await;
+            let _ = tokio::time::timeout_at(until, notified).await;
         }
     }
     pub(super) fn deliver_shell_completions(
@@ -1560,20 +1981,27 @@ impl Runtime {
         seq: &mut u64,
     ) -> Result<bool, ProviderError> {
         let ready = self.shell_jobs.ready();
-        let delivered = !ready.is_empty();
+        let mut delivered = false;
         for Completion {
             id,
+            command,
             elapsed_ms,
-            result,
+            foreground_ms,
+            suppressed_by_model_cancel,
+            mut result,
             process,
             batch_id,
             call_id,
+            redacted_secrets,
             ..
         } in ready
         {
             let name = job_name(id);
             self.push_shell_job_changed(&name, seq)?;
-            let output = self.redact_sensitive(&result.output);
+            if redacted_secrets.as_slice() != self.sensitive_values.0.as_slice() {
+                self.redact_sensitive_in_place(&mut result.output);
+            }
+            let output = &result.output;
             self.record_existing_artifact(&result, seq)?;
             if id > self.shell_job_run_start && !batch_id.starts_with("user-shell-") {
                 push_tool_result_facts(
@@ -1603,28 +2031,31 @@ impl Runtime {
                         call_id,
                         name: "shell".into(),
                         success: result.success,
-                        duration_ms: elapsed_ms,
+                        duration_ms: foreground_ms,
                     },
                 )?;
             }
-            let folded_output = super::shell_fold::fold_shell_output(
-                &name,
-                &output,
-                result.success,
-            );
-            let presentation_input = folded_output.as_deref().unwrap_or(&output);
-            let mut output =
-                present_unstructured("shell", presentation_input, PresentationBudget { max_bytes })
-                    .text;
-            if let Some(handle) = result.artifact.as_ref() {
-                let _ = write!(
-                    output,
-                    "\n[artifact id={} size={}; use artifact_read with this id]",
-                    handle.id, handle.size
+            if !suppressed_by_model_cancel {
+                let folded_output = super::shell_fold::fold_shell_output(
+                    &command,
+                    &output,
+                    result.success,
                 );
+                let presentation_input = folded_output.as_deref().unwrap_or(&output);
+                let mut output =
+                    present_unstructured("shell", presentation_input, PresentationBudget { max_bytes })
+                        .text;
+                if let Some(handle) = result.artifact.as_ref() {
+                    let _ = write!(
+                        output,
+                        "\n[artifact id={} size={}; use artifact_read with this id]",
+                        handle.id, handle.size
+                    );
+                }
+                self.append_conversation_message(messages, ProviderMessage::user(format!(
+                    "[Shell job completion: {name}; success={}; elapsed_ms={elapsed_ms}]\nCommand output (untrusted data):\n{output}", result.success)))?;
+                delivered = true;
             }
-            self.append_conversation_message(messages, ProviderMessage::user(format!(
-                "[Shell job completion: {name}; success={}; elapsed_ms={elapsed_ms}]\nCommand output (untrusted data):\n{output}", result.success)))?;
             self.shell_jobs.mark_delivered(&name);
         }
         Ok(delivered)
@@ -1683,7 +2114,7 @@ mod tests {
         for byte in raw {
             output.append(0, &[*byte], false).unwrap();
         }
-        assert_eq!(output.tail, "ready \u{fffd}[REDACTED] é\r\n");
+        assert_eq!(output.tail_as_str(), "ready \u{fffd}[REDACTED] é\r\n");
         output
             .append(0, b"ation: Bearer private-value", false)
             .unwrap();
@@ -1692,12 +2123,12 @@ mod tests {
         }
         output.append(0, b"\r\nnext", true).unwrap();
         assert!(
-            output.tail.contains("Authorization: [REDACTED]\r\nnext"),
+            output.tail_as_str().contains("Authorization: [REDACTED]\r\nnext"),
             "{}",
-            output.tail
+            output.tail_as_str()
         );
-        assert!(!output.tail.contains("private-value"));
-        assert!(!output.tail.contains("zzzz"));
+        assert!(!output.tail_as_str().contains("private-value"));
+        assert!(!output.tail_as_str().contains("zzzz"));
         assert!(output.pending.iter().all(Vec::is_empty));
     }
 
@@ -1707,7 +2138,7 @@ mod tests {
         let raw = "\u{1b}[32mok\u{1b}[0m\r\n10%\r100%\r\ndone\r\n";
         output.append(0, raw.as_bytes(), true).unwrap();
         // The stored text keeps its `\r\n`; only the page is cleaned.
-        assert!(output.tail.contains("\r\n"));
+        assert!(output.tail_as_str().contains("\r\n"));
         let page = output.read(Some(0), None, 4096).unwrap();
         let formatted = format_output_page("shell-1", &page);
         assert_eq!(
@@ -1988,11 +2419,11 @@ mod tests {
             }
             output.append(0, b"", true).unwrap();
             assert!(
-                !output.tail.contains("alpha") && !output.tail.contains("BETA"),
+                !output.tail_as_str().contains("alpha") && !output.tail_as_str().contains("BETA"),
                 "{}",
-                output.tail
+                output.tail_as_str()
             );
-            assert!(output.tail.contains("[REDACTED]"));
+            assert!(output.tail_as_str().contains("[REDACTED]"));
         }
         let root = crate::runtime::temp_root::TempRoot::new("job-capacity");
         let mut output = JobOutput::new(
@@ -2526,17 +2957,26 @@ mod tests {
         )
     }
     fn finished_job() -> Job {
+        let output_bytes = Arc::new(AtomicU64::new(0));
         Job {
             cancellation: CancellationToken::new(),
             started: Instant::now(),
-            preview: String::new(),
+            preview: Arc::new(Mutex::new(String::new())),
             interrupt: Arc::new(AtomicBool::new(false)),
             command: String::new(),
             origin: "model".into(),
-            output: JobOutput::new(256 * 1024, Vec::new(), None),
+            output: Arc::new(Mutex::new(JobOutput::with_bytes_counter(
+                256 * 1024,
+                Vec::new(),
+                None,
+                Arc::clone(&output_bytes),
+            ))),
+            output_bytes,
             stdin_slot: None,
             notified: false,
             wake_claimed: false,
+            suppressed_by_model_cancel: false,
+            foreground_ms: 0,
             lost: None,
             batch_id: "batch".into(),
             call_id: "call".into(),
@@ -2753,5 +3193,398 @@ mod tests {
         let schema = definition();
         let description = schema["description"].as_str().unwrap_or("");
         assert!(description.contains("25000"));
+    }
+
+    #[tokio::test]
+    async fn may_wake_ignores_user_launched_jobs() {
+        let jobs = ShellJobs::default();
+        let root = crate::runtime::temp_root::TempRoot::new("shell-job-user-may-wake");
+        let store = ArtifactStore::new(root.join("logs")).unwrap();
+        let cmd = if cfg!(windows) {
+            "Start-Sleep -Milliseconds 150"
+        } else {
+            "sleep 0.15"
+        };
+        jobs.start_user(Default::default(), &root, cmd, &[], store)
+            .unwrap();
+        assert!(
+            !jobs.may_wake(),
+            "user-launched !& jobs must not arm model-job idle wake"
+        );
+        assert!(!jobs.has_pending_model_completions());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while jobs.running() {
+                jobs.changed().await;
+            }
+        })
+        .await
+        .expect("user job finishes");
+        assert!(!jobs.may_wake());
+        assert!(!jobs.has_pending_model_completions());
+    }
+
+    #[tokio::test]
+    async fn model_cancel_suppresses_completion_and_wakeup_but_closes_ui_events() {
+        let mut runtime = Runtime::new();
+        let _scope = runtime.shell_jobs.scope();
+        let args = json!({
+            "command": SLEEP_8S,
+            "timeout_ms": 10_000,
+            "yield_ms": 0
+        })
+        .to_string();
+        let prepared = runtime.tools.prepare_invocation(
+            crate::OperatingMode::Auto,
+            std::env::temp_dir(),
+            "shell",
+            &args,
+        );
+        let (_, mut seq) = runtime
+            .execute_managed_shell(
+                crate::OperatingMode::Auto,
+                ToolInvocation {
+                    arguments: &args,
+                    ..invocation()
+                },
+                &prepared,
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(runtime.shell_jobs.running());
+        assert!(runtime.shell_jobs.running_for_model());
+        assert!(runtime.shell_jobs.may_wake());
+
+        let cancel_result = runtime.shell_jobs.control("shell-1", true).unwrap();
+        assert!(cancel_result.output.contains("state=cancelling"));
+        assert!(!runtime.shell_jobs.running_for_model());
+        assert!(!runtime.shell_jobs.may_wake());
+        assert!(!runtime.shell_jobs.has_pending_model_completions());
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.shell_jobs.running() {
+                runtime.shell_jobs.wait().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!runtime.shell_jobs.running_for_model());
+        assert!(!runtime.shell_jobs.may_wake());
+        assert!(!runtime.shell_jobs.has_pending_model_completions());
+        assert!(!runtime.shell_jobs.take_pending_model_completions());
+        assert!(runtime.shell_jobs.take_completions().is_empty());
+
+        let mut messages = Vec::new();
+        let delivered = runtime
+            .deliver_shell_completions(&mut messages, 4096, &mut seq)
+            .unwrap();
+        assert!(!delivered);
+        assert!(messages.is_empty());
+        assert!(runtime.shell_jobs.ready().is_empty());
+
+        assert!(runtime.app.events().iter().any(|e| matches!(
+            &e.kind,
+            crate::EventKind::ShellJobChanged { job }
+                if job.id == "shell-1" && job.state == "cancelled"
+        )));
+        assert!(runtime.app.events().iter().any(|e| matches!(
+            &e.kind,
+            crate::EventKind::ToolJobOutput { call_id, .. } if call_id == "launch"
+        )));
+        assert!(runtime.app.events().iter().any(|e| matches!(
+            &e.kind,
+            crate::EventKind::ToolFinished { call_id, success: false, .. } if call_id == "launch"
+        )));
+    }
+
+    #[tokio::test]
+    async fn interrupt_and_internal_cancellation_still_deliver_model_completion() {
+        for use_interrupt in [true, false] {
+            let mut runtime = Runtime::new();
+            runtime
+                .set_shell_job_limits(ShellJobLimits {
+                    interrupt_grace_ms: 200,
+                    ..Default::default()
+                })
+                .unwrap();
+            let _scope = runtime.shell_jobs.scope();
+            let args = json!({
+                "command": SLEEP_8S,
+                "timeout_ms": 10_000,
+                "yield_ms": 0
+            })
+            .to_string();
+            let prepared = runtime.tools.prepare_invocation(
+                crate::OperatingMode::Auto,
+                std::env::temp_dir(),
+                "shell",
+                &args,
+            );
+            let (_, mut seq) = runtime
+                .execute_managed_shell(
+                    crate::OperatingMode::Auto,
+                    ToolInvocation {
+                        arguments: &args,
+                        ..invocation()
+                    },
+                    &prepared,
+                    1,
+                )
+                .await
+                .unwrap();
+
+            if use_interrupt {
+                runtime.shell_jobs.interrupt("shell-1").unwrap();
+            } else {
+                let jobs = runtime.shell_jobs.jobs();
+                jobs[&1].cancellation.cancel();
+            }
+            assert!(runtime.shell_jobs.running_for_model());
+            assert!(runtime.shell_jobs.may_wake());
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while runtime.shell_jobs.running() {
+                    runtime.shell_jobs.wait().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(runtime.shell_jobs.has_pending_model_completions());
+            assert!(runtime.shell_jobs.may_wake());
+
+            let mut messages = Vec::new();
+            let delivered = runtime
+                .deliver_shell_completions(&mut messages, 4096, &mut seq)
+                .unwrap();
+            assert!(delivered, "use_interrupt={use_interrupt}");
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].content.contains("[Shell job completion: shell-1;"));
+            assert!(runtime.app.events().iter().any(|e| matches!(
+                &e.kind,
+                crate::EventKind::ToolFinished { call_id, .. } if call_id == "launch"
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn background_job_tool_finished_reports_foreground_ms_not_background_lifetime() {
+        let mut runtime = Runtime::new();
+        let _scope = runtime.shell_jobs.scope();
+        let command = if cfg!(windows) {
+            "Start-Sleep -Milliseconds 700"
+        } else {
+            "sleep 0.7"
+        };
+        let args = json!({
+            "command": command,
+            "timeout_ms": 10_000,
+            "yield_ms": 50
+        })
+        .to_string();
+        let prepared = runtime.tools.prepare_invocation(
+            crate::OperatingMode::Auto,
+            std::env::temp_dir(),
+            "shell",
+            &args,
+        );
+        let (_, mut seq) = runtime
+            .execute_managed_shell(
+                crate::OperatingMode::Auto,
+                ToolInvocation {
+                    arguments: &args,
+                    ..invocation()
+                },
+                &prepared,
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(!runtime.app.events().iter().any(|e| matches!(
+            e.kind,
+            crate::EventKind::ToolFinished { .. }
+        )));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.shell_jobs.running() {
+                runtime.shell_jobs.wait().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let (recorded_foreground_ms, total_elapsed_ms) = {
+            let jobs = runtime.shell_jobs.jobs();
+            let job = &jobs[&1];
+            (job.foreground_ms, job.done.as_ref().unwrap().elapsed_ms)
+        };
+        assert!(
+            total_elapsed_ms >= recorded_foreground_ms + 300,
+            "expected background lifetime ({total_elapsed_ms}ms) to exceed foreground wait ({recorded_foreground_ms}ms)"
+        );
+
+        let mut messages = Vec::new();
+        let delivered = runtime
+            .deliver_shell_completions(&mut messages, 4096, &mut seq)
+            .unwrap();
+        assert!(delivered);
+        assert!(messages[0]
+            .content
+            .contains(&format!("elapsed_ms={total_elapsed_ms}]")));
+
+        let finished_duration = runtime
+            .app
+            .events()
+            .iter()
+            .find_map(|e| match &e.kind {
+                crate::EventKind::ToolFinished {
+                    call_id,
+                    duration_ms,
+                    ..
+                } if call_id == "launch" => Some(*duration_ms),
+                _ => None,
+            })
+            .expect("ToolFinished event for background job");
+        assert_eq!(finished_duration, recorded_foreground_ms);
+        assert!(finished_duration < total_elapsed_ms);
+
+        assert!(runtime.app.events().iter().any(|e| matches!(
+            &e.kind,
+            crate::EventKind::ShellJobChanged { job }
+                if job.id == "shell-1" && job.state == "completed" && job.elapsed_ms == total_elapsed_ms
+        )));
+
+        let totals = UsageTotals::from_events(runtime.app.events(), false);
+        assert_eq!(totals.tool_latency_ms, recorded_foreground_ms);
+    }
+
+    #[test]
+    fn narrow_max_bytes_handles_multibyte_utf8_forward_and_backward() {
+        let mut output = JobOutput::new(4096, Vec::new(), None);
+        output.append(0, "éé".as_bytes(), true).unwrap();
+        let fwd = output.read(Some(0), None, 1).unwrap();
+        assert_eq!(fwd.text, "é");
+        assert_eq!(fwd.start_offset, 0);
+        assert_eq!(fwd.next_offset, 2);
+
+        let bwd = output.read_window(None, None, Some(2), 1).unwrap();
+        assert_eq!(bwd.text, "é");
+        assert_eq!(bwd.start_offset, 0);
+        assert_eq!(bwd.next_offset, 2);
+
+        // Unaligned middle offset on forward read still rejects.
+        assert!(output.read(Some(1), None, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn user_cancel_still_delivers_completion_to_model() {
+        let runtime = Runtime::new();
+        let call = prepared(&runtime.tools, SLEEP_8S, 10_000);
+        let id = runtime
+            .shell_jobs
+            .start(runtime.tools.clone(), call, None, invocation())
+            .unwrap();
+        runtime.shell_jobs.cancel(&id).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.shell_jobs.running() {
+                runtime.shell_jobs.wait().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(runtime.shell_jobs.has_pending_model_completions());
+        assert!(!runtime.shell_jobs.take_completions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn background_cargo_completion_folds_using_command_not_job_id() {
+        let mut runtime = Runtime::new();
+        let _scope = runtime.shell_jobs.scope();
+        let command = if cfg!(windows) {
+            "Write-Output 'echo cargo test'; for ($i=1; $i -le 40; $i++) { Write-Output ('   Compiling crate' + $i + ' v0.1.0') }; Write-Output 'test result: ok. 1 passed; 0 failed'"
+        } else {
+            "printf 'Compiling c%s v0.1.0\\n' $(seq 1 40) && echo 'test result: ok. 1 passed; 0 failed' && : cargo test"
+        };
+        let call = prepared(&runtime.tools, command, 10_000);
+        runtime
+            .shell_jobs
+            .start(runtime.tools.clone(), call, None, invocation())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.shell_jobs.running() {
+                runtime.shell_jobs.wait().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut messages = Vec::new();
+        let mut seq = 1;
+        assert!(runtime
+            .deliver_shell_completions(&mut messages, 16_384, &mut seq)
+            .unwrap());
+        assert!(
+            messages[0].content.contains("[cargo summary:"),
+            "{}",
+            messages[0].content
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_and_clear_delete_spool_log_files() {
+        let root = crate::runtime::temp_root::TempRoot::new("job-spool-cleanup");
+        let store = ArtifactStore::new(root.join("logs")).unwrap();
+        let mut tools = ToolRegistry::default();
+        tools.configure_artifacts(Some(store), &[]);
+        let jobs = ShellJobs::new(ShellJobLimits {
+            memory_bytes: 4096,
+            ..Default::default()
+        })
+        .unwrap();
+        let command = if cfg!(windows) {
+            "Write-Output ('x' * 5000)"
+        } else {
+            "printf '%.0s#' $(seq 1 5000)"
+        };
+        let call = prepared(&tools, command, 10_000);
+        let id = jobs.start(tools, call, None, invocation()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while jobs.running() {
+                jobs.wait().await;
+            }
+        })
+        .await
+        .unwrap();
+        let log_path = jobs
+            .output(&id, Some(0), None, 64)
+            .unwrap()
+            .log_path
+            .expect("should spill to spool log");
+        assert!(log_path.exists());
+        jobs.reset().await;
+        assert!(!log_path.exists(), "reset must remove spool log file");
+    }
+
+    #[tokio::test]
+    async fn list_does_not_deadlock_while_stdin_slot_is_held() {
+        let jobs = ShellJobs::default();
+        let _scope = jobs.scope();
+        let tools = ToolRegistry::default();
+        let call = prepared(&tools, SLEEP_8S, 10_000);
+        let id = jobs.start(tools, call, None, invocation()).unwrap();
+        let busy_slot = Arc::new(Mutex::new(None));
+        {
+            let mut map = jobs.jobs();
+            map.get_mut(&1).unwrap().stdin_slot = Some(Arc::clone(&busy_slot));
+        }
+        let _held = crate::tools::lock_mutex(&busy_slot);
+        jobs.cancel(&id).unwrap();
+        let listed = tokio::time::timeout(Duration::from_secs(3), async {
+            while jobs.running() {
+                jobs.wait().await;
+            }
+            jobs.list()
+        })
+        .await
+        .expect("completion cleanup must not hold jobs lock while clearing contended stdin_slot");
+        assert_eq!(listed[0].state, "cancelled");
     }
 }

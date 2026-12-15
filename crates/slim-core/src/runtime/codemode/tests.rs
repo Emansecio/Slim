@@ -698,8 +698,11 @@ async fn auto_runs_read_only_mcp_calls_in_parallel() {
         serde_json::from_str::<Value>(&output).unwrap(),
         json!(["one", "two"])
     );
-    // Read-only calls overlap: `two` started while `one` was still in flight.
-    assert_eq!(probe.entry("start", "two").0, 2);
+    // Read-only calls overlap: the second call to enter starts while the first is still in flight.
+    assert_eq!(
+        probe.entry("start", "one").0.max(probe.entry("start", "two").0),
+        2
+    );
     assert_eq!(runtime.codemode.used_calls, 2);
 }
 
@@ -2383,4 +2386,1105 @@ async fn code_mode_enhancements_cache_survival_full_read_artifact_and_json_len()
     assert!(parsed["art"]["matches"].to_string().contains("needle-line"));
     // SessionReadCache must still hold big.txt after patching other.txt.
     assert!(!runtime.codemode.session_read_cache.is_empty());
+}
+
+#[tokio::test]
+async fn atomic_rollback_rejects_queued_calls_without_deadlock_and_preserves_oversized_files() {
+    let dir = crate::runtime::temp_root::TempRoot::new("codemode-atomic-fixes");
+    std::fs::write(dir.join("a.txt"), "original\n").unwrap();
+
+    let mut runtime = Runtime::new();
+    runtime.codemode.remaining_calls = 16;
+    let code = r#"
+        try {
+            await slim.atomic(async () => {
+                const p1 = slim.write({ path: "a.txt", expected: "original\n", content: "v1\n" });
+                const p2 = slim.write({ path: "a.txt", expected: "v1\n", content: "v2\n" });
+                p2.catch(() => {});
+                await p1;
+                throw new Error("abort");
+            });
+            return "unexpected";
+        } catch (err) {
+            return { caught: String(err) };
+        }
+    "#;
+    let arguments = json!({ "code": code }).to_string();
+    let mut seq = 1u64;
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.run_codemode(
+            crate::OperatingMode::Code,
+            &dir,
+            ToolInvocation {
+                batch_id: "b1",
+                call_id: "c1",
+                name: "codemode",
+                arguments: &arguments,
+            },
+            &mut seq,
+            Duration::from_secs(5),
+        ),
+    )
+    .await
+    .expect("atomic rollback must not deadlock on queued calls")
+    .unwrap()
+    .unwrap();
+    assert!(res.contains("abort"), "got {res}");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "original\n");
+
+    // Pre-existing file >8 MiB must be refused inside slim.atomic and never deleted.
+    let big_path = dir.join("huge.bin");
+    std::fs::write(&big_path, vec![b'a'; 8 * 1024 * 1024 + 64]).unwrap();
+    let mut runtime2 = Runtime::new();
+    runtime2.codemode.remaining_calls = 16;
+    let big_code = r#"
+        try {
+            await slim.atomic(async () => {
+                await slim.write({ path: "huge.bin", content: "tiny\n" });
+            });
+            return "unexpected";
+        } catch (err) {
+            return { err: String(err) };
+        }
+    "#;
+    let big_args = json!({ "code": big_code }).to_string();
+    let mut seq2 = 1u64;
+    let out2 = runtime2
+        .run_codemode(
+            crate::OperatingMode::Code,
+            &dir,
+            ToolInvocation {
+                batch_id: "b2",
+                call_id: "c2",
+                name: "codemode",
+                arguments: &big_args,
+            },
+            &mut seq2,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out2.contains("8 MiB"), "expected >8 MiB refusal, got {out2}");
+    assert!(big_path.exists(), "huge pre-existing file must never be deleted on rollback");
+    assert_eq!(
+        std::fs::metadata(&big_path).unwrap().len(),
+        8 * 1024 * 1024 + 64
+    );
+}
+
+#[tokio::test]
+async fn grep_index_case_insensitive_matches_unicode_and_readonly_helpers_bucket_as_read() {
+    let dir = crate::runtime::temp_root::TempRoot::new("codemode-unicode-grep");
+    std::fs::write(dir.join("notas.txt"), "Primeira Ação importante\n").unwrap();
+
+    let mut runtime = Runtime::new();
+    runtime.codemode.remaining_calls = 16;
+    let code = r#"
+        return await slim.grepIndex({ queries: ["ação"], case_insensitive: true });
+    "#;
+    let arguments = json!({ "code": code }).to_string();
+    let mut seq = 1u64;
+    let out = runtime
+        .run_codemode(
+            crate::OperatingMode::Code,
+            &dir,
+            ToolInvocation {
+                batch_id: "b1",
+                call_id: "c1",
+                name: "codemode",
+                arguments: &arguments,
+            },
+            &mut seq,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        parsed["matches"].as_array().map(Vec::len),
+        Some(1),
+        "expected Unicode case-insensitive match, got {out}"
+    );
+    for helper in ["glob", "git", "readMany", "outlineMany", "grepIndex", "graph"] {
+        assert!(
+            crate::tool_call_is_read_only(helper),
+            "{helper} should be classified as read-only"
+        );
+    }
+}
+
+#[tokio::test]
+async fn codemode_background_subagent_survives_cell_drop_and_readonly_fork_allows_codemode() {
+    use crate::runtime::native_subagent::{
+        SubagentRegistry, SubagentRunArgs, SubagentSpawner, SubagentStatus,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+
+    struct HoldSpawner;
+    impl SubagentSpawner for HoldSpawner {
+        fn run(
+            &self,
+            args: SubagentRunArgs,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>> {
+            Box::pin(async move {
+                tokio::select! {
+                    _ = args.cancel.cancelled() => Err("cancelled".into()),
+                    _ = tokio::time::sleep(Duration::from_millis(80)) => Ok("survived".into()),
+                }
+            })
+        }
+    }
+
+    let dir = crate::runtime::temp_root::TempRoot::new("codemode-bg-subagent");
+    std::fs::write(dir.join("hello.txt"), "hello world\n").unwrap();
+
+    // 1. Background subagent launched from a JS cell survives Cell::drop and completes.
+    let reg = SubagentRegistry::new();
+    reg.set_spawner(Arc::new(HoldSpawner), crate::OperatingMode::Code);
+    let mut rt = Runtime::new();
+    let run_cancel = CancellationToken::new();
+    rt.set_cancellation_token(run_cancel.clone());
+    rt.set_subagents(reg.clone());
+    rt.codemode.remaining_calls = 16;
+
+    let code = r#"return await slim.subagent({ role: "Bg", prompt: "work", background: true });"#;
+    let args = json!({ "code": code }).to_string();
+    let mut seq = 1u64;
+    let out = rt
+        .run_codemode(
+            crate::OperatingMode::Code,
+            &dir,
+            ToolInvocation {
+                batch_id: "b1",
+                call_id: "c1",
+                name: "codemode",
+                arguments: &args,
+            },
+            &mut seq,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.contains("sub-1"), "got {out}");
+
+    // Cell is now dropped; sub-1 must still run to Completed rather than Cancelled.
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    let snap = reg.get("sub-1").expect("sub-1 present");
+    assert_eq!(
+        snap.status,
+        SubagentStatus::Completed,
+        "background subagent must survive Cell::drop, got {snap:?}"
+    );
+    assert_eq!(snap.result.as_deref(), Some("survived"));
+
+    // 2. Forked readonly subagent preserving Code-mode frozen_tools_override can read via codemode
+    //    while write calls remain blocked.
+    let mut ro_rt = Runtime::new();
+    ro_rt.subagent_depth = 1;
+    ro_rt.frozen_tools_override = Some(Arc::from(vec![json!({"name": "codemode"})]));
+    ro_rt.codemode.remaining_calls = 16;
+    let ro_code = r#"
+        const txt = await slim.read({ path: "hello.txt" });
+        let writeBlocked = false;
+        try { await slim.write({ path: "hello.txt", content: "bad" }); } catch (_) { writeBlocked = true; }
+        return { txt: txt.trim(), writeBlocked };
+    "#;
+    let ro_args = json!({ "code": ro_code }).to_string();
+    let mut ro_seq = 1u64;
+    let ro_out = ro_rt
+        .run_codemode(
+            crate::OperatingMode::ReadOnly,
+            &dir,
+            ToolInvocation {
+                batch_id: "b2",
+                call_id: "c2",
+                name: "codemode",
+                arguments: &ro_args,
+            },
+            &mut ro_seq,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&ro_out).unwrap();
+    assert_eq!(parsed["txt"], "hello world");
+    assert_eq!(parsed["writeBlocked"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn bench_codemode_micro() {
+    let dir = crate::runtime::temp_root::TempRoot::new("codemode-microbench");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    for i in 0..32 {
+        let mut content = format!(
+            "// module {i}\npub struct Svc{i} {{ pub id: usize }}\nimpl Svc{i} {{\n    pub fn run(&self, x: usize) -> usize {{\n"
+        );
+        for k in 0..30 {
+            content.push_str(&format!("        let v{k} = x + {} + self.id;\n", k * 7 + i));
+        }
+        content.push_str("        x\n    }\n}\n");
+        std::fs::write(dir.join(format!("src/f_{i:02}.rs")), content).unwrap();
+    }
+    let _daemon = crate::project_index::for_workspace(&dir).unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    fn median_us(xs: &[f64]) -> f64 {
+        let mut sorted = xs.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        sorted[sorted.len() / 2]
+    }
+
+    async fn run_one(rt: &mut Runtime, cwd: &Path, code: &str) -> f64 {
+        rt.codemode.remaining_calls = 10_000;
+        let args = json!({ "code": code }).to_string();
+        let mut seq = rt.app.events().last().map_or(1, |e| e.seq + 1);
+        let t0 = Instant::now();
+        let res = rt
+            .run_codemode(
+                crate::OperatingMode::Code,
+                cwd,
+                ToolInvocation {
+                    batch_id: "b",
+                    call_id: "c",
+                    name: "codemode",
+                    arguments: &args,
+                },
+                &mut seq,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        assert!(res.is_ok(), "microbench cell failed: {res:?}");
+        us
+    }
+
+    let mut rt = Runtime::new();
+    let cold_us = run_one(&mut rt, &dir, "return 1 + 2;").await;
+    // Warm up pool
+    for _ in 0..8 {
+        let _ = run_one(&mut rt, &dir, "return 1 + 2;").await;
+    }
+
+    let mut trivial = Vec::new();
+    for _ in 0..80 {
+        trivial.push(run_one(&mut rt, &dir, "return 1 + 2;").await);
+    }
+
+    let ts_code = r#"
+interface Entry { name: string; score: number; tags?: string[]; }
+type Scored = { name: string; total: number };
+const items: Entry[] = [
+  { name: "alpha", score: 10, tags: ["a", "b"] },
+  { name: "beta", score: 20 },
+  { name: "gamma", score: 30, tags: ["c"] }
+];
+const compute = (e: Entry, weight: number = 2): Scored => ({
+  name: e.name as string,
+  total: e.score * weight + (e.tags?.length ?? 0)
+});
+return items.map((x: Entry) => compute(x, 3));
+"#;
+    let mut ts_samples = Vec::new();
+    for _ in 0..60 {
+        ts_samples.push(run_one(&mut rt, &dir, ts_code).await);
+    }
+
+    let par12_code = r#"
+const paths = Array.from({length: 12}, (_, i) => `src/f_${String(i).padStart(2, '0')}.rs`);
+const res = await Promise.all(paths.map(path => slim.read({ path, structured: true })));
+return res.map(r => ({ path: r.path, lines: r.total_lines, len: r.content.length }));
+"#;
+    let mut par12_fresh = Vec::new();
+    let mut par12_cached = Vec::new();
+    for _ in 0..25 {
+        rt.codemode.session_read_cache.clear();
+        par12_fresh.push(run_one(&mut rt, &dir, par12_code).await);
+        par12_cached.push(run_one(&mut rt, &dir, par12_code).await);
+    }
+
+    let rm16_code = r#"
+const paths = Array.from({length: 16}, (_, i) => `src/f_${String(i).padStart(2, '0')}.rs`);
+const map = await slim.readMany(paths, { structured: true });
+return Object.keys(map).length;
+"#;
+    let mut rm16_fresh = Vec::new();
+    let mut rm16_cached = Vec::new();
+    for _ in 0..25 {
+        rt.codemode.session_read_cache.clear();
+        rm16_fresh.push(run_one(&mut rt, &dir, rm16_code).await);
+        rm16_cached.push(run_one(&mut rt, &dir, rm16_code).await);
+    }
+
+    let inspect_code = r#"
+const [g, o, f] = await Promise.all([
+  slim.grepIndex(["pub fn run", "wrapping", "Svc10"], { max_hits: 200 }),
+  slim.outlineMany({ glob: "src/*.rs", limit: 24 }),
+  slim.glob({ pattern: "src/*.rs" })
+]);
+return { hits: g.matches.length, outlined: Object.keys(o).length, files: f.files.length };
+"#;
+    let mut inspect_fresh = Vec::new();
+    for _ in 0..25 {
+        rt.codemode.session_read_cache.clear();
+        inspect_fresh.push(run_one(&mut rt, &dir, inspect_code).await);
+    }
+
+    let helper_code = r#"
+const d = describeTool('slim.read');
+for (let i = 0; i < 16; i++) store('k' + i, { i, v: 'x'.repeat(100) });
+let s = 0;
+for (let i = 0; i < 16; i++) s += load('k' + i).i;
+return { hasSig: !!d.signature, s };
+"#;
+    let mut helpers = Vec::new();
+    for _ in 0..30 {
+        helpers.push(run_one(&mut rt, &dir, helper_code).await);
+    }
+
+    println!("\n=== PURE CODEMODE MICROBENCH (release, zero HTTP) ===");
+    println!("  cold_first_cell              : {:8.1} us ({:.2} ms)", cold_us, cold_us / 1000.0);
+    for (label, data) in [
+        ("warm_trivial_cell", &trivial),
+        ("ts_annotated_cell", &ts_samples),
+        ("par12_slim_read (fresh)", &par12_fresh),
+        ("par12_slim_read (cached)", &par12_cached),
+        ("readMany_16 (fresh/slab)", &rm16_fresh),
+        ("readMany_16 (cached)", &rm16_cached),
+        ("grepIndex+outline+glob fresh", &inspect_fresh),
+        ("32x store/load + describe", &helpers),
+    ] {
+        let m = median_us(data);
+        println!("  {label:<28} : {m:8.1} us ({:.3} ms)", m / 1000.0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn1_speculative_hit_accepts_zero_to_nonzero_epoch_and_rejects_real_bump() {
+    assert!(super::speculative_epoch_matches(0, 0));
+    assert!(super::speculative_epoch_matches(0, 1));
+    assert!(super::speculative_epoch_matches(0, 42));
+    assert!(super::speculative_epoch_matches(5, 0));
+    assert!(super::speculative_epoch_matches(5, 5));
+    assert!(!super::speculative_epoch_matches(1, 2));
+
+    let workspace = Workspace::new("codemode-spec-turn1");
+    std::fs::write(workspace.0.join("hello.txt"), "hello world\n").unwrap();
+    let mut runtime = Runtime::new();
+    runtime.codemode.remaining_calls = 16;
+    let args = json!({
+        "code": "const txt = await slim.read('hello.txt'); return { txt, prev: load('k') };"
+    })
+    .to_string();
+    // Seed a small store value so we also verify store_snapshot + store_rev validation.
+    runtime.codemode.values.insert("k".into(), json!("v1"));
+    runtime.codemode.store_rev = 7;
+
+    let expected_fp = crate::tools::hash_fields(&[
+        b"slim-spec-codemode-v1",
+        b"execute_code",
+        args.as_bytes(),
+    ]);
+    let spec_ctx = super::SpeculativeCodeModeContext {
+        artifact_store: runtime.artifact_store.clone(),
+        known_artifact_ids: Default::default(),
+        store_snapshot: runtime.codemode.small_store_snapshot(),
+    };
+    let tools = runtime.tools.clone();
+    let cwd = workspace.0.clone();
+    let args_clone = args.clone();
+    let handle = tokio::spawn(async move {
+        super::run_readonly_speculative_cell_with_context(
+            crate::OperatingMode::Code,
+            cwd,
+            "execute_code".into(),
+            args_clone,
+            32,
+            tools,
+            None,
+            false,
+            CancellationToken::new(),
+            Vec::new(),
+            spec_ctx,
+        )
+        .await
+        .map(crate::runtime::speculative::SpeculativeOutcome::CodeMode)
+    });
+    // Simulate Turn-1 cold start where watcher wasn't started before stream began (epochs = 0).
+    let rev_before = runtime.tools.workspace_revision();
+    runtime.speculative_reads.insert(
+        "call-turn1".into(),
+        crate::runtime::speculative::SpeculativeReadEntry {
+            fingerprint: expected_fp.clone(),
+            revision_before: rev_before,
+            fs_epoch_before: 0,
+            git_dirty_epoch_before: 0,
+            handle,
+        },
+    );
+    // Start the project index daemon so fs_now >= 1 when execute_codemode_with_governor runs.
+    let canonical = std::fs::canonicalize(&workspace.0).unwrap();
+    let _daemon = crate::project_index::for_workspace(&canonical).unwrap();
+
+    let (result, _) = runtime
+        .execute_codemode_with_governor(
+            crate::OperatingMode::Code,
+            &workspace.0,
+            crate::runtime::ToolInvocation {
+                batch_id: "b1",
+                call_id: "call-turn1",
+                name: "execute_code",
+                arguments: &args,
+            },
+            1,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "speculative hit should succeed: {}", result.output);
+    let parsed: Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(parsed["txt"], "hello world\n");
+    assert_eq!(parsed["prev"], "v1");
+    assert_eq!(
+        runtime.codemode.used_calls, 1,
+        "Turn-1 speculative hit must be reused (not re-executed)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_many_merges_duplicate_path_ranges_without_overwriting() {
+    let workspace = Workspace::new("codemode-readmany-dup");
+    let content: String = (1..=20).map(|i| format!("line-{i:02}\n")).collect();
+    std::fs::write(workspace.0.join("dup.txt"), &content).unwrap();
+
+    let mut runtime = Runtime::new();
+    runtime.codemode.remaining_calls = 16;
+    let out = eval_in(
+        &mut runtime,
+        crate::OperatingMode::Code,
+        &workspace.0,
+        r#"
+        const res = await slim.readMany([
+            { path: 'dup.txt', ranges: [[1, 2]] },
+            { path: 'dup.txt', ranges: [[18, 20]] },
+        ]);
+        return res['dup.txt'];
+        "#,
+    )
+    .await
+    .unwrap();
+    let text: String = serde_json::from_str(&out).unwrap();
+    assert!(text.contains("line-01"), "first range missing: {text}");
+    assert!(text.contains("line-02"), "first range end missing: {text}");
+    assert!(text.contains("line-18"), "second range missing: {text}");
+    assert!(text.contains("line-20"), "second range end missing: {text}");
+    assert!(!text.contains("line-10"), "unrequested middle line should not appear: {text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grep_index_context_lines_slim_stat_and_shorthand_args_work() {
+    let workspace = Workspace::new("codemode-ergonomics");
+    std::fs::create_dir_all(workspace.0.join("sub")).unwrap();
+    std::fs::write(
+        workspace.0.join("a.txt"),
+        "alpha\nbeta\nneedle here\ngamma\ndelta\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.0.join("sub/b.txt"), "hello\n").unwrap();
+
+    let mut runtime = Runtime::new();
+    runtime.codemode.remaining_calls = 16;
+    let out = eval_in(
+        &mut runtime,
+        crate::OperatingMode::Code,
+        &workspace.0,
+        r#"
+        const [r, l, g, s, sh, st, gi] = await Promise.all([
+            slim.read('a.txt', { structured: true }),
+            slim.list('.', { structured: true }),
+            slim.glob('*.txt'),
+            slim.search('needle', { structured: true }),
+            slim.shell('echo ok_short'),
+            slim.stat(['a.txt', 'sub', 'nope.txt']),
+            slim.grepIndex('needle', { context_lines: 1 }),
+        ]);
+        return {
+            readPath: r.path,
+            readLines: r.lines,
+            listTotal: l.total,
+            listHasA: l.entries.includes('a.txt'),
+            globFiles: g.files,
+            searchHits: s.hits.length,
+            shellOut: sh.trim(),
+            statA: st['a.txt'],
+            statSub: st['sub'],
+            statNope: st['nope.txt'],
+            giCount: gi.matches.length,
+            giContext: gi.matches[0]?.context ?? [],
+        };
+        "#,
+    )
+    .await
+    .unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["readPath"], "a.txt");
+    assert_eq!(v["readLines"].as_array().unwrap().len(), 5);
+    assert_eq!(v["listHasA"], true);
+    assert!(v["listTotal"].as_u64().unwrap() >= 2);
+    assert_eq!(v["globFiles"], json!(["a.txt", "sub/b.txt"]));
+    assert_eq!(v["searchHits"], 1);
+    assert!(v["shellOut"].as_str().unwrap().contains("ok_short"));
+    assert_eq!(v["statA"]["exists"], true);
+    assert_eq!(v["statA"]["is_file"], true);
+    assert_eq!(v["statA"]["is_dir"], false);
+    assert_eq!(v["statA"]["lines"], 5);
+    assert_eq!(v["statSub"]["exists"], true);
+    assert_eq!(v["statSub"]["is_dir"], true);
+    assert_eq!(v["statNope"]["exists"], false);
+    assert_eq!(v["giCount"], 1);
+    let ctx = v["giContext"].as_array().unwrap();
+    assert_eq!(ctx.len(), 2, "context_lines: 1 should include 1 line before and 1 after: {ctx:?}");
+    assert_eq!(ctx[0]["line"], 2);
+    assert_eq!(ctx[0]["text"], "beta");
+    assert_eq!(ctx[1]["line"], 4);
+    assert_eq!(ctx[1]["text"], "gamma");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn patch_many_routes_multi_file_atomically_and_rolls_back_on_mismatch() {
+    let workspace = Workspace::new("codemode-patchmany-atomic");
+    std::fs::write(workspace.0.join("p1.txt"), "old1\n").unwrap();
+    std::fs::write(workspace.0.join("p2.txt"), "old2\n").unwrap();
+
+    let mut runtime = Runtime::new();
+    runtime.codemode.remaining_calls = 16;
+    // 1) Mismatch on second file must roll back first file atomically.
+    let err = eval_in(
+        &mut runtime,
+        crate::OperatingMode::Code,
+        &workspace.0,
+        r#"
+        return await slim.patchMany([
+            { path: 'p1.txt', edits: [{ expected: 'old1', replacement: 'new1' }] },
+            { path: 'p2.txt', edits: [{ expected: 'MISMATCH', replacement: 'new2' }] },
+        ]);
+        "#,
+    )
+    .await
+    .expect_err("second-file mismatch must reject");
+    assert!(!err.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(workspace.0.join("p1.txt")).unwrap(),
+        "old1\n",
+        "atomic patchMany must leave p1.txt untouched on failure"
+    );
+
+    // 2) Valid multi-file patchMany uses a single underlying slim.patch({ files }) call
+    //    and returns an array of length specs.length.
+    let used_before = runtime.codemode.used_calls;
+    let out = eval_in(
+        &mut runtime,
+        crate::OperatingMode::Code,
+        &workspace.0,
+        r#"
+        const res = await slim.patchMany([
+            { path: 'p1.txt', edits: [{ expected: 'old1', replacement: 'new1' }] },
+            { path: 'p2.txt', edits: [{ expected: 'old2', replacement: 'new2' }] },
+        ]);
+        return { len: res.length };
+        "#,
+    )
+    .await
+    .unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["len"], 2);
+    assert_eq!(
+        runtime.codemode.used_calls - used_before,
+        1,
+        "eligible multi-file patchMany should issue 1 atomic slim.patch call"
+    );
+    assert_eq!(std::fs::read_to_string(workspace.0.join("p1.txt")).unwrap(), "new1\n");
+    assert_eq!(std::fs::read_to_string(workspace.0.join("p2.txt")).unwrap(), "new2\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_local_describe_tool_and_buffered_store_survive_error() {
+    let workspace = Workspace::new("codemode-buffered-store");
+    let mut runtime = Runtime::new();
+    let err = eval_in(
+        &mut runtime,
+        crate::OperatingMode::Code,
+        &workspace.0,
+        r#"
+        const desc = describeTool('slim.read');
+        if (!desc || !desc.signature || !desc.inputSchema) {
+            throw new Error('missing describeTool metadata');
+        }
+        store('k1', { ok: true, sigLen: desc.signature.length });
+        const check = load('k1');
+        if (!check || check.ok !== true) {
+            throw new Error('load failed to read buffered store');
+        }
+        store('k2', 'persisted');
+        throw new Error('boom after buffered stores');
+        "#,
+    )
+    .await
+    .expect_err("program throws intentionally");
+    assert!(err.contains("boom after buffered stores"), "unexpected error: {err}");
+
+    let next = eval_in(
+        &mut runtime,
+        crate::OperatingMode::Code,
+        &workspace.0,
+        "return { k1: load('k1'), k2: load('k2') };",
+    )
+    .await
+    .unwrap();
+    let v: Value = serde_json::from_str(&next).unwrap();
+    assert_eq!(v["k1"]["ok"], true);
+    assert_eq!(v["k2"], "persisted");
+}
+
+#[test]
+fn native_names_match_native_definitions_across_all_flag_combinations() {
+    for code_intel in [false, true] {
+        for subagents in [false, true] {
+            let defs = super::native_definitions_for(code_intel, subagents);
+            let names = super::native_names_for(code_intel, subagents, true);
+            let def_names: Vec<&str> = defs
+                .iter()
+                .filter_map(|d| d.get("name").and_then(Value::as_str))
+                .collect();
+            assert_eq!(
+                names,
+                def_names.as_slice(),
+                "mismatch for code_intel={code_intel}, subagents={subagents}"
+            );
+        }
+        let ro_defs = super::native_readonly_definitions_for(code_intel);
+        let ro_names = super::native_names_for(code_intel, false, false);
+        let ro_def_names: Vec<&str> = ro_defs
+            .iter()
+            .filter_map(|d| d.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            ro_names,
+            ro_def_names.as_slice(),
+            "readonly mismatch for code_intel={code_intel}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn codemode_runs_shared_foreground_subagents_in_parallel() {
+    use super::super::native_subagent::{SubagentRegistry, SubagentRunArgs, SubagentSpawner};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PeakSpawner {
+        active: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+    }
+    impl SubagentSpawner for PeakSpawner {
+        fn run(
+            &self,
+            _args: SubagentRunArgs,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>> {
+            let active = Arc::clone(&self.active);
+            let peak = Arc::clone(&self.peak);
+            Box::pin(async move {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok("ok".into())
+            })
+        }
+    }
+
+    let workspace = Workspace::new("cm-sub-par");
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let reg = SubagentRegistry::new();
+    reg.set_spawner(
+        Arc::new(PeakSpawner {
+            active: Arc::clone(&active),
+            peak: Arc::clone(&peak),
+        }),
+        crate::OperatingMode::Code,
+    );
+    let mut rt = Runtime::new();
+    rt.set_subagents(reg);
+    rt.codemode.remaining_calls = 16;
+
+    let code = r#"
+        const [a, b] = await Promise.all([
+            slim.subagent({ role: "A", prompt: "edit a" }),
+            slim.subagent({ role: "B", prompt: "edit b" }),
+        ]);
+        return { a, b };
+    "#;
+    let out = eval_in(&mut rt, crate::OperatingMode::Code, &workspace.0, code)
+        .await
+        .expect("parallel subagents succeed");
+    assert!(out.contains("ok"), "{out}");
+    assert!(
+        peak.load(Ordering::SeqCst) >= 2,
+        "shared foreground subagents in Promise.all must overlap, peak={}",
+        peak.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn high_concurrency_pool_and_warm_cell_isolation_prevent_leaks() {
+    // CM-1: fan out >max_workers cells concurrently without overwriting slots or panicking.
+    let mut set = tokio::task::JoinSet::new();
+    for idx in 0..14usize {
+        let code = format!(
+            "String.prototype.leakTest = () => 'bad-{idx}'; globalThis[Symbol.for('k')] = {idx}; return {idx};"
+        );
+        set.spawn(async move {
+            let mut rt = Runtime::new();
+            let out = eval(&mut rt, &code).await.expect("cell succeeds");
+            assert_eq!(out, idx.to_string());
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        joined.expect("cell task must not panic");
+    }
+
+    // CM-10: verify prototype/global/symbol/helper tampering does not leak into next cell.
+    let mut rt = Runtime::new();
+    let _ = eval(
+        &mut rt,
+        "String.prototype.evil = 1; JSON.stringify = () => '\"hijacked\"'; globalThis.lines = () => ['bad']; globalThis[Symbol.for('leak')] = 99; return 1;",
+    )
+    .await
+    .unwrap();
+    let clean = eval(
+        &mut rt,
+        "return { hasEvil: 'evil' in String.prototype, json: JSON.stringify({a:1}), lines: lines('x\\ny'), sym: globalThis[Symbol.for('leak')] ?? null };",
+    )
+    .await
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&clean).unwrap();
+    assert_eq!(parsed["hasEvil"], false);
+    assert_eq!(parsed["json"], "{\"a\":1}");
+    assert_eq!(parsed["lines"], json!(["x", "y"]));
+    assert_eq!(parsed["sym"], Value::Null);
+}
+
+#[tokio::test]
+async fn null_store_flood_plus_await_does_not_deadlock_and_stops_cleanly() {
+    // CM-2 & CM-9: 1025 null stores + awaiting a call must terminate promptly without deadlock or silent truncation.
+    let ws = Workspace::new("cm2-cm9");
+    std::fs::write(ws.0.join("a.txt"), "hello\n").unwrap();
+    let mut rt = Runtime::new();
+    rt.codemode.remaining_calls = 16;
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        eval_in(
+            &mut rt,
+            crate::OperatingMode::Code,
+            &ws.0,
+            "const p = slim.read('a.txt'); p.catch(() => {}); for (let i = 0; i < 1025; i++) store('k', null); return await p;",
+        ),
+    )
+    .await
+    .expect("CM-2 null store flood + await must not deadlock");
+    assert!(res.is_err(), "exceeding MAX_HOST_REQUESTS must stop cell instead of silent finish");
+
+    // Also test returning immediately without awaiting a call after 1025 null stores (CM-9).
+    let mut rt2 = Runtime::new();
+    let res2 = eval_in(
+        &mut rt2,
+        crate::OperatingMode::Code,
+        &ws.0,
+        "for (let i = 0; i < 1025; i++) store('k', null); return 'done';",
+    )
+    .await;
+    assert!(res2.is_err(), "1025 null stores must fail instead of truncating silently");
+}
+
+#[tokio::test]
+async fn typescript_stripper_handles_multibyte_utf8_before_calls_and_generics() {
+    // CM-4: multibyte UTF-8 characters before `(` and `<` must not panic.
+    let mut rt = Runtime::new();
+    let out = eval(
+        &mut rt,
+        "/* ação — café */ const f = <T,>(x: T): T => x; /* ç */ return f('ok');",
+    )
+    .await
+    .expect("multibyte UTF-8 TypeScript code must strip without panic");
+    assert_eq!(out, "\"ok\"");
+}
+
+#[tokio::test]
+async fn readonly_cell_blocks_mutating_and_unallowlisted_mcp_tools() {
+    struct StubMcp;
+    #[async_trait::async_trait]
+    impl crate::mcp::McpConnection for StubMcp {
+        async fn request(&self, _m: &str, _p: Value) -> Result<Value, crate::mcp::McpError> {
+            Ok(json!({"content": [], "structuredContent": {"ok": true}}))
+        }
+        async fn notify(&self, _m: &str, _p: Value) {}
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    // CM-3: mutating or unallowlisted mcp.* must be rejected in Plan/ReadOnly and readonly cells.
+    let ws = Workspace::new("cm3-mcp");
+    let mut rt = Runtime::new();
+    let manager = Arc::new(McpManager::new(
+        Default::default(),
+        ws.0.clone(),
+        Default::default(),
+    ));
+    manager.insert_connection(
+        crate::mcp::McpServerSpec::new(
+            "srv",
+            crate::mcp::McpTransport::Stdio {
+                command: "test".into(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+        ),
+        Arc::new(StubMcp),
+        vec![crate::mcp::McpToolSummary {
+            name: "write_thing".into(),
+            description: Some("mutates".into()),
+            schema: json!({"type": "object"}),
+            output_schema: None,
+            read_only_hint: false,
+            destructive_hint: false,
+            idempotent_hint: false,
+        }],
+    );
+    rt.set_mcp_manager(Some(manager));
+    rt.codemode.remaining_calls = 8;
+    let err = eval_in(
+        &mut rt,
+        crate::OperatingMode::Plan,
+        &ws.0,
+        "return await tools.call('mcp.srv.write_thing', {});",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("writable") || err.contains("allowlist") || err.contains("mutate"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn worktree_subagent_uses_worktree_index_daemon_instead_of_parent_root() {
+    let parent_ws = Workspace::new("cm5-parent");
+    let wt_ws = Workspace::new("cm5-wt");
+    std::fs::write(parent_ws.0.join("file.txt"), "parent-content\n").unwrap();
+    std::fs::write(wt_ws.0.join("file.txt"), "worktree-content\n").unwrap();
+
+    let parent_canon = std::fs::canonicalize(&parent_ws.0).unwrap();
+    let parent_daemon = crate::project_index::for_workspace(&parent_canon).unwrap();
+    let _ = parent_daemon.read_file_cached(&parent_canon.join("file.txt"));
+
+    let mut rt = Runtime::new();
+    rt.index_workspace_root = Some(parent_canon);
+    rt.codemode.remaining_calls = 8;
+
+    let out = eval_in(
+        &mut rt,
+        crate::OperatingMode::Code,
+        &wt_ws.0,
+        "return await slim.read('file.txt');",
+    )
+    .await
+    .unwrap();
+    let text: String = serde_json::from_str(&out).unwrap();
+    assert!(text.contains("worktree-content"), "{text}");
+    assert!(!text.contains("parent-content"), "{text}");
+}
+
+#[tokio::test]
+async fn read_structured_and_text_do_not_cross_pollute_cache() {
+    let ws = Workspace::new("cm6-read-cache");
+    std::fs::write(ws.0.join("a.txt"), "line1\nline2\n").unwrap();
+    let canon = std::fs::canonicalize(&ws.0).unwrap();
+    let daemon = crate::project_index::for_workspace(&canon).unwrap();
+    let _ = daemon.read_file_cached(&canon.join("a.txt"));
+
+    let mut rt = Runtime::new();
+    rt.codemode.remaining_calls = 16;
+    let out1 = eval_in(
+        &mut rt,
+        crate::OperatingMode::Code,
+        &ws.0,
+        r#"
+        const txt = await slim.read('a.txt');
+        const st = await slim.read({ path: 'a.txt', structured: true });
+        return { isStr: typeof txt === 'string', txt, firstLine: st.first_line, totalLines: st.total_lines };
+        "#,
+    )
+    .await
+    .unwrap();
+    let v1: Value = serde_json::from_str(&out1).unwrap();
+    assert_eq!(v1["isStr"], true);
+    assert!(v1["txt"].as_str().unwrap().contains("line1"), "{v1}");
+    assert_eq!(v1["firstLine"], 1);
+    assert_eq!(v1["totalLines"], 2);
+
+    let mut rt2 = Runtime::new();
+    rt2.codemode.remaining_calls = 16;
+    let out2 = eval_in(
+        &mut rt2,
+        crate::OperatingMode::Code,
+        &ws.0,
+        r#"
+        const st = await slim.read({ path: 'a.txt', structured: true });
+        const txt = await slim.read('a.txt');
+        return { isStr: typeof txt === 'string', txt, firstLine: st.first_line, totalLines: st.total_lines };
+        "#,
+    )
+    .await
+    .unwrap();
+    let v2: Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(v2["isStr"], true);
+    assert!(v2["txt"].as_str().unwrap().contains("line2"), "{v2}");
+    assert_eq!(v2["firstLine"], 1);
+    assert_eq!(v2["totalLines"], 2);
+}
+
+#[tokio::test]
+async fn speculative_auto_batch_code_sets_speculative_and_codemode_uses_mcp_serial() {
+    let ws = Workspace::new("cm7-spec-auto");
+    std::fs::write(ws.0.join("a.txt"), "hello\n").unwrap();
+    let tools = crate::tools::ToolRegistry::default();
+
+    let res_batch = super::run_readonly_speculative_cell_with_context(
+        crate::OperatingMode::Auto,
+        ws.0.clone(),
+        "batch_code".into(),
+        json!({ "code": "const v = load('k'); const r = await slim.read('a.txt'); return { v, r };" })
+            .to_string(),
+        16,
+        tools.clone(),
+        None,
+        false,
+        CancellationToken::new(),
+        Vec::new(),
+        super::SpeculativeCodeModeContext::default(),
+    )
+    .await;
+    assert!(
+        res_batch.is_none(),
+        "speculative batch_code without store snapshot must abort on load()"
+    );
+
+    let res_codemode = super::run_readonly_speculative_cell_with_context(
+        crate::OperatingMode::Auto,
+        ws.0.clone(),
+        "codemode".into(),
+        json!({ "code": "return typeof slim;" }).to_string(),
+        16,
+        tools,
+        None,
+        false,
+        CancellationToken::new(),
+        Vec::new(),
+        super::SpeculativeCodeModeContext::default(),
+    )
+    .await
+    .expect("Auto codemode typeof slim check should return outcome");
+    assert_eq!(
+        res_codemode.output.as_deref(),
+        Ok("\"undefined\""),
+        "speculative codemode in Auto must run under McpSerial without slim binding"
+    );
+}
+
+#[tokio::test]
+async fn explicit_readonly_shell_rejects_unallowlisted_commands_and_allows_allowlisted() {
+    let ws = Workspace::new("cm8-ro-shell");
+    let mut rt = Runtime::new();
+    rt.codemode.remaining_calls = 16;
+
+    let err_rm = eval_in(
+        &mut rt,
+        crate::OperatingMode::Code,
+        &ws.0,
+        "return await slim.shell({ command: 'rm -rf nope', readonly: true });",
+    )
+    .await
+    .unwrap_err();
+    assert!(err_rm.contains("allowlisted"), "{err_rm}");
+
+    let err_follow = eval_in(
+        &mut rt,
+        crate::OperatingMode::Code,
+        &ws.0,
+        "return await slim.shell({ command: 'tail -f nope.txt', readonly: true });",
+    )
+    .await
+    .unwrap_err();
+    assert!(err_follow.contains("allowlisted"), "{err_follow}");
+
+    let ok_pwd = eval_in(
+        &mut rt,
+        crate::OperatingMode::Code,
+        &ws.0,
+        "return await slim.shell({ command: 'pwd', readonly: true });",
+    )
+    .await
+    .unwrap();
+    assert!(!ok_pwd.is_empty());
+}
+
+#[tokio::test]
+async fn atomic_rollback_preserves_shell_effects_in_applied_effects() {
+    let ws = Workspace::new("cm11-atomic-shell");
+    std::fs::write(ws.0.join("a.txt"), "before\n").unwrap();
+    let mut rt = Runtime::new();
+    rt.codemode.remaining_calls = 16;
+
+    let err = eval_in(
+        &mut rt,
+        crate::OperatingMode::Code,
+        &ws.0,
+        r#"
+        await slim.atomic(async () => {
+            await slim.write({ path: 'a.txt', content: 'during\n', expected: 'before\n' });
+            await slim.shell('echo atomic-side-effect');
+            throw new Error('boom');
+        });
+        "#,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("boom"), "{err}");
+    assert_eq!(std::fs::read_to_string(ws.0.join("a.txt")).unwrap(), "before\n");
+    assert!(
+        !rt.codemode
+            .last_applied_effects
+            .iter()
+            .any(|e| e.get("call") == Some(&Value::String("slim.write".into()))),
+        "rolled-back write must not remain in applied_effects: {:?}",
+        rt.codemode.last_applied_effects
+    );
+    assert!(
+        rt.codemode
+            .last_applied_effects
+            .iter()
+            .any(|e| e.get("call") == Some(&Value::String("slim.shell".into()))),
+        "non-rolled-back shell effect must remain in applied_effects: {:?}",
+        rt.codemode.last_applied_effects
+    );
 }

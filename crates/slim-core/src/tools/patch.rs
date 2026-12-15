@@ -3,12 +3,13 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use super::write::{
-    ensure_mutation_size, lock_mutations, patch_file_recovery_context, read_existing_file_observed,
-    replace_observed_file, resolved_public_path, ObservedText, CURRENT_FILE_RECOVERY_BYTES,
-    UTF8_BOM,
+    create_missing_file_under_lock, ensure_mutation_size, lock_mutations,
+    patch_file_recovery_context, read_existing_file_observed, replace_observed_file,
+    resolved_public_path, ObservedText, CURRENT_FILE_RECOVERY_BYTES, UTF8_BOM,
 };
 use super::{
-    path_identity, digest_bytes, DependencyObservation, FastStamp, ToolError, ToolExecutionError,
+    digest_bytes, path_identity, DependencyObservation, FastStamp, MutationObservation, ToolError,
+    ToolExecutionError,
 };
 
 pub(super) const MAX_PATCH_EDITS: usize = 64;
@@ -79,6 +80,19 @@ struct Matches {
 
 fn first_two_matches(text: &str, needle: &str) -> Matches {
     let mut offsets = text.match_indices(needle).map(|(offset, _)| offset);
+    let first = offsets.next();
+    let second = first.and_then(|_| offsets.next());
+    Matches {
+        seen: usize::from(first.is_some()) + usize::from(second.is_some()),
+        first,
+    }
+}
+
+fn first_two_line_start_matches(text: &str, needle: &str) -> Matches {
+    let mut offsets = text
+        .match_indices(needle)
+        .filter(|&(offset, _)| offset == 0 || text.as_bytes()[offset - 1] == b'\n')
+        .map(|(offset, _)| offset);
     let first = offsets.next();
     let second = first.and_then(|_| offsets.next());
     Matches {
@@ -195,7 +209,7 @@ pub(crate) fn apply_exact_patches_with_content_and_original(
     let _mutation_guard = lock_mutations(&slot, cancellation)?;
     let observed = read_patch_observed(path, None, cancellation, on_lock_wait)?;
     let original_backup = capture_original.then(|| observed.content.clone());
-    let applied = apply_edits_in_memory(display, &observed, edits, true)?;
+    let applied = apply_edits_in_memory(display, &observed, edits, true, cancellation)?;
     finalize_patch_write(path, observed, applied, original_backup, cancellation)
 }
 
@@ -213,10 +227,34 @@ pub(crate) fn apply_atomic_multi_file_patches(
     }
     let mut order: Vec<usize> = (0..targets.len()).collect();
     order.sort_by_key(|&idx| path_identity(&targets[idx].0));
-    let slots = order
-        .iter()
-        .map(|&idx| super::write::mutation_lock_slot(&targets[idx].0))
-        .collect::<Vec<_>>();
+    #[cfg(unix)]
+    let mut unique_physical = std::collections::HashSet::with_capacity(targets.len());
+    let mut seen_slots = std::collections::HashSet::with_capacity(targets.len());
+    let mut slots = Vec::with_capacity(targets.len());
+    for &idx in &order {
+        let (path, display, _) = &targets[idx];
+        let id = path_identity(path);
+        if !seen_slots.insert(id) {
+            return Err(ToolError::InvalidInput {
+                message: format!("duplicate target path in patch files: {}", display.display()),
+            }
+            .into());
+        }
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(path) {
+            use std::os::unix::fs::MetadataExt;
+            if !unique_physical.insert((meta.dev(), meta.ino())) {
+                return Err(ToolError::InvalidInput {
+                    message: format!(
+                        "duplicate underlying file in patch files: {}",
+                        display.display()
+                    ),
+                }
+                .into());
+            }
+        }
+        slots.push(super::write::mutation_lock_slot(path));
+    }
     let mut _guards = Vec::with_capacity(slots.len());
     for slot in &slots {
         _guards.push(lock_mutations(slot, cancellation)?);
@@ -235,7 +273,7 @@ pub(crate) fn apply_atomic_multi_file_patches(
     for (idx, (path, display, edits)) in targets.iter().enumerate() {
         let observed = observed_by_idx[idx].take().expect("observed present");
         let original_backup = Some(observed.content.clone());
-        let applied = apply_edits_in_memory(display, &observed, edits, false)?;
+        let applied = apply_edits_in_memory(display, &observed, edits, false, cancellation)?;
         staged.push(StagedFilePatch {
             path: path.clone(),
             observed,
@@ -252,7 +290,8 @@ pub(crate) fn apply_atomic_multi_file_patches(
     // All files validated in memory. Commit to disk, tracking backups in case a publish fails mid-way.
     let mut committed: Vec<(PathBuf, String)> = Vec::with_capacity(staged.len());
     let mut outcomes = Vec::with_capacity(staged.len());
-    for item in staged {
+    let mut staged_iter = staged.into_iter();
+    while let Some(item) = staged_iter.next() {
         let StagedFilePatch {
             path,
             observed,
@@ -286,9 +325,17 @@ pub(crate) fn apply_atomic_multi_file_patches(
                 outcomes.push(MultiFilePatchOutcome { path, content });
             }
             Err(mut failure) => {
+                drop(staged_iter);
                 for (prev_path, prev_original) in committed.into_iter().rev() {
-                    if restore_file_under_lock(&prev_path, &prev_original).is_err() {
-                        failure.effects_uncertain = true;
+                    match restore_file_under_lock(&prev_path, &prev_original) {
+                        Ok((maybe_mutation, _)) => {
+                            if let Some(mutation) = maybe_mutation {
+                                failure.mutations.push(mutation);
+                            }
+                        }
+                        Err(_) => {
+                            failure.effects_uncertain = true;
+                        }
                     }
                 }
                 return Err(failure);
@@ -300,13 +347,17 @@ pub(crate) fn apply_atomic_multi_file_patches(
 
 pub(crate) fn restore_patched_files_atomic(
     snapshots: &[(PathBuf, String)],
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let mut order: Vec<usize> = (0..snapshots.len()).collect();
     order.sort_by_key(|&idx| path_identity(&snapshots[idx].0));
-    let slots = order
-        .iter()
-        .map(|&idx| super::write::mutation_lock_slot(&snapshots[idx].0))
-        .collect::<Vec<_>>();
+    let mut seen_ids = std::collections::HashSet::with_capacity(snapshots.len());
+    let mut slots = Vec::with_capacity(snapshots.len());
+    for &idx in &order {
+        let id = path_identity(&snapshots[idx].0);
+        if seen_ids.insert(id) {
+            slots.push(super::write::mutation_lock_slot(&snapshots[idx].0));
+        }
+    }
     let mut _guards = Vec::with_capacity(slots.len());
     for slot in &slots {
         _guards.push(
@@ -314,22 +365,59 @@ pub(crate) fn restore_patched_files_atomic(
                 .map_err(|err| format!("rollback lock failed: {}", super::tool_error_message(err)))?,
         );
     }
+    let mut errors = Vec::new();
+    let mut notes = Vec::new();
     for &idx in &order {
         let (path, original) = &snapshots[idx];
-        restore_file_under_lock(path, original)?;
+        match restore_file_under_lock(path, original) {
+            Ok((_, maybe_note)) => {
+                if let Some(note) = maybe_note {
+                    notes.push(format!("{}: {note}", path.display()));
+                }
+            }
+            Err(err) => errors.push(err),
+        }
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(notes)
+    } else {
+        if !notes.is_empty() {
+            errors.push(format!("notes: {}", notes.join("; ")));
+        }
+        Err(errors.join("; "))
+    }
 }
 
-fn restore_file_under_lock(path: &Path, original: &str) -> Result<(), String> {
+fn restore_file_under_lock(
+    path: &Path,
+    original: &str,
+) -> Result<(Option<MutationObservation>, Option<String>), String> {
+    if matches!(
+        std::fs::symlink_metadata(path),
+        Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+    ) {
+        let written = create_missing_file_under_lock(path, None, original, None)
+            .map_err(|e| format!("{}: {}", path.display(), super::tool_error_message(e.error)))?;
+        let mutation = MutationObservation {
+            path: path.to_path_buf(),
+            before_content_digest: None,
+            after: written.after,
+        };
+        return Ok((Some(mutation), written.recovery_note));
+    }
     let observed = read_existing_file_observed(path, None, &mut || {})
         .map_err(|err| format!("{}: {}", path.display(), super::tool_error_message(err.error)))?;
     if observed.content == original {
-        return Ok(());
+        return Ok((None, None));
     }
-    replace_observed_file(path, observed, original, None)
-        .map(|_| ())
-        .map_err(|err| format!("{}: {}", path.display(), super::tool_error_message(err.error)))
+    let written = replace_observed_file(path, observed, original, None)
+        .map_err(|err| format!("{}: {}", path.display(), super::tool_error_message(err.error)))?;
+    let mutation = MutationObservation {
+        path: path.to_path_buf(),
+        before_content_digest: None,
+        after: written.after,
+    };
+    Ok((Some(mutation), written.recovery_note))
 }
 
 fn read_patch_observed(
@@ -416,6 +504,7 @@ fn apply_edits_in_memory(
     observed: &ObservedText,
     edits: &[Edit],
     partial: bool,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<InMemoryEditsResult, ToolExecutionError> {
     // Edit number, match count and recovery text of each rejected edit.
     let mut rejected: Vec<(usize, usize, String)> = Vec::new();
@@ -425,9 +514,14 @@ fn apply_edits_in_memory(
     let mut resolved_edits = Some(Vec::with_capacity(edits.len()));
     let mut sync_bytes = 0usize;
     let mut diff = EditDiffBuilder::default();
+    let mut stage_b_budget = RecoveryBudget::for_stage_b();
+    let mut recovery_budget = RecoveryBudget::new();
     let mut used_prefix_strip = false;
     let mut used_indent_norm = false;
     for (edit_index, (expected, replacement, replace_all)) in edits.iter().enumerate() {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ToolError::Cancelled.into());
+        }
         let mut expected = Cow::Borrowed(expected.as_str());
         let mut replacement = Cow::Borrowed(replacement.as_str());
         let mut found = first_two_matches(&updated, expected.as_ref());
@@ -441,7 +535,10 @@ fn apply_edits_in_memory(
             expected = Cow::Owned(expected.replace('\n', "\r\n"));
             replacement = Cow::Owned(super::write::with_crlf_line_endings(&replacement));
             found = first_two_matches(&updated, expected.as_ref());
-        } else if found.seen == 1 && contains_bare_lf(&replacement) && has_only_crlf_newlines(&updated) {
+        } else if (found.seen == 1 || (*replace_all && found.seen >= 2))
+            && contains_bare_lf(&replacement)
+            && has_only_crlf_newlines(&updated)
+        {
             // New LF lines must inherit the file's CRLF style, whatever the
             // excerpt carried, or later LF excerpts would encounter a mixed
             // file introduced by this patch itself.
@@ -457,10 +554,11 @@ fn apply_edits_in_memory(
             });
 
         // Stage A: Deterministic strip of copied `N: ` / `N- ` / `N| ` / `N\t` prefixes
-        // when stripping yields an exact unique match in the file.
+        // when stripping yields an exact unique match starting at a line boundary.
         if found.seen == 0 {
             if let Some(stripped_expected) = strip_line_number_prefixes(expected.as_ref()) {
-                let stripped_matches = first_two_matches(&updated, &stripped_expected);
+                let stripped_matches =
+                    first_two_line_start_matches(&updated, &stripped_expected);
                 if stripped_matches.seen == 1 {
                     let offset = stripped_matches.first.expect("unique stripped match");
                     if let Some(stripped_rep) = strip_line_number_prefixes(replacement.as_ref()) {
@@ -482,9 +580,13 @@ fn apply_edits_in_memory(
         // Stage B: Strictly unique whole-line indentation / trailing-whitespace fallback
         // (internal whitespace must still match byte-for-byte).
         if found.seen == 0 {
-            if let Some((span, reindented_replacement)) =
-                find_unique_trimmed_line_match(&updated, expected.as_ref(), replacement.as_ref())
-            {
+            if let Some((span, reindented_replacement)) = find_unique_trimmed_line_match(
+                &updated,
+                expected.as_ref(),
+                replacement.as_ref(),
+                &mut stage_b_budget,
+                cancellation,
+            )? {
                 found = Matches {
                     seen: 1,
                     first: Some(span.start),
@@ -563,10 +665,12 @@ fn apply_edits_in_memory(
                 message
             };
             let context = if count == 0 {
-                let mut budget = RecoveryBudget::new();
-                let recovery = whitespace_blind_excerpt(&updated, &expected, &mut budget)
-                    .or_else(|| whitespace_insensitive_excerpt(&updated, &expected, &mut budget))
-                    .or_else(|| nearest_text_excerpt(&updated, &expected, &mut budget))
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(ToolError::Cancelled.into());
+                }
+                let recovery = whitespace_blind_excerpt(&updated, &expected, &mut recovery_budget)
+                    .or_else(|| whitespace_insensitive_excerpt(&updated, &expected, &mut recovery_budget))
+                    .or_else(|| nearest_text_excerpt(&updated, &expected, &mut recovery_budget))
                     .or_else(|| search_prefix_hint(&expected))
                     .unwrap_or_else(|| patch_file_recovery_context(&observed.content));
                 format!("{context}\n{recovery}")
@@ -602,19 +706,119 @@ fn apply_edits_in_memory(
             });
             return Err(failure);
         }
-        // Back to front, so the offsets of the matches still to replace stay valid.
-        let ranges: Vec<std::ops::Range<usize>> = if replace_every {
-            let mut all: Vec<_> = updated
+        if replace_every {
+            let offsets: Vec<usize> = updated
                 .match_indices(expected.as_ref())
-                .map(|(offset, matched)| offset..offset + matched.len())
+                .map(|(offset, _)| offset)
                 .collect();
-            all.reverse();
-            all
+            let replaced = offsets.len();
+            let removed_total = replaced.saturating_mul(expected.len());
+            let added_total = replaced.saturating_mul(replacement.len());
+            let final_len = updated
+                .len()
+                .saturating_sub(removed_total)
+                .saturating_add(added_total);
+            ensure_mutation_size(final_len).map_err(|error| {
+                ToolExecutionError::observed(
+                    error,
+                    vec![observed.dependency.clone()],
+                    observed.bytes_read,
+                )
+            })?;
+            let exp_nls = expected.bytes().filter(|&byte| byte == b'\n').count();
+            let rep_nls = replacement.bytes().filter(|&byte| byte == b'\n').count();
+            let delta_per_match = rep_nls as isize - exp_nls as isize;
+            let expected_ends_nl = expected.ends_with('\n');
+            let rep_last_nl = replacement.rfind('\n');
+            let expected_tail_after_nl = expected.rsplit('\n').next().unwrap_or("");
+            let changed_bytes = expected.as_ref() != replacement.as_ref();
+
+            let mut out = String::with_capacity(final_len);
+            let mut prev_end = 0usize;
+            let mut out_line = 1usize;
+            let mut out_line_start = 0usize;
+            for (match_idx, offset) in offsets.into_iter().enumerate() {
+                if match_idx & 63 == 0
+                    && cancellation.is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err(ToolError::Cancelled.into());
+                }
+                let gap = &updated[prev_end..offset];
+                out.push_str(gap);
+                let gap_nls = gap.bytes().filter(|&byte| byte == b'\n').count();
+                if gap_nls > 0 {
+                    out_line += gap_nls;
+                    let last_nl = gap.rfind('\n').expect("newline counted");
+                    out_line_start = out.len() - (gap.len() - last_nl - 1);
+                }
+                let start_line = out_line;
+                let start_prefix = &out[out_line_start..];
+                if let Some(edits_vec) = resolved_edits.as_mut() {
+                    let end_prefix = if exp_nls == 0 {
+                        format!("{start_prefix}{expected}")
+                    } else {
+                        expected_tail_after_nl.to_owned()
+                    };
+                    sync_bytes = sync_bytes
+                        .saturating_add(start_prefix.len())
+                        .saturating_add(end_prefix.len())
+                        .saturating_add(replacement.len());
+                    if sync_bytes > super::MAX_MUTATING_FILE_BYTES {
+                        resolved_edits = None;
+                    } else {
+                        let start_line_0 = (start_line - 1) as u32;
+                        edits_vec.push(crate::codeintel::CodeIntelTextEdit {
+                            start: crate::codeintel::CodeIntelEditPosition {
+                                line: start_line_0,
+                                prefix: start_prefix.to_owned(),
+                            },
+                            end: crate::codeintel::CodeIntelEditPosition {
+                                line: start_line_0 + exp_nls as u32,
+                                prefix: end_prefix,
+                            },
+                            text: replacement.as_ref().to_owned(),
+                        });
+                    }
+                }
+                let match_end = offset + expected.len();
+                let ends_on_nl = !expected.is_empty() && expected_ends_nl;
+                let old_end = start_line + exp_nls + usize::from(!ends_on_nl);
+                if diff.kept_lines >= MAX_EDIT_DIFF_LINES {
+                    diff.record_truncated_shift(old_end, delta_per_match, changed_bytes);
+                } else {
+                    let after = &updated[match_end..];
+                    let block_tail = if ends_on_nl {
+                        ""
+                    } else {
+                        let tail_len = after.find('\n').unwrap_or(after.len());
+                        &after[..tail_len]
+                    };
+                    let old_block = format!("{start_prefix}{expected}{block_tail}");
+                    let new_block = format!("{start_prefix}{replacement}{block_tail}");
+                    diff.record_blocks(
+                        &old_block,
+                        &new_block,
+                        old_end,
+                        delta_per_match,
+                        start_line,
+                    );
+                }
+                out.push_str(replacement.as_ref());
+                if rep_nls > 0 {
+                    out_line += rep_nls;
+                    let last_nl = rep_last_nl.expect("newline counted");
+                    out_line_start = out.len() - (replacement.len() - last_nl - 1);
+                }
+                prev_end = match_end;
+            }
+            out.push_str(&updated[prev_end..]);
+            updated = out;
+            summary = format!(
+                "patched {}; replaced {replaced} matches of the expected text",
+                display.display()
+            );
         } else {
-            vec![match_range.expect("one match was counted")]
-        };
-        let replaced = ranges.len();
-        for range in ranges {
+            let range = match_range.expect("one match was counted");
             let matched_len = range.end - range.start;
             let updated_len = updated
                 .len()
@@ -670,12 +874,6 @@ fn apply_edits_in_memory(
                 start_line,
             );
             updated.replace_range(range, replacement.as_ref());
-        }
-        if replace_every {
-            summary = format!(
-                "patched {}; replaced {replaced} matches of the expected text",
-                display.display()
-            );
         }
     }
     let rejected_note = match rejected.first() {
@@ -760,6 +958,19 @@ struct EditDiffBuilder {
 }
 
 impl EditDiffBuilder {
+    fn record_truncated_shift(&mut self, old_end: usize, delta: isize, changed: bool) {
+        if changed {
+            self.truncated = true;
+        }
+        if delta != 0 {
+            for hunk in &mut self.hunks {
+                if hunk.start_line >= old_end {
+                    hunk.start_line = hunk.start_line.saturating_add_signed(delta);
+                }
+            }
+        }
+    }
+
     fn record(
         &mut self,
         text: &str,
@@ -767,8 +978,18 @@ impl EditDiffBuilder {
         replacement: &str,
         start_line: usize,
     ) {
+        let old_slice = &text[range.clone()];
+        let old_newlines = old_slice.bytes().filter(|&byte| byte == b'\n').count();
+        let new_newlines = replacement.bytes().filter(|&byte| byte == b'\n').count();
+        let delta = new_newlines as isize - old_newlines as isize;
+        let ends_with_nl = range.end > range.start && text[..range.end].ends_with('\n');
+        let old_end = start_line + old_newlines + usize::from(!ends_with_nl);
+        if self.kept_lines >= MAX_EDIT_DIFF_LINES {
+            self.record_truncated_shift(old_end, delta, old_slice != replacement);
+            return;
+        }
         let block_start = text[..range.start].rfind('\n').map_or(0, |index| index + 1);
-        let block_end = if range.end > range.start && text[..range.end].ends_with('\n') {
+        let block_end = if ends_with_nl {
             range.end
         } else {
             text[range.end..]
@@ -781,9 +1002,21 @@ impl EditDiffBuilder {
             &text[block_start..range.start],
             &text[range.end..block_end]
         );
-        let old_newlines = old_block.matches('\n').count();
-        let delta = new_block.matches('\n').count() as isize - old_newlines as isize;
-        let old_end = start_line + old_newlines + usize::from(!old_block.ends_with('\n'));
+        self.record_blocks(old_block, &new_block, old_end, delta, start_line);
+    }
+
+    fn record_blocks(
+        &mut self,
+        old_block: &str,
+        new_block: &str,
+        old_end: usize,
+        delta: isize,
+        start_line: usize,
+    ) {
+        if self.kept_lines >= MAX_EDIT_DIFF_LINES {
+            self.record_truncated_shift(old_end, delta, old_block != new_block);
+            return;
+        }
         for hunk in &mut self.hunks {
             if hunk.start_line >= old_end {
                 hunk.start_line = hunk.start_line.saturating_add_signed(delta);
@@ -931,7 +1164,7 @@ fn unique_context_excerpt(text: &str, expected: &str, first_match: usize) -> Opt
             .copied()
             .unwrap_or(text.len());
         let excerpt = &text[from..to];
-        if !excerpt.is_empty() && text.matches(excerpt).count() == 1 {
+        if !excerpt.is_empty() && first_two_matches(text, excerpt).seen == 1 {
             return Some(excerpt.to_owned());
         }
     }
@@ -986,6 +1219,10 @@ struct RecoveryBudget(usize);
 impl RecoveryBudget {
     fn new() -> Self {
         Self(RECOVERY_WORK_BUDGET)
+    }
+
+    fn for_stage_b() -> Self {
+        Self(RECOVERY_WORK_BUDGET.saturating_mul(4))
     }
 
     /// False when `work` does not fit; the budget is then spent for good.
@@ -1119,6 +1356,8 @@ fn search_prefix_hint(expected: &str) -> Option<String> {
 fn strip_line_number_prefixes(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut stripped_any = false;
+    let mut numbered_lines = 0usize;
+    let mut saw_dash = false;
     for segment in text.split_inclusive('\n') {
         let (body, ending) = if let Some(body) = segment.strip_suffix("\r\n") {
             (body, "\r\n")
@@ -1143,14 +1382,23 @@ fn strip_line_number_prefixes(text: &str) -> Option<String> {
             after_tab
         } else if let Some(sep) = rest.as_bytes().first().copied().filter(|b| matches!(b, b':' | b'|' | b'-')) {
             let after_sep = &rest[1..];
-            let _ = sep;
+            if !after_sep.is_empty() && !after_sep.starts_with(' ') && !after_sep.starts_with('\t') {
+                return None;
+            }
+            if sep == b'-' {
+                saw_dash = true;
+            }
             after_sep.strip_prefix(' ').unwrap_or(after_sep)
         } else {
             return None;
         };
+        numbered_lines += 1;
         stripped_any = true;
         out.push_str(content);
         out.push_str(ending);
+    }
+    if saw_dash && numbered_lines < 2 {
+        return None;
     }
     stripped_any.then_some(out)
 }
@@ -1219,23 +1467,31 @@ fn find_unique_trimmed_line_match(
     updated: &str,
     expected: &str,
     replacement: &str,
-) -> Option<(std::ops::Range<usize>, String)> {
+    budget: &mut RecoveryBudget,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<(std::ops::Range<usize>, String)>, ToolExecutionError> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ToolError::Cancelled.into());
+    }
     let exp_has_trailing_nl = expected.ends_with('\n');
     let exp_body = expected
         .strip_suffix("\r\n")
         .or_else(|| expected.strip_suffix('\n'))
         .unwrap_or(expected);
     if exp_body.is_empty() {
-        return None;
+        return Ok(None);
     }
     let exp_lines: Vec<&str> = exp_body
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .collect();
     if exp_lines.is_empty() || !exp_lines.iter().any(|line| !line.trim().is_empty()) {
-        return None;
+        return Ok(None);
     }
     let exp_trimmed: Vec<&str> = exp_lines.iter().map(|line| line.trim()).collect();
+    if !budget.spend(updated.len()) {
+        return Ok(None);
+    }
 
     struct LineSpan<'a> {
         body: &'a str,
@@ -1263,30 +1519,50 @@ fn find_unique_trimmed_line_match(
         offset += len;
     }
     if exp_lines.len() > file_lines.len() {
-        return None;
+        return Ok(None);
     }
 
     let mut unique_start: Option<usize> = None;
     for start in 0..=file_lines.len() - exp_lines.len() {
+        if start & 255 == 0 && cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ToolError::Cancelled.into());
+        }
         if exp_has_trailing_nl {
             let last = &file_lines[start + exp_lines.len() - 1];
             if last.end_with_nl == last.end_without_nl {
                 continue;
             }
         }
-        let matches = file_lines[start..start + exp_lines.len()]
+        if !budget.spend(file_lines[start].trimmed.len() + 1) {
+            return Ok(None);
+        }
+        if file_lines[start].trimmed != exp_trimmed[0] {
+            continue;
+        }
+        let mut matches = true;
+        for (file_line, exp_trim) in file_lines[start + 1..start + exp_lines.len()]
             .iter()
-            .zip(&exp_trimmed)
-            .all(|(file_line, exp_trim)| file_line.trimmed == *exp_trim);
+            .zip(&exp_trimmed[1..])
+        {
+            if !budget.spend(file_line.trimmed.len().max(exp_trim.len()) + 1) {
+                return Ok(None);
+            }
+            if file_line.trimmed != *exp_trim {
+                matches = false;
+                break;
+            }
+        }
         if matches {
             if unique_start.is_some() {
-                return None;
+                return Ok(None);
             }
             unique_start = Some(start);
         }
     }
 
-    let start = unique_start?;
+    let Some(start) = unique_start else {
+        return Ok(None);
+    };
     let matched_slice = &file_lines[start..start + exp_lines.len()];
     let match_start = matched_slice[0].start;
     let last = &matched_slice[matched_slice.len() - 1];
@@ -1301,7 +1577,7 @@ fn find_unique_trimmed_line_match(
     let file_indent = common_leading_whitespace(&matched_bodies);
     let crlf = has_only_crlf_newlines(updated);
     let reindented = reindent_replacement(replacement, exp_indent, file_indent, crlf);
-    Some((match_start..match_end, reindented))
+    Ok(Some((match_start..match_end, reindented)))
 }
 
 fn contains_bare_lf(text: &str) -> bool {
@@ -1617,6 +1893,132 @@ mod tolerant_and_atomic_tests {
         assert!(ok.success, "{}", ok.output);
         assert_eq!(std::fs::read_to_string(&f1).unwrap(), "pub fn one() -> i32 { 101 }\n");
         assert_eq!(std::fs::read_to_string(&f2).unwrap(), "pub fn two() -> i32 { 202 }\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stage_a_blocks_iso_dates_and_mid_line_matches() {
+        assert!(strip_line_number_prefixes("2025-01-01").is_none());
+        assert!(strip_line_number_prefixes("1- single item").is_none());
+        let dir = temp_dir("pt4-stage-a");
+        let path = dir.join("date.rs");
+        std::fs::write(&path, "const DATE = \"2024-01-01\";\n").unwrap();
+        let err = apply_exact_patches_with_content(
+            &path,
+            Path::new("date.rs"),
+            &[("2025-01-01".into(), "2026-02-02".into(), false)],
+            None,
+            &mut || {},
+        )
+        .err()
+        .expect("ISO date must not be stripped by Stage A");
+        assert!(matches!(err.error, crate::tools::ToolError::MatchCount { count: 0 }));
+
+        let path2 = dir.join("mid.rs");
+        std::fs::write(&path2, "let val = \"hello\";\n").unwrap();
+        let err2 = apply_exact_patches_with_content(
+            &path2,
+            Path::new("mid.rs"),
+            &[("10: \"hello\";\n".into(), "\"bye\";\n".into(), false)],
+            None,
+            &mut || {},
+        )
+        .err()
+        .expect("Stage A must not match mid-line");
+        assert!(matches!(err2.error, crate::tools::ToolError::MatchCount { count: 0 }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn replace_all_preserves_crlf_line_endings() {
+        let dir = temp_dir("pt5-crlf");
+        let path = dir.join("crlf.txt");
+        std::fs::write(&path, "first tag\r\nsecond tag\r\n").unwrap();
+        let out = apply_exact_patches_with_content(
+            &path,
+            Path::new("crlf.txt"),
+            &[("tag".into(), "a\nb".into(), true)],
+            None,
+            &mut || {},
+        )
+        .unwrap();
+        assert_eq!(out.text, "first a\r\nb\r\nsecond a\r\nb\r\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_file_patch_rejects_hard_link_aliases_and_rollback_recreates_deleted_file() {
+        let dir = temp_dir("pt7-hardlink-rollback");
+        let a = dir.join("a.txt");
+        let b_link = dir.join("b.txt");
+        let c = dir.join("c.txt");
+        std::fs::write(&a, "alpha\n").unwrap();
+        std::fs::hard_link(&a, &b_link).unwrap();
+        std::fs::write(&c, "charlie\n").unwrap();
+
+        let alias_err = apply_atomic_multi_file_patches(
+            &[
+                (a.clone(), PathBuf::from("a.txt"), vec![("alpha".into(), "ALPHA".into(), false)]),
+                (b_link.clone(), PathBuf::from("b.txt"), vec![("alpha".into(), "BETA".into(), false)]),
+            ],
+            false,
+            None,
+            &mut || {},
+        )
+        .err()
+        .expect("hard-link aliases must fail immediately");
+        assert!(matches!(alias_err.error, crate::tools::ToolError::InvalidInput { .. }));
+
+        // Test restore_patched_files_atomic across 3 files where middle file was deleted.
+        let b_plain = dir.join("b_plain.txt");
+        std::fs::write(&a, "a_new\n").unwrap();
+        std::fs::write(&c, "c_new\n").unwrap();
+        let snapshots = vec![
+            (a.clone(), "a_orig\n".to_owned()),
+            (b_plain.clone(), "b_orig\n".to_owned()),
+            (c.clone(), "c_orig\n".to_owned()),
+        ];
+        super::restore_patched_files_atomic(&snapshots).expect("rollback should recreate missing b_plain");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a_orig\n");
+        assert_eq!(std::fs::read_to_string(&b_plain).unwrap(), "b_orig\n");
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "c_orig\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn replace_all_many_matches_streams_and_respects_cancellation() {
+        let dir = temp_dir("ptb1-stream");
+        let path = dir.join("many.txt");
+        let mut body = String::new();
+        for i in 0..2500 {
+            body.push_str(&format!("line {i}: old_tok\n"));
+        }
+        std::fs::write(&path, &body).unwrap();
+        let out = apply_exact_patches_with_content(
+            &path,
+            Path::new("many.txt"),
+            &[("old_tok".into(), "new_tok".into(), true)],
+            None,
+            &mut || {},
+        )
+        .unwrap();
+        assert!(out.hunks_truncated);
+        assert!(out.hunks.len() <= 400);
+        assert!(!out.text.contains("old_tok"));
+
+        let token = crate::runtime::CancellationToken::new();
+        token.cancel();
+        let cancelled = apply_exact_patches_with_content(
+            &path,
+            Path::new("many.txt"),
+            &[("new_tok".into(), "x".into(), true)],
+            Some(&token),
+            &mut || {},
+        )
+        .err()
+        .expect("cancelled patch must abort");
+        assert!(matches!(cancelled.error, crate::tools::ToolError::Cancelled));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

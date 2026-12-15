@@ -15,110 +15,147 @@ pub(crate) const SENSITIVE_HEADER_NAMES: &[&str] = &[
     "x-amz-security-token",
 ];
 
+const MAX_ESCAPED_SENSITIVE_KEY_BYTES: usize = 21 * 6 + 2;
+
 /// Streaming job output treats a credential field conservatively through end of line.
 /// Unlike the JSON formatter this also recognizes an incomplete quoted key/value.
 pub(crate) fn job_credential_value_start(text: &str) -> Option<usize> {
-    let lower = text.to_ascii_lowercase();
-    SENSITIVE_HEADER_NAMES
-        .iter()
-        .flat_map(|name| {
-            lower
-                .match_indices(name)
-                .map(move |(at, _)| (at, name.len()))
-        })
-        .filter_map(|(at, len)| {
-            if at > 0
-                && (lower.as_bytes()[at - 1].is_ascii_alphanumeric()
-                    || lower.as_bytes()[at - 1] == b'-')
-            {
-                return None;
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b':') {
+        return None;
+    }
+    let mut from = 0;
+    while let Some(rel) = bytes[from..].iter().position(|&b| b == b':') {
+        let colon = from + rel;
+        from = colon + 1;
+        let name_end = bytes[..colon]
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map_or(0, |idx| idx + 1);
+        if name_end == 0 {
+            continue;
+        }
+        // Check JSON quoted key ending at `name_end` first because it matches `colon + 1`.
+        if bytes[name_end - 1] == b'"' && name_end >= 2 {
+            let search_start = name_end.saturating_sub(MAX_ESCAPED_SENSITIVE_KEY_BYTES);
+            let inner = &bytes[..name_end - 1];
+            let has_backslash = inner[search_start..].contains(&b'\\');
+            if !has_backslash {
+                if let Some(open_rel) = inner[search_start..].iter().rposition(|&b| b == b'"') {
+                    let key_start = search_start + open_rel + 1;
+                    let candidate = &inner[key_start..];
+                    if SENSITIVE_HEADER_NAMES
+                        .iter()
+                        .any(|name| candidate.eq_ignore_ascii_case(name.as_bytes()))
+                    {
+                        return Some(colon + 1);
+                    }
+                }
+            } else {
+                let mut pos = search_start;
+                while pos < name_end - 1 {
+                    if !text.is_char_boundary(pos) {
+                        pos += 1;
+                        continue;
+                    }
+                    let Some(open_rel) = text[pos..name_end].find('"') else {
+                        break;
+                    };
+                    let open = pos + open_rel;
+                    if open >= name_end - 1 {
+                        break;
+                    }
+                    let mut parser =
+                        serde_json::Deserializer::from_str(&text[open..colon]).into_iter::<String>();
+                    if let Some(Ok(key)) = parser.next() {
+                        if open + parser.byte_offset() == name_end
+                            && SENSITIVE_HEADER_NAMES
+                                .iter()
+                                .any(|name| key.eq_ignore_ascii_case(name))
+                        {
+                            return Some(colon + 1);
+                        }
+                    }
+                    pos = open + 1;
+                }
             }
-            let mut end = at + len;
-            if lower.as_bytes().get(end) == Some(&b'"') {
-                end += 1;
+        }
+        let stem_end = if bytes[name_end - 1] == b'"' {
+            name_end - 1
+        } else {
+            name_end
+        };
+        let matched = SENSITIVE_HEADER_NAMES.iter().any(|name| {
+            let len = name.len();
+            if stem_end < len || !bytes[stem_end - len..stem_end].eq_ignore_ascii_case(name.as_bytes()) {
+                return false;
             }
-            while lower
-                .as_bytes()
-                .get(end)
-                .is_some_and(u8::is_ascii_whitespace)
-            {
-                end += 1;
-            }
-            if lower.as_bytes().get(end) != Some(&b':') {
-                return None;
-            }
-            end += 1;
-            while lower
-                .as_bytes()
+            let at = stem_end - len;
+            at == 0 || (!bytes[at - 1].is_ascii_alphanumeric() && bytes[at - 1] != b'-')
+        });
+        if matched {
+            let mut end = colon + 1;
+            while bytes
                 .get(end)
                 .is_some_and(|b| b.is_ascii_whitespace() && *b != b'\n' && *b != b'\r')
             {
                 end += 1;
             }
-            Some(end)
-        })
-        .chain(job_json_keys(text).into_iter().filter_map(|(_, end, key)| {
-            if !SENSITIVE_HEADER_NAMES
-                .iter()
-                .any(|name| key.eq_ignore_ascii_case(name))
-            {
-                return None;
-            }
-            let suffix = &text[end..];
-            let whitespace = suffix.len() - suffix.trim_start().len();
-            suffix[whitespace..]
-                .strip_prefix(':')
-                .map(|_| end + whitespace + 1)
-        }))
-        .min()
-}
-
-// Decode quoted names with serde so escaped JSON keys follow the same redaction contract.
-fn job_json_keys(text: &str) -> Vec<(usize, usize, String)> {
-    let mut keys = Vec::new();
-    let mut from = 0;
-    while let Some(relative) = text[from..].find('"') {
-        let at = from + relative;
-        let mut parser = serde_json::Deserializer::from_str(&text[at..]).into_iter::<String>();
-        match parser.next() {
-            Some(Ok(key)) => {
-                from = at + parser.byte_offset();
-                keys.push((at, from, key));
-            }
-            _ => from = at + 1,
+            return Some(end);
         }
     }
-    keys
+    None
 }
 
 pub(crate) fn job_pending_key_start(text: &str) -> Option<usize> {
-    // Each ASCII character of a recognized name needs at most six bytes (\uXXXX).
-    let max_key_bytes = SENSITIVE_HEADER_NAMES
-        .iter()
-        .map(|name| name.len())
-        .max()
-        .unwrap_or(0)
-        * 6
-        + 2;
-    let mut from = 0;
-    while let Some(relative) = text[from..].find('"') {
-        let at = from + relative;
-        let mut parser = serde_json::Deserializer::from_str(&text[at..]).into_iter::<String>();
-        match parser.next() {
-            Some(Ok(key)) => {
-                from = at + parser.byte_offset();
-                if text[from..].trim().is_empty()
-                    && SENSITIVE_HEADER_NAMES
-                        .iter()
-                        .any(|name| key.eq_ignore_ascii_case(name))
-                {
-                    return Some(at);
+    // Only inspect the trailing window wide enough to hold a split quoted header name.
+    let mut start = text.len().saturating_sub(MAX_ESCAPED_SENSITIVE_KEY_BYTES);
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let tail = &text[start..];
+    if let Some(trimmed_end) = tail.bytes().rposition(|b| !b.is_ascii_whitespace()) {
+        if tail.as_bytes()[trimmed_end] == b'"' {
+            let mut pos = start;
+            let abs_end = start + trimmed_end + 1;
+            while pos < abs_end - 1 {
+                if !text.is_char_boundary(pos) {
+                    pos += 1;
+                    continue;
                 }
+                let Some(open_rel) = text[pos..abs_end].find('"') else {
+                    break;
+                };
+                let open = pos + open_rel;
+                if open >= abs_end - 1 {
+                    break;
+                }
+                let mut parser =
+                    serde_json::Deserializer::from_str(&text[open..abs_end]).into_iter::<String>();
+                if let Some(Ok(key)) = parser.next() {
+                    if open + parser.byte_offset() == abs_end
+                        && SENSITIVE_HEADER_NAMES
+                            .iter()
+                            .any(|name| key.eq_ignore_ascii_case(name))
+                    {
+                        return Some(open);
+                    }
+                }
+                pos = open + 1;
             }
-            Some(Err(error)) if error.is_eof() && text.len() - at <= max_key_bytes => {
-                return Some(at)
+        }
+    }
+    let mut from = 0;
+    while let Some(relative) = tail[from..].find('"') {
+        let rel_at = from + relative;
+        let abs_at = start + rel_at;
+        let mut parser = serde_json::Deserializer::from_str(&text[abs_at..]).into_iter::<String>();
+        match parser.next() {
+            Some(Ok(_key)) => {
+                from = rel_at + parser.byte_offset();
             }
-            _ => from = at + 1,
+            Some(Err(error)) if error.is_eof() => return Some(abs_at),
+            _ => from = rel_at + 1,
         }
     }
     None

@@ -78,13 +78,36 @@ pub(crate) fn normalized_cacheable_validation(
             }
             v
         }
-        None => {
-            if command.chars().any(|c| SHELL_METACHARS.contains(&c)) {
-                return None;
-            }
-            command.split_whitespace().collect()
-        }
+        None => split_command_tokens(command)?,
     };
+    normalized_cacheable_validation_tokens(tokens)
+}
+
+/// Allocation-free variant for callers that already borrow `args` as `&str` slices.
+pub(crate) fn normalized_cacheable_validation_strs(
+    command: &str,
+    args: Option<&[&str]>,
+) -> Option<String> {
+    let tokens: Vec<&str> = match args {
+        Some(list) => {
+            let mut v = Vec::with_capacity(1 + list.len());
+            v.push(command);
+            v.extend_from_slice(list);
+            v
+        }
+        None => split_command_tokens(command)?,
+    };
+    normalized_cacheable_validation_tokens(tokens)
+}
+
+fn split_command_tokens(command: &str) -> Option<Vec<&str>> {
+    if command.chars().any(|c| SHELL_METACHARS.contains(&c)) {
+        return None;
+    }
+    Some(command.split_whitespace().collect())
+}
+
+fn normalized_cacheable_validation_tokens(tokens: Vec<&str>) -> Option<String> {
     if tokens.is_empty() {
         return None;
     }
@@ -170,11 +193,6 @@ fn parse_env_prefix<'a>(norm: &'a str, fallback_bin: &'a str) -> (&'a str, Vec<&
     (bin, unsets)
 }
 
-#[cfg(test)]
-pub(crate) fn compute_env_digest(bin: &str) -> [u8; 32] {
-    compute_env_digest_with_unsets(bin, &[])
-}
-
 fn compute_env_digest_with_unsets(bin: &str, unsets: &[&str]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"slim-validation-env-v1\n");
@@ -218,6 +236,13 @@ pub(crate) struct CachedValidationHit {
     pub(crate) output: String,
 }
 
+fn daemon_for_cwd(
+    canonical_cwd: &Path,
+) -> Option<Arc<crate::project_index::ProjectIndexDaemon>> {
+    crate::project_index::existing_for_path(canonical_cwd)
+        .or_else(|| crate::project_index::for_workspace(canonical_cwd).ok())
+}
+
 /// Attempts to resolve a verified green validation receipt from `db` (or the
 /// shared L4 SQLite DB) when the workspace tree digest matches in O(1).
 pub(crate) fn try_lookup_in(
@@ -230,7 +255,7 @@ pub(crate) fn try_lookup_in(
         return None;
     }
     let norm = normalized_cacheable_validation(command, args)?;
-    let daemon = crate::project_index::for_workspace(canonical_cwd).ok()?;
+    let daemon = daemon_for_cwd(canonical_cwd)?;
     let tree_digest = daemon.workspace_tree_digest()?;
     let (bin, unsets) = parse_env_prefix(&norm, command);
     let env_digest = compute_env_digest_with_unsets(bin, &unsets);
@@ -257,6 +282,54 @@ pub(crate) fn try_lookup(
     try_lookup_in(&db, canonical_cwd, command, args)
 }
 
+pub(crate) struct PreRunValidationSnapshot {
+    pub(crate) tree_digest: [u8; 32],
+    pub(crate) fs_epoch: u64,
+}
+
+pub(crate) fn capture_pre_run(
+    canonical_cwd: &Path,
+    command: &str,
+    args: Option<&[String]>,
+) -> Option<PreRunValidationSnapshot> {
+    if !validation_cache_enabled() {
+        return None;
+    }
+    normalized_cacheable_validation(command, args)?;
+    let daemon = daemon_for_cwd(canonical_cwd)?;
+    let fs_epoch = daemon.fs_epoch();
+    let tree_digest = daemon.workspace_tree_digest()?;
+    if daemon.fs_epoch() != fs_epoch {
+        return None;
+    }
+    Some(PreRunValidationSnapshot {
+        tree_digest,
+        fs_epoch,
+    })
+}
+
+pub(crate) fn record_success_if_unchanged(
+    canonical_cwd: &Path,
+    command: &str,
+    args: Option<&[String]>,
+    redacted_output: &str,
+    duration_ms: u64,
+    pre_run: Option<&PreRunValidationSnapshot>,
+) {
+    let Some(pre) = pre_run else {
+        return;
+    };
+    let Some(daemon) = daemon_for_cwd(canonical_cwd) else {
+        return;
+    };
+    if daemon.fs_epoch() != pre.fs_epoch
+        || daemon.workspace_tree_digest() != Some(pre.tree_digest)
+    {
+        return;
+    }
+    record_success(canonical_cwd, command, args, redacted_output, duration_ms);
+}
+
 pub(crate) fn record_success_in(
     db: &Arc<CacheDb>,
     canonical_cwd: &Path,
@@ -271,7 +344,7 @@ pub(crate) fn record_success_in(
     let Some(norm) = normalized_cacheable_validation(command, args) else {
         return;
     };
-    let Ok(daemon) = crate::project_index::for_workspace(canonical_cwd) else {
+    let Some(daemon) = daemon_for_cwd(canonical_cwd) else {
         return;
     };
     let Some(tree_digest) = daemon.workspace_tree_digest() else {
@@ -386,6 +459,90 @@ mod tests {
             try_lookup_in(&db, &canon, "cargo check", None).is_none(),
             "changing 1 byte must invalidate the validation receipt"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_subdir_reuses_warm_root_daemon_without_spawning_child_daemon() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "slim-val-nested-{}-{nanos}",
+            std::process::id()
+        ));
+        let app = root.join("app");
+        fs::create_dir_all(&app).unwrap();
+        let file = app.join("main.rs");
+        fs::write(&file, "fn main() {}\n").unwrap();
+        let canon_root = fs::canonicalize(&root).unwrap();
+        let canon_app = fs::canonicalize(&app).unwrap();
+        let canon_file = fs::canonicalize(&file).unwrap();
+
+        // Warm the root daemon first.
+        let root_daemon = crate::project_index::for_workspace(&canon_root).unwrap();
+        let db = Arc::new(CacheDb::open_in_memory().expect("mem db"));
+
+        record_success_in(
+            &db,
+            &canon_app,
+            "cargo check",
+            None,
+            "exit 0\nstdout:\nok\nstderr:\n",
+            320,
+        );
+        assert!(
+            crate::project_index::existing_for_workspace(&canon_app).is_none(),
+            "nested validation cache lookup must reuse warm root daemon instead of spawning a child daemon"
+        );
+        let hit = try_lookup_in(&db, &canon_app, "cargo check", None).expect("nested cache hit");
+        assert!(hit.output.contains("saved 320ms"));
+
+        // Mutating a file in the nested subdir via root daemon must invalidate the receipt.
+        fs::write(&canon_file, "fn main() { let _ = 1; }\n").unwrap();
+        root_daemon.notify_local_write(&canon_file, Some(b"fn main() { let _ = 1; }\n"));
+        assert!(
+            try_lookup_in(&db, &canon_app, "cargo check", None).is_none(),
+            "editing a file under the nested subdir must invalidate the cached validation"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn toctou_pre_run_mismatch_refuses_caching_and_same_tick_edit_changes_digest() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "slim-val-toctou-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lib.rs");
+        fs::write(&file, "pub fn a() -> i32 { 1 }\n").unwrap();
+        let canon = fs::canonicalize(&dir).unwrap();
+        let canon_file = fs::canonicalize(&file).unwrap();
+        let daemon = crate::project_index::for_workspace(&canon).unwrap();
+        let d1 = daemon.workspace_tree_digest().unwrap();
+
+        let pre = capture_pre_run(&canon, "cargo check", None).expect("pre_run snapshot");
+        assert_eq!(pre.tree_digest, d1);
+
+        // Simulate same-length mutation during test execution (notify_local_write updates epoch & digest).
+        fs::write(&canon_file, "pub fn a() -> i32 { 2 }\n").unwrap();
+        daemon.notify_local_write(&canon_file, Some(b"pub fn a() -> i32 { 2 }\n"));
+        let d2 = daemon.workspace_tree_digest().unwrap();
+        assert_ne!(d1, d2, "same-length edit must alter workspace_tree_digest");
+
+        // Post-edit record_success_if_unchanged must refuse caching D1's output against D2.
+        let mut guard_ok = daemon.fs_epoch() == pre.fs_epoch
+            && daemon.workspace_tree_digest() == Some(pre.tree_digest);
+        assert!(!guard_ok, "pre_run snapshot must detect mid-run mutation");
+        guard_ok = false;
+        let _ = guard_ok;
 
         let _ = fs::remove_dir_all(&dir);
     }

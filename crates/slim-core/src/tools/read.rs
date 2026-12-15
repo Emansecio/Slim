@@ -15,9 +15,9 @@ use crate::runtime::CancellationToken;
 
 pub const DEFAULT_MAX_READ_LINES: usize = 200;
 pub const MAX_READ_LINES_CAP: usize = 4096;
-const SMART_READ_OUTLINE_BYTES: u64 = 32 * 1024;
-const SMART_READ_OUTLINE_LINES: usize = 250;
-const SMART_READ_PREVIEW_LINES: usize = 120;
+const SMART_READ_OUTLINE_BYTES: u64 = 10 * 1024;
+const SMART_READ_OUTLINE_LINES: usize = 200;
+const SMART_READ_PREVIEW_LINES: usize = 60;
 const DELTA_READ_MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_DELIVERED_SNAPSHOTS: usize = 128;
 const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -87,6 +87,29 @@ struct FileVersion {
     len: u64,
     modified: Option<SystemTime>,
     file_id: Option<String>,
+}
+
+impl FileVersion {
+    fn from_cached_version(version: &crate::project_index::CachedFileVersion) -> Self {
+        Self {
+            len: version.len,
+            modified: version.modified,
+            file_id: version.fast_stamp_file_id(),
+        }
+    }
+
+    fn from_fast_stamp(stamp: &FastStamp) -> Self {
+        let modified = stamp.modified_nanos.and_then(|nanos| {
+            let secs = u64::try_from(nanos / 1_000_000_000).ok()?;
+            let subsec = (nanos % 1_000_000_000) as u32;
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, subsec))
+        });
+        Self {
+            len: stamp.len,
+            modified,
+            file_id: stamp.file_id.clone(),
+        }
+    }
 }
 
 /// Lines a model-facing read starting at `first_line` returns at most, for a
@@ -626,8 +649,8 @@ impl ReadService {
         canonical: &Path,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Option<(String, DependencyObservation, u64)>, ToolExecutionError> {
-        let version = file_version_best_effort(canonical);
-        if version.len <= SMART_READ_OUTLINE_BYTES {
+        let file_len = std::fs::metadata(canonical).map(|m| m.len()).unwrap_or(0);
+        if file_len <= SMART_READ_OUTLINE_BYTES {
             return Ok(None);
         }
         let (content, dependency, bytes_read) =
@@ -646,6 +669,7 @@ impl ReadService {
             .iter()
             .map(|l| (*l).to_owned())
             .collect();
+        let version = FileVersion::from_fast_stamp(&dependency.stamp);
         self.record_delivered_snapshot(canonical, version, 1, &preview_records);
         let outline_text = super::outline::format_outline(&syms, total_lines);
         let preview_body = preview_records.concat();
@@ -661,12 +685,13 @@ impl ReadService {
     pub(crate) fn maybe_compact_delta(
         &self,
         canonical: &Path,
+        stamp: &FastStamp,
         first_line: usize,
         records: &[String],
         full_output_bytes: usize,
         raw: bool,
     ) -> Option<String> {
-        let version = file_version_best_effort(canonical);
+        let version = FileVersion::from_fast_stamp(stamp);
         if version.len > DELTA_READ_MAX_FILE_BYTES || records.is_empty() {
             return None;
         }
@@ -735,6 +760,7 @@ impl ReadService {
 
     /// Replace paging state with the bytes just written so the next overwrite
     /// can omit expected without a confirmation read.
+    #[cfg(test)]
     pub(crate) fn remember_complete_digest(&self, path: &Path, digest: [u8; 32]) {
         let version = file_version_best_effort(path);
         let mut cache = lock_mutex(&self.cache);
@@ -750,6 +776,86 @@ impl ReadService {
         for key in cache_lookup_paths(path) {
             cache.entries.insert(key, index.clone());
         }
+        evict_old_indexes(&mut cache);
+    }
+
+    /// Zero-syscall variant of [`Self::remember_complete_digest`] for a path
+    /// that is already canonical and backed by a RAM-slab [`CachedFileVersion`].
+    pub(crate) fn remember_complete_digest_from_cached(
+        &self,
+        canonical: &Path,
+        version: &crate::project_index::CachedFileVersion,
+        digest: [u8; 32],
+    ) {
+        let version = FileVersion::from_cached_version(version);
+        let mut cache = lock_mutex(&self.cache);
+        cache.clock = cache.clock.wrapping_add(1);
+        let last_used = cache.clock;
+        cache.entries.insert(
+            canonical.to_path_buf(),
+            ReadIndex {
+                version,
+                checkpoints: vec![Checkpoint { line: 1, offset: 0 }],
+                last_used,
+                complete_digest: Some(digest),
+                read_progress: None,
+                cached_digest_progress: None,
+            },
+        );
+        evict_old_indexes(&mut cache);
+    }
+
+    /// Batched zero-syscall variant acquiring the read-cache mutex once for all
+    /// already-canonical entries (used by `readMany`).
+    pub(crate) fn remember_complete_digests_from_cached(
+        &self,
+        entries: &[(&Path, &crate::project_index::CachedFileVersion, [u8; 32])],
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut cache = lock_mutex(&self.cache);
+        for &(canonical, version, digest) in entries {
+            cache.clock = cache.clock.wrapping_add(1);
+            let last_used = cache.clock;
+            cache.entries.insert(
+                canonical.to_path_buf(),
+                ReadIndex {
+                    version: FileVersion::from_cached_version(version),
+                    checkpoints: vec![Checkpoint { line: 1, offset: 0 }],
+                    last_used,
+                    complete_digest: Some(digest),
+                    read_progress: None,
+                    cached_digest_progress: None,
+                },
+            );
+        }
+        evict_old_indexes(&mut cache);
+    }
+
+    /// Zero-syscall variant reusing the post-write [`FastStamp`] already
+    /// captured by `write` or `patch`.
+    pub(crate) fn remember_complete_digest_with_stamp(
+        &self,
+        canonical: &Path,
+        stamp: &FastStamp,
+        digest: [u8; 32],
+    ) {
+        let version = FileVersion::from_fast_stamp(stamp);
+        let mut cache = lock_mutex(&self.cache);
+        cache.clock = cache.clock.wrapping_add(1);
+        let last_used = cache.clock;
+        cache.entries.insert(
+            canonical.to_path_buf(),
+            ReadIndex {
+                version,
+                checkpoints: vec![Checkpoint { line: 1, offset: 0 }],
+                last_used,
+                complete_digest: Some(digest),
+                read_progress: None,
+                cached_digest_progress: None,
+            },
+        );
         evict_old_indexes(&mut cache);
     }
 
@@ -1049,6 +1155,7 @@ fn cache_lookup_paths(path: &Path) -> Vec<PathBuf> {
     }
 }
 
+#[cfg(test)]
 fn file_version_best_effort(path: &Path) -> FileVersion {
     let opened = path
         .canonicalize()
@@ -1100,6 +1207,9 @@ fn dependency_from_cached(
 }
 
 fn try_read_via_slab(canonical: &Path) -> Option<Arc<crate::project_index::CachedFile>> {
+    if std::fs::canonicalize(canonical).ok().as_deref() != Some(canonical) {
+        return None;
+    }
     let meta = std::fs::symlink_metadata(canonical).ok()?;
     if meta.file_type().is_symlink()
         || !meta.is_file()
@@ -1109,7 +1219,7 @@ fn try_read_via_slab(canonical: &Path) -> Option<Arc<crate::project_index::Cache
     }
     let daemon = crate::project_index::existing_for_path(canonical)?;
     let cached = daemon.read_file_cached_with_meta(canonical, &meta).ok()??;
-    if cached.text.as_bytes().contains(&0) {
+    if cached.has_nul {
         return None;
     }
     Some(cached)
@@ -1296,11 +1406,11 @@ fn render_compact_delta(
     }
 
     let rendered = format!(
-        "[delta since previous read (file modified); {} hunk(s); pass raw:true for full text]\n{}",
+        "[delta since previous read; {} hunk(s); raw:true for full]\n{}",
         spans.len(),
         hunks.trim_end_matches('\n')
     );
-    (rendered.len() <= (full_output_bytes.saturating_mul(2)) / 5).then_some(rendered)
+    (rendered.len() <= (full_output_bytes.saturating_mul(65)) / 100).then_some(rendered)
 }
 
 #[cfg(test)]
@@ -1467,7 +1577,9 @@ mod tests {
             .smart_unbounded_overview(&canonical, None)
             .expect("overview")
             .expect("large rust file should yield smart overview");
-        assert!(overview.contains("[smart read: 2100 lines; structural outline + lines 1-120"));
+        assert!(overview.contains(&format!(
+            "[smart read: 2100 lines; structural outline + lines 1-{SMART_READ_PREVIEW_LINES}"
+        )));
         assert!(overview.contains("helper_700"));
         assert!(overview.contains("    arg + 1\n"));
         assert!(!overview.contains("    arg + 200\n"));
@@ -1488,7 +1600,14 @@ mod tests {
             .read_file_range_resolved(&canonical, 1, None, false, None)
             .expect("v1");
         assert!(service
-            .maybe_compact_delta(&canonical, p1.first_line, &p1.records, p1.output.len(), false)
+            .maybe_compact_delta(
+                &canonical,
+                &p1.dependency.stamp,
+                p1.first_line,
+                &p1.records,
+                p1.output.len(),
+                false,
+            )
             .is_none());
 
         let mut mod_lines = orig_lines;
@@ -1499,7 +1618,14 @@ mod tests {
             .read_file_range_resolved(&canonical, 1, None, false, None)
             .expect("v2");
         let delta = service
-            .maybe_compact_delta(&canonical, p2.first_line, &p2.records, p2.output.len(), false)
+            .maybe_compact_delta(
+                &canonical,
+                &p2.dependency.stamp,
+                p2.first_line,
+                &p2.records,
+                p2.output.len(),
+                false,
+            )
             .expect("small local edit should produce compact delta");
         assert!(delta.contains("[delta since previous read"));
         assert!(delta.contains("-line 41"));
@@ -1512,8 +1638,55 @@ mod tests {
             .read_file_range_resolved(&canonical, 1, None, false, None)
             .expect("v3");
         assert!(service
-            .maybe_compact_delta(&canonical, p3.first_line, &p3.records, p3.output.len(), true)
+            .maybe_compact_delta(
+                &canonical,
+                &p3.dependency.stamp,
+                p3.first_line,
+                &p3.records,
+                p3.output.len(),
+                true,
+            )
             .is_none());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn remember_complete_digest_from_cached_and_batched_work_without_disk_io() {
+        let service = ReadService::default();
+        // Synthetic non-existent canonical paths prove zero syscalls are needed.
+        let p1 = PathBuf::from("/nonexistent/slim-zero-syscall-a.rs");
+        let p2 = PathBuf::from("/nonexistent/slim-zero-syscall-b.rs");
+        let p3 = PathBuf::from("/nonexistent/slim-zero-syscall-c.rs");
+        let v1 = crate::project_index::CachedFileVersion {
+            len: 12,
+            modified: Some(SystemTime::UNIX_EPOCH),
+            dev_id: Some(1),
+            file_id: Some(101),
+        };
+        let v2 = crate::project_index::CachedFileVersion {
+            len: 24,
+            modified: Some(SystemTime::UNIX_EPOCH),
+            dev_id: Some(1),
+            file_id: Some(102),
+        };
+        let d1 = [0x11u8; 32];
+        let d2 = [0x22u8; 32];
+        let d3 = [0x33u8; 32];
+
+        service.remember_complete_digest_from_cached(&p1, &v1, d1);
+        assert_eq!(service.complete_digest(&p1), Some(d1));
+
+        service.remember_complete_digests_from_cached(&[
+            (p2.as_path(), &v2, d2),
+            (p3.as_path(), &v1, d3),
+        ]);
+        assert_eq!(service.complete_digest(&p2), Some(d2));
+        assert_eq!(service.complete_digest(&p3), Some(d3));
+
+        // Stamp-based variant (used right after write/patch) also needs zero syscalls.
+        let stamp = FastStamp::from_cached_version(&v2);
+        let d4 = [0x44u8; 32];
+        service.remember_complete_digest_with_stamp(&p1, &stamp, d4);
+        assert_eq!(service.complete_digest(&p1), Some(d4));
     }
 }

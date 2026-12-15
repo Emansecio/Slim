@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 
 use crate::tools::outline::{extract_outline, OutlineSymbol};
 
-/// Total RAM budget per project for cached UTF-8 file contents (128 MiB).
-pub const MAX_SLAB_BYTES: usize = 128 * 1024 * 1024;
+/// Total RAM budget per project for cached UTF-8 file contents (48 MiB).
+pub const MAX_SLAB_BYTES: usize = 48 * 1024 * 1024;
 /// Individual file size cap for caching in the slab (2 MiB).
 pub const MAX_SLAB_FILE_BYTES: usize = 2 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
@@ -64,6 +64,8 @@ pub struct CachedFile {
     pub text: Arc<str>,
     pub line_starts: Arc<[u32]>,
     pub sha256: [u8; 32],
+    /// Precomputed NUL-byte check so slab reads verify binary safety in O(1).
+    pub has_nul: bool,
     outline: OnceLock<Arc<[OutlineSymbol]>>,
 }
 
@@ -72,6 +74,17 @@ impl CachedFile {
         let mut hasher = Sha256::new();
         hasher.update(text.as_bytes());
         let sha256: [u8; 32] = hasher.finalize().into();
+        Self::from_utf8_with_sha256(path, version, text, sha256)
+    }
+
+    pub(crate) fn from_utf8_with_sha256(
+        path: PathBuf,
+        version: CachedFileVersion,
+        text: String,
+        sha256: [u8; 32],
+    ) -> Self {
+        let bytes = text.as_bytes();
+        let has_nul = memchr::memchr(0, bytes).is_some();
         let line_starts = compute_line_starts(&text);
         Self {
             path,
@@ -79,6 +92,7 @@ impl CachedFile {
             text: Arc::from(text),
             line_starts: Arc::from(line_starts),
             sha256,
+            has_nul,
             outline: OnceLock::new(),
         }
     }
@@ -101,14 +115,14 @@ impl CachedFile {
         }))
     }
 
-    /// Returns a 1-based line slice (`start_line..=end_line`) if within bounds.
-    pub fn line_slice(&self, start_line: usize, end_line: usize) -> &str {
+    /// Returns the byte range in `self.text` covering 1-based lines `start_line..=end_line`.
+    pub fn line_byte_range(&self, start_line: usize, end_line: usize) -> std::ops::Range<usize> {
         if self.text.is_empty() || start_line == 0 || end_line < start_line {
-            return "";
+            return 0..0;
         }
         let total = self.line_starts.len();
         if start_line > total {
-            return "";
+            return 0..0;
         }
         let start_byte = self.line_starts[start_line - 1] as usize;
         let end_byte = if end_line >= total {
@@ -116,7 +130,17 @@ impl CachedFile {
         } else {
             self.line_starts[end_line] as usize
         };
-        self.text.get(start_byte..end_byte).unwrap_or("")
+        if start_byte <= end_byte && end_byte <= self.text.len() {
+            start_byte..end_byte
+        } else {
+            0..0
+        }
+    }
+
+    /// Returns a 1-based line slice (`start_line..=end_line`) if within bounds.
+    pub fn line_slice(&self, start_line: usize, end_line: usize) -> &str {
+        let range = self.line_byte_range(start_line, end_line);
+        self.text.get(range).unwrap_or("")
     }
 }
 
@@ -142,6 +166,11 @@ struct SlabSlot {
     file: Arc<CachedFile>,
     last_used: u64,
     bytes: usize,
+    verified_gen: u64,
+    /// True only when this slot was populated synchronously by `notify_local_write`,
+    /// so FSEvents echo suppression never mistakes an external write read/warmed
+    /// ahead of FSEvents delivery for a local write echo.
+    from_local_write: bool,
 }
 
 /// Bounded LRU cache of [`CachedFile`] entries shared by all sessions of a project.
@@ -151,6 +180,7 @@ pub(crate) struct FileSlab {
     total_bytes: usize,
     max_bytes: usize,
     clock: u64,
+    unstat_gen: u64,
     hits: u64,
     misses: u64,
 }
@@ -162,9 +192,18 @@ impl FileSlab {
             total_bytes: 0,
             max_bytes,
             clock: 0,
+            unstat_gen: 0,
             hits: 0,
             misses: 0,
         }
+    }
+
+    pub(crate) fn invalidate_unstat(&mut self) {
+        self.unstat_gen = self.unstat_gen.saturating_add(1);
+    }
+
+    pub(crate) fn contains_key(&self, path: &Path) -> bool {
+        self.entries.contains_key(path)
     }
 
     pub(crate) fn stats(&self) -> (usize, usize, u64, u64) {
@@ -177,7 +216,15 @@ impl FileSlab {
         path: &Path,
         trust_watcher: bool,
     ) -> Option<Arc<CachedFile>> {
-        if !trust_watcher {
+        if trust_watcher {
+            if !self
+                .entries
+                .get(path)
+                .is_some_and(|slot| slot.verified_gen == self.unstat_gen)
+            {
+                return None;
+            }
+        } else {
             let meta = fs::metadata(path).ok()?;
             let current = CachedFileVersion::from_metadata(&meta);
             let matches = self
@@ -191,8 +238,12 @@ impl FileSlab {
         }
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
+        let unstat_gen = self.unstat_gen;
         if let Some(slot) = self.entries.get_mut(path) {
             slot.last_used = clock;
+            if !trust_watcher {
+                slot.verified_gen = unstat_gen;
+            }
             self.hits = self.hits.saturating_add(1);
             return Some(Arc::clone(&slot.file));
         }
@@ -216,12 +267,28 @@ impl FileSlab {
         }
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
+        let unstat_gen = self.unstat_gen;
         if let Some(slot) = self.entries.get_mut(path) {
             slot.last_used = clock;
+            slot.verified_gen = unstat_gen;
             self.hits = self.hits.saturating_add(1);
             return Some(Arc::clone(&slot.file));
         }
         None
+    }
+
+    /// True when `path` was synchronously populated by `notify_local_write`
+    /// and its cached version still matches on-disk `meta` (FSEvents echo).
+    pub(crate) fn matches_local_write_meta(&mut self, path: &Path, meta: &Metadata) -> bool {
+        let current = CachedFileVersion::from_metadata(meta);
+        if let Some(slot) = self.entries.get_mut(path) {
+            if slot.from_local_write && slot.file.version == current {
+                self.clock = self.clock.saturating_add(1);
+                slot.last_used = self.clock;
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn record_miss(&mut self) {
@@ -229,6 +296,14 @@ impl FileSlab {
     }
 
     pub(crate) fn insert(&mut self, file: Arc<CachedFile>) {
+        self.insert_with_origin(file, false);
+    }
+
+    pub(crate) fn insert_local_write(&mut self, file: Arc<CachedFile>) {
+        self.insert_with_origin(file, true);
+    }
+
+    fn insert_with_origin(&mut self, file: Arc<CachedFile>, from_local_write: bool) {
         let bytes = file.text.len();
         if bytes > MAX_SLAB_FILE_BYTES || bytes > self.max_bytes {
             self.remove(&file.path);
@@ -258,8 +333,35 @@ impl FileSlab {
                 file,
                 last_used: self.clock,
                 bytes,
+                verified_gen: self.unstat_gen,
+                from_local_write,
             },
         );
+    }
+
+    /// Opportunistically seeds the slab during background warmup without
+    /// overwriting existing entries or evicting user-read files.
+    pub(crate) fn seed_if_absent(&mut self, file: Arc<CachedFile>) -> bool {
+        let bytes = file.text.len();
+        if bytes > MAX_SLAB_FILE_BYTES
+            || self.entries.contains_key(&file.path)
+            || self.total_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            return false;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(
+            file.path.clone(),
+            SlabSlot {
+                file,
+                // Lowest LRU priority so warm-seeded files evict before hot reads.
+                last_used: 0,
+                bytes,
+                verified_gen: self.unstat_gen,
+                from_local_write: false,
+            },
+        );
+        true
     }
 
     pub(crate) fn remove(&mut self, path: &Path) {

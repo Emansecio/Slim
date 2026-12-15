@@ -1,4 +1,8 @@
 use super::governor::PendingCall;
+use super::tool_schedule::{
+    disjoint_ready_reads_for_mutations_with_context, is_serial_barrier_in_context,
+    phase1_snapshot_indices_ready_with_context, phase1_snapshot_indices_with_context,
+};
 use super::*;
 
 /// An executed batch, as `record_batch_results` consumes it.
@@ -33,6 +37,9 @@ struct BatchCtx<'a> {
     /// Prepared once per batch. Shared, not copied, with the pool futures,
     /// which must own their input.
     prepared: &'a [Arc<PreparedToolInvocation>],
+    /// Lazily memoized JSON object arguments shared across scheduling,
+    /// barrier checks, and MCP dispatch.
+    parsed_args: &'a super::tool_arguments::BatchParsedArgs,
 }
 
 /// Progress of one batch: a result slot per call, in call order.
@@ -78,6 +85,17 @@ struct PoolEnv {
     tools: ToolRegistry,
     code_intel: Option<Arc<dyn CodeIntelligence>>,
     cancellation: Option<CancellationToken>,
+    mode: crate::OperatingMode,
+    cwd: PathBuf,
+    mcp: Option<Arc<McpManager>>,
+    artifact_store: Option<ArtifactStore>,
+    sensitive_values: Arc<[String]>,
+    accepts_tool_result_images: bool,
+    skill_discovery: Option<DiscoveryResult>,
+    known_artifact_ids: Option<Arc<std::collections::HashSet<String>>>,
+    subagents: Option<SubagentRegistry>,
+    session_history_archive: Option<PathBuf>,
+    mcp_progress_tx: Option<tokio::sync::mpsc::Sender<(usize, crate::mcp::McpProgress)>>,
 }
 
 /// One call handed to the pool, owning what its future needs.
@@ -89,6 +107,13 @@ struct PoolJob {
     name: String,
     /// Redacted, as announced by `ToolStarted`.
     arguments: String,
+    /// Unredacted raw arguments for external tools (`skill`, `artifact_read`,
+    /// `history_recall`, `mcp`, `mcp__*`); empty for native workspace tools.
+    raw_arguments: String,
+    /// Memoized parsed JSON value for `mcp` gateway calls.
+    parsed_args: Option<Arc<Value>>,
+    /// Whether this MCP call is allowed under `mode` / `mcp_readonly_allowlist`.
+    mcp_allowed: bool,
     prepared: Arc<PreparedToolInvocation>,
     speculative: Option<SpeculativeReadEntry>,
 }
@@ -99,6 +124,45 @@ struct PoolRun {
     /// First journal failure of a `Mutation` wave, reported once every
     /// outcome is recorded. Always `None` for `ReadOnly`, which returns it.
     first_error: Option<ProviderError>,
+}
+
+fn is_inline_preparable_meta_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "codemode"
+            | "batch_code"
+            | "todo"
+            | "subagent"
+            | "subagent_control"
+            | "artifact_read"
+            | "history_recall"
+    )
+}
+
+fn finalize_prepared_invocation(
+    mode: crate::OperatingMode,
+    tuning_closed: bool,
+    shell_may_run: bool,
+    prepared: &mut PreparedToolInvocation,
+) {
+    // Parallel read and mutation waves execute `prepared` without
+    // the per-call dispatch below, so the refusal travels with it.
+    if let Some(refusal) = super::mode::code_mode_direct_refusal(mode, &prepared.name) {
+        prepared.reject(&refusal);
+    }
+    if tuning_closed && prepared.error.is_none() && prepared.is_tuning_patch() {
+        prepared.reject(TUNING_CLOSED_ERROR);
+    }
+    if shell_may_run {
+        if let Some(spec) = prepared.spec.as_mut() {
+            spec.cacheability = crate::tools::ToolCacheability::None;
+            spec.replay_policy = crate::tools::ToolReplayPolicy::Never;
+        }
+    }
+}
+
+fn speculative_fs_epoch_matches(before: u64, now: u64) -> bool {
+    before == 0 || now == 0 || before == now
 }
 
 /// Announces the start, runs the call and stamps its duration.
@@ -113,35 +177,74 @@ async fn run_pool_job(
         index,
         name,
         arguments,
+        raw_arguments,
+        parsed_args,
+        mcp_allowed,
         prepared,
         speculative,
     } = job;
+    let started_at = Instant::now();
+    let revision_before = env.tools.workspace_revision();
+    if env
+        .cancellation
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        if let Some(entry) = speculative {
+            entry.handle.abort();
+        }
+        return (
+            slot,
+            PoolOutcome {
+                outcome: ToolExecutionOutcome {
+                    result: ToolResult::fail(name, "cancelled before tool started"),
+                    receipt: ToolExecutionReceipt::unobserved(
+                        revision_before,
+                        env.tools.workspace_revision(),
+                        elapsed_micros(started_at),
+                    ),
+                },
+                duration_ms: elapsed_millis(started_at),
+                extra_artifacts: Vec::new(),
+            },
+        );
+    }
     let _ = started_tx
         .send(ToolStartedNotice { index, arguments })
         .await;
-    let started_at = Instant::now();
-    let revision_before = env.tools.workspace_revision();
-    let current_fs_epoch = prepared
-        .target_paths
-        .first()
-        .and_then(|p| crate::project_index::existing_for_path(p))
-        .map_or(0, |d| d.fs_epoch());
+    let mut extra_artifacts = Vec::new();
     let mut outcome = if name == "code_intel" {
+        let daemon = crate::project_index::existing_for_workspace(&prepared.canonical_workspace);
+        let current_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
         if let Some(entry) = speculative {
             let valid_pre = prepared.error.is_none()
                 && entry.revision_before == revision_before
-                && (entry.fs_epoch_before == 0 || current_fs_epoch == 0 || entry.fs_epoch_before == current_fs_epoch)
+                && speculative_fs_epoch_matches(entry.fs_epoch_before, current_fs_epoch)
                 && (entry.fingerprint.is_empty() || entry.fingerprint == prepared.canonical_fingerprint);
             if valid_pre {
-                if let Ok(Some(SpeculativeOutcome::CodeIntel {
+                let mut handle = entry.handle;
+                let awaited = tokio::select! {
+                    res = &mut handle => Some(res),
+                    _ = CancellationToken::cancelled_or_pending(env.cancellation.clone()) => {
+                        handle.abort();
+                        None
+                    }
+                };
+                if let Some(Ok(Some(SpeculativeOutcome::CodeIntel {
                     fingerprint,
                     mut result,
                     presentation,
-                })) = entry.handle.await
+                }))) = awaited
                 {
+                    let post_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
                     if fingerprint == prepared.canonical_fingerprint
                         && env.tools.workspace_revision() == revision_before
+                        && speculative_fs_epoch_matches(entry.fs_epoch_before, post_fs_epoch)
                         && result.success
+                        && !env
+                            .cancellation
+                            .as_ref()
+                            .is_some_and(CancellationToken::is_cancelled)
                     {
                         let admitted = super::native_code_intel::admit_code_intel_output(
                             &mut result,
@@ -159,8 +262,35 @@ async fn run_pool_job(
                                 )
                             },
                         }
+                    } else if env
+                        .cancellation
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        ToolExecutionOutcome {
+                            result: ToolResult::fail(name.clone(), "cancelled"),
+                            receipt: ToolExecutionReceipt::unobserved(
+                                revision_before,
+                                env.tools.workspace_revision(),
+                                elapsed_micros(started_at),
+                            ),
+                        }
                     } else {
                         code_intel_outcome(env, &prepared, started_at, revision_before).await
+                    }
+                } else if awaited.is_none()
+                    || env
+                        .cancellation
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                {
+                    ToolExecutionOutcome {
+                        result: ToolResult::fail(name.clone(), "cancelled"),
+                        receipt: ToolExecutionReceipt::unobserved(
+                            revision_before,
+                            env.tools.workspace_revision(),
+                            elapsed_micros(started_at),
+                        ),
                     }
                 } else {
                     code_intel_outcome(env, &prepared, started_at, revision_before).await
@@ -172,29 +302,145 @@ async fn run_pool_job(
         } else {
             code_intel_outcome(env, &prepared, started_at, revision_before).await
         }
+    } else if name == "skill" {
+        skill_pool_outcome(env, &prepared, raw_arguments, started_at, revision_before).await
+    } else if name == "artifact_read" {
+        artifact_read_pool_outcome(env, &prepared, raw_arguments, started_at, revision_before).await
+    } else if name == "history_recall" {
+        history_recall_pool_outcome(env, &prepared, raw_arguments, started_at, revision_before).await
+    } else if name == "mcp" || super::native_mcp_direct::is_direct_mcp_call(&name) {
+        let (mcp_outcome, blobs) = mcp_pool_outcome(
+            env,
+            index,
+            &name,
+            &raw_arguments,
+            parsed_args.as_deref(),
+            mcp_allowed,
+            &prepared,
+            started_at,
+            revision_before,
+        )
+        .await;
+        extra_artifacts = blobs;
+        mcp_outcome
     } else if let Some(entry) = speculative {
+        let daemon = crate::project_index::existing_for_workspace(&prepared.canonical_workspace);
+        let current_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
+        let current_git_epoch = daemon.as_ref().map_or(0, |d| d.git_dirty_epoch());
         if prepared.error.is_none()
             && (entry.fingerprint.is_empty() || entry.fingerprint == prepared.canonical_fingerprint)
             && entry.revision_before == revision_before
             && env.tools.workspace_revision() == entry.revision_before
-            && (entry.fs_epoch_before == 0 || current_fs_epoch == 0 || entry.fs_epoch_before == current_fs_epoch)
+            && speculative_fs_epoch_matches(entry.fs_epoch_before, current_fs_epoch)
+            && (name != "shell"
+                || speculative_fs_epoch_matches(entry.git_dirty_epoch_before, current_git_epoch))
         {
-            if let Ok(Some(SpeculativeOutcome::Native {
-                fingerprint: fp,
-                outcome: spec_outcome,
-            })) = entry.handle.await
-            {
-                if fp == prepared.canonical_fingerprint
-                    && env.tools.workspace_revision() == revision_before
-                    && spec_outcome.receipt.revision_before == revision_before
-                    && spec_outcome.result.success
-                {
-                    spec_outcome
-                } else {
-                    native_outcome(env, kind, &name, &prepared, started_at, revision_before).await
+            let mut handle = entry.handle;
+            let awaited = tokio::select! {
+                res = &mut handle => Some(res),
+                _ = CancellationToken::cancelled_or_pending(env.cancellation.clone()) => {
+                    handle.abort();
+                    None
                 }
-            } else {
-                native_outcome(env, kind, &name, &prepared, started_at, revision_before).await
+            };
+            match awaited {
+                Some(Ok(Some(SpeculativeOutcome::Native {
+                    fingerprint: fp,
+                    outcome: spec_outcome,
+                }))) => {
+                    let post_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
+                    if fp == prepared.canonical_fingerprint
+                        && env.tools.workspace_revision() == revision_before
+                        && spec_outcome.receipt.revision_before == revision_before
+                        && speculative_fs_epoch_matches(entry.fs_epoch_before, post_fs_epoch)
+                        && spec_outcome.result.success
+                        && !env
+                            .cancellation
+                            .as_ref()
+                            .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        spec_outcome
+                    } else if env
+                        .cancellation
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        ToolExecutionOutcome {
+                            result: ToolResult::fail(name.clone(), "cancelled"),
+                            receipt: ToolExecutionReceipt::unobserved(
+                                revision_before,
+                                env.tools.workspace_revision(),
+                                elapsed_micros(started_at),
+                            ),
+                        }
+                    } else {
+                        native_outcome(env, kind, &name, &prepared, started_at, revision_before).await
+                    }
+                }
+                Some(Ok(Some(SpeculativeOutcome::ReadOnlyShell {
+                    fingerprint: fp,
+                    outcome: spec_outcome,
+                }))) => {
+                    let post_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
+                    let post_git_epoch = daemon.as_ref().map_or(0, |d| d.git_dirty_epoch());
+                    if fp == prepared.canonical_fingerprint
+                        && env.tools.workspace_revision() == revision_before
+                        && spec_outcome.receipt.revision_before == revision_before
+                        && speculative_fs_epoch_matches(entry.fs_epoch_before, post_fs_epoch)
+                        && speculative_fs_epoch_matches(
+                            entry.git_dirty_epoch_before,
+                            post_git_epoch,
+                        )
+                        && spec_outcome.result.success
+                        && !env
+                            .cancellation
+                            .as_ref()
+                            .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        spec_outcome
+                    } else if env
+                        .cancellation
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        ToolExecutionOutcome {
+                            result: ToolResult::fail(name.clone(), "cancelled"),
+                            receipt: ToolExecutionReceipt::unobserved(
+                                revision_before,
+                                env.tools.workspace_revision(),
+                                elapsed_micros(started_at),
+                            ),
+                        }
+                    } else {
+                        native_outcome(env, kind, &name, &prepared, started_at, revision_before).await
+                    }
+                }
+                None => ToolExecutionOutcome {
+                    result: ToolResult::fail(name.clone(), "cancelled"),
+                    receipt: ToolExecutionReceipt::unobserved(
+                        revision_before,
+                        env.tools.workspace_revision(),
+                        elapsed_micros(started_at),
+                    ),
+                },
+                _ => {
+                    if env
+                        .cancellation
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        ToolExecutionOutcome {
+                            result: ToolResult::fail(name.clone(), "cancelled"),
+                            receipt: ToolExecutionReceipt::unobserved(
+                                revision_before,
+                                env.tools.workspace_revision(),
+                                elapsed_micros(started_at),
+                            ),
+                        }
+                    } else {
+                        native_outcome(env, kind, &name, &prepared, started_at, revision_before).await
+                    }
+                }
             }
         } else {
             entry.handle.abort();
@@ -215,7 +461,230 @@ async fn run_pool_job(
         PoolOutcome {
             outcome,
             duration_ms: elapsed_millis(started_at),
+            extra_artifacts,
         },
+    )
+}
+
+async fn skill_pool_outcome(
+    env: &PoolEnv,
+    prepared: &PreparedToolInvocation,
+    raw_arguments: String,
+    started_at: Instant,
+    revision_before: u64,
+) -> ToolExecutionOutcome {
+    let result = if let Some(error) = &prepared.error {
+        ToolResult::fail("skill", error.clone())
+    } else if env
+        .cancellation
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        ToolResult::fail("skill", "cancelled")
+    } else {
+        let mode = env.mode;
+        let cwd = env.cwd.clone();
+        let cached = env.skill_discovery.clone();
+        let native_work = env
+            .cancellation
+            .as_ref()
+            .map(CancellationToken::track_native_work);
+        tokio::task::spawn_blocking(move || {
+            let _work = native_work;
+            super::native_skill::run_skill_dispatch(mode, &cwd, &raw_arguments, cached)
+        })
+        .await
+        .unwrap_or_else(|error| ToolResult::fail("skill", format!("skill task failed: {error}")))
+    };
+    ToolExecutionOutcome {
+        result,
+        receipt: ToolExecutionReceipt::unobserved(
+            revision_before,
+            env.tools.workspace_revision(),
+            elapsed_micros(started_at),
+        ),
+    }
+}
+
+async fn artifact_read_pool_outcome(
+    env: &PoolEnv,
+    prepared: &PreparedToolInvocation,
+    raw_arguments: String,
+    started_at: Instant,
+    revision_before: u64,
+) -> ToolExecutionOutcome {
+    let result = if let Some(error) = &prepared.error {
+        ToolResult::fail("artifact_read", error.clone())
+    } else if env
+        .cancellation
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        ToolResult::fail("artifact_read", "cancelled")
+    } else {
+        let store = env.artifact_store.clone();
+        let accepts_images = env.accepts_tool_result_images;
+        let known_ids = env.known_artifact_ids.clone().unwrap_or_default();
+        let subagents = env.subagents.clone();
+        let native_work = env
+            .cancellation
+            .as_ref()
+            .map(CancellationToken::track_native_work);
+        match tokio::task::spawn_blocking(move || {
+            let _work = native_work;
+            super::native_artifact::read_artifact_standalone(
+                store.as_ref(),
+                accepts_images,
+                &known_ids,
+                subagents.as_ref(),
+                &raw_arguments,
+                16 * 1024,
+            )
+        })
+        .await
+        {
+            Ok(Ok((output, media))) => ToolResult {
+                name: "artifact_read".to_owned(),
+                success: true,
+                output,
+                artifact: None,
+                media,
+            },
+            Ok(Err(error)) => ToolResult::fail("artifact_read", error),
+            Err(error) => ToolResult::fail("artifact_read", format!("artifact_read task failed: {error}")),
+        }
+    };
+    ToolExecutionOutcome {
+        result,
+        receipt: ToolExecutionReceipt::unobserved(
+            revision_before,
+            env.tools.workspace_revision(),
+            elapsed_micros(started_at),
+        ),
+    }
+}
+
+async fn history_recall_pool_outcome(
+    env: &PoolEnv,
+    prepared: &PreparedToolInvocation,
+    raw_arguments: String,
+    started_at: Instant,
+    revision_before: u64,
+) -> ToolExecutionOutcome {
+    let result = if let Some(error) = &prepared.error {
+        ToolResult::fail("history_recall", error.clone())
+    } else if env
+        .cancellation
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        ToolResult::fail("history_recall", "cancelled")
+    } else {
+        let archive = env.session_history_archive.clone();
+        let native_work = env
+            .cancellation
+            .as_ref()
+            .map(CancellationToken::track_native_work);
+        match tokio::task::spawn_blocking(move || {
+            let _work = native_work;
+            super::native_history::run_history_recall_from_archive(archive.as_deref(), &raw_arguments)
+        })
+        .await
+        {
+            Ok(Ok(output)) => ToolResult::ok("history_recall", output),
+            Ok(Err(error)) => ToolResult::fail("history_recall", error),
+            Err(error) => ToolResult::fail("history_recall", format!("history_recall task failed: {error}")),
+        }
+    };
+    ToolExecutionOutcome {
+        result,
+        receipt: ToolExecutionReceipt::unobserved(
+            revision_before,
+            env.tools.workspace_revision(),
+            elapsed_micros(started_at),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn mcp_pool_outcome(
+    env: &PoolEnv,
+    index: usize,
+    name: &str,
+    raw_arguments: &str,
+    parsed_args: Option<&Value>,
+    mcp_allowed: bool,
+    prepared: &PreparedToolInvocation,
+    started_at: Instant,
+    revision_before: u64,
+) -> (ToolExecutionOutcome, Vec<crate::context::ArtifactHandle>) {
+    let (mut result, mut blobs) = if let Some(error) = &prepared.error {
+        (ToolResult::fail(name, error.clone()), Vec::new())
+    } else if !mcp_allowed {
+        (
+            ToolResult::fail(name, format!("{name} is only available in Auto mode")),
+            Vec::new(),
+        )
+    } else {
+        let cancellation = env
+            .cancellation
+            .as_ref()
+            .map(CancellationToken::mcp_cancellation)
+            .unwrap_or_default();
+        let render_env = super::native_mcp::render::RenderEnv {
+            store: env.artifact_store.as_ref(),
+            secrets: &env.sensitive_values,
+            accepts_tool_result_images: env.accepts_tool_result_images,
+        };
+        let progress = env.mcp_progress_tx.as_ref().map(|tx| {
+            let (sink, mut updates) = super::native_mcp::progress_channel();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                while let Some(update) = updates.recv().await {
+                    if tx.send((index, update)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            sink
+        });
+        super::native_mcp_direct::run_mcp_route(
+            env.mcp.clone(),
+            name,
+            raw_arguments,
+            cancellation,
+            progress,
+            &render_env,
+        )
+        .await
+    };
+    if result.success {
+        super::native_mcp::register_mcp_image_paths_async(&env.tools, &result.output).await;
+    }
+    let is_resource_listing = name == "mcp"
+        && parsed_args.is_some_and(|v| {
+            v.get("resources").and_then(Value::as_bool) == Some(true)
+                || v.get("resource_templates").and_then(Value::as_bool) == Some(true)
+        });
+    blobs.extend(
+        super::native_mcp::bound_mcp_output_with_store(
+            &env.sensitive_values,
+            env.artifact_store.clone(),
+            &mut result,
+            !is_resource_listing,
+        )
+        .await,
+    );
+    (
+        ToolExecutionOutcome {
+            result,
+            receipt: ToolExecutionReceipt::unobserved(
+                revision_before,
+                env.tools.workspace_revision(),
+                elapsed_micros(started_at),
+            ),
+        },
+        blobs,
     )
 }
 
@@ -249,7 +718,73 @@ async fn code_intel_outcome(
     }
 }
 
-/// Runs a native tool on the blocking pool. The cancellation token tracks the
+/// Executes a prepared native tool directly on the async worker without
+/// hopping to `tokio::task::spawn_blocking` (and without allocating an unused
+/// progress channel) when served from the evidence cache or from a hot
+/// `ProjectIndexDaemon` RAM slab entry (`read` / `list`).
+fn try_execute_native_inline(
+    tools: &ToolRegistry,
+    prepared: &PreparedToolInvocation,
+    cancellation: Option<&CancellationToken>,
+) -> Option<ToolExecutionOutcome> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return None;
+    }
+    let observed_workspace = prepared
+        .spec
+        .is_some_and(|spec| spec.dependency_scope == crate::tools::ToolDependencyScope::ObservedWorkspace);
+    if !observed_workspace {
+        if let Some(outcome) = tools.try_lookup_cached_evidence(prepared) {
+            return Some(outcome);
+        }
+    }
+    if prepared.error.is_some() || prepared.target_paths.len() != 1 {
+        return None;
+    }
+    let abs = &prepared.target_paths[0];
+    let slab_hot = match (prepared.name.as_str(), &prepared.arguments) {
+        (
+            "read",
+            PreparedToolArguments::Read {
+                offset,
+                max_lines,
+                outline: false,
+                raw,
+                ranges,
+                symbols,
+            },
+        ) if ranges.is_empty() && symbols.is_empty() => {
+            crate::project_index::existing_for_path(abs)
+                .and_then(|daemon| daemon.peek_file_cached(abs))
+                .is_some_and(|cached| {
+                    !cached.has_nul
+                        && cached.text.len() <= 256 * 1024
+                        && (prepared.mode == crate::OperatingMode::Code
+                            || *raw
+                            || *offset > 1
+                            || max_lines.is_some()
+                            || cached.text.len() <= 10 * 1024)
+                        && crate::provider::image_limits::detect_image_media_type(
+                            cached.text.as_bytes(),
+                        )
+                        .is_none()
+                })
+        }
+        ("list", PreparedToolArguments::List { cursor: None, .. }) => {
+            crate::project_index::existing_for_path(abs)
+                .and_then(|daemon| daemon.peek_dir_raw_cached(abs))
+                .is_some()
+        }
+        _ => false,
+    };
+    if !slab_hot {
+        return None;
+    }
+    Some(tools.execute_prepared_with_cancellation_and_progress(prepared, cancellation, |_| {}))
+}
+
+/// Runs a native tool on the blocking pool (or inline on the async worker for
+/// evidence-cache and hot RAM-slab hits). The cancellation token tracks the
 /// work until the blocking task really stops; a task that fails to join
 /// becomes a failed result instead of aborting the segment.
 async fn native_outcome(
@@ -260,6 +795,10 @@ async fn native_outcome(
     started_at: Instant,
     revision_before: u64,
 ) -> ToolExecutionOutcome {
+    if let Some(outcome) = try_execute_native_inline(&env.tools, prepared, env.cancellation.as_ref())
+    {
+        return outcome;
+    }
     let native_work = env
         .cancellation
         .as_ref()
@@ -484,7 +1023,7 @@ impl Runtime {
             repeated_failure_in_batch |= repeated_failure;
         }
         let mut elided = false;
-        if mutation_succeeded && allow_elision {
+        if (mutation_succeeded || !self.prompt_cache_active) && allow_elision {
             let write_penalty = self.cache_write_penalty.max(1);
             let elision =
                 elide_superseded_tool_outputs_with_penalty(messages, write_penalty);
@@ -513,52 +1052,97 @@ impl Runtime {
         cwd: &Path,
         calls: &[ProviderToolCall],
     ) -> Result<Vec<PreparedToolInvocation>, ProviderError> {
-        let tools = self.tools.clone();
-        let cwd = cwd.to_path_buf();
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all_inline = calls
+            .iter()
+            .all(|call| is_inline_preparable_meta_tool(&call.name));
+        if all_inline && calls.len() == 1 {
+            let mut prepared = self.tools.prepare_invocation(
+                mode,
+                cwd,
+                &calls[0].name,
+                &calls[0].arguments,
+            );
+            finalize_prepared_invocation(
+                mode,
+                self.tuning_closed,
+                self.shell_jobs.running(),
+                &mut prepared,
+            );
+            return Ok(vec![prepared]);
+        }
         // Identical (name, arguments) pairs prepare identically within a batch
         // and are aliased to one execution: prepare each once, expand by clone.
+        // Reuse any invocation already prepared by `StreamSpeculator` during
+        // streaming so `spawn_blocking` is skipped when all calls hit.
+        let revision_now = self.tools.workspace_revision();
+        let mut reused: Vec<Option<Arc<PreparedToolInvocation>>> = Vec::with_capacity(calls.len());
         let mut index_of: std::collections::HashMap<(&str, &str), usize> =
             std::collections::HashMap::with_capacity(calls.len());
         let mut distinct = Vec::with_capacity(calls.len());
-        let mut remap = Vec::with_capacity(calls.len());
+        let mut remap: Vec<Option<usize>> = Vec::with_capacity(calls.len());
         for call in calls {
+            let spec_hit = self
+                .speculative_prepared
+                .get(&call.id)
+                .filter(|entry| {
+                    entry.mode == mode
+                        && entry.cwd == cwd
+                        && entry.name == call.name
+                        && entry.arguments == call.arguments
+                        && entry.revision_before == revision_now
+                })
+                .map(|entry| Arc::clone(&entry.prepared));
+            if let Some(hit) = spec_hit {
+                reused.push(Some(hit));
+                remap.push(None);
+                continue;
+            }
+            reused.push(None);
             if let Some(&found) = index_of.get(&(call.name.as_str(), call.arguments.as_str())) {
-                remap.push(found);
+                remap.push(Some(found));
             } else {
                 index_of.insert(
                     (call.name.as_str(), call.arguments.as_str()),
                     distinct.len(),
                 );
                 distinct.push((call.name.clone(), call.arguments.clone()));
-                remap.push(distinct.len() - 1);
+                remap.push(Some(distinct.len() - 1));
             }
         }
-        let prepared =
+        let prepared = if distinct.is_empty() {
+            Vec::new()
+        } else if all_inline {
+            self.tools.prepare_invocations(mode, cwd, &distinct)
+        } else {
+            let tools = self.tools.clone();
+            let cwd = cwd.to_path_buf();
             tokio::task::spawn_blocking(move || tools.prepare_invocations(mode, cwd, &distinct))
                 .await
                 .map_err(|error| ProviderError::InvalidResponse {
                     message: format!("tool preparation task failed: {error}"),
-                })?;
-        let shell_may_run =
-            self.shell_jobs.running() || calls.iter().any(|call| call.name == "shell");
-        Ok(remap
+                })?
+        };
+        let shell_may_run = self.shell_jobs.running()
+            || prepared.iter().any(|p| {
+                p.name == "shell"
+                    && !super::speculative::is_allowlisted_readonly_shell_prepared(p)
+            })
+            || reused.iter().flatten().any(|p| {
+                p.name == "shell"
+                    && !super::speculative::is_allowlisted_readonly_shell_prepared(p)
+            });
+        Ok(reused
             .into_iter()
-            .map(|index| {
-                let mut prepared = prepared[index].clone();
-                // Parallel read and mutation waves execute `prepared` without
-                // the per-call dispatch below, so the refusal travels with it.
-                if let Some(refusal) = super::mode::code_mode_direct_refusal(mode, &prepared.name) {
-                    prepared.reject(&refusal);
-                }
-                if self.tuning_closed && prepared.error.is_none() && prepared.is_tuning_patch() {
-                    prepared.reject(TUNING_CLOSED_ERROR);
-                }
-                if shell_may_run {
-                    if let Some(spec) = prepared.spec.as_mut() {
-                        spec.cacheability = crate::tools::ToolCacheability::None;
-                        spec.replay_policy = crate::tools::ToolReplayPolicy::Never;
-                    }
-                }
+            .zip(remap)
+            .map(|(hit, index)| {
+                let mut prepared = match hit {
+                    Some(arc) => (*arc).clone(),
+                    None => prepared[index.expect("non-hit call has distinct index")].clone(),
+                };
+                finalize_prepared_invocation(mode, self.tuning_closed, shell_may_run, &mut prepared);
                 prepared
             })
             .collect())
@@ -615,24 +1199,48 @@ impl Runtime {
         if calls.is_empty() || self.is_cancelled() {
             return Ok((Vec::new(), next_seq));
         }
+        if let Some(gate) = self.pause_gate.clone() {
+            let cancel = self.cancellation.clone().unwrap_or_default();
+            if !gate.wait_if_paused(&cancel).await {
+                return Err(ProviderError::Cancelled);
+            }
+        }
         self.presentation_sources.clear();
         let prepared = self
             .prepare_and_announce(mode, cwd, batch_id, calls, &mut next_seq)
             .await?;
+        let parsed_args = super::tool_arguments::BatchParsedArgs::new(calls.len());
         let ctx = BatchCtx {
             mode,
             cwd,
             batch_id,
             calls,
             prepared: &prepared,
+            parsed_args: &parsed_args,
         };
         let mut st = BatchState {
             results: vec![None; calls.len()],
             next_seq,
         };
-        // Independent snapshot reads run first so a read of an unrelated file
-        // does not wait on a mutation; results stay in call order.
-        let phase1 = phase1_snapshot_indices(&self.tools, ctx.prepared);
+        // Independent snapshot reads (including read-only MCP, skill,
+        // artifact_read, and history_recall) run first so unrelated reads do
+        // not wait on a mutation; results stay in call order.
+        let has_context_calls = ctx.calls.iter().any(|c| {
+            c.name == "mcp"
+                || super::native_mcp_direct::is_direct_mcp_call(&c.name)
+                || c.name == "subagent"
+        });
+        let phase1 = if has_context_calls {
+            phase1_snapshot_indices_with_context(
+                &self.tools,
+                ctx.prepared,
+                ctx.calls,
+                ctx.parsed_args,
+                self.mcp.as_deref(),
+            )
+        } else {
+            phase1_snapshot_indices(&self.tools, ctx.prepared)
+        };
         self.execute_read_only_tool_segment(&ctx, &mut st, governor, &phase1)
             .await?;
         let mut index = 0;
@@ -662,23 +1270,18 @@ impl Runtime {
                     probe += 1;
                 }
                 if cluster.len() >= 2 {
-                    for &ci in &cluster {
-                        push_runtime_event(
-                            &mut self.app,
-                            &mut st.next_seq,
-                            crate::EventKind::ToolAdmitted {
-                                batch_id: ctx.batch_id.into(),
-                                call_id: ctx.calls[ci].id.clone(),
-                                name: ctx.calls[ci].name.clone(),
-                            },
-                        )?;
-                    }
+                    let pending =
+                        self.admit_cluster(&ctx, &cluster, governor, &mut st.next_seq)?;
                     let outcomes = self
                         .execute_subagent_cluster(ctx.batch_id, ctx.calls, &cluster, &mut st.next_seq)
                         .await?;
-                    for (ci, res) in outcomes {
-                        st.results[ci] = Some(res);
-                    }
+                    self.settle_cluster(
+                        pending,
+                        outcomes,
+                        &mut st.results,
+                        governor,
+                        &mut st.next_seq,
+                    )?;
                     index += 1;
                     continue;
                 }
@@ -712,17 +1315,8 @@ impl Runtime {
                     }
                 }
                 if cluster.len() >= 2 {
-                    for &ci in &cluster {
-                        push_runtime_event(
-                            &mut self.app,
-                            &mut st.next_seq,
-                            crate::EventKind::ToolAdmitted {
-                                batch_id: ctx.batch_id.into(),
-                                call_id: ctx.calls[ci].id.clone(),
-                                name: ctx.calls[ci].name.clone(),
-                            },
-                        )?;
-                    }
+                    let pending =
+                        self.admit_cluster(&ctx, &cluster, governor, &mut st.next_seq)?;
                     let outcomes = self
                         .execute_direct_mcp_cluster(
                             ctx.mode,
@@ -732,9 +1326,13 @@ impl Runtime {
                             &mut st.next_seq,
                         )
                         .await?;
-                    for (ci, res) in outcomes {
-                        st.results[ci] = Some(res);
-                    }
+                    self.settle_cluster(
+                        pending,
+                        outcomes,
+                        &mut st.results,
+                        governor,
+                        &mut st.next_seq,
+                    )?;
                     index += 1;
                     continue;
                 }
@@ -750,12 +1348,24 @@ impl Runtime {
                 Vec::new()
             };
             if !mutation_wave.is_empty() {
-                let disjoint_reads = disjoint_ready_reads_for_mutations(
-                    &self.tools,
-                    ctx.prepared,
-                    &st.results,
-                    &mutation_wave,
-                );
+                let disjoint_reads = if has_context_calls {
+                    disjoint_ready_reads_for_mutations_with_context(
+                        &self.tools,
+                        ctx.prepared,
+                        ctx.calls,
+                        ctx.parsed_args,
+                        self.mcp.as_deref(),
+                        &st.results,
+                        &mutation_wave,
+                    )
+                } else {
+                    disjoint_ready_reads_for_mutations(
+                        &self.tools,
+                        ctx.prepared,
+                        &st.results,
+                        &mutation_wave,
+                    )
+                };
                 if mutation_wave.len() >= 2 || !disjoint_reads.is_empty() {
                     self.execute_combined_mutation_and_read_segment(
                         &ctx,
@@ -774,8 +1384,17 @@ impl Runtime {
                 break;
             }
             let finished = &ctx.prepared[index];
+            let finished_parsed = (finished.name == "mcp")
+                .then(|| {
+                    ctx.parsed_args
+                        .get(index, &ctx.calls[index].arguments)
+                        .map(Arc::as_ref)
+                })
+                .flatten();
             index += 1;
-            if is_file_mutation(finished) || is_serial_barrier(finished) {
+            if is_file_mutation(finished)
+                || is_serial_barrier_in_context(finished, finished_parsed, self.mcp.as_deref())
+            {
                 self.anticipate_ready_snapshots(&ctx, &mut st, governor)
                     .await?;
             }
@@ -800,9 +1419,55 @@ impl Runtime {
         let mut prepared = self
             .prepare_provider_tool_invocations(mode, cwd, calls)
             .await?;
-        self.run_guards.begin_batch();
-        for (call, prepared) in calls.iter().zip(prepared.iter_mut()) {
-            self.run_guards.admit(&call.id, prepared);
+        let needs_blocking_guards = prepared.iter().any(|item| {
+            if item.error.is_some() {
+                return false;
+            }
+            match &item.arguments {
+                PreparedToolArguments::Shell { .. } | PreparedToolArguments::Write { .. } => true,
+                PreparedToolArguments::Read {
+                    outline: false,
+                    ranges,
+                    symbols,
+                    ..
+                } if ranges.is_empty() && symbols.is_empty() => item
+                    .target_paths
+                    .first()
+                    .and_then(|abs| {
+                        crate::project_index::existing_for_path(abs)
+                            .and_then(|d| d.peek_file_cached(abs))
+                    })
+                    .is_none(),
+                _ => false,
+            }
+        });
+        if needs_blocking_guards {
+            let mut guards = std::mem::take(&mut self.run_guards);
+            let call_ids: Vec<String> = calls.iter().map(|c| c.id.clone()).collect();
+            let work = self
+                .cancellation
+                .as_ref()
+                .map(CancellationToken::track_native_work);
+            let (returned_guards, returned_prepared) =
+                tokio::task::spawn_blocking(move || {
+                    let _work = work;
+                    guards.begin_batch();
+                    for (call_id, p) in call_ids.iter().zip(prepared.iter_mut()) {
+                        guards.admit(call_id, p);
+                    }
+                    (guards, prepared)
+                })
+                .await
+                .map_err(|error| ProviderError::InvalidResponse {
+                    message: format!("run guards task failed: {error}"),
+                })?;
+            self.run_guards = returned_guards;
+            prepared = returned_prepared;
+        } else {
+            self.run_guards.begin_batch();
+            for (call, prepared) in calls.iter().zip(prepared.iter_mut()) {
+                self.run_guards.admit(&call.id, prepared);
+            }
         }
         for call in calls {
             push_runtime_event(
@@ -830,7 +1495,24 @@ impl Runtime {
         if self.is_cancelled() {
             return Ok(());
         }
-        let ready = phase1_snapshot_indices_ready(&self.tools, ctx.prepared, 0, &st.results);
+        let has_context_calls = ctx.calls.iter().any(|c| {
+            c.name == "mcp"
+                || super::native_mcp_direct::is_direct_mcp_call(&c.name)
+                || c.name == "subagent"
+        });
+        let ready = if has_context_calls {
+            phase1_snapshot_indices_ready_with_context(
+                &self.tools,
+                ctx.prepared,
+                ctx.calls,
+                ctx.parsed_args,
+                self.mcp.as_deref(),
+                0,
+                &st.results,
+            )
+        } else {
+            phase1_snapshot_indices_ready(&self.tools, ctx.prepared, 0, &st.results)
+        };
         if ready.len() >= 2 {
             self.execute_read_only_tool_segment(ctx, st, governor, &ready)
                 .await?;
@@ -913,6 +1595,11 @@ impl Runtime {
         else {
             return Ok(());
         };
+        if !self.pending_lsp_syncs.is_empty()
+            && indices.iter().any(|&index| ctx.calls[index].name == "code_intel")
+        {
+            self.drain_pending_lsp_syncs().await;
+        }
         let PoolRun { mut completed, .. } = self
             .drive_pool(
                 ctx,
@@ -971,6 +1658,11 @@ impl Runtime {
         else {
             return Ok(());
         };
+        if !self.pending_lsp_syncs.is_empty()
+            && indices.iter().any(|&index| ctx.calls[index].name == "code_intel")
+        {
+            self.drain_pending_lsp_syncs().await;
+        }
         let PoolRun {
             mut completed,
             first_error,
@@ -997,6 +1689,7 @@ impl Runtime {
                 }
             })
             .collect::<Vec<_>>();
+        let mut code_intel_sync_tasks = Vec::new();
         for (&index, outcome) in indices.iter().zip(&completed) {
             if let Some(presentation) = outcome.receipt.presentation.clone() {
                 self.presentation_sources.insert(
@@ -1005,14 +1698,18 @@ impl Runtime {
                 );
             }
             if mutation_indices.contains(&index) {
-                self.notify_code_intel_after_mutation(
+                if let Some(task) = self.prepare_code_intel_sync_task(
                     ctx.cwd,
-                    ToolInvocation::provider(ctx.batch_id, &ctx.calls[index]),
+                    &ctx.calls[index].name,
                     &ctx.prepared[index],
                     outcome,
-                )
-                .await;
+                ) {
+                    code_intel_sync_tasks.push(task);
+                }
             }
+        }
+        for task in code_intel_sync_tasks {
+            self.pending_lsp_syncs.spawn(task);
         }
         if let Some(error) = first_error {
             return Err(error);
@@ -1083,7 +1780,7 @@ impl Runtime {
         Ok(Some(pending_calls))
     }
 
-    /// Executes every non-alias call of a segment on the blocking pool, up to
+    /// Executes every non-alias call of a segment concurrently, up to
     /// `BATCH_CONCURRENCY` at a time, and records lifecycle events as
     /// outcomes stream in.
     async fn drive_pool(
@@ -1094,10 +1791,87 @@ impl Runtime {
         kind: SegmentKind,
         next_seq: &mut u64,
     ) -> Result<PoolRun, ProviderError> {
+        let mut has_mcp_jobs = false;
+        let mut has_skill_jobs = false;
+        let mut has_artifact_read_jobs = false;
+        let mut has_history_recall_jobs = false;
+        for (slot, &index) in indices.iter().enumerate() {
+            if alias_of[slot] != slot {
+                continue;
+            }
+            let name = ctx.calls[index].name.as_str();
+            if name == "mcp" || super::native_mcp_direct::is_direct_mcp_call(name) {
+                has_mcp_jobs = true;
+            } else if name == "skill" {
+                has_skill_jobs = true;
+            } else if name == "artifact_read" {
+                has_artifact_read_jobs = true;
+            } else if name == "history_recall" {
+                has_history_recall_jobs = true;
+            }
+        }
+        let mcp_secrets_gen = if has_mcp_jobs {
+            self.sync_mcp_secrets_from(None)
+        } else {
+            None
+        };
+        let skill_discovery = if has_skill_jobs {
+            self.cached_skill_discovery(ctx.cwd)
+        } else {
+            None
+        };
+        let known_artifact_ids = if has_artifact_read_jobs {
+            let events = self.app.events();
+            if events.len() < self.known_artifact_scan_offset {
+                self.known_artifact_ids = self.restored_artifact_ids.clone();
+                self.known_artifact_scan_offset = 0;
+            }
+            for event in &events[self.known_artifact_scan_offset..] {
+                if let crate::EventKind::ArtifactStored { id, .. } = &event.kind {
+                    self.known_artifact_ids.insert(id.clone());
+                }
+            }
+            self.known_artifact_scan_offset = events.len();
+            for id in &self.restored_artifact_ids {
+                if !self.known_artifact_ids.contains(id) {
+                    self.known_artifact_ids.insert(id.clone());
+                }
+            }
+            Some(Arc::new(self.known_artifact_ids.clone()))
+        } else {
+            None
+        };
+        let (mcp_progress_tx, mut mcp_progress_rx) = if has_mcp_jobs {
+            let (tx, rx) = tokio::sync::mpsc::channel::<(usize, crate::mcp::McpProgress)>(32);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let env = PoolEnv {
             tools: self.tools.clone(),
             code_intel: self.code_intel.clone(),
             cancellation: self.cancellation.clone(),
+            mode: ctx.mode,
+            cwd: ctx.cwd.to_path_buf(),
+            mcp: has_mcp_jobs.then(|| self.mcp.clone()).flatten(),
+            artifact_store: (has_mcp_jobs || has_artifact_read_jobs)
+                .then(|| self.artifact_store.clone())
+                .flatten(),
+            sensitive_values: if has_mcp_jobs {
+                Arc::from(self.sensitive_values.0.as_slice())
+            } else {
+                Arc::from(Vec::<String>::new())
+            },
+            accepts_tool_result_images: self.accepts_tool_result_images,
+            skill_discovery,
+            known_artifact_ids,
+            subagents: has_artifact_read_jobs
+                .then(|| self.subagents.clone())
+                .flatten(),
+            session_history_archive: has_history_recall_jobs
+                .then(|| self.session_history_archive.clone())
+                .flatten(),
+            mcp_progress_tx,
         };
         for (slot, &index) in indices.iter().enumerate() {
             if alias_of[slot] != slot {
@@ -1110,15 +1884,72 @@ impl Runtime {
             .iter()
             .enumerate()
             .filter(|&(slot, _)| alias_of[slot] == slot)
-            .map(|(slot, &index)| PoolJob {
-                slot,
-                index,
-                name: ctx.calls[index].name.clone(),
-                arguments: self.redact_sensitive(&ctx.calls[index].arguments),
-                prepared: Arc::clone(&ctx.prepared[index]),
-                speculative: self.speculative_reads.remove(&ctx.calls[index].id),
+            .map(|(slot, &index)| {
+                let call = &ctx.calls[index];
+                let is_mcp = call.name == "mcp"
+                    || super::native_mcp_direct::is_direct_mcp_call(&call.name);
+                let is_external = is_mcp
+                    || matches!(
+                        call.name.as_str(),
+                        "skill" | "artifact_read" | "history_recall"
+                    );
+                let parsed_args = (call.name == "mcp")
+                    .then(|| ctx.parsed_args.get_cloned(index, &call.arguments))
+                    .flatten();
+                let mcp_allowed = if is_mcp {
+                    let allowed = self.is_mcp_call_allowed(ctx.mode, &call.name, &call.arguments);
+                    if allowed && ctx.prepared[index].error.is_none() {
+                        self.promote_mcp_direct_tool(&call.name, parsed_args.as_deref());
+                    }
+                    allowed
+                } else {
+                    false
+                };
+                PoolJob {
+                    slot,
+                    index,
+                    name: call.name.clone(),
+                    arguments: self.redact_sensitive(&call.arguments),
+                    raw_arguments: if is_external {
+                        call.arguments.clone()
+                    } else {
+                        String::new()
+                    },
+                    parsed_args,
+                    mcp_allowed,
+                    prepared: Arc::clone(&ctx.prepared[index]),
+                    speculative: self.speculative_reads.remove(&call.id),
+                }
             })
             .collect::<Vec<_>>();
+        struct DeferWaveSyncGuard {
+            journal: Option<Arc<std::sync::Mutex<crate::session::ManualRunJournal>>>,
+            active: bool,
+        }
+        impl Drop for DeferWaveSyncGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    if let Some(journal) = &self.journal {
+                        if let Ok(mut guard) = lock_journal(journal) {
+                            guard.set_defer_wave_sync(false);
+                        }
+                    }
+                    self.active = false;
+                }
+            }
+        }
+        let coalesce_mutation_sync = matches!(kind, SegmentKind::Mutation) && jobs.len() >= 2;
+        if coalesce_mutation_sync {
+            if let Some(journal) = &self.app.run_journal {
+                if let Ok(mut guard) = lock_journal(journal) {
+                    guard.set_defer_wave_sync(true);
+                }
+            }
+        }
+        let mut defer_wave_guard = DeferWaveSyncGuard {
+            journal: self.app.run_journal.clone(),
+            active: coalesce_mutation_sync,
+        };
         let (started_tx, mut started_rx) =
             tokio::sync::mpsc::channel::<ToolStartedNotice>(indices.len().max(1));
         let mut outcomes = futures_util::stream::iter(
@@ -1133,28 +1964,105 @@ impl Runtime {
         loop {
             let next = tokio::select! {
                 Some(notice) = started_rx.recv() => {
-                    push_tool_started_notice(
+                    if let Err(error) = push_tool_started_notice(
                         &mut self.app,
                         next_seq,
                         ctx.batch_id,
                         ctx.calls,
                         notice,
-                    )?;
+                    ) {
+                        if let Some(cancellation) = &self.cancellation {
+                            cancellation.cancel();
+                        }
+                        if kind.fails_fast() {
+                            return Err(error);
+                        }
+                        first_error.get_or_insert(error);
+                    }
+                    continue;
+                }
+                Some((call_idx, update)) = async {
+                    match mcp_progress_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let preview = super::native_mcp::progress_preview(&update);
+                    let inv = ToolInvocation::provider(ctx.batch_id, &ctx.calls[call_idx]);
+                    if let Err(error) = push_tool_progress(
+                        &mut self.app,
+                        next_seq,
+                        &self.sensitive_values.0,
+                        inv,
+                        &preview,
+                    ) {
+                        if let Some(cancellation) = &self.cancellation {
+                            cancellation.cancel();
+                        }
+                        if kind.fails_fast() {
+                            return Err(error);
+                        }
+                        first_error.get_or_insert(error);
+                    }
                     continue;
                 }
                 next = outcomes.next() => next,
             };
-            drain_tool_started_notices(
+            if let Err(error) = drain_tool_started_notices(
                 &mut self.app,
                 next_seq,
                 ctx.batch_id,
                 ctx.calls,
                 &mut started_rx,
-            )?;
+            ) {
+                if let Some(cancellation) = &self.cancellation {
+                    cancellation.cancel();
+                }
+                if kind.fails_fast() {
+                    return Err(error);
+                }
+                first_error.get_or_insert(error);
+            }
+            if let Some(rx) = mcp_progress_rx.as_mut() {
+                while let Ok((call_idx, update)) = rx.try_recv() {
+                    let preview = super::native_mcp::progress_preview(&update);
+                    let inv = ToolInvocation::provider(ctx.batch_id, &ctx.calls[call_idx]);
+                    if let Err(error) = push_tool_progress(
+                        &mut self.app,
+                        next_seq,
+                        &self.sensitive_values.0,
+                        inv,
+                        &preview,
+                    ) {
+                        if let Some(cancellation) = &self.cancellation {
+                            cancellation.cancel();
+                        }
+                        if kind.fails_fast() {
+                            return Err(error);
+                        }
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
             let Some((slot, mut pool)) = next else {
                 break;
             };
-            pool.outcome.result.output = self.redact_sensitive(&pool.outcome.result.output);
+            if has_mcp_jobs {
+                self.sync_mcp_secrets_from(mcp_secrets_gen);
+            }
+            for handle in pool.extra_artifacts.drain(..) {
+                let carrier = ToolResult {
+                    artifact: Some(handle),
+                    ..ToolResult::ok("mcp", "")
+                };
+                if let Err(error) = self.record_existing_artifact(&carrier, next_seq) {
+                    if kind.fails_fast() {
+                        return Err(error);
+                    }
+                    first_error.get_or_insert(error);
+                }
+            }
+            self.redact_sensitive_in_place(&mut pool.outcome.result.output);
             if let Err(error) = self.emit_pool_completion(
                 ctx.batch_id,
                 &ctx.calls[indices[slot]].id,
@@ -1172,13 +2080,30 @@ impl Runtime {
             }
             completed[slot] = Some(pool.outcome);
         }
-        drain_tool_started_notices(
+        if coalesce_mutation_sync {
+            defer_wave_guard.active = false;
+            if let Some(journal) = &self.app.run_journal {
+                let flush_res = lock_journal(journal).and_then(|mut guard| {
+                    guard.set_defer_wave_sync(false);
+                    guard.sync_barrier().map_err(journal_error)
+                });
+                if let Err(error) = flush_res {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Err(error) = drain_tool_started_notices(
             &mut self.app,
             next_seq,
             ctx.batch_id,
             ctx.calls,
             &mut started_rx,
-        )?;
+        ) {
+            if kind.fails_fast() {
+                return Err(error);
+            }
+            first_error.get_or_insert(error);
+        }
         Ok(PoolRun {
             completed,
             first_error,
@@ -1298,6 +2223,54 @@ impl Runtime {
         Ok(())
     }
 
+    fn admit_cluster(
+        &mut self,
+        ctx: &BatchCtx<'_>,
+        cluster: &[usize],
+        governor: &mut CausalGovernor,
+        next_seq: &mut u64,
+    ) -> Result<Vec<(usize, PendingCall)>, ProviderError> {
+        let mut pending = Vec::with_capacity(cluster.len());
+        for &ci in cluster {
+            let call = &ctx.calls[ci];
+            let (call_pending, observations) =
+                governor.observe_before_identified(&ctx.prepared[ci], ctx.batch_id, &call.id);
+            self.emit_governor_observations(observations, next_seq)?;
+            pending.push((ci, call_pending));
+            push_runtime_event(
+                &mut self.app,
+                next_seq,
+                crate::EventKind::ToolAdmitted {
+                    batch_id: ctx.batch_id.into(),
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                },
+            )?;
+        }
+        Ok(pending)
+    }
+
+    fn settle_cluster(
+        &mut self,
+        mut pending: Vec<(usize, PendingCall)>,
+        outcomes: Vec<(usize, ToolResult)>,
+        results: &mut [Option<ToolResult>],
+        governor: &mut CausalGovernor,
+        next_seq: &mut u64,
+    ) -> Result<(), ProviderError> {
+        let rev = self.tools.workspace_revision();
+        for (ci, res) in outcomes {
+            if let Some(pos) = pending.iter().position(|(p_idx, _)| *p_idx == ci) {
+                let (_, call_pending) = pending.swap_remove(pos);
+                let receipt = ToolExecutionReceipt::unobserved(rev, rev, 0);
+                let observations = governor.observe_after(call_pending, &res, &receipt);
+                self.emit_governor_observations(observations, next_seq)?;
+            }
+            results[ci] = Some(res);
+        }
+        Ok(())
+    }
+
     pub(super) async fn execute_provider_tool_call(
         &mut self,
         mode: crate::OperatingMode,
@@ -1319,7 +2292,10 @@ impl Runtime {
             Some("shell_job is only available in Auto or Code mode".to_owned())
         } else if invocation.name == "batch_code" && !super::codemode::batch_code_enabled() {
             Some("batch_code is disabled in this session".to_owned())
-        } else if invocation.name == "codemode" && !mode.allows_mutation() {
+        } else if invocation.name == "codemode"
+            && !mode.allows_mutation()
+            && self.frozen_tools_override.is_none()
+        {
             Some("codemode is not available in Read-only or Plan mode".to_owned())
         } else {
             None
@@ -1362,6 +2338,9 @@ impl Runtime {
         } else if invocation.name == "skill" {
             self.execute_skill(mode, cwd, invocation, next_seq).await?
         } else if invocation.name == "code_intel" {
+            if !self.pending_lsp_syncs.is_empty() {
+                self.drain_pending_lsp_syncs().await;
+            }
             self.execute_code_intel(invocation, prepared, next_seq)
                 .await?
         } else if invocation.name == "mcp"
@@ -1379,10 +2358,13 @@ impl Runtime {
             let (outcome, following) = self
                 .execute_tool_call_async(invocation, prepared, next_seq)
                 .await?;
-            // Ordered LSP sync after successful workspace mutations so a
-            // following semantic query cannot overtake didChange/didSave.
-            self.notify_code_intel_after_mutation(cwd, invocation, prepared, &outcome)
-                .await;
+            // Queue async LSP didChange/didSave sync into `pending_lsp_syncs`;
+            // drained lazily before `code_intel`, post-edit diagnostics, or run teardown.
+            if let Some(task) =
+                self.prepare_code_intel_sync_task(cwd, invocation.name, prepared, &outcome)
+            {
+                self.pending_lsp_syncs.spawn(task);
+            }
             return Ok((outcome, following));
         };
         Ok((
@@ -1457,39 +2439,105 @@ impl Runtime {
         let started_at = self.begin_tool(invocation, &mut following_seq)?;
         if let Some(spec) = self.speculative_reads.remove(invocation.call_id) {
             let revision_now = self.tools.workspace_revision();
-            let current_fs_epoch = prepared
-                .target_paths
-                .first()
-                .and_then(|p| crate::project_index::existing_for_path(p))
-                .map_or(0, |d| d.fs_epoch());
+            let daemon =
+                crate::project_index::existing_for_workspace(&prepared.canonical_workspace);
+            let current_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
+            let current_git_epoch = daemon.as_ref().map_or(0, |d| d.git_dirty_epoch());
             if prepared.error.is_none()
                 && spec.revision_before == revision_now
-                && (spec.fs_epoch_before == 0 || current_fs_epoch == 0 || spec.fs_epoch_before == current_fs_epoch)
+                && speculative_fs_epoch_matches(spec.fs_epoch_before, current_fs_epoch)
+                && (invocation.name != "shell"
+                    || speculative_fs_epoch_matches(spec.git_dirty_epoch_before, current_git_epoch))
                 && (spec.fingerprint.is_empty() || spec.fingerprint == prepared.canonical_fingerprint)
             {
-                if let Ok(Some(SpeculativeOutcome::Native {
-                    fingerprint: fp,
-                    mut outcome,
-                })) = spec.handle.await
-                {
-                    if fp == prepared.canonical_fingerprint
-                        && self.tools.workspace_revision() == revision_now
-                        && outcome.receipt.revision_before == revision_now
-                        && outcome.result.success
-                    {
-                        self.finish_tool(
-                            invocation,
-                            &mut outcome.result,
-                            started_at,
-                            &mut following_seq,
-                            Some(&outcome.receipt),
-                        )?;
-                        return Ok((outcome, following_seq));
+                let mut handle = spec.handle;
+                let awaited = tokio::select! {
+                    res = &mut handle => Some(res),
+                    _ = CancellationToken::cancelled_or_pending(self.cancellation.clone()) => {
+                        if let Some(cancel) = &self.speculative_cancel {
+                            cancel.cancel();
+                        }
+                        handle.abort();
+                        None
                     }
+                };
+                match awaited {
+                    Some(Ok(Some(SpeculativeOutcome::Native {
+                        fingerprint: fp,
+                        mut outcome,
+                    }))) => {
+                        let post_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
+                        if fp == prepared.canonical_fingerprint
+                            && self.tools.workspace_revision() == revision_now
+                            && outcome.receipt.revision_before == revision_now
+                            && speculative_fs_epoch_matches(spec.fs_epoch_before, post_fs_epoch)
+                            && outcome.result.success
+                        {
+                            if self.is_cancelled() {
+                                mark_cancelled_tool_outcome(&mut outcome);
+                            }
+                            self.finish_tool(
+                                invocation,
+                                &mut outcome.result,
+                                started_at,
+                                &mut following_seq,
+                                Some(&outcome.receipt),
+                            )?;
+                            return Ok((outcome, following_seq));
+                        }
+                    }
+                    Some(Ok(Some(SpeculativeOutcome::ReadOnlyShell {
+                        fingerprint: fp,
+                        mut outcome,
+                    }))) => {
+                        let post_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
+                        let post_git_epoch = daemon.as_ref().map_or(0, |d| d.git_dirty_epoch());
+                        if fp == prepared.canonical_fingerprint
+                            && self.tools.workspace_revision() == revision_now
+                            && outcome.receipt.revision_before == revision_now
+                            && speculative_fs_epoch_matches(spec.fs_epoch_before, post_fs_epoch)
+                            && speculative_fs_epoch_matches(
+                                spec.git_dirty_epoch_before,
+                                post_git_epoch,
+                            )
+                            && outcome.result.success
+                        {
+                            if self.is_cancelled() {
+                                mark_cancelled_tool_outcome(&mut outcome);
+                            }
+                            self.finish_tool(
+                                invocation,
+                                &mut outcome.result,
+                                started_at,
+                                &mut following_seq,
+                                Some(&outcome.receipt),
+                            )?;
+                            return Ok((outcome, following_seq));
+                        }
+                    }
+                    _ => {}
                 }
             } else {
                 spec.handle.abort();
             }
+        }
+        if let Some(mut outcome) =
+            try_execute_native_inline(&self.tools, prepared, self.cancellation.as_ref())
+        {
+            if self.is_cancelled() {
+                mark_cancelled_tool_outcome(&mut outcome);
+            }
+            if let Some(fused_shell) = outcome.receipt.fused_shell.as_mut() {
+                self.redact_sensitive_in_place(&mut fused_shell.1.output);
+            }
+            self.finish_tool(
+                invocation,
+                &mut outcome.result,
+                started_at,
+                &mut following_seq,
+                Some(&outcome.receipt),
+            )?;
+            return Ok((outcome, following_seq));
         }
         let tools = self.tools.clone();
         let fallback_tools = tools.clone();
@@ -1571,7 +2619,7 @@ impl Runtime {
             mark_cancelled_tool_outcome(&mut outcome);
         }
         if let Some(fused_shell) = outcome.receipt.fused_shell.as_mut() {
-            fused_shell.1.output = self.redact_sensitive(&fused_shell.1.output);
+            self.redact_sensitive_in_place(&mut fused_shell.1.output);
         }
         self.finish_tool(
             invocation,
@@ -1666,7 +2714,7 @@ impl Runtime {
         receipt: Option<&ToolExecutionReceipt>,
     ) -> Result<(), ProviderError> {
         let duration_ms = elapsed_millis(started_at);
-        result.output = self.redact_sensitive(&result.output);
+        self.redact_sensitive_in_place(&mut result.output);
         self.record_existing_artifact(result, seq)?;
         push_runtime_event(
             &mut self.app,
@@ -1757,7 +2805,7 @@ mod tests {
             ProviderToolCall {
                 id: "s1".into(),
                 name: "subagent".into(),
-                arguments: r#"{"role":"A","prompt":"task-a"}"#.into(),
+                arguments: r#"{"role":"A","prompt":"task-a","readonly":true}"#.into(),
             },
             ProviderToolCall {
                 id: "r1".into(),
@@ -1767,7 +2815,7 @@ mod tests {
             ProviderToolCall {
                 id: "s2".into(),
                 name: "subagent".into(),
-                arguments: r#"{"role":"B","prompt":"task-b"}"#.into(),
+                arguments: r#"{"role":"B","prompt":"task-b","readonly":true}"#.into(),
             },
             ProviderToolCall {
                 id: "t1".into(),
@@ -1777,7 +2825,7 @@ mod tests {
             ProviderToolCall {
                 id: "s3".into(),
                 name: "subagent".into(),
-                arguments: r#"{"role":"C","prompt":"task-c"}"#.into(),
+                arguments: r#"{"role":"C","prompt":"task-c","readonly":true}"#.into(),
             },
         ];
         let mut governor = CausalGovernor::default();
@@ -1907,5 +2955,346 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results2[0].output, "from-disk\n");
+    }
+
+    #[tokio::test]
+    async fn meta_and_codemode_prepare_runs_inline_and_applies_mode_refusals() {
+        let root = TempRoot::new("tool-batch-inline-prepare");
+        let rt = Runtime::new();
+        let single_codemode = vec![ProviderToolCall {
+            id: "cm-1".into(),
+            name: "codemode".into(),
+            arguments: r#"{"code":"return 1;"}"#.into(),
+        }];
+        let prepared = rt
+            .prepare_provider_tool_invocations(crate::OperatingMode::Code, &root, &single_codemode)
+            .await
+            .unwrap();
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].name, "codemode");
+        assert!(prepared[0].error.is_none());
+
+        let meta_batch = vec![
+            ProviderToolCall {
+                id: "t1".into(),
+                name: "todo".into(),
+                arguments: r#"{"todos":[]}"#.into(),
+            },
+            ProviderToolCall {
+                id: "bc1".into(),
+                name: "batch_code".into(),
+                arguments: r#"{"code":"return 2;"}"#.into(),
+            },
+        ];
+        let prepared_meta = rt
+            .prepare_provider_tool_invocations(crate::OperatingMode::Code, &root, &meta_batch)
+            .await
+            .unwrap();
+        assert_eq!(prepared_meta.len(), 2);
+        assert!(prepared_meta[0].error.is_none());
+        // `batch_code` is not directly callable in Code mode, so refusal must still apply.
+        assert!(prepared_meta[1].error.is_some());
+    }
+
+    #[tokio::test]
+    async fn speculative_readonly_shell_is_consumed_in_pool_without_double_execution() {
+        let root = TempRoot::new("tool-batch-spec-ro-shell");
+        let mut rt = Runtime::new();
+        let args = r#"{"command":"git status"}"#;
+        let prep = rt
+            .tools
+            .prepare_invocation(crate::OperatingMode::Auto, &root, "shell", args);
+        let rev = rt.tools.workspace_revision();
+        let fp = prep.canonical_fingerprint.clone();
+        let spec_outcome = ToolExecutionOutcome {
+            result: ToolResult::ok("shell", "speculative-git-status\n"),
+            receipt: ToolExecutionReceipt::unobserved(rev, rev, 12),
+        };
+        let handle = tokio::spawn(async move {
+            Some(SpeculativeOutcome::ReadOnlyShell {
+                fingerprint: fp,
+                outcome: spec_outcome,
+            })
+        });
+        rt.speculative_reads.insert(
+            "call-shell-ro".into(),
+            SpeculativeReadEntry {
+                fingerprint: prep.canonical_fingerprint.clone(),
+                revision_before: rev,
+                fs_epoch_before: 0,
+                git_dirty_epoch_before: 0,
+                handle,
+            },
+        );
+
+        let env = PoolEnv {
+            tools: rt.tools.clone(),
+            code_intel: None,
+            cancellation: None,
+            mode: crate::OperatingMode::Auto,
+            cwd: root.to_path_buf(),
+            mcp: None,
+            artifact_store: None,
+            sensitive_values: Arc::from(Vec::<String>::new()),
+            accepts_tool_result_images: true,
+            skill_discovery: None,
+            known_artifact_ids: None,
+            subagents: None,
+            session_history_archive: None,
+            mcp_progress_tx: None,
+        };
+        let (started_tx, _started_rx) = tokio::sync::mpsc::channel(4);
+        let job = PoolJob {
+            slot: 0,
+            index: 0,
+            name: "shell".into(),
+            arguments: args.into(),
+            raw_arguments: String::new(),
+            parsed_args: None,
+            mcp_allowed: false,
+            prepared: Arc::new(prep),
+            speculative: rt.speculative_reads.remove("call-shell-ro"),
+        };
+        let (slot, pool) = run_pool_job(&env, SegmentKind::ReadOnly, job, started_tx).await;
+        assert_eq!(slot, 0);
+        assert!(pool.outcome.result.success);
+        assert_eq!(pool.outcome.result.output, "speculative-git-status\n");
+    }
+
+    #[tokio::test]
+    async fn prepare_provider_tool_invocations_reuses_speculative_prepared_entries() {
+        let root = TempRoot::new("tool-batch-reuse-prepared");
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        let mut rt = Runtime::new();
+        let args = r#"{"path":"a.txt"}"#;
+        let rev = rt.tools.workspace_revision();
+        let mut pre = rt
+            .tools
+            .prepare_invocation(crate::OperatingMode::ReadOnly, &root, "read", args);
+        pre.admission_notes.push("from-speculative-prepared".into());
+        rt.speculative_prepared.insert(
+            "call-1".into(),
+            SpeculativePreparedEntry {
+                mode: crate::OperatingMode::ReadOnly,
+                cwd: root.to_path_buf(),
+                name: "read".into(),
+                arguments: args.into(),
+                revision_before: rev,
+                prepared: Arc::new(pre),
+            },
+        );
+        let calls = vec![ProviderToolCall {
+            id: "call-1".into(),
+            name: "read".into(),
+            arguments: args.into(),
+        }];
+        let prepared = rt
+            .prepare_provider_tool_invocations(crate::OperatingMode::ReadOnly, &root, &calls)
+            .await
+            .unwrap();
+        assert_eq!(prepared.len(), 1);
+        assert!(prepared[0]
+            .admission_notes
+            .iter()
+            .any(|n| n == "from-speculative-prepared"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phase1_runs_readonly_mcp_skill_artifact_and_history_concurrently_with_reads() {
+        use crate::mcp::{
+            McpConnection, McpError, McpExposure, McpManager, McpServerSpec, McpToolSummary,
+            McpTransport,
+        };
+        use crate::session::{DurableEntry, DurableRepo, DurableSessionHeader, JsonlRepo};
+
+        struct BarrierMcpConn {
+            barrier: tokio::sync::Barrier,
+            in_flight: AtomicUsize,
+            peak: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl McpConnection for BarrierMcpConn {
+            async fn request(&self, _method: &str, params: Value) -> Result<Value, McpError> {
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::timeout(Duration::from_secs(2), self.barrier.wait())
+                    .await
+                    .map_err(|_| McpError::Protocol("readonly MCP calls did not overlap in Phase 1".into()))?;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                let tag = params["arguments"]["tag"].as_str().unwrap_or("ok");
+                Ok(json!({"content": [{"type": "text", "text": format!("mcp:{tag}")}]}))
+            }
+
+            async fn notify(&self, _method: &str, _params: Value) {}
+
+            fn is_closed(&self) -> bool {
+                false
+            }
+        }
+
+        let root = TempRoot::new("phase1-mixed-ro");
+        std::fs::write(root.join("readme.txt"), "hello-file\n").unwrap();
+
+        let store = ArtifactStore::new(root.join(".artifacts")).unwrap();
+        let handle = store.put("note", b"artifact-payload").unwrap();
+
+        let archive_path = root.join("session.jsonl");
+        let header = DurableSessionHeader::new(
+            "sess-phase1",
+            root.to_string_lossy().into_owned(),
+            "2026-12-14T00:00:00Z",
+            None,
+            None,
+        );
+        let mut repo = JsonlRepo::create(&archive_path, header).unwrap();
+        repo.append(DurableRecord::Entry {
+            seq: 1,
+            entry: DurableEntry::from_provider_message(
+                "e1".into(),
+                None,
+                "op1".into(),
+                ProviderMessage::user("remember needle-token"),
+            )
+            .unwrap(),
+        })
+        .unwrap();
+
+        let conn = Arc::new(BarrierMcpConn {
+            barrier: tokio::sync::Barrier::new(2),
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        });
+        let manager = Arc::new(McpManager::new(
+            Default::default(),
+            root.to_path_buf(),
+            Default::default(),
+        ));
+        let mut spec = McpServerSpec::new(
+            "docs",
+            McpTransport::Stdio {
+                command: "controlled-test-connection".into(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+        );
+        spec.options.exposure = McpExposure::Direct;
+        manager.insert_connection(
+            spec,
+            conn.clone(),
+            vec![McpToolSummary {
+                name: "fetch".into(),
+                description: Some("Read-only fetch".into()),
+                schema: json!({"type": "object"}),
+                output_schema: None,
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+            }],
+        );
+        let _ = manager.direct_tool_definitions();
+
+        let mut rt = Runtime::new();
+        rt.set_mcp_manager(Some(manager));
+        rt.artifact_store = Some(store);
+        rt.restored_artifact_ids.insert(handle.id.clone());
+        rt.set_session_history_archive(Some(archive_path));
+
+        let calls = vec![
+            ProviderToolCall {
+                id: "c0".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"readme.txt"}"#.into(),
+            },
+            ProviderToolCall {
+                id: "c1".into(),
+                name: "mcp".into(),
+                arguments: r#"{"server":"docs","tool":"fetch","arguments":{"tag":"gw"}}"#.into(),
+            },
+            ProviderToolCall {
+                id: "c2".into(),
+                name: "skill".into(),
+                arguments: r#"{"list":true}"#.into(),
+            },
+            ProviderToolCall {
+                id: "c3".into(),
+                name: "artifact_read".into(),
+                arguments: json!({"id": handle.id}).to_string(),
+            },
+            ProviderToolCall {
+                id: "c4".into(),
+                name: "history_recall".into(),
+                arguments: r#"{"query":"needle-token"}"#.into(),
+            },
+            ProviderToolCall {
+                id: "c5".into(),
+                name: "mcp__docs__fetch".into(),
+                arguments: r#"{"tag":"direct"}"#.into(),
+            },
+        ];
+
+        let mut governor = CausalGovernor::default();
+        let (results, _) = rt
+            .execute_provider_tool_batch(
+                crate::OperatingMode::Auto,
+                &root,
+                "b-phase1",
+                &calls,
+                1,
+                &mut governor,
+            )
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 6);
+        assert!(results.iter().all(|r| r.success), "{results:?}");
+        assert_eq!(results[0].output, "hello-file\n");
+        assert_eq!(results[1].output, "mcp:gw");
+        assert!(results[3].output.contains("artifact-payload"));
+        assert!(results[4].output.contains("needle-token"));
+        assert_eq!(results[5].output, "mcp:direct");
+        assert!(
+            conn.peak.load(Ordering::SeqCst) >= 2,
+            "gateway and direct read-only MCP calls must overlap in Phase 1"
+        );
+    }
+
+    #[test]
+    fn inline_native_fast_path_serves_evidence_cache_and_hot_ram_slab() {
+        let root = TempRoot::new("inline-slab-fast-path");
+        std::fs::write(root.join("hot.txt"), "cached-in-ram\n").unwrap();
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        let daemon = crate::project_index::for_workspace(&canonical).unwrap();
+        // Warm RAM slab for hot.txt and root dir.
+        let _ = daemon.read_file_cached(&canonical.join("hot.txt")).unwrap();
+        let _ = daemon.list_dir_raw_cached(&canonical).unwrap();
+
+        let tools = ToolRegistry::default();
+        let read_prep = tools.prepare_invocation(
+            crate::OperatingMode::ReadOnly,
+            &canonical,
+            "read",
+            r#"{"path":"hot.txt"}"#,
+        );
+        let first = try_execute_native_inline(&tools, &read_prep, None)
+            .expect("hot RAM slab read executes inline");
+        assert!(first.result.success);
+        assert_eq!(first.result.output, "cached-in-ram\n");
+
+        // Second call hits evidence cache inline.
+        let second = try_execute_native_inline(&tools, &read_prep, None)
+            .expect("evidence cache read executes inline");
+        assert!(second.result.success);
+        assert_eq!(second.result.output, "cached-in-ram\n");
+
+        let list_prep = tools.prepare_invocation(
+            crate::OperatingMode::ReadOnly,
+            &canonical,
+            "list",
+            r#"{"path":"."}"#,
+        );
+        let listed = try_execute_native_inline(&tools, &list_prep, None)
+            .expect("hot RAM slab list executes inline");
+        assert!(listed.result.success);
+        assert!(listed.result.output.contains("hot.txt"));
     }
 }

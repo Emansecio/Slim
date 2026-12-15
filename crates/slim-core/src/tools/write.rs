@@ -19,6 +19,7 @@ pub const MAX_MUTATING_FILE_BYTES: usize = 10 * 1024 * 1024;
 pub(super) const UTF8_BOM: char = '\u{feff}';
 static PATH_LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FilePrecondition {
@@ -31,11 +32,17 @@ pub(crate) struct WriteReceipt {
     pub(crate) recovery_note: Option<String>,
     pub(crate) syntax_diagnostic: Option<String>,
     pub(crate) before: Option<String>,
+    /// Content digest matching `after.operation_digest` when content is unchanged,
+    /// computed once without re-hashing `before` in `tools/mod.rs`.
+    pub(crate) before_content_digest: Option<String>,
     pub(crate) dependency: Option<DependencyObservation>,
     pub(crate) after: FastStamp,
     pub(crate) bytes_read: u64,
     pub(crate) written_digest: [u8; 32],
     pub(crate) written_sha256_12: String,
+    /// Set only when CRLF/BOM preservation modified the caller's input bytes
+    /// before writing; `None` means the caller's original content was written verbatim.
+    pub(crate) written_content: Option<String>,
 }
 
 pub(super) struct ObservedText {
@@ -63,6 +70,17 @@ pub(crate) fn write_file_with_receipt(
     cancellation: Option<&CancellationToken>,
     on_lock_wait: &mut impl FnMut(),
 ) -> Result<WriteReceipt, ToolExecutionError> {
+    write_file_with_receipt_in_workspace(path, None, content, precondition, cancellation, on_lock_wait)
+}
+
+pub(crate) fn write_file_with_receipt_in_workspace(
+    path: impl AsRef<Path>,
+    canonical_workspace: Option<&Path>,
+    content: &str,
+    precondition: Option<FilePrecondition>,
+    cancellation: Option<&CancellationToken>,
+    on_lock_wait: &mut impl FnMut(),
+) -> Result<WriteReceipt, ToolExecutionError> {
     let path = path.as_ref();
     let slot = mutation_lock_slot(path);
     let _mutation_guard = lock_mutations(&slot, cancellation)?;
@@ -81,6 +99,7 @@ pub(crate) fn write_file_with_receipt(
         failure.context = Some(current_file_recovery_context(&observed.content));
         return Err(failure);
     }
+    let mut precomputed_before_sha256: Option<[u8; 32]> = None;
     let observed = if let Some(precondition) = precondition {
         if fs::metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
             return Err(ToolError::InvalidInput {
@@ -111,10 +130,11 @@ pub(crate) fn write_file_with_receipt(
                     && current.replace("\r\n", "\n") == expected;
                 (current == expected || normalized, normalized)
             }
-            FilePrecondition::ObservedDigest(expected) => (
-                <[u8; 32]>::from(Sha256::digest(observed.content.as_bytes())) == expected,
-                uniform_crlf,
-            ),
+            FilePrecondition::ObservedDigest(expected) => {
+                let actual = content_sha256(observed.content.as_bytes());
+                precomputed_before_sha256 = Some(actual);
+                (actual == expected, uniform_crlf)
+            }
         };
         if !matches {
             let mut failure = ToolExecutionError::observed(
@@ -138,14 +158,41 @@ pub(crate) fn write_file_with_receipt(
         None
     };
     if let Some(observed) = observed {
-        return replace_observed_file(path, observed, &content, cancellation);
+        let mut receipt = replace_observed_file_with_options(
+            path,
+            observed,
+            &content,
+            precomputed_before_sha256,
+            false,
+            cancellation,
+            publish_replacing,
+        )?;
+        if let Cow::Owned(transformed) = content {
+            receipt.written_content = Some(transformed);
+        }
+        return Ok(receipt);
     }
 
+    create_missing_file_under_lock(path, canonical_workspace, &content, cancellation)
+}
+
+pub(super) fn create_missing_file_under_lock(
+    path: &Path,
+    canonical_workspace: Option<&Path>,
+    content: &str,
+    cancellation: Option<&CancellationToken>,
+) -> Result<WriteReceipt, ToolExecutionError> {
     if let Some(parent) = path.parent() {
         check_cancellation(cancellation)?;
+        if let Some(workspace_root) = canonical_workspace {
+            ensure_new_parent_contained_before_create(parent, workspace_root)?;
+        }
         fs::create_dir_all(parent)?;
+        if let Some(workspace_root) = canonical_workspace {
+            ensure_parent_contained_after_create(parent, workspace_root)?;
+        }
     }
-    let (temp, file, after) = prepare_replacement(path, &content)?;
+    let (temp, file, after, written_digest) = prepare_replacement(path, content, None)?;
     drop(file);
     if let Err(error) = check_cancellation(cancellation) {
         let _ = fs::remove_file(&temp);
@@ -155,21 +202,27 @@ pub(crate) fn write_file_with_receipt(
         let _ = fs::remove_file(&temp);
         return Err(error.into());
     }
-    let written_digest = content_sha256(content.as_bytes());
+    let syntax_diagnostic = json_syntax_diagnostic(path, None, content);
     Ok(WriteReceipt {
         recovery_note: None,
-        syntax_diagnostic: json_syntax_diagnostic(path, None, &content),
+        syntax_diagnostic,
         before: None,
+        before_content_digest: None,
         dependency: None,
         after,
         bytes_read: 0,
         written_digest,
         written_sha256_12: sha256_prefix(&written_digest),
+        written_content: None,
     })
 }
 
 pub(super) fn mutation_lock_slot(path: &Path) -> Arc<Mutex<()>> {
-    let key = super::path_identity(path);
+    let raw_id = super::path_identity(path);
+    #[cfg(any(windows, target_os = "macos"))]
+    let key = raw_id.to_ascii_lowercase();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let key = raw_id;
     let mut locks = lock_mutex(&PATH_LOCKS);
     if locks.len() > 64 {
         locks.retain(|_, slot| Arc::strong_count(slot) > 1);
@@ -185,6 +238,7 @@ pub(super) fn lock_mutations<'a>(
     cancellation: Option<&CancellationToken>,
 ) -> Result<MutexGuard<'a, ()>, ToolError> {
     let wait_started = std::time::Instant::now();
+    let mut backoff_ms = 1u64;
     loop {
         check_cancellation(cancellation)?;
         match slot.try_lock() {
@@ -199,7 +253,8 @@ pub(super) fn lock_mutations<'a>(
                         ),
                     });
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(10);
             }
         }
     }
@@ -241,19 +296,34 @@ pub(super) fn replace_observed_file(
     content: &str,
     cancellation: Option<&CancellationToken>,
 ) -> Result<WriteReceipt, ToolExecutionError> {
-    replace_observed_file_with_publisher(
+    replace_observed_file_with_options(
         path,
         observed,
         content,
+        None,
+        true,
         cancellation,
         publish_replacing,
     )
 }
 
+#[cfg(test)]
 fn replace_observed_file_with_publisher(
     path: &Path,
     observed: ObservedText,
     content: &str,
+    cancellation: Option<&CancellationToken>,
+    publish: impl FnOnce(&Path, &Path, &Path) -> io::Result<()>,
+) -> Result<WriteReceipt, ToolExecutionError> {
+    replace_observed_file_with_options(path, observed, content, None, false, cancellation, publish)
+}
+
+fn replace_observed_file_with_options(
+    path: &Path,
+    observed: ObservedText,
+    content: &str,
+    precomputed_before_sha256: Option<[u8; 32]>,
+    compat_patch_digest: bool,
     cancellation: Option<&CancellationToken>,
     publish: impl FnOnce(&Path, &Path, &Path) -> io::Result<()>,
 ) -> Result<WriteReceipt, ToolExecutionError> {
@@ -277,8 +347,23 @@ fn replace_observed_file_with_publisher(
             io::Error::new(io::ErrorKind::PermissionDenied, "target is readonly").into(),
         ));
     }
-    let (temp, file, after) =
-        prepare_replacement(path, content).map_err(|failure| observed_failure(failure.error))?;
+    let unchanged_content = observed.content == content;
+    let op_digest_override = if compat_patch_digest && unchanged_content {
+        // `patch.rs` hashes `before` with `slim-written-content-v1`; keep no-op
+        // patches matching that exact digest without adding a second SHA-256 on
+        // the normal changed path.
+        Some(digest_bytes(b"slim-written-content-v1", content.as_bytes()))
+    } else {
+        None
+    };
+    let (temp, file, mut after, written_digest) =
+        prepare_replacement(path, content, op_digest_override)
+            .map_err(|failure| observed_failure(failure.error))?;
+    if compat_patch_digest && !unchanged_content {
+        // Distinct from bare-hex `digest_bytes` so changed patches always
+        // differ from `patch.rs`'s `before_digest` without a second SHA-256.
+        after.operation_digest = Some(format!("sha256:{}", sha256_hex(&written_digest)));
+    }
     // Publication swaps in a new inode, so the replacement must carry the mode
     // (for example the executable bit) of the file it displaces.
     #[cfg(unix)]
@@ -325,18 +410,29 @@ fn replace_observed_file_with_publisher(
         failure.effects_uncertain = true;
         return Err(failure);
     }
-    let (recovery_note, verification_bytes) = cleanup_displaced_if_unchanged(&backup, &before);
+    let (recovery_note, verification_bytes) =
+        cleanup_displaced_if_unchanged(&backup, &before, &dependency);
     let syntax_diagnostic = json_syntax_diagnostic(path, Some(&before), content);
-    let written_digest = content_sha256(content.as_bytes());
+    let before_content_digest = if recovery_note.is_some() || compat_patch_digest {
+        None
+    } else if unchanged_content {
+        after.operation_digest.clone()
+    } else {
+        let before_sha =
+            precomputed_before_sha256.unwrap_or_else(|| content_sha256(before.as_bytes()));
+        Some(sha256_hex(&before_sha))
+    };
     Ok(WriteReceipt {
         recovery_note,
         syntax_diagnostic,
         before: Some(before),
+        before_content_digest,
         dependency: Some(dependency),
         after,
         bytes_read: bytes_read.saturating_add(verification_bytes),
         written_digest,
         written_sha256_12: sha256_prefix(&written_digest),
+        written_content: None,
     })
 }
 
@@ -371,17 +467,36 @@ fn json_syntax_diagnostic(path: &Path, before: Option<&str>, after: &str) -> Opt
 fn prepare_replacement(
     path: &Path,
     content: &str,
-) -> Result<(PathBuf, File, FastStamp), ToolExecutionError> {
-    let temp = temp_path(path);
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .open(&temp)?;
-    if let Err(error) = file
-        .write_all(content.as_bytes())
-        .and_then(|()| file.sync_data())
-    {
+    op_digest_override: Option<String>,
+) -> Result<(PathBuf, File, FastStamp, [u8; 32]), ToolExecutionError> {
+    const MAX_TEMP_ATTEMPTS: usize = 8;
+    let mut attempt = 0usize;
+    let (temp, mut file) = loop {
+        attempt += 1;
+        let candidate = temp_path(path);
+        match OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists && attempt < MAX_TEMP_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let write_res = file.write_all(content.as_bytes()).and_then(|()| {
+        if std::env::var_os("SLIM_WRITE_FSYNC").is_some_and(|v| v == "1") {
+            file.sync_data()
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(error) = write_res {
         let _ = fs::remove_file(&temp);
         return Err(error.into());
     }
@@ -392,13 +507,11 @@ fn prepare_replacement(
             return Err(error.into());
         }
     };
-    let stamp = FastStamp::from_file(
-        DependencyKind::File,
-        &file,
-        &metadata,
-        Some(digest_bytes(b"slim-written-content-v1", content.as_bytes())),
-    );
-    Ok((temp, file, stamp))
+    let bytes = content.as_bytes();
+    let written_digest = content_sha256(bytes);
+    let op_digest = op_digest_override.unwrap_or_else(|| sha256_hex(&written_digest));
+    let stamp = FastStamp::from_file(DependencyKind::File, &file, &metadata, Some(op_digest));
+    Ok((temp, file, stamp, written_digest))
 }
 
 fn current_file_matches(file: &File, expected: &DependencyObservation) -> io::Result<bool> {
@@ -434,6 +547,7 @@ pub(super) fn read_existing_file_observed(
     let mut file = open_precondition_file(path)?;
     let mut reported_wait = false;
     let wait_started = std::time::Instant::now();
+    let mut backoff_ms = 1u64;
     loop {
         check_cancellation(cancellation)?;
         match file.try_lock() {
@@ -446,7 +560,8 @@ pub(super) fn read_existing_file_observed(
                 if wait_started.elapsed() >= LOCK_WAIT_LIMIT {
                     return Err(lock_wait_expired(path).into());
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(10);
             }
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
@@ -598,6 +713,15 @@ pub(super) fn content_sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+fn sha256_hex(digest: &[u8; 32]) -> String {
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        write!(output, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    output
+}
+
 pub(super) fn sha256_prefix(digest: &[u8; 32]) -> String {
     let mut output = String::with_capacity(12);
     for byte in &digest[..6] {
@@ -618,12 +742,27 @@ pub(super) fn ensure_mutation_size(bytes: usize) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn cleanup_displaced_if_unchanged(backup: &Path, before: &str) -> (Option<String>, u64) {
+fn cleanup_displaced_if_unchanged(
+    backup: &Path,
+    before: &str,
+    expected_dep: &DependencyObservation,
+) -> (Option<String>, u64) {
     // Deny concurrent writers while comparing/deleting on Windows. If an
     // external writer still holds the displaced object, preserve it too.
     let mut bytes_read = 0;
     let disposable = (|| -> io::Result<bool> {
         let mut file = open_precondition_file(backup)?;
+        // Fast path on Unix: when the displaced file's metadata stamp
+        // (dev/ino/size/mtime/ctime) still matches the verified `before`
+        // observation, no external writer mutated it, so skip re-reading
+        // the entire original file from disk.
+        #[cfg(unix)]
+        if current_file_matches(&file, expected_dep).unwrap_or(false) {
+            fs::remove_file(backup)?;
+            return Ok(true);
+        }
+        #[cfg(not(unix))]
+        let _ = expected_dep;
         let mut bytes = Vec::new();
         let read_result = (&mut file)
             .take(MAX_MUTATING_FILE_BYTES as u64 + 1)
@@ -745,10 +884,23 @@ fn publish_replacing(temp: &Path, target: &Path, backup: &Path) -> io::Result<()
 
     #[cfg(not(windows))]
     {
-        // Preserve the object actually displaced. Publishing the new path
-        // must not overwrite a third writer that fills the resulting gap.
-        fs::rename(target, backup)?;
-        link_or_rename_into_gap(temp, target)
+        // Hard-link the existing inode to `backup` while `target` remains live,
+        // then swap atomically with `rename(temp, target)` so there is zero
+        // ENOENT / SIGKILL disappearance window.
+        match fs::hard_link(target, backup) {
+            Ok(()) => {
+                if let Err(error) = fs::rename(temp, target) {
+                    let _ = fs::remove_file(backup);
+                    return Err(error);
+                }
+                Ok(())
+            }
+            Err(error) if hard_links_unsupported(&error) => {
+                fs::rename(target, backup)?;
+                link_or_rename_into_gap(temp, target)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -774,8 +926,10 @@ fn open_precondition_file(path: &Path) -> io::Result<File> {
 }
 
 fn temp_path(path: &Path) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let suffix = format!(
-        ".slim-{}.tmp",
+        ".slim-{}-{}-{seq}.tmp",
+        std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos())
@@ -785,6 +939,47 @@ fn temp_path(path: &Path) -> PathBuf {
         path.file_name().unwrap_or_default().to_string_lossy(),
         suffix
     ))
+}
+
+fn ensure_new_parent_contained_before_create(
+    parent: &Path,
+    canonical_workspace: &Path,
+) -> Result<(), ToolExecutionError> {
+    let mut ancestor = parent;
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let resolved = fs::canonicalize(ancestor)?;
+                if !resolved.starts_with(canonical_workspace) {
+                    return Err(ToolError::InvalidInput {
+                        message: "path escapes the workspace".into(),
+                    }
+                    .into());
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                ancestor = ancestor.parent().ok_or_else(|| ToolError::InvalidInput {
+                    message: "path escapes the workspace".into(),
+                })?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn ensure_parent_contained_after_create(
+    parent: &Path,
+    canonical_workspace: &Path,
+) -> Result<(), ToolExecutionError> {
+    let resolved = fs::canonicalize(parent)?;
+    if !resolved.starts_with(canonical_workspace) {
+        return Err(ToolError::InvalidInput {
+            message: "path escapes the workspace".into(),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -952,5 +1147,52 @@ mod lock_tests {
         let a_slash = mutation_lock_slot(Path::new(r"C:\ws\a.rs"));
         assert!(Arc::ptr_eq(&a, &a_slash));
         assert!(!Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn write_receipt_deduplicates_before_and_after_digests_and_detects_noop() {
+        let root = publication_workspace();
+        let path = root.join("dedup.txt");
+        fs::write(&path, "alpha\n").unwrap();
+        let orig_sha = content_sha256(b"alpha\n");
+
+        // No-op write via ObservedDigest must report unchanged (before_content_digest == after.operation_digest).
+        let noop = write_file_with_receipt(
+            &path,
+            "alpha\n",
+            Some(FilePrecondition::ObservedDigest(orig_sha)),
+            None,
+            &mut || {},
+        )
+        .unwrap();
+        assert_eq!(noop.before_content_digest, noop.after.operation_digest);
+
+        // Real edit via ObservedDigest must report changed.
+        let edited = write_file_with_receipt(
+            &path,
+            "bravo\n",
+            Some(FilePrecondition::ObservedDigest(orig_sha)),
+            None,
+            &mut || {},
+        )
+        .unwrap();
+        assert!(edited.before_content_digest.is_some());
+        assert_ne!(edited.before_content_digest, edited.after.operation_digest);
+
+        // ExactText edit must also compute matching single-pass digests.
+        let edited2 = write_file_with_receipt(
+            &path,
+            "charlie\n",
+            Some(FilePrecondition::ExactText("bravo\n".into())),
+            None,
+            &mut || {},
+        )
+        .unwrap();
+        assert!(edited2.before_content_digest.is_some());
+        assert_ne!(
+            edited2.before_content_digest,
+            edited2.after.operation_digest
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

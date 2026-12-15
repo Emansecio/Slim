@@ -9,7 +9,17 @@ pub(super) enum ToolCallBucket {
 
 pub(super) fn tool_call_bucket(name: &str) -> ToolCallBucket {
     match name {
-        "read" | "list" | "search" | "code_intel" | "history_recall" => ToolCallBucket::Read,
+        "read"
+        | "list"
+        | "search"
+        | "code_intel"
+        | "history_recall"
+        | "glob"
+        | "git"
+        | "readMany"
+        | "outlineMany"
+        | "grepIndex"
+        | "graph" => ToolCallBucket::Read,
         _ => ToolCallBucket::Mutating,
     }
 }
@@ -48,20 +58,88 @@ pub fn tool_call_is_read_only(name: &str) -> bool {
 }
 
 pub(super) fn tool_call_is_parallel_snapshot_read(tools: &ToolRegistry, name: &str) -> bool {
-    name == "code_intel"
-        || tools
-            .operational_spec(name)
-            .is_some_and(|spec| spec.effect_class == ToolEffectClass::SnapshotRead)
+    matches!(
+        name,
+        "code_intel" | "skill" | "artifact_read" | "history_recall"
+    ) || tools
+        .operational_spec(name)
+        .is_some_and(|spec| spec.effect_class == ToolEffectClass::SnapshotRead)
+}
+
+pub(super) fn tool_call_is_parallel_snapshot_read_prepared(
+    tools: &ToolRegistry,
+    prepared: &PreparedToolInvocation,
+) -> bool {
+    tool_call_is_parallel_snapshot_read(tools, &prepared.name)
+        || super::speculative::is_allowlisted_readonly_shell_prepared(prepared)
+}
+
+/// Whether an `mcp` gateway call or direct `mcp__<server>__<tool>` call is
+/// provably read-only (discovery/schema/search/resources or a tool whose
+/// server catalog explicitly advertises `readOnlyHint: true`). Fail-closed
+/// (`false`) when unknown or malformed.
+pub(super) fn is_readonly_mcp_call(
+    name: &str,
+    parsed_args: Option<&Value>,
+    mcp: Option<&McpManager>,
+) -> bool {
+    if super::native_mcp_direct::is_direct_mcp_call(name) {
+        return mcp.is_some_and(|manager| manager.is_direct_tool_read_only(name));
+    }
+    if name != "mcp" {
+        return false;
+    }
+    let Some(obj) = parsed_args.and_then(Value::as_object) else {
+        return false;
+    };
+    let list = obj.get("list").and_then(Value::as_bool) == Some(true);
+    let describe = obj.get("describe").and_then(Value::as_bool) == Some(true);
+    let has_query = obj
+        .get("query")
+        .and_then(Value::as_str)
+        .is_some_and(|q| !q.trim().is_empty());
+    let resources = obj.get("resources").and_then(Value::as_bool) == Some(true);
+    let resource_templates = obj.get("resource_templates").and_then(Value::as_bool) == Some(true);
+    let has_uri = obj
+        .get("uri")
+        .and_then(Value::as_str)
+        .is_some_and(|u| !u.trim().is_empty());
+    if list || describe || has_query || resources || resource_templates || has_uri {
+        return true;
+    }
+    if let (Some(server), Some(tool)) = (
+        obj.get("server").and_then(Value::as_str),
+        obj.get("tool").and_then(Value::as_str),
+    ) {
+        return mcp.is_some_and(|manager| manager.is_tool_read_only(server, tool));
+    }
+    false
+}
+
+pub(super) fn tool_call_is_parallel_snapshot_read_in_context(
+    tools: &ToolRegistry,
+    prepared: &PreparedToolInvocation,
+    parsed_args: Option<&Value>,
+    mcp: Option<&McpManager>,
+) -> bool {
+    tool_call_is_parallel_snapshot_read_prepared(tools, prepared)
+        || (prepared.error.is_none() && is_readonly_mcp_call(&prepared.name, parsed_args, mcp))
 }
 
 pub(super) fn is_serial_barrier(prepared: &PreparedToolInvocation) -> bool {
-    // Direct MCP tools (`mcp__<server>__<tool>`) order like the `mcp` gateway.
+    // Direct MCP tools (`mcp__<server>__<tool>`) order like the `mcp` gateway
+    // when no read-only context is supplied (fail-closed).
     if super::native_mcp_direct::is_direct_mcp_call(&prepared.name) {
         return true;
     }
+    if prepared.name == "shell"
+        && super::speculative::is_allowlisted_readonly_shell_prepared(prepared)
+    {
+        return false;
+    }
     matches!(
         prepared.name.as_str(),
-        "shell" | "skill" | "mcp" | "codemode" | "batch_code"
+        "shell" | "shell_job" | "subagent_control" | "subagent" | "mcp" | "codemode" | "batch_code"
     ) || matches!(
         &prepared.arguments,
         PreparedToolArguments::Write {
@@ -74,6 +152,30 @@ pub(super) fn is_serial_barrier(prepared: &PreparedToolInvocation) -> bool {
     )
 }
 
+pub(super) fn is_serial_barrier_in_context(
+    prepared: &PreparedToolInvocation,
+    parsed_args: Option<&Value>,
+    mcp: Option<&McpManager>,
+) -> bool {
+    if prepared.name == "mcp" || super::native_mcp_direct::is_direct_mcp_call(&prepared.name) {
+        return !is_readonly_mcp_call(&prepared.name, parsed_args, mcp);
+    }
+    if prepared.name == "subagent" {
+        if let Some(args) = parsed_args {
+            let readonly = args
+                .get("readonly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let background = args
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return !(readonly || background);
+        }
+    }
+    is_serial_barrier(prepared)
+}
+
 pub(super) fn is_file_mutation(prepared: &PreparedToolInvocation) -> bool {
     matches!(prepared.name.as_str(), "write" | "patch") && !prepared.target_paths.is_empty()
 }
@@ -81,12 +183,12 @@ pub(super) fn is_file_mutation(prepared: &PreparedToolInvocation) -> bool {
 /// Scheduling identity of a path text. Windows file names are case-insensitive,
 /// so two spellings of a not-yet-existing file (`New.txt`, `new.txt`) must not
 /// be scheduled as independent files. Scheduling only: never use it as a path.
-pub(super) fn schedule_key(identity: &str) -> String {
-    #[cfg(windows)]
+pub(crate) fn schedule_key(identity: &str) -> String {
+    #[cfg(any(windows, target_os = "macos"))]
     {
-        identity.to_lowercase()
+        identity.to_ascii_lowercase()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         identity.to_owned()
     }
@@ -94,13 +196,13 @@ pub(super) fn schedule_key(identity: &str) -> String {
 
 /// `schedule_key` of a path, kept as a path so `starts_with` stays per component.
 fn schedule_path(path: &Path) -> Cow<'_, Path> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         Cow::Owned(PathBuf::from(schedule_key(&crate::tools::path_identity(
             path,
         ))))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Cow::Borrowed(path)
     }
@@ -133,11 +235,32 @@ pub(super) fn snapshot_depends_on_prior_mutation(
         return false;
     }
     match snapshot.name.as_str() {
-        "search" => true,
+        "shell" => true,
+        // Scope `search` dependency to overlapping subtrees so patching an
+        // unrelated directory does not serialize `search`.
+        "search" => {
+            snapshot.target_paths.is_empty()
+                || snapshot.target_paths.iter().any(|root| {
+                    let search_root = schedule_path(root);
+                    prior.target_paths.iter().any(|path| {
+                        let mutated = schedule_path(path);
+                        search_root.starts_with(&mutated) || mutated.starts_with(&search_root)
+                    })
+                })
+        }
         // Semantic results span the whole workspace: a patch to b.rs changes
         // the references of a symbol in a.rs. Path equality cannot prove
         // independence, so any prior file mutation blocks anticipation.
         "code_intel" => true,
+        // Session artifacts and durable history archive are immutable to
+        // workspace file writes/patches in the current batch.
+        "artifact_read" | "history_recall" => false,
+        "skill" => prior.target_paths.iter().any(|path| {
+            path.components().any(|component| {
+                let text = component.as_os_str().to_string_lossy();
+                text.eq_ignore_ascii_case("SKILL.md") || text.eq_ignore_ascii_case("skills")
+            })
+        }),
         "list" => snapshot
             .target_paths
             .first()
@@ -161,6 +284,7 @@ pub(super) fn snapshot_depends_on_prior_mutation(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn phase1_snapshot_indices<P: Borrow<PreparedToolInvocation>>(
     tools: &ToolRegistry,
     prepared: &[P],
@@ -174,10 +298,75 @@ pub(super) fn phase1_snapshot_indices<P: Borrow<PreparedToolInvocation>>(
 /// is a dependency barrier only while it is still pending: once completed
 /// (successfully or otherwise), a read whose dependency was that mutation may
 /// join the next parallel wave. Serial barriers remain fail-closed: a pending
-/// shell/skill/MCP call blocks every later snapshot until it has completed.
+/// mutating shell/MCP/codemode call blocks every later snapshot until it has
+/// completed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn phase1_snapshot_indices_ready<P: Borrow<PreparedToolInvocation>>(
     tools: &ToolRegistry,
     prepared: &[P],
+    from: usize,
+    results: &[Option<ToolResult>],
+) -> Vec<usize> {
+    phase1_snapshot_indices_ready_inner(tools, prepared, None, None, None, from, results)
+}
+
+pub(super) fn phase1_snapshot_indices_with_context<P: Borrow<PreparedToolInvocation>>(
+    tools: &ToolRegistry,
+    prepared: &[P],
+    calls: &[ProviderToolCall],
+    parsed_args: &super::tool_arguments::BatchParsedArgs,
+    mcp: Option<&McpManager>,
+) -> Vec<usize> {
+    phase1_snapshot_indices_ready_inner(
+        tools,
+        prepared,
+        Some(calls),
+        Some(parsed_args),
+        mcp,
+        0,
+        &vec![None; prepared.len()],
+    )
+}
+
+pub(super) fn phase1_snapshot_indices_ready_with_context<P: Borrow<PreparedToolInvocation>>(
+    tools: &ToolRegistry,
+    prepared: &[P],
+    calls: &[ProviderToolCall],
+    parsed_args: &super::tool_arguments::BatchParsedArgs,
+    mcp: Option<&McpManager>,
+    from: usize,
+    results: &[Option<ToolResult>],
+) -> Vec<usize> {
+    phase1_snapshot_indices_ready_inner(
+        tools,
+        prepared,
+        Some(calls),
+        Some(parsed_args),
+        mcp,
+        from,
+        results,
+    )
+}
+
+fn parsed_args_for_call<'a>(
+    index: usize,
+    name: &str,
+    calls: Option<&[ProviderToolCall]>,
+    parsed_args: Option<&'a super::tool_arguments::BatchParsedArgs>,
+) -> Option<&'a Value> {
+    if name != "mcp" && name != "subagent" {
+        return None;
+    }
+    let call = calls?.get(index)?;
+    parsed_args?.get(index, &call.arguments).map(Arc::as_ref)
+}
+
+fn phase1_snapshot_indices_ready_inner<P: Borrow<PreparedToolInvocation>>(
+    tools: &ToolRegistry,
+    prepared: &[P],
+    calls: Option<&[ProviderToolCall]>,
+    parsed_args: Option<&super::tool_arguments::BatchParsedArgs>,
+    mcp: Option<&McpManager>,
     from: usize,
     results: &[Option<ToolResult>],
 ) -> Vec<usize> {
@@ -190,12 +379,13 @@ pub(super) fn phase1_snapshot_indices_ready<P: Borrow<PreparedToolInvocation>>(
         let call: &PreparedToolInvocation = call.borrow();
         let is_completed = results.get(index).is_some_and(Option::is_some);
         if index >= from {
-            if is_serial_barrier(call) && !is_completed {
+            let parsed = parsed_args_for_call(index, &call.name, calls, parsed_args);
+            if is_serial_barrier_in_context(call, parsed, mcp) && !is_completed {
                 barrier = true;
             }
             if !is_completed
                 && !barrier
-                && tool_call_is_parallel_snapshot_read(tools, &call.name)
+                && tool_call_is_parallel_snapshot_read_in_context(tools, call, parsed, mcp)
                 && !pending_mutations
                     .iter()
                     .any(|prior| snapshot_depends_on_prior_mutation(prior, call))
@@ -251,9 +441,50 @@ pub(super) fn independent_mutation_cluster<P: Borrow<PreparedToolInvocation>>(
 /// Snapshot reads that are ready to overlap with `mutation_indices` in the same
 /// parallel wave because they are behind no serial barrier and touch no target
 /// path of any pending mutation or any mutation in `mutation_indices`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn disjoint_ready_reads_for_mutations<P: Borrow<PreparedToolInvocation>>(
     tools: &ToolRegistry,
     prepared: &[P],
+    results: &[Option<ToolResult>],
+    mutation_indices: &[usize],
+) -> Vec<usize> {
+    disjoint_ready_reads_for_mutations_inner(
+        tools,
+        prepared,
+        None,
+        None,
+        None,
+        results,
+        mutation_indices,
+    )
+}
+
+pub(super) fn disjoint_ready_reads_for_mutations_with_context<P: Borrow<PreparedToolInvocation>>(
+    tools: &ToolRegistry,
+    prepared: &[P],
+    calls: &[ProviderToolCall],
+    parsed_args: &super::tool_arguments::BatchParsedArgs,
+    mcp: Option<&McpManager>,
+    results: &[Option<ToolResult>],
+    mutation_indices: &[usize],
+) -> Vec<usize> {
+    disjoint_ready_reads_for_mutations_inner(
+        tools,
+        prepared,
+        Some(calls),
+        Some(parsed_args),
+        mcp,
+        results,
+        mutation_indices,
+    )
+}
+
+fn disjoint_ready_reads_for_mutations_inner<P: Borrow<PreparedToolInvocation>>(
+    tools: &ToolRegistry,
+    prepared: &[P],
+    calls: Option<&[ProviderToolCall]>,
+    parsed_args: Option<&super::tool_arguments::BatchParsedArgs>,
+    mcp: Option<&McpManager>,
     results: &[Option<ToolResult>],
     mutation_indices: &[usize],
 ) -> Vec<usize> {
@@ -273,11 +504,12 @@ pub(super) fn disjoint_ready_reads_for_mutations<P: Borrow<PreparedToolInvocatio
             pending_mutations.push(call);
             continue;
         }
-        if is_serial_barrier(call) {
+        let parsed = parsed_args_for_call(index, &call.name, calls, parsed_args);
+        if is_serial_barrier_in_context(call, parsed, mcp) {
             barrier = true;
         }
         if !barrier
-            && tool_call_is_parallel_snapshot_read(tools, &call.name)
+            && tool_call_is_parallel_snapshot_read_in_context(tools, call, parsed, mcp)
             && !pending_mutations
                 .iter()
                 .any(|prior| snapshot_depends_on_prior_mutation(prior, call))
@@ -406,14 +638,12 @@ pub(super) const TUNING_FINALIZE_PROMPT: &str = "Execution stopped because conse
 /// The tool error of a tuning-only patch in the time budget's finalize phase.
 pub(super) const TUNING_CLOSED_ERROR: &str = "patch refused: the time budget is in its finalize phase and this edit only retunes numbers or colours. Keep the current values; make a structural fix only if the task's check fails, then validate and answer.";
 
-/// Between-turns steer cap: nudges are bounded so they can never inflate context.
-pub(super) const MAX_BUDGET_STEERS: usize = 2;
-
 pub(super) const BATCH_CONCURRENCY: usize = 8;
 
 #[cfg(test)]
 mod tests {
     use super::disjoint_ready_reads_for_mutations;
+    use crate::provider::ProviderToolCall;
     use crate::tools::ToolRegistry;
     use crate::OperatingMode;
     use serde_json::json;
@@ -455,11 +685,229 @@ mod tests {
         assert_eq!(ready, vec![1]);
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn search_dependency_is_scoped_to_overlapping_subtrees() {
+        let root = std::env::temp_dir().join(format!(
+            "slim-schedule-search-scope-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("crates/a")).unwrap();
+        std::fs::create_dir_all(root.join("crates/b")).unwrap();
+        std::fs::write(root.join("crates/a/lib.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join("crates/b/lib.rs"), "fn b() {}\n").unwrap();
+
+        let registry = ToolRegistry::default();
+        let calls = vec![
+            (
+                "patch".into(),
+                json!({
+                    "path": "crates/a/lib.rs",
+                    "edits": [{"expected": "fn a()", "replacement": "fn a2()"}]
+                })
+                .to_string(),
+            ),
+            (
+                "search".into(),
+                json!({"path": "crates/b", "query": "fn b"}).to_string(),
+            ),
+            (
+                "search".into(),
+                json!({"path": "crates/a", "query": "fn a"}).to_string(),
+            ),
+            (
+                "search".into(),
+                json!({"path": ".", "query": "fn"}).to_string(),
+            ),
+        ];
+        let prepared = registry.prepare_invocations(OperatingMode::Auto, root.clone(), &calls);
+        let results = vec![None; prepared.len()];
+        let ready = disjoint_ready_reads_for_mutations(&registry, &prepared, &results, &[0]);
+        // Only crates/b (index 1) is disjoint from crates/a/lib.rs; crates/a (2) and "." (3) overlap.
+        assert_eq!(ready, vec![1]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn phase1_admits_readonly_mcp_skill_artifact_and_history_while_blocking_mutating_mcp() {
+        use crate::mcp::{
+            McpConnection, McpError, McpExposure, McpManager, McpServerSpec, McpToolSummary,
+            McpTransport,
+        };
+        use crate::provider::ProviderToolCall;
+        use serde_json::Value;
+        use std::sync::Arc;
+
+        struct DummyConn;
+        #[async_trait::async_trait]
+        impl McpConnection for DummyConn {
+            async fn request(&self, _method: &str, _params: Value) -> Result<Value, McpError> {
+                Ok(json!({}))
+            }
+            async fn notify(&self, _method: &str, _params: Value) {}
+            fn is_closed(&self) -> bool {
+                false
+            }
+        }
+
+        let manager = McpManager::new(
+            Default::default(),
+            std::env::temp_dir(),
+            Default::default(),
+        );
+        let mut spec = McpServerSpec::new(
+            "docs",
+            McpTransport::Stdio {
+                command: "dummy".into(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+        );
+        spec.options.exposure = McpExposure::Direct;
+        manager.insert_connection(
+            spec,
+            Arc::new(DummyConn),
+            vec![
+                McpToolSummary {
+                    name: "get".into(),
+                    description: None,
+                    schema: json!({"type": "object"}),
+                    output_schema: None,
+                    read_only_hint: true,
+                    destructive_hint: false,
+                    idempotent_hint: true,
+                },
+                McpToolSummary {
+                    name: "put".into(),
+                    description: None,
+                    schema: json!({"type": "object"}),
+                    output_schema: None,
+                    read_only_hint: false,
+                    destructive_hint: false,
+                    idempotent_hint: false,
+                },
+            ],
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "slim-schedule-phase1-ro-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+
+        let provider_calls = vec![
+            ProviderToolCall {
+                id: "c0".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a.txt"}).to_string(),
+            },
+            ProviderToolCall {
+                id: "c1".into(),
+                name: "mcp".into(),
+                arguments: json!({"list": true}).to_string(),
+            },
+            ProviderToolCall {
+                id: "c2".into(),
+                name: "mcp".into(),
+                arguments: json!({"server": "docs", "tool": "get", "arguments": {}}).to_string(),
+            },
+            ProviderToolCall {
+                id: "c3".into(),
+                name: "mcp__docs__get".into(),
+                arguments: "{}".into(),
+            },
+            ProviderToolCall {
+                id: "c4".into(),
+                name: "skill".into(),
+                arguments: json!({"list": true}).to_string(),
+            },
+            ProviderToolCall {
+                id: "c5".into(),
+                name: "artifact_read".into(),
+                arguments: json!({"id": "art-1"}).to_string(),
+            },
+            ProviderToolCall {
+                id: "c6".into(),
+                name: "history_recall".into(),
+                arguments: json!({"query": "x"}).to_string(),
+            },
+            // Mutating direct MCP call acts as a strict serial barrier.
+            ProviderToolCall {
+                id: "c7".into(),
+                name: "mcp__docs__put".into(),
+                arguments: "{}".into(),
+            },
+            // Read after mutating MCP barrier must NOT enter Phase 1.
+            ProviderToolCall {
+                id: "c8".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a.txt"}).to_string(),
+            },
+        ];
+        let pairs: Vec<(String, String)> = provider_calls
+            .iter()
+            .map(|c| (c.name.clone(), c.arguments.clone()))
+            .collect();
+        let registry = ToolRegistry::default();
+        let prepared = registry.prepare_invocations(OperatingMode::Auto, root.clone(), &pairs);
+        let parsed = super::super::tool_arguments::BatchParsedArgs::new(provider_calls.len());
+
+        let phase1 = super::phase1_snapshot_indices_with_context(
+            &registry,
+            &prepared,
+            &provider_calls,
+            &parsed,
+            Some(&manager),
+        );
+        assert_eq!(phase1, vec![0, 1, 2, 3, 4, 5, 6]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shell_job_subagent_control_and_writable_subagent_block_subsequent_phase1_reads() {
+        let root = crate::runtime::temp_root::TempRoot::new("sched-barriers");
+        std::fs::write(root.join("out.txt"), "x\n").unwrap();
+        let registry = ToolRegistry::default();
+
+        for (barrier_name, barrier_args) in [
+            ("shell_job", json!({"action": "wait", "job_id": "shell-1"})),
+            ("subagent_control", json!({"action": "wait", "id": "sub-1"})),
+            ("subagent", json!({"role": "coder", "prompt": "edit out.txt"})),
+        ] {
+            let calls = vec![
+                ProviderToolCall {
+                    id: "b1".into(),
+                    name: barrier_name.into(),
+                    arguments: barrier_args.to_string(),
+                },
+                ProviderToolCall {
+                    id: "r1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "out.txt"}).to_string(),
+                },
+            ];
+            let pairs: Vec<(String, String)> =
+                calls.iter().map(|c| (c.name.clone(), c.arguments.clone())).collect();
+            let prepared = registry.prepare_invocations(OperatingMode::Auto, root.to_path_buf(), &pairs);
+            let parsed = super::super::tool_arguments::BatchParsedArgs::new(calls.len());
+            let phase1 = super::phase1_snapshot_indices_with_context(
+                &registry, &prepared, &calls, &parsed, None,
+            );
+            assert!(
+                phase1.is_empty(),
+                "{barrier_name} must prevent following read from hoisting into Phase 1: {phase1:?}"
+            );
+        }
+    }
 }
 
 pub(super) struct PoolOutcome {
     pub(super) outcome: ToolExecutionOutcome,
     pub(super) duration_ms: u64,
+    pub(super) extra_artifacts: Vec<crate::context::ArtifactHandle>,
 }
 
 /// Notification sent by a pool future immediately before it dispatches tool

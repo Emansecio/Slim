@@ -58,7 +58,7 @@ mod native_mcp_direct;
 mod native_skill;
 mod native_subagent;
 mod native_todo;
-mod speculative;
+pub(crate) mod speculative;
 mod overflow;
 #[cfg(test)]
 mod performance;
@@ -97,9 +97,8 @@ pub(crate) use events::{persist_provider_call, persist_provider_validation_failu
 use history_elision::ElisionStats;
 use history_elision::{
     drop_earlier_reasoning, duplicate_pointer, elide_superseded_tool_outputs,
-    elide_superseded_tool_outputs_with_penalty, estimate_micro_prune_savings_chars,
-    micro_prune_before_cut, shrink_history_to_fit, tool_output_already_in_context,
-    truncate_result,
+    elide_superseded_tool_outputs_with_penalty, estimate_micro_prune_plan,
+    shrink_history_to_fit, tool_output_already_in_context, truncate_result,
 };
 use native_artifact::artifact_read_definition;
 use native_code_intel::{prepared_code_intel_request, run_code_intel_request, EditedFiles};
@@ -141,12 +140,24 @@ use tool_schedule::{
     is_file_mutation, is_serial_barrier, mark_cancelled_tool_outcome, phase1_snapshot_indices,
     phase1_snapshot_indices_ready, should_stop_after_tool_budget_cut, split_calls_for_budget,
     suppressed_calls_steer, tool_call_slots, PoolOutcome, ToolInvocation, ToolStartedNotice,
-    BATCH_CONCURRENCY, BUDGET_FINALIZE_PROMPT, MAX_BUDGET_STEERS, NO_PROGRESS_FINALIZE_PROMPT,
+    BATCH_CONCURRENCY, BUDGET_FINALIZE_PROMPT, NO_PROGRESS_FINALIZE_PROMPT,
     TUNING_CLOSED_ERROR, TUNING_FINALIZE_PROMPT,
 };
 pub use usage::{RequestUsage, UsageTotals};
 
-pub use workspace::without_workspace_snapshot;
+pub use workspace::{prewarm_workspace_context, without_workspace_snapshot};
+
+/// Pre-warms the dedicated QuickJS worker pool off the critical path so the
+/// first Code Mode or `batch_code` cell executes without cold-start latency.
+pub fn prewarm_codemode() {
+    codemode::prewarm_worker_cell();
+}
+
+/// Pre-warms the dedicated QuickJS worker pool with the exact native tool set
+/// matching `(code_intel_enabled, subagents_enabled)` so Turn 1 hits a warm cell.
+pub fn prewarm_codemode_with_flags(code_intel_enabled: bool, subagents_enabled: bool) {
+    codemode::prewarm_worker_cell_with_flags(code_intel_enabled, subagents_enabled);
+}
 
 use crate::codeintel::CodeIntelligence;
 use crate::context::{
@@ -195,7 +206,7 @@ pub use shell_jobs::{ShellJobInfo, ShellJobLimits, ShellJobOutput, ShellJobScope
 pub use native_subagent::{
     PauseGate, SubagentDelivery, SubagentInfo, SubagentIsolation, SubagentModelTier,
     SubagentOutputFormat, SubagentRegistry, SubagentResumeOutcome, SubagentSpawnRequest,
-    SubagentStatus, SubagentStep, MAX_CONCURRENT_SUBAGENTS,
+    SubagentStatus, SubagentStep, SubagentUsageDelta, MAX_CONCURRENT_SUBAGENTS,
 };
 pub use steer::SteerInbox;
 
@@ -215,6 +226,7 @@ pub struct Runtime {
     sensitive_values: SensitiveValues,
     cancellation: Option<CancellationToken>,
     interaction_route: Option<InteractionRoute>,
+    advertise_ask_question: bool,
     capability_bridge: Option<RuntimeCapabilityBridge<MemoryRepo>>,
     compaction_handle: Option<CompactionHandle>,
     manual_retry: Option<ManualRetryHandle>,
@@ -269,7 +281,18 @@ pub struct Runtime {
     session_history_archive: Option<PathBuf>,
     /// Speculative snapshot reads dispatched during streaming before the full batch settled.
     speculative_reads: std::collections::HashMap<String, SpeculativeReadEntry>,
+    /// Pre-prepared tool invocations captured by `StreamSpeculator` so
+    /// `prepare_provider_tool_invocations` can reuse them without re-preparing.
+    speculative_prepared: std::collections::HashMap<String, SpeculativePreparedEntry>,
+    speculative_prewarms: Vec<tokio::task::JoinHandle<()>>,
     speculative_cancel: Option<CancellationToken>,
+    /// Incrementally updated set of artifact IDs observed in `self.app.events()`,
+    /// avoiding O(total_events) rescans on every turn.
+    known_artifact_ids: std::collections::HashSet<String>,
+    known_artifact_scan_offset: usize,
+    /// Optional session-persistent sticky routing (`x-codex-turn-state` and
+    /// `previous_response_id` delta chain) shared across user turns.
+    turn_routing: Option<crate::provider::TurnRouting>,
     /// Optional model override (e.g. `model_tier: "fast"` subagents).
     model_override: Option<String>,
     /// Whether this runtime requests higher reasoning effort when lower is configured.
@@ -284,13 +307,23 @@ pub struct Runtime {
     /// MCP server names explicitly permitted even in `ReadOnly`/`Plan` mode
     /// (e.g. trusted host board server `slim_swarm`).
     mcp_readonly_allowlist: std::collections::BTreeSet<String>,
-    /// True inside a `readonly` child subagent even when inheriting Auto tools.
-    subagent_readonly: bool,
+    /// Parent workspace root used for read-only index lookup when a subagent
+    /// runs in an ephemeral temp worktree (avoids spawning a new index daemon).
+    index_workspace_root: Option<PathBuf>,
+    /// Whether the active provider adapter accepts images in tool results.
+    accepts_tool_result_images: bool,
+    /// Optional deterministic verification command executed on mutated runs
+    /// before concluding; only concrete failures are returned to the model.
+    verify_command: Option<String>,
+    /// In-flight async LSP `didChange`/`didSave` notifications fired after
+    /// CodeMode `write`/`patch`; drained lazily before `code_intel`, post-edit
+    /// diagnostics, `rollback_atomic`, or run teardown.
+    pending_lsp_syncs: tokio::task::JoinSet<()>,
 }
 
 pub(super) use speculative::{
-    speculative_v2_enabled, SpeculativeOutcome, SpeculativeReadEntry, StreamSpeculator,
-    StreamSpeculatorConfig,
+    speculative_v2_enabled, SpeculativeOutcome, SpeculativePreparedEntry, SpeculativeReadEntry,
+    StreamSpeculator, StreamSpeculatorConfig,
 };
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -322,9 +355,13 @@ impl fmt::Debug for Runtime {
 
 impl Runtime {
     pub fn new() -> Self {
+        Self::new_with_tools(ToolRegistry::default())
+    }
+
+    pub(super) fn new_with_tools(tools: ToolRegistry) -> Self {
         Self {
             app: AppHandle::fake(),
-            tools: ToolRegistry::default(),
+            tools,
             shell_jobs: shell_jobs::ShellJobs::default(),
             session_shell_jobs: false,
             shell_job_run_start: 0,
@@ -338,12 +375,13 @@ impl Runtime {
             sensitive_values: SensitiveValues::default(),
             cancellation: None,
             interaction_route: None,
+            advertise_ask_question: false,
             capability_bridge: None,
             compaction_handle: None,
             manual_retry: None,
             steer_inbox: None,
             shell_ends_batch: false,
-            read_presentation_bytes: 64 * 1024,
+            read_presentation_bytes: 24 * 1024,
             write_projection_cache: Mutex::new(mode::WriteProjectionCache::default()),
             code_intel: None,
             edited: EditedFiles::default(),
@@ -367,15 +405,27 @@ impl Runtime {
             cache_write_penalty: 1,
             session_history_archive: None,
             speculative_reads: std::collections::HashMap::new(),
+            speculative_prepared: std::collections::HashMap::new(),
+            speculative_prewarms: Vec::new(),
             speculative_cancel: None,
+            known_artifact_ids: std::collections::HashSet::new(),
+            known_artifact_scan_offset: 0,
+            turn_routing: None,
             model_override: None,
             deep_reasoning: false,
             active_fork_context: None,
             frozen_tools_override: None,
             active_fork_channel_anchors: Vec::new(),
             mcp_readonly_allowlist: std::collections::BTreeSet::new(),
-            subagent_readonly: false,
+            index_workspace_root: None,
+            accepts_tool_result_images: true,
+            verify_command: None,
+            pending_lsp_syncs: tokio::task::JoinSet::new(),
         }
+    }
+
+    pub(super) async fn drain_pending_lsp_syncs(&mut self) {
+        while self.pending_lsp_syncs.join_next().await.is_some() {}
     }
 
     pub(super) fn clear_speculative_reads(&mut self) {
@@ -385,6 +435,25 @@ impl Runtime {
         for (_, entry) in self.speculative_reads.drain() {
             entry.handle.abort();
         }
+        for handle in self.speculative_prewarms.drain(..) {
+            handle.abort();
+        }
+        self.speculative_prepared.clear();
+    }
+
+    pub(super) fn collect_known_artifact_ids(&mut self) -> std::collections::HashSet<String> {
+        let events = self.app.events();
+        if events.len() < self.known_artifact_scan_offset {
+            self.known_artifact_ids = self.restored_artifact_ids.clone();
+            self.known_artifact_scan_offset = 0;
+        }
+        for event in &events[self.known_artifact_scan_offset..] {
+            if let crate::EventKind::ArtifactStored { id, .. } = &event.kind {
+                self.known_artifact_ids.insert(id.clone());
+            }
+        }
+        self.known_artifact_scan_offset = events.len();
+        self.known_artifact_ids.clone()
     }
 
     pub fn with_artifact_store(root: impl AsRef<Path>) -> std::io::Result<Self> {
@@ -396,6 +465,13 @@ impl Runtime {
     /// IDs come from artifact.v1 facts in the resumed durable session.
     pub fn restore_artifact_ids(&mut self, ids: &[String]) {
         self.restored_artifact_ids = ids.iter().cloned().collect();
+        self.known_artifact_ids.extend(ids.iter().cloned());
+    }
+
+    /// Attaches a session-scoped `TurnRouting` so sticky routing headers and
+    /// `previous_response_id` delta chains survive across user turns.
+    pub fn set_turn_routing(&mut self, routing: crate::provider::TurnRouting) {
+        self.turn_routing = Some(routing);
     }
 
     pub fn set_session_shell_jobs(&mut self, jobs: ShellJobs) {
@@ -407,8 +483,14 @@ impl Runtime {
         Ok(())
     }
 
-    pub fn set_tool_registry(&mut self, tools: ToolRegistry) {
+    pub fn set_tool_registry(&mut self, mut tools: ToolRegistry) {
+        tools.set_accepts_tool_result_images(self.accepts_tool_result_images);
         self.tools = tools;
+    }
+
+    pub(super) fn set_accepts_tool_result_images(&mut self, accepts: bool) {
+        self.accepts_tool_result_images = accepts;
+        self.tools.set_accepts_tool_result_images(accepts);
     }
 
     pub fn set_cancellation_token(&mut self, cancellation: CancellationToken) {
@@ -419,10 +501,26 @@ impl Runtime {
         self.interaction_route = Some(route);
     }
 
+    /// Advertises `ask_question` in tool/channel definitions without attaching
+    /// a live interaction handler (for read-only keep-alive and speculative
+    /// compaction requests that must match the live session's cached prefix).
+    pub fn set_advertise_ask_question(&mut self, advertise: bool) {
+        self.advertise_ask_question = advertise;
+    }
+
+    /// Sets an optional deterministic verification command run before finishing
+    /// a mutated turn. Empty/whitespace strings clear the command.
+    pub fn set_verify_command(&mut self, command: Option<String>) {
+        self.verify_command = command
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty());
+    }
+
     /// Whether `ask_question` is advertised in `mode`. The tool set and the
     /// channel stanza must both derive from this so they never disagree.
     fn can_ask(&self, mode: crate::OperatingMode) -> bool {
-        self.interaction_route.is_some() && mode != crate::OperatingMode::Plan
+        (self.interaction_route.is_some() || self.advertise_ask_question)
+            && mode != crate::OperatingMode::Plan
     }
 
     pub fn set_compaction_handle(&mut self, handle: CompactionHandle) {
@@ -556,9 +654,11 @@ impl Runtime {
     ) -> Result<(), ProviderError> {
         let message = self.redact_message(message);
         if let Some(journal) = &self.app.run_journal {
-            lock_journal(journal)?
-                .record_message(message.clone())
-                .map_err(journal_error)?;
+            events::journal_io(|| {
+                lock_journal(journal)?
+                    .record_message(message.clone())
+                    .map_err(journal_error)
+            })?;
         }
         if let Some(transcript) = self.turn_transcript.as_mut() {
             let mut persisted = message.clone();
@@ -601,37 +701,31 @@ impl Runtime {
         &self.conversation
     }
 
-    fn base_tool_definition_set(
-        &self,
+    pub fn advertised_tool_definitions_for_flags(
         mode: crate::OperatingMode,
+        artifact_enabled: bool,
+        history_recall_enabled: bool,
+        skills_enabled: bool,
         code_intel_enabled: bool,
+        interaction_enabled: bool,
+        mcp_enabled: bool,
+        subagents_enabled: bool,
     ) -> Arc<[Value]> {
         let key = ToolDefinitionSetKey {
             mode,
-            artifact_enabled: self.artifact_store.is_some(),
-            history_recall_enabled: self.session_history_archive.is_some(),
-            skills_enabled: self
-                .skill_discovery_cache
-                .as_ref()
-                .and_then(|(_, discovery)| discovery.as_ref())
-                .is_none_or(|discovery| {
-                    !discovery.active_entries().is_empty() || !discovery.warnings.is_empty()
-                }),
+            artifact_enabled,
+            history_recall_enabled,
+            skills_enabled,
             code_intel_enabled,
-            interaction_enabled: self.can_ask(mode),
-            mcp_enabled: self
-                .mcp
-                .as_ref()
-                .is_some_and(|manager| manager.has_enabled_servers()),
-            subagents_enabled: self.subagent_depth == 0 && self.subagents.is_some(),
+            interaction_enabled,
+            mcp_enabled,
+            subagents_enabled,
         };
         let mut sets = lock_mutex(&TOOL_DEFINITION_SETS);
         if let Some(definitions) = sets.get(&key) {
             return Arc::clone(definitions);
         }
         if mode == crate::OperatingMode::Code {
-            // Code mode: one orchestration tool; workspace and MCP tools are
-            // reached from the program, never advertised one by one.
             let mut tools = vec![codemode::definition_for_with_subagents(
                 mode,
                 code_intel_enabled,
@@ -647,10 +741,6 @@ impl Runtime {
             if key.interaction_enabled {
                 tools.push(ask_question_definition());
             }
-            // Meta tools whose result belongs to the conversation, not to a
-            // program: the visible plan and skill instructions. Subagents run via
-            // `slim.subagent(...)` and `slim.subagent_control(...)` inside `codemode`
-            // (top-level calls remain accepted as fallback without duplicating schemas).
             tools.push(todo_tool_definition());
             if key.skills_enabled {
                 tools.push(skill_tool_definition());
@@ -659,8 +749,7 @@ impl Runtime {
             sets.insert(key, Arc::clone(&definitions));
             return definitions;
         }
-        let mut tools = self
-            .tools
+        let mut tools = ToolRegistry::default()
             .definitions_for_mode_shared(mode)
             .as_ref()
             .to_vec();
@@ -703,6 +792,30 @@ impl Runtime {
         let definitions: Arc<[Value]> = tools.into();
         sets.insert(key, Arc::clone(&definitions));
         definitions
+    }
+
+    fn base_tool_definition_set(
+        &self,
+        mode: crate::OperatingMode,
+        code_intel_enabled: bool,
+    ) -> Arc<[Value]> {
+        Self::advertised_tool_definitions_for_flags(
+            mode,
+            self.artifact_store.is_some(),
+            self.session_history_archive.is_some(),
+            self.skill_discovery_cache
+                .as_ref()
+                .and_then(|(_, discovery)| discovery.as_ref())
+                .is_none_or(|discovery| {
+                    !discovery.active_entries().is_empty() || !discovery.warnings.is_empty()
+                }),
+            code_intel_enabled,
+            self.can_ask(mode),
+            self.mcp
+                .as_ref()
+                .is_some_and(|manager| manager.has_enabled_servers()),
+            self.subagent_depth == 0 && self.subagents.is_some(),
+        )
     }
 
     fn provider_tool_definitions(&self, mode: crate::OperatingMode) -> Arc<[Value]> {
@@ -763,6 +876,12 @@ impl Runtime {
             .last()
             .and_then(|event| event.seq.checked_add(1))
             .unwrap_or(fallback)
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.clear_speculative_reads();
     }
 }
 

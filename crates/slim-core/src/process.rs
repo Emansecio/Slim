@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(any(not(unix), test))]
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -401,6 +402,7 @@ impl ProcessRunner {
     pub(crate) fn run_observed(
         &self,
         request: ProcessRequest,
+        #[cfg_attr(unix, allow(unused_mut))]
         mut on_progress: impl FnMut(ProcessProgress),
         observer: Option<ProcessObserver>,
     ) -> io::Result<ProcessRunOutput> {
@@ -451,7 +453,7 @@ impl ProcessRunner {
         #[cfg(unix)]
         let pid = child.id();
         #[cfg(unix)]
-        let _tree = UnixTree::new(pid);
+        let tree = UnixTree::new(pid);
         if let Some(slot) = observer.as_ref().and_then(|o| o.stdin_slot.as_ref()) {
             // The write end lives in the job from here on: `shell_job input`
             // writes into it and `eof` drops it, which is the only EOF the
@@ -464,6 +466,23 @@ impl ProcessRunner {
         let stderr = child.stderr.take().ok_or_else(|| {
             io::Error::new(io::ErrorKind::BrokenPipe, "process stderr pipe unavailable")
         })?;
+        #[cfg(unix)]
+        {
+            let result = run_unix_observed(
+                &mut child,
+                pid,
+                &tree,
+                stdout,
+                stderr,
+                &request,
+                on_progress,
+                observer.as_ref(),
+            );
+            drop(child);
+            return result;
+        }
+        #[cfg(not(unix))]
+        {
         let progress = Arc::new(Mutex::new(PipeProgress {
             observer: observer.clone(),
             ..PipeProgress::default()
@@ -649,28 +668,557 @@ impl ProcessRunner {
         #[cfg(all(test, windows))]
         performance::mark("handles_closed");
         Ok(result)
+        }
     }
 }
 
 #[cfg(unix)]
-struct UnixTree(u32);
+struct UnixPipeState<R> {
+    pipe: Option<R>,
+    kind: PipeKind,
+    head_budget: usize,
+    tail_budget: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total_bytes: usize,
+    eof: bool,
+    error: Option<io::Error>,
+}
+
+#[cfg(unix)]
+impl<R: Read + PipeHandle> UnixPipeState<R> {
+    fn new(pipe: R, kind: PipeKind, budget: usize) -> Self {
+        set_nonblocking(pipe.as_raw_fd());
+        let head_budget = budget / 2 + budget % 2;
+        let tail_budget = budget - head_budget;
+        Self {
+            pipe: Some(pipe),
+            kind,
+            head_budget,
+            tail_budget,
+            head: Vec::with_capacity(head_budget.min(4 * 1024)),
+            tail: VecDeque::new(),
+            total_bytes: 0,
+            eof: false,
+            error: None,
+        }
+    }
+
+    fn fd(&self) -> Option<libc::c_int> {
+        if self.eof {
+            None
+        } else {
+            self.pipe.as_ref().map(|p| p.as_raw_fd())
+        }
+    }
+
+    fn drain_ready(
+        &mut self,
+        chunk: &mut [u8],
+        progress: &mut PipeProgress,
+        observer: Option<&ProcessObserver>,
+    ) -> bool {
+        if self.eof {
+            return false;
+        }
+        let Some(pipe) = self.pipe.as_mut() else {
+            self.eof = true;
+            return false;
+        };
+        const MAX_DRAIN_BYTES_PER_TURN: usize = 256 * 1024;
+        let mut drained = 0usize;
+        loop {
+            match pipe.read(chunk) {
+                Ok(0) => {
+                    self.eof = true;
+                    self.pipe = None;
+                    if let Some(obs) = observer {
+                        (obs.output)(
+                            match self.kind {
+                                PipeKind::Stdout => 0,
+                                PipeKind::Stderr => 1,
+                            },
+                            &[],
+                            true,
+                        );
+                    }
+                    return false;
+                }
+                Ok(read) => {
+                    self.total_bytes = self.total_bytes.saturating_add(read);
+                    let head_captured = read.min(self.head_budget.saturating_sub(self.head.len()));
+                    self.head.extend_from_slice(&chunk[..head_captured]);
+                    let trailing = &chunk[head_captured..read];
+                    if self.tail_budget > 0 && !trailing.is_empty() {
+                        if trailing.len() >= self.tail_budget {
+                            self.tail.clear();
+                            self.tail
+                                .extend(&trailing[trailing.len() - self.tail_budget..]);
+                        } else {
+                            let overflow = self
+                                .tail
+                                .len()
+                                .saturating_add(trailing.len())
+                                .saturating_sub(self.tail_budget);
+                            self.tail.drain(..overflow);
+                            self.tail.extend(trailing);
+                        }
+                    }
+                    if let Some(obs) = observer {
+                        (obs.output)(
+                            match self.kind {
+                                PipeKind::Stdout => 0,
+                                PipeKind::Stderr => 1,
+                            },
+                            &chunk[..read],
+                            false,
+                        );
+                    }
+                    let last_line = chunk[..read]
+                        .rsplit(|byte| *byte == b'\n')
+                        .map(String::from_utf8_lossy)
+                        .find(|line| !line.trim().is_empty())
+                        .map(|line| bound_last_line(&line));
+                    match self.kind {
+                        PipeKind::Stdout => {
+                            progress.stdout_bytes = progress.stdout_bytes.saturating_add(read)
+                        }
+                        PipeKind::Stderr => {
+                            progress.stderr_bytes = progress.stderr_bytes.saturating_add(read)
+                        }
+                    }
+                    if let Some(line) = last_line {
+                        progress.last_line = line;
+                    }
+                    drained = drained.saturating_add(read);
+                    if drained >= MAX_DRAIN_BYTES_PER_TURN {
+                        return true;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    self.eof = true;
+                    self.pipe = None;
+                    self.error = Some(error);
+                    if let Some(obs) = observer {
+                        (obs.output)(
+                            match self.kind {
+                                PipeKind::Stdout => 0,
+                                PipeKind::Stderr => 1,
+                            },
+                            &[],
+                            true,
+                        );
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn finish(mut self, observer: Option<&ProcessObserver>) -> io::Result<PipeCapture> {
+        if !self.eof {
+            self.eof = true;
+            self.pipe = None;
+            if let Some(obs) = observer {
+                (obs.output)(
+                    match self.kind {
+                        PipeKind::Stdout => 0,
+                        PipeKind::Stderr => 1,
+                    },
+                    &[],
+                    true,
+                );
+            }
+        }
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        let discarded_bytes = self
+            .total_bytes
+            .saturating_sub(self.head.len().saturating_add(self.tail.len()));
+        self.head.extend(self.tail);
+        Ok(PipeCapture {
+            bytes: self.head,
+            discarded_bytes,
+        })
+    }
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: libc::c_int) {
+    // SAFETY: valid owned pipe fd; F_GETFL/F_SETFL with O_NONBLOCK.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn child_exited_without_reap(pid: u32) -> io::Result<bool> {
+    // SAFETY: zeroed siginfo_t; WNOWAIT inspects exit state without reaping `pid`.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(info.si_signo != 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(unix)]
+fn run_unix_observed(
+    child: &mut std::process::Child,
+    pid: u32,
+    tree: &UnixTree,
+    stdout_pipe: std::process::ChildStdout,
+    stderr_pipe: std::process::ChildStderr,
+    request: &ProcessRequest,
+    mut on_progress: impl FnMut(ProcessProgress),
+    observer: Option<&ProcessObserver>,
+) -> io::Result<ProcessRunOutput> {
+    let mut out_state =
+        UnixPipeState::new(stdout_pipe, PipeKind::Stdout, request.output_budget.stdout_bytes);
+    let mut err_state =
+        UnixPipeState::new(stderr_pipe, PipeKind::Stderr, request.output_budget.stderr_bytes);
+    let wake_pipe = request
+        .cancellation
+        .as_ref()
+        .and_then(|token| token.wake_pipe());
+    let mut progress = PipeProgress::default();
+    let mut chunk = [0_u8; 16 * 1024];
+
+    let started = Instant::now();
+    let mut next_progress = Duration::from_secs(1);
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let mut interrupt_started = None;
+    let mut interrupt_escalated = false;
+    let mut capture_may_be_incomplete = false;
+    let mut exited_at = None;
+    let mut post_eof_yields: u8 = 0;
+    let mut post_eof_wait_us: u64 = 100;
+    let mut pending_drain = false;
+
+    let status_res = (|| -> io::Result<ExitStatus> {
+        let mut child_exited = false;
+        loop {
+            if !child_exited {
+                child_exited = child_exited_without_reap(pid)?;
+            }
+            if child_exited {
+                let done_by_eof = out_state.eof && err_state.eof;
+                let exited = *exited_at.get_or_insert_with(Instant::now);
+                let done_by_drain = exited.elapsed() >= POST_EXIT_DRAIN;
+                if done_by_eof || done_by_drain {
+                    if !done_by_eof {
+                        capture_may_be_incomplete = true;
+                    }
+                    // Disarm & clean up PGID BEFORE reaping `pid` so the kernel cannot recycle `pid`.
+                    let _ = tree.terminate_and_disarm();
+                    return wait_for_exit(child, Duration::from_millis(500))?.ok_or_else(|| {
+                        io::Error::other("child exited without wait status")
+                    });
+                }
+            }
+
+            cancelled = request
+                .cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled);
+            timed_out = !cancelled && started.elapsed() >= request.timeout;
+            if interrupt_started.is_none()
+                && observer.is_some_and(|o| o.interrupt.load(Ordering::Relaxed))
+            {
+                interrupt_started = Some(Instant::now());
+                let sent = if unsafe { libc::kill(-(pid as i32), libc::SIGINT) } == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                };
+                if sent.is_err() {
+                    interrupt_escalated = true;
+                }
+            }
+            interrupt_escalated |=
+                interrupt_started.is_some_and(|at| at.elapsed() >= observer.unwrap().grace);
+
+            if cancelled || timed_out || interrupt_escalated {
+                interrupt_escalated |= interrupt_started.is_some();
+                capture_may_be_incomplete = !out_state.eof || !err_state.eof;
+                // Terminate group BEFORE reaping leader PID so PGID is never reused early.
+                let tree_result = tree.terminate_and_disarm();
+                if let Some(status) = child.try_wait()? {
+                    let _ = status;
+                    // Status reaped after PGID termination.
+                    let drain_until = Instant::now() + INTERRUPTED_PIPE_DRAIN_LIMIT;
+                    while (!out_state.eof || !err_state.eof) && Instant::now() < drain_until {
+                        let more_out = out_state.drain_ready(&mut chunk, &mut progress, observer);
+                        let more_err = err_state.drain_ready(&mut chunk, &mut progress, observer);
+                        if out_state.eof && err_state.eof {
+                            break;
+                        }
+                        if more_out || more_err {
+                            continue;
+                        }
+                        let mut pfds = [
+                            libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 },
+                            libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 },
+                        ];
+                        let mut nfds = 0usize;
+                        if let Some(fd) = out_state.fd() {
+                            pfds[nfds].fd = fd;
+                            nfds += 1;
+                        }
+                        if let Some(fd) = err_state.fd() {
+                            pfds[nfds].fd = fd;
+                            nfds += 1;
+                        }
+                        if nfds == 0 {
+                            break;
+                        }
+                        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, 0) };
+                        if ready <= 0 {
+                            break;
+                        }
+                    }
+                    tree_result.map_err(|error| io::Error::other(format!(
+                        "process interrupted; descendant termination unconfirmed; side effects may still occur: {error}"
+                    )))?;
+                    return Ok(status);
+                }
+                let _ = child.kill();
+                let status = wait_for_exit(child, Duration::from_millis(500))?;
+                // Brief non-blocking drain after interruption, bounded to INTERRUPTED_PIPE_DRAIN_LIMIT.
+                let drain_until = Instant::now() + INTERRUPTED_PIPE_DRAIN_LIMIT;
+                while (!out_state.eof || !err_state.eof) && Instant::now() < drain_until {
+                    let more_out = out_state.drain_ready(&mut chunk, &mut progress, observer);
+                    let more_err = err_state.drain_ready(&mut chunk, &mut progress, observer);
+                    if out_state.eof && err_state.eof {
+                        break;
+                    }
+                    if more_out || more_err {
+                        continue;
+                    }
+                    let mut pfds = [
+                        libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 },
+                        libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 },
+                    ];
+                    let mut nfds = 0usize;
+                    if let Some(fd) = out_state.fd() {
+                        pfds[nfds].fd = fd;
+                        nfds += 1;
+                    }
+                    if let Some(fd) = err_state.fd() {
+                        pfds[nfds].fd = fd;
+                        nfds += 1;
+                    }
+                    if nfds == 0 {
+                        break;
+                    }
+                    let ready = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, 0) };
+                    if ready <= 0 {
+                        break;
+                    }
+                }
+                tree_result.map_err(|error| io::Error::other(format!(
+                    "process interrupted; descendant termination unconfirmed; side effects may still occur: {error}"
+                )))?;
+                return status.ok_or_else(|| io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "process interrupted but termination is unconfirmed; do not automatically repeat the operation",
+                ));
+            }
+
+            let elapsed = started.elapsed();
+            if elapsed >= next_progress {
+                on_progress(progress.snapshot(elapsed));
+                next_progress = next_progress.saturating_add(Duration::from_secs(1));
+            }
+
+            if pending_drain {
+                pending_drain = false;
+                let more_out = out_state.drain_ready(&mut chunk, &mut progress, observer);
+                let more_err = err_state.drain_ready(&mut chunk, &mut progress, observer);
+                pending_drain = more_out || more_err;
+                continue;
+            }
+
+            let mut pfds = [
+                libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 },
+            ];
+            let mut pipe_nfds = 0usize;
+            let mut out_slot = None;
+            let mut err_slot = None;
+            if let Some(fd) = out_state.fd() {
+                out_slot = Some(pipe_nfds);
+                pfds[pipe_nfds].fd = fd;
+                pipe_nfds += 1;
+            }
+            if let Some(fd) = err_state.fd() {
+                err_slot = Some(pipe_nfds);
+                pfds[pipe_nfds].fd = fd;
+                pipe_nfds += 1;
+            }
+
+            if pipe_nfds > 0 {
+                let mut nfds = pipe_nfds;
+                let mut wake_slot = None;
+                if let Some(wake) = wake_pipe.as_ref() {
+                    wake_slot = Some(nfds);
+                    pfds[nfds].fd = wake.raw_fd();
+                    nfds += 1;
+                }
+                let base_wait = if let Some(exited) = exited_at {
+                    POST_EXIT_DRAIN.saturating_sub(exited.elapsed()).min(Duration::from_millis(50))
+                } else if let Some(int_at) = interrupt_started {
+                    observer
+                        .map_or(Duration::from_millis(50), |o| o.grace.saturating_sub(int_at.elapsed()))
+                        .min(Duration::from_millis(25))
+                } else if observer.is_some() {
+                    Duration::from_millis(25)
+                } else {
+                    Duration::from_millis(200)
+                };
+                let timeout_rem = request.timeout.saturating_sub(elapsed);
+                let poll_wait = timeout_rem.min(base_wait);
+                let poll_ms = poll_wait
+                    .as_millis()
+                    .clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+                // SAFETY: pfds[..nfds] holds valid owned pipe fds.
+                let ready =
+                    unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, poll_ms) };
+                if ready > 0 {
+                    if let Some(i) = out_slot {
+                        if pfds[i].revents != 0 {
+                            pending_drain |=
+                                out_state.drain_ready(&mut chunk, &mut progress, observer);
+                        }
+                    }
+                    if let Some(i) = err_slot {
+                        if pfds[i].revents != 0 {
+                            pending_drain |=
+                                err_state.drain_ready(&mut chunk, &mut progress, observer);
+                        }
+                    }
+                    if let Some(i) = wake_slot {
+                        if pfds[i].revents != 0 {
+                            let mut discard = [0_u8; 32];
+                            let _ = unsafe {
+                                libc::read(pfds[i].fd, discard.as_mut_ptr().cast(), discard.len())
+                            };
+                        }
+                    }
+                }
+            } else if post_eof_yields < 3 {
+                // Both pipes hit EOF; child exit status is typically ready
+                // within microseconds without incurring a timer sleep.
+                post_eof_yields += 1;
+                std::thread::yield_now();
+            } else {
+                // Child kept running after closing pipes; back off up to 25 ms.
+                let wait = Duration::from_micros(post_eof_wait_us)
+                    .min(request.timeout.saturating_sub(elapsed));
+                if !wait.is_zero() {
+                    if let Some(wake) = wake_pipe.as_ref() {
+                        let mut pfd = libc::pollfd {
+                            fd: wake.raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let wait_ms = wait
+                            .as_millis()
+                            .clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+                        unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                    } else {
+                        std::thread::sleep(wait);
+                    }
+                }
+                post_eof_wait_us = (post_eof_wait_us * 2).min(25_000);
+            }
+        }
+    })();
+
+    capture_may_be_incomplete |= !out_state.eof || !err_state.eof;
+    let stdout = out_state.finish(observer);
+    let stderr = err_state.finish(observer);
+    let status = status_res.map_err(|error| {
+        let error = process_error_with_output(error, &stdout, &stderr, observer);
+        if capture_may_be_incomplete {
+            io::Error::new(
+                error.kind(),
+                format!("{error}\n[pipe capture may be incomplete after interruption]"),
+            )
+        } else {
+            error
+        }
+    })?;
+    let stdout = stdout?;
+    let stderr = stderr?;
+    Ok(ProcessRunOutput {
+        output: Output {
+            status,
+            stdout: stdout.bytes,
+            stderr: stderr.bytes,
+        },
+        timed_out,
+        cancelled,
+        capture_may_be_incomplete,
+        stdout_discarded_bytes: stdout.discarded_bytes,
+        stderr_discarded_bytes: stderr.discarded_bytes,
+        interrupted: interrupt_started.is_some(),
+        interrupt_escalated,
+    })
+}
+
+#[cfg(unix)]
+struct UnixTree {
+    pid: u32,
+    disarmed: AtomicBool,
+}
 #[cfg(unix)]
 impl UnixTree {
     fn new(pid: u32) -> Self {
         live_groups::register(pid as i32);
-        Self(pid)
+        Self {
+            pid,
+            disarmed: AtomicBool::new(false),
+        }
+    }
+
+    fn terminate_and_disarm(&self) -> io::Result<()> {
+        if !self.disarmed.swap(true, Ordering::AcqRel) {
+            let res = terminate_process_tree(self.pid);
+            // Unregistered only after the kill: a fatal signal arriving between
+            // the two must still find the group in the table.
+            live_groups::unregister(self.pid as i32);
+            res
+        } else {
+            Ok(())
+        }
     }
 }
 #[cfg(unix)]
 impl Drop for UnixTree {
     fn drop(&mut self) {
-        // SAFETY: only the group created for this child is targeted.
-        unsafe {
-            libc::kill(-(self.0 as i32), libc::SIGKILL);
-        }
-        // Unregistered only after the kill: a fatal signal arriving between
-        // the two must still find the group in the table.
-        live_groups::unregister(self.0 as i32);
+        let _ = self.terminate_and_disarm();
     }
 }
 
@@ -900,7 +1448,7 @@ fn ready_bytes(pipe: &impl PipeHandle) -> io::Result<usize> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(not(unix), test))]
 fn ready_bytes(pipe: &impl PipeHandle, timeout_ms: libc::c_int) -> io::Result<usize> {
     let mut descriptor = libc::pollfd {
         fd: pipe.as_raw_fd(),
@@ -937,6 +1485,7 @@ struct PipeProgress {
     stdout_bytes: usize,
     stderr_bytes: usize,
     last_line: String,
+    #[cfg(any(not(unix), test))]
     observer: Option<ProcessObserver>,
 }
 
@@ -951,8 +1500,10 @@ impl PipeProgress {
     }
 }
 
+#[cfg(any(not(unix), test))]
 struct UnparkOnDrop(Option<std::thread::Thread>);
 
+#[cfg(any(not(unix), test))]
 impl Drop for UnparkOnDrop {
     fn drop(&mut self) {
         if let Some(thread) = self.0.take() {
@@ -961,6 +1512,7 @@ impl Drop for UnparkOnDrop {
     }
 }
 
+#[cfg(any(not(unix), test))]
 fn spawn_pipe_reader(
     pipe: impl Read + PipeHandle + Send + 'static,
     kind: PipeKind,
@@ -972,6 +1524,7 @@ fn spawn_pipe_reader(
     std::thread::spawn(move || read_pipe(pipe, kind, budget, progress, stop_reading, notify))
 }
 
+#[cfg(any(not(unix), test))]
 fn read_pipe(
     mut pipe: impl Read + PipeHandle,
     kind: PipeKind,
@@ -1130,6 +1683,7 @@ fn bound_last_line(line: &str) -> String {
     bounded
 }
 
+#[cfg(not(unix))]
 fn join_pipe(reader: JoinHandle<io::Result<PipeCapture>>, stream: &str) -> io::Result<PipeCapture> {
     reader
         .join()
@@ -1316,6 +1870,48 @@ mod tests {
         assert!(reader.is_finished(), "reader did not unpark/finish in time");
         let capture = reader.join().expect("join").expect("pipe capture");
         assert_eq!(capture.bytes, b"hello-hup\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn continuous_flood_still_stops_on_timeout_and_cancellation() {
+        let started = Instant::now();
+        let res = ProcessRunner::default()
+            .run(ProcessRequest {
+                cwd: std::env::current_dir().unwrap(),
+                program: OsString::from("sh").into(),
+                args: vec![OsString::from("-c"), OsString::from("yes flooded_line")],
+                timeout: Duration::from_millis(120),
+                cancellation: None,
+                output_budget: ProcessOutputBudget::per_stream(1024),
+            })
+            .expect("flood timeout");
+        assert!(res.timed_out);
+        assert!(started.elapsed() < Duration::from_secs(2), "hung: {:?}", started.elapsed());
+
+        let token = CancellationToken::new();
+        let cancel_clone = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel_clone.cancel();
+        });
+        let started_cancel = Instant::now();
+        let res_cancel = ProcessRunner::default()
+            .run(ProcessRequest {
+                cwd: std::env::current_dir().unwrap(),
+                program: OsString::from("sh").into(),
+                args: vec![OsString::from("-c"), OsString::from("yes flooded_line")],
+                timeout: Duration::from_secs(10),
+                cancellation: Some(token),
+                output_budget: ProcessOutputBudget::per_stream(1024),
+            })
+            .expect("flood cancel");
+        assert!(res_cancel.cancelled);
+        assert!(
+            started_cancel.elapsed() < Duration::from_secs(2),
+            "cancel hung under continuous output: {:?}",
+            started_cancel.elapsed()
+        );
     }
 
     #[test]
