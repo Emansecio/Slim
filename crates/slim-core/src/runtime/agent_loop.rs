@@ -706,12 +706,13 @@ impl Runtime {
         self.set_accepts_tool_result_images(client.adapter().accepts_tool_result_images());
         // Skill discovery is memoized per entry-point call.
         self.skill_discovery_cache = None;
+        self.skill_discovery_error = None;
         self.write_projection_cache
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         let event_start = self.app.events().len();
-        self.cached_skill_discovery(cwd.as_ref());
+        self.cached_skill_discovery_async(cwd.as_ref()).await;
         let tools = self.workspace_tool_definitions(mode, cwd.as_ref());
         let provider_result = self
             .run_provider_messages_with_tools_inner(
@@ -825,7 +826,7 @@ impl Runtime {
             return Ok((0, 0));
         }
         let cwd = cwd.as_ref();
-        self.prepare_loop_capabilities(cwd)?;
+        self.prepare_loop_capabilities_async(cwd).await?;
         let tools = self.workspace_tool_definitions_for(mode, cwd, config.stable_tool_envelope);
         let mut seeded = self.redact_messages(initial_messages);
         if seeded.last().is_none_or(|m| m.role != "user") {
@@ -996,7 +997,7 @@ impl Runtime {
                 message: "compaction is disabled".into(),
             });
         }
-        self.prepare_loop_capabilities(ctx.cwd)?;
+        self.prepare_loop_capabilities_async(ctx.cwd).await?;
         // Keep the live prefix untouched so cache-friendly in-place compaction
         // reads the provider's warm cache instead of re-ingesting it.
         let anchor = self.seed_usage_anchor(ctx, messages, 0);
@@ -1042,7 +1043,7 @@ impl Runtime {
         if self.is_cancelled() || !config.context_compaction_enabled {
             return Ok(None);
         }
-        self.prepare_loop_capabilities(cwd)?;
+        self.prepare_loop_capabilities_async(cwd).await?;
         let mut messages = self.redact_messages(initial_messages);
         if self.is_already_compacted(&messages) {
             return Ok(None);
@@ -1134,7 +1135,7 @@ impl Runtime {
         config: AgentLoopConfig,
         messages: &'m mut Vec<ProviderMessage>,
     ) -> Result<LoopState<'m>, ProviderError> {
-        self.prepare_loop_capabilities(ctx.cwd)?;
+        self.prepare_loop_capabilities_async(ctx.cwd).await?;
         let caps = ctx.client.adapter().capabilities();
         let now = super::compaction_foreground::current_unix_secs();
         // Asked first: `has_warm_cache` drops the expired entry.
@@ -1149,7 +1150,6 @@ impl Runtime {
         self.prompt_cache_active = caps.supports_explicit_cache_breakpoints
             || caps.supports_prompt_cache_key
             || caps.supports_prompt_cache_options
-            || caps.reports_cache_read_tokens
             || warm_cache;
         self.cache_write_penalty = ctx
             .client
@@ -1388,10 +1388,10 @@ impl Runtime {
                     }
                     Ok(CompactionOutcome::Skipped) => {
                         if trigger.reason == CompactionReason::Overflow {
-                            let mut shrink_step = 0usize;
-                            if history_elision::shrink_history_to_fit(st.messages, &mut shrink_step)
-                                .is_some()
-                            {
+                            if super::recovery::shrink_history_for_overflow(
+                                st.messages,
+                                &mut st.recovery.overflow_shrink_step,
+                            ) {
                                 st.usage_anchor = None;
                                 if let Some(handle) = &self.compaction_handle {
                                     handle.clear_usage_anchor();
@@ -1409,10 +1409,10 @@ impl Runtime {
                         if trigger.reason == CompactionReason::Overflow
                             && !matches!(error, ProviderError::Cancelled)
                         {
-                            let mut shrink_step = 0usize;
-                            if history_elision::shrink_history_to_fit(st.messages, &mut shrink_step)
-                                .is_some()
-                            {
+                            if super::recovery::shrink_history_for_overflow(
+                                st.messages,
+                                &mut st.recovery.overflow_shrink_step,
+                            ) {
                                 st.usage_anchor = None;
                                 if let Some(handle) = &self.compaction_handle {
                                     handle.clear_usage_anchor();
@@ -2491,6 +2491,10 @@ impl Runtime {
             if let Some(handle) = &self.compaction_handle {
                 handle.clear_usage_anchor();
             }
+            if let Some((spec_cancel, join)) = st.mid_run_speculative.take() {
+                spec_cancel.cancel();
+                join.abort();
+            }
         }
         self.uncommitted_event_start = None;
         if self.app.events()[active.event_start..].iter().any(|event| {
@@ -3208,6 +3212,7 @@ impl Runtime {
         Ok(false)
     }
 
+    #[cfg(test)]
     pub(super) fn add_initial_workspace_context<A: ProviderAdapter>(
         &self,
         adapter: &A,
@@ -3627,7 +3632,23 @@ impl Runtime {
         self.prepare_overlay_request(client, overlay.view(), tools)
     }
 
+    #[cfg(test)]
     pub(super) fn prepare_loop_capabilities(&mut self, cwd: &Path) -> Result<(), ProviderError> {
+        self.seed_loop_capabilities_state(cwd)?;
+        self.cached_skill_discovery(cwd);
+        Ok(())
+    }
+
+    pub(super) async fn prepare_loop_capabilities_async(
+        &mut self,
+        cwd: &Path,
+    ) -> Result<(), ProviderError> {
+        self.seed_loop_capabilities_state(cwd)?;
+        self.cached_skill_discovery_async(cwd).await;
+        Ok(())
+    }
+
+    fn seed_loop_capabilities_state(&mut self, cwd: &Path) -> Result<(), ProviderError> {
         self.restore_task_facts(&self.task_facts(), cwd)?;
         if let Some(handle) = &self.compaction_handle {
             self.token_estimator = handle.token_estimator();
@@ -3641,6 +3662,7 @@ impl Runtime {
             .map(|manager| manager.direct_tool_definitions());
         self.frozen_promoted_direct_mcp_tools = Some(self.promoted_direct_mcp_tools.clone());
         // Bound skill-discovery memoization to one loop run (unless preseeded by parent).
+        self.skill_discovery_error = None;
         self.skill_discovery_cache = self
             .preseeded_skill_discovery
             .as_ref()
@@ -3652,7 +3674,6 @@ impl Runtime {
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        self.cached_skill_discovery(cwd);
         Ok(())
     }
 }
@@ -3708,7 +3729,7 @@ fn is_docs_only_path(path: &str) -> bool {
     }
     matches!(
         file_name.rsplit_once('.').map(|(_, ext)| ext),
-        Some("md" | "mdx" | "txt" | "rst" | "adoc" | "svg")
+        Some("md" | "mdx" | "rst" | "adoc" | "svg")
     )
 }
 

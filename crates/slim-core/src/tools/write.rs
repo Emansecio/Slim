@@ -217,12 +217,20 @@ pub(super) fn create_missing_file_under_lock(
     })
 }
 
-pub(super) fn mutation_lock_slot(path: &Path) -> Arc<Mutex<()>> {
+pub(super) fn mutation_lock_key(path: &Path) -> String {
     let raw_id = super::path_identity(path);
     #[cfg(any(windows, target_os = "macos"))]
-    let key = raw_id.to_ascii_lowercase();
+    {
+        raw_id.to_ascii_lowercase()
+    }
     #[cfg(not(any(windows, target_os = "macos")))]
-    let key = raw_id;
+    {
+        raw_id
+    }
+}
+
+pub(super) fn mutation_lock_slot(path: &Path) -> Arc<Mutex<()>> {
+    let key = mutation_lock_key(path);
     let mut locks = lock_mutex(&PATH_LOCKS);
     if locks.len() > 64 {
         locks.retain(|_, slot| Arc::strong_count(slot) > 1);
@@ -1193,6 +1201,79 @@ mod lock_tests {
             edited2.before_content_digest,
             edited2.after.operation_digest
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_replacement_has_no_not_found_gap_and_preserves_external_pre_publish_edit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = publication_workspace();
+        let path = root.join("live.txt");
+        fs::write(&path, "v0\n").unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_stop = Arc::clone(&stop);
+        let reader_path = path.clone();
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0usize;
+            while !reader_stop.load(Ordering::Relaxed) {
+                match fs::read_to_string(&reader_path) {
+                    Ok(content) => {
+                        assert!(!content.is_empty(), "reader saw empty file during atomic rename");
+                        reads += 1;
+                    }
+                    Err(err) => {
+                        panic!("concurrent read_to_string failed during replace_observed_file: {err:?}");
+                    }
+                }
+            }
+            reads
+        });
+
+        for i in 1..=64 {
+            let observed = read_existing_file_observed(&path, None, &mut || {}).unwrap();
+            replace_observed_file(&path, observed, &format!("v{i}\n"), None).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        let reads = reader.join().expect("reader thread");
+        assert!(reads > 0 || fs::read_to_string(&path).is_ok());
+
+        for rename in [false, true] {
+            let target_path = root.join(format!("ext_{rename}.txt"));
+            fs::write(&target_path, "before").unwrap();
+            let observed = read_existing_file_observed(&target_path, None, &mut || {}).unwrap();
+            let mut displaced = None;
+            let written = replace_observed_file_with_publisher(
+                &target_path,
+                observed,
+                "agent",
+                None,
+                |temp, target, backup| {
+                    if rename {
+                        let external = root.join("external.txt");
+                        fs::write(&external, "external edit").unwrap();
+                        fs::rename(&external, target).unwrap();
+                    } else {
+                        fs::write(target, "external edit").unwrap();
+                    }
+                    displaced = Some(backup.to_owned());
+                    publish_replacing(temp, target, backup)
+                },
+            )
+            .unwrap();
+            assert_eq!(fs::read_to_string(&target_path).unwrap(), "agent");
+            assert_eq!(
+                fs::read_to_string(displaced.unwrap()).unwrap(),
+                "external edit"
+            );
+            assert!(written
+                .recovery_note
+                .unwrap()
+                .contains("displaced version preserved"));
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 }

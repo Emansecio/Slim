@@ -296,7 +296,11 @@ impl Drop for Conversation {
             self.server
                 .notify("session/cancel", json!({ "sessionId": self.session_id }));
         }
-        self.server.close_session(&self.session_id);
+        if self.last_used.elapsed() > IDLE_RETIRE {
+            self.server.close_idle_session(&self.session_id);
+        } else {
+            self.server.close_session(&self.session_id);
+        }
     }
 }
 
@@ -2884,15 +2888,43 @@ done
             last_used: Instant::now() - IDLE_RETIRE - Duration::from_secs(5),
         };
         let slot_k = slot_key("ag2-test-acct", "idle-sess");
+        struct PoolCleanup {
+            slot_k: String,
+            server: Arc<AgyServer>,
+        }
+        impl Drop for PoolCleanup {
+            fn drop(&mut self) {
+                let mut p = pool();
+                p.conversations.remove(&self.slot_k);
+                p.servers.retain(|s| !Arc::ptr_eq(s, &self.server));
+            }
+        }
+        let _cleanup = PoolCleanup {
+            slot_k: slot_k.clone(),
+            server: Arc::clone(&server),
+        };
         {
             let slot = conversation_slot(&slot_k);
             *slot.lock().await = Some(stale_conv);
         }
-        // Trigger `account_servers`, which evicts idle conversations even with <= 16 entries.
-        let _ = account_servers("ag2-test-acct");
+        server.backdate_last_session_change_for_test(IDLE_RETIRE + Duration::from_secs(5));
+        pool().servers.push(Arc::clone(&server));
+        assert!(server.is_alive());
+        assert!(!server.unused_for(IDLE_RETIRE));
+        // Trigger `account_servers`, which evicts idle conversations even with <= 16 entries
+        // and retires servers whose last session was idle past IDLE_RETIRE.
+        let active = account_servers(&server.account_key);
         assert!(
             pool().conversations.get(&slot_k).is_none(),
             "idle named session must be evicted past IDLE_RETIRE"
+        );
+        assert!(
+            !pool().servers.iter().any(|s| Arc::ptr_eq(s, &server)),
+            "idle server must be retired once its idle conversation is evicted"
+        );
+        assert!(
+            !active.iter().any(|s| Arc::ptr_eq(s, &server)),
+            "account_servers must not return a retired idle server"
         );
     }
 }

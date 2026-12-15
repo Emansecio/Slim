@@ -17,14 +17,28 @@ pub async fn bind_loopback_listeners(port: u16) -> Result<Vec<TcpListener>, OAut
     let mut v4_err = None;
     match TcpListener::bind(("127.0.0.1", port)).await {
         Ok(l) => listeners.push(l),
-        Err(e) => v4_err = Some(e),
+        Err(e) => {
+            if port != 0 && e.kind() == std::io::ErrorKind::AddrInUse {
+                return Err(OAuthError::Callback(format!(
+                    "OAuth callback port {port} is unavailable: {e}"
+                )));
+            }
+            v4_err = Some(e);
+        }
     }
     let effective_port = listeners
         .first()
         .and_then(|l| l.local_addr().ok())
         .map_or(port, |a| a.port());
-    if let Ok(l6) = TcpListener::bind(("::1", effective_port)).await {
-        listeners.push(l6);
+    match TcpListener::bind(("::1", effective_port)).await {
+        Ok(l6) => listeners.push(l6),
+        Err(e) => {
+            if port != 0 && e.kind() == std::io::ErrorKind::AddrInUse {
+                return Err(OAuthError::Callback(format!(
+                    "OAuth callback port {port} is unavailable: {e}"
+                )));
+            }
+        }
     }
     if listeners.is_empty() {
         let _ = v4_err;
@@ -80,16 +94,16 @@ pub async fn await_callback_listeners(
     let path = path.to_owned();
     let expected_state = expected_state.to_owned();
     let wait = async {
-        let mut inflight: JoinSet<Result<String, OAuthError>> = JoinSet::new();
+        let mut inflight: JoinSet<Result<Option<String>, OAuthError>> = JoinSet::new();
         loop {
             while inflight.len() >= MAX_CONCURRENT_CALLBACK_CONNS {
                 match tokio::select! {
                     joined = inflight.join_next() => joined,
                     _ = wait_cancelled(&mut cancel) => return Err(OAuthError::Cancelled),
                 } {
-                    Some(Ok(Ok(code))) => return Ok(code),
+                    Some(Ok(Ok(Some(code)))) => return Ok(code),
                     Some(Ok(Err(err))) => return Err(err),
-                    Some(Err(_)) | None => {}
+                    Some(Ok(Ok(None))) | Some(Err(_)) | None => {}
                 }
             }
             tokio::select! {
@@ -106,8 +120,10 @@ pub async fn await_callback_listeners(
                     });
                 }
                 Some(joined) = inflight.join_next(), if !inflight.is_empty() => {
-                    if let Ok(result) = joined {
-                        return result;
+                    match joined {
+                        Ok(Ok(Some(code))) => return Ok(code),
+                        Ok(Err(err)) => return Err(err),
+                        Ok(Ok(None)) | Err(_) => {}
                     }
                 }
                 _ = wait_cancelled(&mut cancel) => {
@@ -126,21 +142,21 @@ async fn handle_callback_connection(
     path: &str,
     expected_state: &str,
     mut cancel: watch::Receiver<bool>,
-) -> Result<String, OAuthError> {
+) -> Result<Option<String>, OAuthError> {
     let Some(bytes) = read_request(&mut stream, &mut cancel).await? else {
         respond(&mut stream, 400, "Invalid OAuth callback").await;
-        return std::future::pending().await;
+        return Ok(None);
     };
     let Ok(request) = std::str::from_utf8(&bytes) else {
         respond(&mut stream, 400, "Invalid OAuth callback").await;
-        return std::future::pending().await;
+        return Ok(None);
     };
     let mut request_line = request.lines().next().unwrap_or_default().split_whitespace();
     let method = request_line.next().unwrap_or_default();
     let target = request_line.next().unwrap_or_default();
     if method != "GET" {
         respond(&mut stream, 405, "Method not allowed").await;
-        return std::future::pending().await;
+        return Ok(None);
     }
     let parsed = if target.starts_with("http://") || target.starts_with("https://") {
         reqwest::Url::parse(target)
@@ -149,11 +165,11 @@ async fn handle_callback_connection(
     };
     let Ok(url) = parsed else {
         respond(&mut stream, 400, "Invalid OAuth callback").await;
-        return std::future::pending().await;
+        return Ok(None);
     };
     if url.path() != path {
         respond(&mut stream, 404, "OAuth callback route not found").await;
-        return std::future::pending().await;
+        return Ok(None);
     }
     let error = url
         .query_pairs()
@@ -182,11 +198,11 @@ async fn handle_callback_connection(
         .map(|(_, value)| value.into_owned());
     if state.as_deref() != Some(expected_state) {
         respond(&mut stream, 400, "OAuth state mismatch").await;
-        return std::future::pending().await;
+        return Ok(None);
     }
     let Some(code) = code.filter(|code| !code.is_empty()) else {
         respond(&mut stream, 400, "OAuth code missing").await;
-        return std::future::pending().await;
+        return Ok(None);
     };
     respond(
         &mut stream,
@@ -194,7 +210,7 @@ async fn handle_callback_connection(
         "Authentication completed. Return to Slim.",
     )
     .await;
-    Ok(code)
+    Ok(Some(code))
 }
 
 async fn read_request(
@@ -245,4 +261,71 @@ async fn respond(stream: &mut TcpStream, status: u16, message: &str) {
         body.len()
     );
     let _ = stream.write_all(response.as_bytes()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reg_a2_1_non_terminal_connections_do_not_exhaust_inflight_slots() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let server = tokio::spawn(async move {
+            await_callback(
+                listener,
+                "/callback",
+                "expected-state",
+                cancel_rx,
+                Duration::from_secs(5),
+            )
+            .await
+        });
+
+        let bad_requests: &[&[u8]] = &[
+            b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"POST /callback?state=expected-state&code=nope HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"\xff\xfe\xfd\r\n\r\n",
+            b"GET /callback?state=wrong&code=nope HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /callback?state=expected-state HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ];
+        // Open more than MAX_CONCURRENT_CALLBACK_CONNS (16) non-terminal connections.
+        for idx in 0..20 {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let req = bad_requests[idx % bad_requests.len()];
+            stream.write_all(req).await.unwrap();
+            let mut buf = [0_u8; 512];
+            let _ = stream.read(&mut buf).await;
+        }
+
+        let mut valid = TcpStream::connect(addr).await.unwrap();
+        valid
+            .write_all(
+                b"GET /callback?state=expected-state&code=real-code-123 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let _ = valid.read_to_end(&mut resp).await;
+        let resp_text = String::from_utf8_lossy(&resp);
+        assert!(resp_text.starts_with("HTTP/1.1 200 OK"), "{resp_text}");
+
+        let code = server.await.unwrap().unwrap();
+        assert_eq!(code, "real-code-123");
+    }
+
+    #[tokio::test]
+    async fn reg_a2_4_bind_loopback_listeners_fails_when_ipv6_port_is_in_use() {
+        let Ok(v6_holder) = TcpListener::bind(("::1", 0)).await else {
+            return;
+        };
+        let port = v6_holder.local_addr().unwrap().port();
+        let res = bind_loopback_listeners(port).await;
+        assert!(
+            matches!(res, Err(OAuthError::Callback(_))),
+            "expected Callback error when ::1:{port} is already bound, got {res:?}"
+        );
+    }
 }

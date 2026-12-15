@@ -5112,11 +5112,12 @@ fn load_compression_rejected_from_path(
         .collect()
 }
 
-fn save_compression_rejected_to_path(
+static COMPRESSION_REJECTED_DISK_LOCK: Mutex<()> = Mutex::new(());
+
+fn write_compression_rejected_to_path(
     path: &std::path::Path,
     origins: &std::collections::HashSet<String>,
 ) {
-    static DISK_LOCK: Mutex<()> = Mutex::new(());
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut persisted: Vec<&str> = origins
         .iter()
@@ -5131,7 +5132,6 @@ fn save_compression_rejected_to_path(
     if bytes.len() > MAX_COMPRESSION_REJECTED_CACHE_BYTES {
         return;
     }
-    let _disk_guard = DISK_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(parent) = path.parent() {
         if std::fs::create_dir_all(parent).is_err() {
             return;
@@ -5145,6 +5145,28 @@ fn save_compression_rejected_to_path(
             let _ = std::fs::write(path, &bytes);
         }
     }
+}
+
+#[cfg(test)]
+fn save_compression_rejected_to_path(
+    path: &std::path::Path,
+    origins: &std::collections::HashSet<String>,
+) {
+    let _disk_guard = COMPRESSION_REJECTED_DISK_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    write_compression_rejected_to_path(path, origins);
+}
+
+fn persist_rejected_compression_origins(path: &std::path::Path) {
+    let _disk_guard = COMPRESSION_REJECTED_DISK_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let snapshot = rejected_compression_origins()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    write_compression_rejected_to_path(path, &snapshot);
 }
 
 fn rejected_compression_origins() -> &'static Mutex<std::collections::HashSet<String>> {
@@ -5181,13 +5203,7 @@ pub(crate) fn note_request_compression_rejected(url: &str) {
     };
     if should_persist {
         if let Some(path) = compression_rejected_cache_path() {
-            let write = move || {
-                let snapshot = rejected_compression_origins()
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone();
-                save_compression_rejected_to_path(&path, &snapshot);
-            };
+            let write = move || persist_rejected_compression_origins(&path);
             match tokio::runtime::Handle::try_current() {
                 Ok(handle) => drop(handle.spawn_blocking(write)),
                 Err(_) => write(),
@@ -17470,6 +17486,53 @@ mod request_compression_tests {
         assert!(loaded.contains("https://api.gateway.example"));
         assert!(!loaded.contains("https://127.0.0.1:8443"));
         assert!(!loaded.contains("http://insecure.example"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reg_a2_5_concurrent_compression_rejection_persists_without_losing_newer_origins() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-compression-rejected-concurrent-{}",
+            next_response_cache_scope_id()
+        ));
+        let path = dir.join("cache").join("compression_rejected.json");
+        let origin_a = "https://reg-a2-5-a.example";
+        let origin_b = "https://reg-a2-5-b.example";
+
+        // Verify lock order COMPRESSION_REJECTED_DISK_LOCK -> REQUEST_COMPRESSION_REJECTED.
+        {
+            let _disk = COMPRESSION_REJECTED_DISK_LOCK.lock().unwrap();
+            let mut set = rejected_compression_origins().lock().unwrap();
+            set.insert(origin_a.to_owned());
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let path_1 = path.clone();
+        let b_1 = std::sync::Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b_1.wait();
+            persist_rejected_compression_origins(&path_1);
+        });
+        let path_2 = path.clone();
+        let b_2 = std::sync::Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            b_2.wait();
+            rejected_compression_origins()
+                .lock()
+                .unwrap()
+                .insert(origin_b.to_owned());
+            persist_rejected_compression_origins(&path_2);
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let loaded = load_compression_rejected_from_path(&path);
+        assert!(loaded.contains(origin_a), "missing {origin_a}: {loaded:?}");
+        assert!(loaded.contains(origin_b), "missing {origin_b}: {loaded:?}");
+
+        let mut set = rejected_compression_origins().lock().unwrap();
+        set.remove(origin_a);
+        set.remove(origin_b);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

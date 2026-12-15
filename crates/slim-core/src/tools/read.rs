@@ -1387,11 +1387,6 @@ fn dependency_from_cached(
 
 fn try_read_via_slab(canonical: &Path) -> Option<Arc<crate::project_index::CachedFile>> {
     let daemon = crate::project_index::existing_for_path(canonical)?;
-    if daemon.watcher_active() {
-        if let Some(cached) = daemon.peek_file_cached(canonical) {
-            return (!cached.has_nul).then_some(cached);
-        }
-    }
     let meta = std::fs::symlink_metadata(canonical).ok()?;
     if meta.file_type().is_symlink()
         || !meta.is_file()

@@ -168,6 +168,7 @@ struct FakeConnection {
     closed: AtomicBool,
     calls: Mutex<Vec<(String, Value)>>,
     tools_stale: AtomicBool,
+    resources_stale: AtomicBool,
     fail_next_tools_list: AtomicBool,
     die_on_call: AtomicBool,
     hold_refresh: AtomicBool,
@@ -181,6 +182,7 @@ impl FakeConnection {
             closed: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
             tools_stale: AtomicBool::new(false),
+            resources_stale: AtomicBool::new(false),
             fail_next_tools_list: AtomicBool::new(false),
             die_on_call: AtomicBool::new(false),
             hold_refresh: AtomicBool::new(false),
@@ -246,6 +248,10 @@ impl McpConnection for FakeConnection {
 
     fn mark_tools_stale(&self) {
         self.tools_stale.store(true, Ordering::Relaxed);
+    }
+
+    fn take_resources_stale(&self) -> bool {
+        self.resources_stale.swap(false, Ordering::Relaxed)
     }
 }
 
@@ -1599,6 +1605,7 @@ fn session_overlay_blocks_parent_disconnect_and_shares_resource_staleness() {
         Vec::new(),
     );
     let session_a = McpManager::with_session_overlays(Arc::clone(&parent));
+    let session_b = McpManager::with_session_overlays(Arc::clone(&parent));
 
     let rt = tokio::runtime::Runtime::new().expect("tokio");
     rt.block_on(async {
@@ -1611,5 +1618,43 @@ fn session_overlay_blocks_parent_disconnect_and_shares_resource_staleness() {
             parent.statuses()[0].status,
             McpServerStatus::Ready { .. }
         ));
+
+        // Resource staleness is shared across parent and session overlays (single consume).
+        shared_conn.resources_stale.store(true, Ordering::Relaxed);
+        assert!(session_a.take_resources_stale("docs"));
+        assert!(!parent.take_resources_stale("docs"));
+        assert!(!session_b.take_resources_stale("docs"));
+
+        shared_conn.resources_stale.store(true, Ordering::Relaxed);
+        assert!(parent.take_resources_stale("docs"));
+        assert!(!session_a.take_resources_stale("docs"));
+
+        // Overlay-driven mutations on a shared parent server bump `parent.revision()`.
+        let rev_before = parent.revision();
+        shared_conn.tools_stale.store(true, Ordering::Relaxed);
+        let tools = session_a
+            .list_tools("docs")
+            .await
+            .expect("overlay list_tools refresh");
+        assert_eq!(tools[0].name, "fresh");
+        assert!(
+            parent.revision() > rev_before,
+            "overlay refresh on shared parent entry must bump parent revision"
+        );
+
+        let rev_before_disconnect = parent.revision();
+        shared_conn.die_on_call.store(true, Ordering::Relaxed);
+        let err = session_a
+            .call("docs", "fresh", json!({}))
+            .await
+            .expect_err("dead shared connection fails call");
+        assert!(
+            matches!(err, McpError::OutcomeUncertain { .. } | McpError::Closed),
+            "{err:?}"
+        );
+        assert!(
+            parent.revision() > rev_before_disconnect,
+            "overlay-triggered disconnect of shared parent entry must bump parent revision"
+        );
     });
 }

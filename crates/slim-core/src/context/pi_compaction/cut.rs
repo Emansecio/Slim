@@ -114,7 +114,12 @@ fn choose_cut_index(
     if keep_recent_tokens >= 4_000 {
         let mut suffix_tokens = vec![0u64; messages.len() + 1];
         for index in (start..end).rev() {
-            suffix_tokens[index] = suffix_tokens[index + 1].saturating_add(estimate_tokens(&messages[index]));
+            suffix_tokens[index] =
+                suffix_tokens[index + 1].saturating_add(estimate_tokens(&messages[index]));
+        }
+        // Never cut a history that already fits inside `keep_recent_tokens`.
+        if suffix_tokens[start] < keep_recent_tokens {
+            return cut_points[0];
         }
         let min_keep = keep_recent_tokens.saturating_mul(3) / 4;
         let max_keep = keep_recent_tokens.saturating_mul(5) / 4;
@@ -135,6 +140,20 @@ fn choose_cut_index(
         {
             return best_check;
         }
+        // Reuse `suffix_tokens` for Pi's fallback rule without re-estimating.
+        for index in (start..end).rev() {
+            if suffix_tokens[index] > suffix_tokens[index + 1]
+                && suffix_tokens[index] >= keep_recent_tokens
+            {
+                let at_or_after = cut_points.partition_point(|&candidate| candidate < index);
+                return cut_points
+                    .get(at_or_after)
+                    .or_else(|| cut_points.last())
+                    .copied()
+                    .unwrap_or(cut_points[0]);
+            }
+        }
+        return cut_points[0];
     }
     let mut accumulated = 0u64;
     for index in (start..end).rev() {
@@ -230,8 +249,9 @@ fn keep_tool_pairs_together(
             }
         }
     }
+    let mut scan_end = end;
     loop {
-        let earliest_call = messages[cut_index..end]
+        let earliest_call = messages[cut_index..scan_end]
             .iter()
             .filter(|message| message.role == "tool")
             .filter_map(|message| message.tool_call_id.as_deref())
@@ -239,7 +259,10 @@ fn keep_tool_pairs_together(
             .filter(|&index| index < cut_index)
             .min();
         match earliest_call {
-            Some(index) => cut_index = index,
+            Some(index) => {
+                scan_end = cut_index;
+                cut_index = index;
+            }
             None => return cut_index,
         }
     }
@@ -333,12 +356,10 @@ pub fn prepare_compaction(
     if let Some(summary) = &previous_summary {
         file_ops.add_previous(&parse_file_operation_blocks(summary));
     }
-    let mut summarized_span = Vec::with_capacity(
-        messages_to_summarize.len() + turn_prefix_messages.len(),
-    );
-    summarized_span.extend(messages_to_summarize.iter().cloned());
-    summarized_span.extend(turn_prefix_messages.iter().cloned());
-    file_ops.extract_from_history(&summarized_span);
+    file_ops.extract_from_history(&messages_to_summarize);
+    if !turn_prefix_messages.is_empty() {
+        file_ops.extract_from_history(&turn_prefix_messages);
+    }
 
     Some(CompactionPreparation {
         first_kept_index: cut.first_kept_index,
@@ -924,5 +945,20 @@ mod tests {
         ];
         let cut_check = find_cut_point(&check_history, 0, check_history.len(), 8_000);
         assert_eq!(cut_check.first_kept_index, 4);
+    }
+
+    #[test]
+    fn choose_cut_index_does_not_cut_when_total_fits_inside_keep_recent_tokens() {
+        // C1: total tokens (~18_000) < keep_recent_tokens (20_000), even though index 2 has ~16_000
+        // tokens inside the [15_000..=25_000] snapping window.
+        let history = vec![
+            user(&"a".repeat(4_000)),
+            assistant(&"b".repeat(4_000)),
+            user(&"c".repeat(32_000)),
+            assistant(&"d".repeat(32_000)),
+        ];
+        let cut = find_cut_point(&history, 0, history.len(), 20_000);
+        assert_eq!(cut.first_kept_index, 0);
+        assert!(prepare_compaction(&history, &DEFAULT_COMPACTION_SETTINGS, ContextUsage::default()).is_none());
     }
 }

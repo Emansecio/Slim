@@ -433,10 +433,21 @@ impl AgyServer {
 
     /// Stops routing the session and closes it in `agy`. Idempotent.
     pub fn close_session(&self, session_id: &str) {
+        self.close_session_with_touch(session_id, true);
+    }
+
+    /// Stops routing an idle/evicted session without resetting `last_session_change`.
+    pub fn close_idle_session(&self, session_id: &str) {
+        self.close_session_with_touch(session_id, false);
+    }
+
+    fn close_session_with_touch(&self, session_id: &str, touch: bool) {
         if lock(&self.routes).sessions.remove(session_id).is_none() {
             return;
         }
-        *lock(&self.last_session_change) = Instant::now();
+        if touch {
+            *lock(&self.last_session_change) = Instant::now();
+        }
         // Best effort: fire-and-forget request without inserting an unawaited
         // oneshot into `routes.responses`.
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -727,6 +738,13 @@ pub(super) async fn test_dummy_server() -> (Arc<AgyServer>, mpsc::UnboundedRecei
         _child: child,
     });
     (server, outbox_rx)
+}
+
+#[cfg(test)]
+impl AgyServer {
+    pub(super) fn backdate_last_session_change_for_test(&self, age: Duration) {
+        *lock(&self.last_session_change) = Instant::now() - age;
+    }
 }
 
 #[cfg(test)]

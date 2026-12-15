@@ -97,25 +97,87 @@ pub(crate) fn executable_identity() -> &'static ExecutableIdentity {
     })
 }
 
-fn executable_identity_from_path(path: &Path) -> ExecutableIdentity {
-    // Hashed in blocks: the binary is tens of megabytes and only its digest
-    // is kept.
-    let hashed = std::fs::File::open(path).and_then(|mut file| {
-        let mut hasher = Sha256::new();
-        std::io::copy(&mut file, &mut hasher)?;
-        Ok(hasher.finalize())
-    });
-    let digest = match hashed {
-        Ok(digest) => digest,
-        Err(_) => {
-            return ExecutableIdentity {
-                sha256: None,
-                error: Some("executable_read_failed".into()),
-            };
-        }
+fn executable_identity_cache_path() -> Option<PathBuf> {
+    let base = std::env::var_os("SLIM_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".slim"))
+        })?;
+    Some(base.join("cache").join("exe-id-v1.txt"))
+}
+
+fn executable_stamp_key(path: &Path, meta: &std::fs::Metadata) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let (secs, nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
     };
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    format!("{}\t{}\t{}\t{}\t{}", canonical.display(), meta.len(), secs, nanos, ino)
+}
+
+fn executable_identity_from_path(path: &Path) -> ExecutableIdentity {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return ExecutableIdentity {
+            sha256: None,
+            error: Some("executable_read_failed".into()),
+        };
+    };
+    let meta = file.metadata().ok();
+    let cache_path = executable_identity_cache_path();
+    let stamp_key = meta.as_ref().map(|m| executable_stamp_key(path, m));
+    if let (Some(cp), Some(key)) = (cache_path.as_ref(), stamp_key.as_deref()) {
+        if let Ok(cached) = std::fs::read_to_string(cp) {
+            if let Some((stored_key, stored_sha)) = cached.trim_end().rsplit_once('\t') {
+                if stored_key == key
+                    && stored_sha.len() == 64
+                    && stored_sha.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return ExecutableIdentity {
+                        sha256: Some(stored_sha.to_owned()),
+                        error: None,
+                    };
+                }
+            }
+        }
+    }
+    // Hash with a 256 KiB buffer (32x fewer read syscalls than std::io::copy's 8 KiB).
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match std::io::Read::read(&mut file, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return ExecutableIdentity {
+                    sha256: None,
+                    error: Some("executable_read_failed".into()),
+                };
+            }
+        }
+    }
+    let hex = format!("{:x}", hasher.finalize());
+    if let (Some(cp), Some(key)) = (cache_path.as_ref(), stamp_key.as_deref()) {
+        if let Some(parent) = cp.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = cp.with_extension(format!("txt.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, format!("{key}\t{hex}\n")).is_ok() {
+            let _ = std::fs::rename(&tmp, cp);
+        }
+    }
     ExecutableIdentity {
-        sha256: Some(format!("{digest:x}")),
+        sha256: Some(hex),
         error: None,
     }
 }
@@ -569,6 +631,9 @@ pub struct ProviderRunOptions {
     pub shell_jobs: Option<slim_core::runtime::ShellJobs>,
     pub shell_job_limits: slim_core::runtime::ShellJobLimits,
     pub subagents: Option<slim_core::runtime::SubagentRegistry>,
+    /// Explicitly disables native ad-hoc subagent registration for embedded hosts
+    /// (e.g. Swarm member runtimes) to prevent nested multi-agent fan-out.
+    pub disable_subagents: bool,
     pub workspace_root: Option<PathBuf>,
     pub artifact_root: Option<PathBuf>,
     pub context_window_tokens: Option<u64>,
@@ -641,7 +706,29 @@ pub struct ProviderRunOptions {
     /// The embedder draws the conversation itself: a restored session is
     /// validated but its transcript is not rebuilt.
     pub skip_restored_transcript: bool,
+    /// Optional deterministic verification command executed after code edits
+    /// before concluding (`None` checks `SLIM_VERIFY_COMMAND`).
+    pub verify_command: Option<String>,
+    /// Optional session-scoped sticky routing (`x-codex-turn-state` and
+    /// `previous_response_id` delta chain) persisted across user turns.
+    pub turn_routing: Option<SharedTurnRouting>,
 }
+
+/// Shared session-scoped [`slim_core::provider::TurnRouting`] handle carried
+/// inside [`ProviderRunOptions`] (equality ignores live mutable routing state).
+#[derive(Clone, Debug, Default)]
+pub struct SharedTurnRouting {
+    pub routing: slim_core::provider::TurnRouting,
+    pub fingerprint: Option<u64>,
+}
+
+impl PartialEq for SharedTurnRouting {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SharedTurnRouting {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SkillInstructions {
@@ -713,6 +800,13 @@ impl ProviderRunOptions {
 
     pub fn with_time_budget_secs(mut self, secs: u64) -> Self {
         self.time_budget_secs = Some(secs);
+        self
+    }
+
+    pub fn with_verify_command(mut self, command: impl Into<String>) -> Self {
+        let cmd = command.into();
+        let trimmed = cmd.trim();
+        self.verify_command = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         self
     }
 
@@ -1073,12 +1167,42 @@ async fn run_provider_resume_with_preflight_events_inner(
     options.provider_session_id = Some(repo.header().id.clone());
     options.workspace_root = Some(workspace);
     if options.compact_only {
+        let needs_session_state = options
+            .compaction
+            .as_ref()
+            .is_some_and(|handle| !handle.has_session_state());
         if !keep_live_history(&options.history, &history) {
+            restore_prefix_anchors(
+                &preflight,
+                &mut history,
+                applied_checkpoint_id.is_some(),
+                options.compaction.as_ref(),
+            );
+            restore_speculative_compaction(&preflight, options.compaction.as_ref());
+            record_session_cold_cache(&preflight, &request, options.compaction.as_ref());
             options.history = history;
+        } else if needs_session_state {
+            restore_prefix_anchors(
+                &preflight,
+                &mut options.history,
+                applied_checkpoint_id.is_some(),
+                options.compaction.as_ref(),
+            );
+            restore_speculative_compaction(&preflight, options.compaction.as_ref());
+            record_session_cold_cache(&preflight, &request, options.compaction.as_ref());
         }
         options.task_facts = session_task_facts(&preflight);
         options.artifact_ids = session_artifact_ids(&preflight);
-        return run_manual_compaction(request, options, event_sender, repo, warnings).await;
+        options.session_history_archive = Some(preflight.path.clone());
+        return run_manual_compaction(
+            request,
+            options,
+            event_sender,
+            repo,
+            preflight,
+            warnings,
+        )
+        .await;
     }
     // Attach before the first redaction so MCP env/header values are
     // scrubbed from the journal too.
@@ -1118,23 +1242,24 @@ async fn run_provider_resume_with_preflight_events_inner(
             options.compaction.as_ref(),
         );
         restore_speculative_compaction(&preflight, options.compaction.as_ref());
-        let last_write = std::fs::metadata(&preflight.path)
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
-        if let (Some(handle), Some(last_write)) = (options.compaction.as_ref(), last_write) {
-            handle.record_cold_cache(
-                slim_core::provider::provider_kind_name(request.kind),
-                &request.model,
-                last_write.as_secs(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |now| now.as_secs()),
-            );
-        }
+        record_session_cold_cache(&preflight, &request, options.compaction.as_ref());
         options.history = history;
         None
     } else {
+        if options
+            .compaction
+            .as_ref()
+            .is_some_and(|handle| !handle.has_session_state())
+        {
+            restore_prefix_anchors(
+                &preflight,
+                &mut options.history,
+                applied_checkpoint_id.is_some(),
+                options.compaction.as_ref(),
+            );
+            restore_speculative_compaction(&preflight, options.compaction.as_ref());
+            record_session_cold_cache(&preflight, &request, options.compaction.as_ref());
+        }
         // The live history stands; the untouched rebuild seeds the next run.
         Some(slim_core::session::RebuiltPrefix::new(
             &preflight.records,
@@ -1149,9 +1274,7 @@ async fn run_provider_resume_with_preflight_events_inner(
     };
     options.task_facts = session_task_facts(&preflight);
     options.artifact_ids = session_artifact_ids(&preflight);
-    if applied_checkpoint_id.is_some() {
-        options.session_history_archive = Some(preflight.path.clone());
-    }
+    options.session_history_archive = Some(preflight.path.clone());
     spec = spec.with_run_telemetry(durable_run_telemetry_context(&request, &options)?);
     let compaction_handle = options.compaction.clone();
     let session_id_for_checkpoint = preflight
@@ -1163,33 +1286,34 @@ async fn run_provider_resume_with_preflight_events_inner(
         ManualRunJournal::start(repo, spec).map_err(|error| resume_error(error.to_string()))?,
     ));
     // The turn checkpoint is captured on a blocking thread while the request
-    // streams instead of ahead of the first token. The journal records it
-    // before the first tool batch and before the run's terminal records, so
-    // it still describes the workspace before any tool effect.
-    if let Some(workspace_dir) = options
-        .workspace_root
-        .clone()
-        .filter(|p| p.is_dir())
-    {
-        let (checkpoint_tx, checkpoint_rx) = std::sync::mpsc::channel();
-        if let Ok(mut guard) = journal.lock() {
-            guard.defer_fact(checkpoint_rx);
-        }
-        tokio::task::spawn_blocking(move || {
-            let fact = slim_core::checkpoint::capture_turn_checkpoint(
-                &workspace_dir,
-                &session_id_for_checkpoint,
-                first_seq,
-            )
-            .ok()
-            .and_then(|cp| serde_json::to_value(&cp).ok())
-            .map(|value| slim_core::session::DurableFact {
-                namespace: slim_core::checkpoint::TURN_CHECKPOINT_NAMESPACE.to_owned(),
-                key: first_seq.to_string(),
-                value,
+    // streams instead of ahead of the first token. Read-only / Plan modes never
+    // mutate the workspace, so skip spawning git subprocesses there.
+    if request.mode.allows_mutation() {
+        if let Some(workspace_dir) = options
+            .workspace_root
+            .clone()
+            .filter(|p| p.is_dir())
+        {
+            let (checkpoint_tx, checkpoint_rx) = std::sync::mpsc::channel();
+            if let Ok(mut guard) = journal.lock() {
+                guard.defer_fact(checkpoint_rx);
+            }
+            tokio::task::spawn_blocking(move || {
+                let fact = slim_core::checkpoint::capture_turn_checkpoint(
+                    &workspace_dir,
+                    &session_id_for_checkpoint,
+                    first_seq,
+                )
+                .ok()
+                .and_then(|cp| serde_json::to_value(&cp).ok())
+                .map(|value| slim_core::session::DurableFact {
+                    namespace: slim_core::checkpoint::TURN_CHECKPOINT_NAMESPACE.to_owned(),
+                    key: first_seq.to_string(),
+                    value,
+                });
+                let _ = checkpoint_tx.send(fact);
             });
-            let _ = checkpoint_tx.send(fact);
-        });
+        }
     }
     let mut executor = DurableProviderExecutor::new(
         request,
@@ -1221,16 +1345,17 @@ async fn run_provider_resume_with_preflight_events_inner(
     if let Some(manager) = local_mcp {
         manager.disconnect_all().await;
     }
-    // Commits belong to this run: take them whatever its outcome, so a failed
-    // or cancelled run still persists the compactions it applied and none is
-    // left in the handle for a later run to mis-anchor.
+    // Commits belong to this run: drain them whatever its outcome, keeping only
+    // those not already persisted mid-run by `ManualRunJournal`.
     let commits = compaction_handle
         .as_ref()
-        .map(slim_core::context::CompactionHandle::take_commits)
+        .map(slim_core::context::CompactionHandle::take_unpersisted_commits)
         .unwrap_or_default();
     match drive_result {
         Ok(()) => {
-            warnings.extend(persist_commits_off_executor(&journal, commits).await?);
+            let (commit_warnings, committed_rebuilt) =
+                persist_commits_off_executor(&journal, commits).await?;
+            warnings.extend(commit_warnings);
             let mut journal_guard = journal
                 .lock()
                 .map_err(|_| resume_error("durable run lock poisoned"))?;
@@ -1241,7 +1366,7 @@ async fn run_provider_resume_with_preflight_events_inner(
                 .execution
                 .ok_or_else(|| resume_error("durable provider execution produced no result"))?;
             let mut snapshot = SessionPreflight::from_open_repo(repo);
-            snapshot.rebuilt = rebuilt_seed;
+            snapshot.rebuilt = committed_rebuilt.or(rebuilt_seed);
             execution.resume_preflight = Some(snapshot);
             warnings.append(&mut execution.warnings);
             execution.warnings = warnings;
@@ -1270,10 +1395,15 @@ async fn run_provider_resume_with_preflight_events_inner(
                 .map_err(|error| resume_error(error.to_string()))?;
             }
             // The run's own failure stays the reported result (a cancel must
-            // keep reading as one); a checkpoint that cannot be appended to the
-            // journal that just recorded that failure is dropped with it, and
-            // the session replays the entries it would have replaced.
-            let _ = persist_commits_off_executor(&journal, commits).await;
+            // keep reading as one); surface persistence failure alongside
+            // non-cancelled errors instead of dropping it silently.
+            if let Err(persist_error) = persist_commits_off_executor(&journal, commits).await {
+                if !matches!(error, ProviderError::Cancelled) {
+                    return Err(resume_error(format!(
+                        "{error:?}; additionally failed to persist compaction checkpoint: {persist_error:?}"
+                    )));
+                }
+            }
             Err(error)
         }
         Err(other) => Err(resume_error(format!("{other:?}"))),
@@ -1308,6 +1438,7 @@ async fn run_manual_compaction(
     options: ProviderRunOptions,
     event_sender: Option<SessionEventSender>,
     mut repo: JsonlRepo,
+    preflight: SessionPreflight,
     mut warnings: Vec<String>,
 ) -> Result<ProviderExecution, ProviderError> {
     let compaction_handle = options.compaction.clone();
@@ -1317,21 +1448,27 @@ async fn run_manual_compaction(
     // handle for a later run to mis-anchor.
     let commits = compaction_handle
         .as_ref()
-        .map(slim_core::context::CompactionHandle::take_commits)
+        .map(slim_core::context::CompactionHandle::take_unpersisted_commits)
         .unwrap_or_default();
     let mut execution = result?;
+    let mut committed_rebuilt = None;
     if !commits.is_empty() {
         // Replaying a large journal per commit stays off the async executor.
         let persisted = tokio::task::spawn_blocking(move || {
-            let warnings = persist_compaction_commits(&mut repo, commits);
-            (repo, warnings)
+            let result = persist_compaction_commits_with_rebuilt(&mut repo, commits);
+            (repo, result)
         })
         .await
         .map_err(|error| resume_error(format!("checkpoint worker failed: {error}")))?;
         repo = persisted.0;
-        warnings.extend(persisted.1?);
+        let (commit_warnings, rebuilt) = persisted.1?;
+        warnings.extend(commit_warnings);
+        committed_rebuilt = rebuilt;
     }
-    execution.resume_preflight = Some(SessionPreflight::from_open_repo(&repo));
+    persist_prefix_anchors(&mut repo, compaction_handle.as_ref(), &preflight)?;
+    let mut snapshot = SessionPreflight::from_open_repo(&repo);
+    snapshot.rebuilt = committed_rebuilt;
+    execution.resume_preflight = Some(snapshot);
     warnings.append(&mut execution.warnings);
     execution.warnings = warnings;
     Ok(execution)
@@ -1343,16 +1480,16 @@ async fn run_manual_compaction(
 async fn persist_commits_off_executor(
     journal: &std::sync::Arc<std::sync::Mutex<ManualRunJournal>>,
     commits: Vec<slim_core::context::CompactionCommit>,
-) -> Result<Vec<String>, ProviderError> {
+) -> Result<(Vec<String>, Option<slim_core::session::RebuiltPrefix>), ProviderError> {
     if commits.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let journal = journal.clone();
     tokio::task::spawn_blocking(move || {
         let mut journal = journal
             .lock()
             .map_err(|_| resume_error("durable run lock poisoned"))?;
-        persist_compaction_commits(journal.repo_mut(), commits)
+        persist_compaction_commits_with_rebuilt(journal.repo_mut(), commits)
     })
     .await
     .map_err(|error| resume_error(format!("checkpoint worker failed: {error}")))?
@@ -1365,15 +1502,24 @@ async fn persist_commits_off_executor(
 /// entries the checkpoint would have replaced. The fingerprint covers only
 /// what the journal records, so this is not expected; each skip is returned as
 /// a warning for the interface to show.
+#[cfg(test)]
 fn persist_compaction_commits(
     repo: &mut JsonlRepo,
     commits: Vec<slim_core::context::CompactionCommit>,
 ) -> Result<Vec<String>, ProviderError> {
+    Ok(persist_compaction_commits_with_rebuilt(repo, commits)?.0)
+}
+
+fn persist_compaction_commits_with_rebuilt(
+    repo: &mut JsonlRepo,
+    commits: Vec<slim_core::context::CompactionCommit>,
+) -> Result<(Vec<String>, Option<slim_core::session::RebuiltPrefix>), ProviderError> {
     if commits.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let mut warnings = Vec::new();
     let mut persisted = durable_provider_history(&SessionPreflight::from_open_repo(repo))?;
+    let mut applied_any = false;
     for commit in commits {
         let Some(first_kept_entry_id) = durable_checkpoint_anchor(
             &persisted.messages,
@@ -1437,8 +1583,21 @@ fn persist_compaction_commits(
         persisted.messages = next_messages;
         persisted.entry_ids = next_entry_ids;
         persisted.applied_checkpoint_id = Some(checkpoint_id);
+        applied_any = true;
     }
-    Ok(warnings)
+    let rebuilt_prefix = applied_any.then(|| {
+        slim_core::session::RebuiltPrefix::new(
+            repo.records(),
+            slim_core::session::RebuiltHistory {
+                messages: persisted.messages,
+                parent_entry_id: persisted.parent_entry_id,
+                entry_ids: persisted.entry_ids,
+                applied_checkpoint_id: persisted.applied_checkpoint_id,
+                skipped_checkpoints: persisted.skipped,
+            },
+        )
+    });
+    Ok((warnings, rebuilt_prefix))
 }
 
 /// The entry a commit's checkpoint keeps from, when the persisted history
@@ -1652,6 +1811,27 @@ fn restore_prefix_anchors(
     }
 }
 
+fn record_session_cold_cache(
+    preflight: &SessionPreflight,
+    request: &ProviderRequest,
+    compaction: Option<&CompactionHandle>,
+) {
+    let last_write = std::fs::metadata(&preflight.path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    if let (Some(handle), Some(last_write)) = (compaction, last_write) {
+        handle.record_cold_cache(
+            slim_core::provider::provider_kind_name(request.kind),
+            &request.model,
+            last_write.as_secs(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |now| now.as_secs()),
+        );
+    }
+}
+
 fn persist_prefix_anchors(
     repo: &mut JsonlRepo,
     compaction: Option<&CompactionHandle>,
@@ -1661,7 +1841,11 @@ fn persist_prefix_anchors(
         return Ok(());
     };
     let current = handle.export_prefix_anchors();
-    if current.workspace_snapshot.is_none() && current.channel_anchors.is_empty() {
+    if current.workspace_snapshot.is_none()
+        && current.channel_anchors.is_empty()
+        && current.warm_caches.is_empty()
+        && current.usage_anchor.is_none()
+    {
         return Ok(());
     }
     if session_prefix_anchors(preflight).as_ref() == Some(&current) {
@@ -2459,20 +2643,12 @@ pub(crate) fn provider_runtime_block_on<T: Send>(
     })
 }
 
-/// Process-wide Tokio runtime for synchronous headless entry points.
-/// Building one runtime per provider call paid thread-pool spawn on every
-/// run; the runtime is thread-safe and `block_on` may be shared.
+/// Process-wide Tokio runtime for synchronous headless entry points, unified
+/// with [`crate::tui::shared_tui_runtime`] so there is only one I/O reactor
+/// thread pool in-process.
 fn shared_provider_runtime() -> Result<&'static tokio::runtime::Runtime, ProviderError> {
-    static PROVIDER_RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
-        std::sync::OnceLock::new();
-    match PROVIDER_RUNTIME
-        .get_or_init(|| tokio::runtime::Runtime::new().map_err(|error| error.to_string()))
-    {
-        Ok(runtime) => Ok(runtime),
-        Err(error) => Err(ProviderError::InvalidResponse {
-            message: format!("runtime: {error}"),
-        }),
-    }
+    crate::tui::shared_tui_runtime()
+        .map_err(|error| ProviderError::InvalidResponse { message: format!("runtime: {error}") })
 }
 
 pub(crate) fn provider_runtime_handle() -> Result<tokio::runtime::Handle, ProviderError> {
@@ -2569,7 +2745,7 @@ fn attach_local_mcp(
     (manager, warnings)
 }
 
-const DEVIN_CATALOG_BACKGROUND_REFRESH_TTL: Duration = Duration::from_secs(300);
+const DEVIN_CATALOG_BACKGROUND_REFRESH_TTL: Duration = Duration::from_secs(3600);
 
 fn validate_reasoning_effort_boundary(
     kind: ProviderKind,
@@ -2627,28 +2803,14 @@ pub(crate) async fn execute_provider_turn_async(
         }));
     }
 
-    // TCP and TLS overlap catalog, MCP and workspace setup below.
+    // TCP and TLS overlap catalog, MCP and workspace setup below. For Devin,
+    // `prewarm_devin_auth` warms the resolved chat host directly (from disk/mem
+    // JWT cache or via GetUserJwt) without opening a competing cold TLS socket.
     let connect_timeout = ProviderTimeouts::production(request.timeout).connect;
-    slim_core::provider::prewarm_connection(&request.endpoint, connect_timeout);
     if request.kind == ProviderKind::Devin {
         slim_core::provider::prewarm_devin_auth(&request.endpoint, &request.api_key, connect_timeout);
-    } else if request.kind == ProviderKind::AntigravityCli {
-        if let Ok(cred) =
-            slim_core::provider::AntigravityCliAdapter::credential_from_api_key(&request.api_key)
-        {
-            let prewarm_cwd = options
-                .workspace_root
-                .clone()
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(std::env::temp_dir);
-            slim_core::provider::prewarm_antigravity_host(
-                cred,
-                prewarm_cwd,
-                options.provider_session_id.clone(),
-                Some(request.model.clone()),
-                options.reasoning_effort.clone(),
-            );
-        }
+    } else if request.kind != ProviderKind::AntigravityCli {
+        slim_core::provider::prewarm_connection(&request.endpoint, connect_timeout);
     }
     let open_code_spec = match request.kind {
         ProviderKind::OpenCodeGo => Some(
@@ -2688,29 +2850,40 @@ pub(crate) async fn execute_provider_turn_async(
         None
     };
     // Headless runs keep the Command Code cache warm for the next
-    // invocation; the lookup itself only reads the on-disk snapshot.
+    // invocation; throttled by TTL so per-turn runs do not hammer `/models`.
     if request.kind == ProviderKind::CommandCode && catalog_override_absent {
         if let Ok(catalog) = CommandCodeCatalog::production() {
-            tokio::spawn(async move {
-                let _ = catalog.refresh().await;
-            });
+            if !catalog.cache_is_fresh(DEVIN_CATALOG_BACKGROUND_REFRESH_TTL) {
+                tokio::spawn(async move {
+                    let _ = catalog
+                        .refresh_if_stale(DEVIN_CATALOG_BACKGROUND_REFRESH_TTL)
+                        .await;
+                });
+            }
         }
     }
     // Open Design serves models its static table does not know; a model
-    // missing from the cached catalog waits for one live refresh so its
-    // budgets are known, otherwise the refresh only warms the next run. The
-    // key only goes to the catalog when requests go to the same gateway.
+    // missing from the cached catalog waits up to 3s for one live refresh so
+    // its budgets are known without stalling Turn 1 for 15s on network lag.
     if request.kind == ProviderKind::OpenDesign
         && request.endpoint == slim_core::provider::OPEN_DESIGN_BASE_URL
     {
         if let Ok(catalog) = OpenDesignCatalog::production() {
             if catalog.load_or_fallback().find(&request.model).is_some() {
-                let api_key = request.api_key.clone();
-                tokio::spawn(async move {
-                    let _ = catalog.refresh(&api_key).await;
-                });
+                if !catalog.cache_is_fresh(DEVIN_CATALOG_BACKGROUND_REFRESH_TTL) {
+                    let api_key = request.api_key.clone();
+                    tokio::spawn(async move {
+                        let _ = catalog
+                            .refresh_if_stale(&api_key, DEVIN_CATALOG_BACKGROUND_REFRESH_TTL)
+                            .await;
+                    });
+                }
             } else {
-                let _ = catalog.refresh(&request.api_key).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    catalog.refresh(&request.api_key),
+                )
+                .await;
             }
         }
     }
@@ -2718,19 +2891,20 @@ pub(crate) async fn execute_provider_turn_async(
         && request.endpoint == slim_core::provider::DEVIN_DEFAULT_BASE_URL
     {
         if let Ok(catalog) = DevinCatalog::production() {
-            if !catalog.cache_is_fresh(DEVIN_CATALOG_BACKGROUND_REFRESH_TTL) {
-                if catalog.load_or_fallback().find(&request.model).is_some() {
-                    let api_key = request.api_key.clone();
-                    tokio::spawn(async move {
-                        let _ = catalog
-                            .refresh_if_stale(&api_key, DEVIN_CATALOG_BACKGROUND_REFRESH_TTL)
-                            .await;
-                    });
-                } else {
+            let has_model = catalog.load_or_fallback().find(&request.model).is_some();
+            if !has_model {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    catalog.refresh(&request.api_key),
+                )
+                .await;
+            } else if !catalog.cache_is_fresh(DEVIN_CATALOG_BACKGROUND_REFRESH_TTL) {
+                let api_key = request.api_key.clone();
+                tokio::spawn(async move {
                     let _ = catalog
-                        .refresh_if_stale(&request.api_key, DEVIN_CATALOG_BACKGROUND_REFRESH_TTL)
+                        .refresh_if_stale(&api_key, DEVIN_CATALOG_BACKGROUND_REFRESH_TTL)
                         .await;
-                }
+                });
             }
         }
     }
@@ -2836,6 +3010,9 @@ pub(crate) async fn execute_provider_turn_async(
     if let Some(handle) = options.compaction.clone() {
         runtime.set_compaction_handle(handle);
     }
+    if let Some(routing) = options.turn_routing.as_ref() {
+        runtime.set_turn_routing(routing.routing.clone());
+    }
     if let Some(handle) = options.manual_retry.clone() {
         runtime.set_manual_retry_handle(handle);
     }
@@ -2889,6 +3066,8 @@ pub(crate) async fn execute_provider_turn_async(
     loop_config.max_result_bytes = max_result_bytes;
     loop_config.adaptive_reasoning = resolve_adaptive_reasoning(options.adaptive_reasoning);
     loop_config.stable_tool_envelope = resolve_stable_tool_envelope(options.stable_tool_envelope);
+    loop_config.verify_before_finish = resolve_verify_before_finish();
+    runtime.set_verify_command(resolve_verify_command(options.verify_command.as_deref()));
     loop_config.cache_keep_alive = options.cache_keep_alive.unwrap_or(false);
     if let Some(secs) = options.cache_keep_alive_max_secs {
         loop_config.cache_keep_alive_max_secs = secs.min(900);
@@ -3188,12 +3367,20 @@ async fn dispatch_bound_adapter(
         ProviderKind::ClinePass => {
             let adapter = ClinePassAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
                 .with_max_output_tokens(max_output_tokens);
+            let adapter = match provider_session_id {
+                Some(id) => adapter.with_session_id(id),
+                None => adapter,
+            };
             run_loop!(adapter, ClinePassAdapter)
         }
         ProviderKind::CommandCode => {
             let adapter = CommandCodeAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
                 .with_max_output_tokens(max_output_tokens)
                 .with_zero_data_retention(command_code_zero_data_retention());
+            let adapter = match provider_session_id {
+                Some(id) => adapter.with_session_id(id),
+                None => adapter,
+            };
             run_loop!(adapter, CommandCodeAdapter)
         }
         ProviderKind::Xai => {
@@ -3208,6 +3395,10 @@ async fn dispatch_bound_adapter(
         ProviderKind::OpenDesign => {
             let adapter = OpenDesignAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
                 .with_max_output_tokens(max_output_tokens);
+            let adapter = match provider_session_id {
+                Some(id) => adapter.with_session_id(id),
+                None => adapter,
+            };
             run_loop!(adapter, OpenDesignAdapter)
         }
         ProviderKind::Devin => {
@@ -3295,7 +3486,20 @@ pub(crate) async fn execute_speculative_compaction(
             message: format!("current directory: {error}"),
         })?,
     };
-    let mut runtime = Runtime::new();
+    let artifact_root = options
+        .artifact_root
+        .clone()
+        .unwrap_or_else(|| cwd.join(".slim").join("artifacts"));
+    let mut runtime = Runtime::with_artifact_store(&artifact_root).unwrap_or_else(|_| Runtime::new());
+    runtime.set_advertise_ask_question(true);
+    if let Some(jobs) = options.shell_jobs.clone() {
+        runtime.set_session_shell_jobs(jobs);
+    } else {
+        let _ = runtime.set_shell_job_limits(options.shell_job_limits.clone());
+    }
+    if let Some(subagents) = options.subagents.clone() {
+        runtime.set_subagents(subagents);
+    }
     runtime.set_cancellation_token(cancellation);
     if let Some(tools) = options.tool_registry.as_ref() {
         runtime.set_tool_registry(tools.registry());
@@ -3397,7 +3601,20 @@ pub(crate) async fn run_keep_alive_ping_with_options(
     let context_window_tokens =
         context_window_for_request(&request, options.context_window_tokens)
             .unwrap_or_else(|| AgentLoopConfig::default().context_window_tokens);
-    let mut runtime = Runtime::new();
+    let artifact_root = options
+        .artifact_root
+        .clone()
+        .unwrap_or_else(|| cwd.join(".slim").join("artifacts"));
+    let mut runtime = Runtime::with_artifact_store(&artifact_root).unwrap_or_else(|_| Runtime::new());
+    runtime.set_advertise_ask_question(true);
+    if let Some(jobs) = options.shell_jobs.clone() {
+        runtime.set_session_shell_jobs(jobs);
+    } else {
+        let _ = runtime.set_shell_job_limits(options.shell_job_limits.clone());
+    }
+    if let Some(subagents) = options.subagents.clone() {
+        runtime.set_subagents(subagents);
+    }
     if let Some(tools) = options.tool_registry.as_ref() {
         runtime.set_tool_registry(tools.registry());
     }
@@ -4357,12 +4574,10 @@ fn open_design_max_output_tokens(model: &str) -> Option<u32> {
         .map(|entry| entry.max_output_tokens)
         .or_else(|| open_design_model(model).map(|model| model.max_output_tokens))
 }
-/// Looks a Devin model up in the catalog's disk cache, falling back to the
-/// static seed table. Never performs network I/O.
+/// Looks a Devin model up in the catalog's in-memory/disk cache, falling back
+/// to the static seed table. Never performs network I/O or allocates an HTTP client.
 pub(crate) fn devin_entry(model: &str) -> Option<DevinCatalogEntry> {
-    DevinCatalog::production()
-        .ok()
-        .and_then(|catalog| catalog.load_or_fallback().find(model).cloned())
+    DevinCatalog::cached_entry(model)
 }
 
 fn devin_context_window(model: &str) -> Option<u64> {
@@ -4391,7 +4606,7 @@ fn known_model_context_window(
         ProviderKind::CommandCode => command_code_context_window(model),
         ProviderKind::Xai => xai_model(model).map(|model| model.context_window),
         ProviderKind::OpenDesign => open_design_context_window(model),
-        ProviderKind::Devin => devin_context_window(model),
+        ProviderKind::Devin => devin_context_window(model).or(Some(200_000)),
         ProviderKind::AntigravityCli => crate::antigravity_catalog::AntigravityCatalog::production()
             .ok()
             .and_then(|c| c.load_or_fallback().find(model).map(|m| m.context_window))
@@ -4686,7 +4901,7 @@ pub(crate) fn resolve_adaptive_reasoning(explicit: Option<bool>) -> bool {
                 "1" | "true" | "yes" | "on"
             )
         })
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 pub(crate) fn resolve_stable_tool_envelope(explicit: Option<bool>) -> bool {
@@ -4701,6 +4916,27 @@ pub(crate) fn resolve_stable_tool_envelope(explicit: Option<bool>) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+pub(crate) fn resolve_verify_before_finish() -> bool {
+    std::env::var("SLIM_VERIFY_BEFORE_FINISH")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn resolve_verify_command(explicit: Option<&str>) -> Option<String> {
+    if let Some(cmd) = explicit.map(str::trim).filter(|c| !c.is_empty()) {
+        return Some(cmd.to_owned());
+    }
+    std::env::var("SLIM_VERIFY_COMMAND")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
 }
 
 pub(crate) fn command_code_zero_data_retention() -> bool {
@@ -5111,3 +5347,231 @@ mod mcp_attach_tests;
 
 #[cfg(test)]
 mod provider_thread_tests;
+
+#[cfg(test)]
+mod gap_sc2_switch_session_tests {
+    use super::{
+        run_provider_resume_with_preflight_events, ExitCode, ProviderRequest, ProviderRunOptions,
+    };
+    use slim_core::context::{
+        canonical_prefix_fingerprint, CompactionHandle, CompactionPolicy, PersistedChannelAnchor,
+        PersistedPrefixAnchors, PersistedUsageAnchor, SpeculativeCompaction, WarmCacheEntry,
+    };
+    use slim_core::provider::ProviderKind;
+    use slim_core::session::{
+        preflight_session, DurableEntry, DurableEntryRole, DurableFact, DurableRecord,
+        DurableRepo, DurableSessionHeader, JsonlRepo,
+    };
+    use slim_core::{OperatingMode, ProviderMessage};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn switch_session_with_live_history_restores_anchors_and_speculative_when_handle_empty() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "slim-gap-sc2-switch-{}-{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let cwd = dir.to_str().unwrap();
+
+        let live_history = vec![
+            ProviderMessage::user("seed question"),
+            ProviderMessage::assistant("seed answer", vec![]),
+        ];
+        let snapshot_text =
+            "\n\nWorkspace paths observed before this turn (partial):\nfile.txt\n".to_owned();
+        let anchors = PersistedPrefixAnchors {
+            workspace_snapshot: Some(snapshot_text.clone()),
+            channel_anchors: vec![PersistedChannelAnchor {
+                message_index: 0,
+                message_fingerprint: "fp-0".into(),
+                mode: OperatingMode::Auto,
+                text: "Harness channel: Auto, unattended.".into(),
+            }],
+            warm_caches: vec![WarmCacheEntry {
+                provider: "openai-compatible".into(),
+                model: "deepseek-v4-flash".into(),
+                last_hit_unix_secs: 100,
+                ttl_secs: 300,
+                cached_tokens: 512,
+            }],
+            usage_anchor: Some(PersistedUsageAnchor {
+                source: "openai-compatible:deepseek-v4-flash".into(),
+                context_tokens: 1200,
+                message_index: 1,
+                message_fingerprint: "fp-1".into(),
+            }),
+        };
+        let spec = SpeculativeCompaction {
+            canonical_prefix_fingerprint: canonical_prefix_fingerprint(&live_history[..1]),
+            first_kept_index: 1,
+            summary: "## Speculative summary".into(),
+            read_files: vec!["file.txt".into()],
+            modified_files: Vec::new(),
+            tokens_before: 1000,
+            input_tokens: 50,
+            output_tokens: 20,
+            created_at_unix_secs: super::current_unix_secs(),
+        };
+
+        {
+            let mut repo = JsonlRepo::create(
+                &path,
+                DurableSessionHeader::new("switch-session", "now", cwd, None, None),
+            )
+            .unwrap();
+            repo.append(DurableRecord::Entry {
+                seq: 0,
+                entry: DurableEntry {
+                    entry_id: "user-1".into(),
+                    role: DurableEntryRole::User,
+                    content: "seed question".into(),
+                    parent_entry_id: None,
+                    operation_id: "seed".into(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    content_blocks: Vec::new(),
+                },
+            })
+            .unwrap();
+            repo.append(DurableRecord::Entry {
+                seq: 1,
+                entry: DurableEntry {
+                    entry_id: "asst-1".into(),
+                    role: DurableEntryRole::Assistant,
+                    content: "seed answer".into(),
+                    parent_entry_id: Some("user-1".into()),
+                    operation_id: "seed".into(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    content_blocks: Vec::new(),
+                },
+            })
+            .unwrap();
+            repo.append(DurableRecord::Fact {
+                seq: 2,
+                fact: DurableFact {
+                    namespace: "prefix.anchors.v1".into(),
+                    key: "latest".into(),
+                    value: serde_json::to_value(&anchors).unwrap(),
+                },
+            })
+            .unwrap();
+            repo.append(DurableRecord::Fact {
+                seq: 3,
+                fact: DurableFact {
+                    namespace: "compaction.speculative.v1".into(),
+                    key: "latest".into(),
+                    value: serde_json::to_value(&spec).unwrap(),
+                },
+            })
+            .unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "accept timed out");
+                        thread::yield_now();
+                    }
+                    Err(err) => panic!("accept failed: {err}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0_u8; 16 * 1024];
+            let body = loop {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                raw.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                let Some(header_end) = text.find("\r\n\r\n").map(|i| i + 4) else {
+                    continue;
+                };
+                let Some(len) = text.lines().find_map(|line| {
+                    line.strip_prefix("Content-Length:")
+                        .or_else(|| line.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                }) else {
+                    continue;
+                };
+                if raw.len() >= header_end + len {
+                    break String::from_utf8_lossy(&raw[header_end..header_end + len]).into_owned();
+                }
+            };
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+                .unwrap();
+            body
+        });
+
+        let handle = CompactionHandle::new(CompactionPolicy::default());
+        assert!(!handle.has_session_state());
+
+        let preflight = preflight_session(&path).unwrap();
+        let options = ProviderRunOptions::default()
+            .with_context_window_tokens(32_000)
+            .with_workspace_root(&dir)
+            .with_history(live_history)
+            .with_compaction_handle(handle.clone());
+        let request = ProviderRequest {
+            prompt: "continue".into(),
+            mode: OperatingMode::Auto,
+            kind: ProviderKind::OpenAiCompatible,
+            endpoint: format!("http://{addr}"),
+            model: "deepseek-v4-flash".into(),
+            api_key: "fixture-secret".into(),
+            account_id: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        let execution =
+            run_provider_resume_with_preflight_events(request, preflight, options, None).unwrap();
+        let sent_body = server.join().unwrap();
+
+        assert_eq!(execution.result.code, ExitCode::Success);
+        assert!(
+            handle.has_session_state(),
+            "empty CompactionHandle must restore session state even when live history is kept"
+        );
+        let restored_anchors = handle.export_prefix_anchors();
+        assert_eq!(
+            restored_anchors.workspace_snapshot.as_deref(),
+            Some(snapshot_text.as_str())
+        );
+        assert!(
+            restored_anchors.channel_anchors.len() >= anchors.channel_anchors.len(),
+            "restored channel anchors missing: {:?}",
+            restored_anchors.channel_anchors
+        );
+        assert_eq!(
+            &restored_anchors.channel_anchors[..anchors.channel_anchors.len()],
+            anchors.channel_anchors.as_slice()
+        );
+        assert_eq!(restored_anchors.warm_caches, anchors.warm_caches);
+        assert_eq!(handle.export_speculative(), Some(spec));
+        assert!(
+            sent_body.contains("Workspace paths observed before this turn"),
+            "restored workspace snapshot must be attached to kept live history: {sent_body}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

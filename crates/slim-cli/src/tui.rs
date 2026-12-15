@@ -4238,31 +4238,37 @@ fn run_worker(
             // an unreadable config disables MCP loudly, never silently.
             let load_result = match startup.layered_config.take() {
                 Some(mut layered) => {
-                    let host_result = if let Some(path) = startup.options.host_mcp_config.as_deref()
-                    {
-                        crate::config::merge_host_mcp(&mut layered, path)
-                    } else {
-                        Ok(())
-                    };
-                    host_result.map(|()| {
-                        let cached = startup
-                            .cached_project_trust
-                            .as_ref()
-                            .filter(|(cached_ws, _)| *cached_ws == cwd)
-                            .map(|(_, decision)| decision);
-                        crate::mcp::load_mcp_from_cached(
+                    let host = startup.options.host_mcp_config.clone();
+                    let cached = startup
+                        .cached_project_trust
+                        .as_ref()
+                        .filter(|(cached_ws, _)| *cached_ws == cwd)
+                        .map(|(_, decision)| decision.clone());
+                    let cwd_bg = cwd.clone();
+                    let trust_project = startup.options.trust_project;
+                    match tokio::task::spawn_blocking(move || {
+                        if let Some(path) = host.as_deref() {
+                            crate::config::merge_host_mcp(&mut layered, path)?;
+                        }
+                        Ok::<_, String>(crate::mcp::load_mcp_from_cached(
                             &layered,
-                            &cwd,
-                            startup.options.trust_project,
-                            cached,
-                        )
+                            &cwd_bg,
+                            trust_project,
+                            cached.as_ref(),
+                        ))
                     })
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(error) => Err(format!("MCP load task failed: {error}")),
+                    }
                 }
-                None => crate::mcp::load_mcp(
-                    &cwd,
+                None => crate::mcp::load_mcp_async(
+                    cwd.clone(),
                     startup.options.trust_project,
-                    startup.options.host_mcp_config.as_deref(),
-                ),
+                    startup.options.host_mcp_config.clone(),
+                )
+                .await,
             };
             match load_result {
                 Ok(load) => {
@@ -6601,7 +6607,7 @@ fn run_worker(
                 UiCommand::McpWatch { on } => {
                     mcp_watch = on;
                 }
-                UiCommand::McpRefresh => match reload_mcp(&mut startup, &mut mcp_manager) {
+                UiCommand::McpRefresh => match reload_mcp(&mut startup, &mut mcp_manager).await {
                     Ok(_) => {
                         mcp_seen_revision.store(
                             mcp_manager.as_ref().map_or(0, |manager| manager.revision()),
@@ -6676,7 +6682,7 @@ fn run_worker(
                                 // Reconcile against the reloaded config: the
                                 // server may survive in another layer, and a
                                 // blind remove would kill it anyway.
-                                still_defined = match reload_mcp(&mut startup, &mut mcp_manager) {
+                                still_defined = match reload_mcp(&mut startup, &mut mcp_manager).await {
                                     Ok(load) => load.specs.contains_key(&name),
                                     Err(_) => {
                                         if let Some(manager) = mcp_manager.as_ref() {
@@ -6766,7 +6772,7 @@ fn run_worker(
                             // entry matches what the next load sees (other
                             // layers may contribute env/headers/etc).
                             let mut notice = format!("mcp {name}: salvo em {}", path.display());
-                            match reload_mcp(&mut startup, &mut mcp_manager) {
+                            match reload_mcp(&mut startup, &mut mcp_manager).await {
                                 Ok(load) => {
                                     if load.untrusted.contains(&name) {
                                         notice.push_str(
@@ -6803,7 +6809,8 @@ fn run_worker(
                         &sink,
                         trust,
                         name.as_deref(),
-                    );
+                    )
+                    .await;
                 }
                 UiCommand::McpEnable { name, enabled } => {
                     mcp_manage::set_enabled(
@@ -6813,7 +6820,8 @@ fn run_worker(
                         &sink,
                         &name,
                         enabled,
-                    );
+                    )
+                    .await;
                 }
                 UiCommand::McpLoginCancel { name } => {
                     mcp_login::cancel_login(&mcp_logins, &name);
@@ -6984,16 +6992,17 @@ fn mcp_workspace(startup: &TuiStartup) -> PathBuf {
 /// Reloads layered MCP config (project layer from the workspace, trust
 /// decision applied) into the live manager, creating it when the first server
 /// appears. Returns the load so callers can report what did not start.
-fn reload_mcp(
+async fn reload_mcp(
     startup: &mut TuiStartup,
     mcp_manager: &mut Option<Arc<McpManager>>,
 ) -> Result<crate::mcp::McpLoad, String> {
     let cwd = mcp_workspace(startup);
-    let load = crate::mcp::load_mcp(
-        &cwd,
+    let load = crate::mcp::load_mcp_async(
+        cwd.clone(),
         startup.options.trust_project,
-        startup.options.host_mcp_config.as_deref(),
-    )?;
+        startup.options.host_mcp_config.clone(),
+    )
+    .await?;
     match mcp_manager.as_ref() {
         Some(manager) => {
             manager.reconcile(load.specs.clone());
@@ -8830,7 +8839,10 @@ async fn start_idle_compaction(
             Ok(fresh) => fresh,
             Err(error) => {
                 startup.oauth_session = Some((provider, credential));
-                notify(error.to_string());
+                let _ = sink.send(UiEvent::RunFailed {
+                    run_id: None,
+                    message: error.to_string(),
+                });
                 return;
             }
         };
@@ -8849,7 +8861,10 @@ async fn start_idle_compaction(
         match request {
             Ok(request) => startup.request = Some(request),
             Err(error) => {
-                notify(error.to_string());
+                let _ = sink.send(UiEvent::RunFailed {
+                    run_id: None,
+                    message: error.to_string(),
+                });
                 return;
             }
         }
@@ -9445,5 +9460,159 @@ mod context_telemetry_tests {
         };
         assert!(delta.is_accounting_telemetry());
         assert!(!delta.is_control());
+    }
+}
+
+#[cfg(test)]
+mod idle_compaction_tests {
+    use super::*;
+
+    fn test_sink() -> (
+        EventSink,
+        mpsc::Receiver<UiEvent>,
+        mpsc::Receiver<UiEvent>,
+    ) {
+        let (control_tx, control_rx) = mpsc::sync_channel::<UiEvent>(64);
+        let (data_tx, data_rx) = mpsc::sync_channel::<UiEvent>(64);
+        let sink = EventSink {
+            control: Some(control_tx),
+            data: Some(data_tx),
+            wake: WakeSignal::new().unwrap(),
+            lane_space: WakeSignal::new().unwrap(),
+        };
+        (sink, control_rx, data_rx)
+    }
+
+    fn test_startup(provider: OAuthProvider, cred: OAuthCredential) -> TuiStartup {
+        TuiStartup {
+            request: Some(ProviderRequest {
+                prompt: String::new(),
+                mode: slim_core::OperatingMode::Auto,
+                kind: provider_kind_for_oauth(provider),
+                endpoint: "https://example.invalid".into(),
+                model: "test-model".into(),
+                api_key: cred.access.clone(),
+                account_id: cred.account_id.clone(),
+                timeout: Duration::from_secs(30),
+            }),
+            oauth_session: Some((provider, cred)),
+            options: ProviderRunOptions::default(),
+            initial_prompt: None,
+            image_labels: Vec::new(),
+            resume_path: None,
+            resume_preflight: None,
+            pending_session_title: None,
+            persist_sessions: false,
+            mode: slim_core::OperatingMode::Auto,
+            effort: ReasoningEffort::High,
+            endpoint_override: None,
+            model_override: None,
+            timeout: Duration::from_secs(30),
+            layered_config: None,
+            lsp_trust_notice: None,
+            cached_project_trust: None,
+            queue_bridge: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn reg_sc_1_start_idle_compaction_emits_run_failed_on_oauth_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-tui-idle-compaction-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::oauth::OAuthStore::at(dir.join("auth.json"));
+        let oauth = OAuthService::new(
+            crate::oauth::OAuthEndpoints::default(),
+            Arc::new(crate::oauth::SystemBrowser),
+            store,
+        )
+        .unwrap();
+
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+        let codex_without_account = OAuthCredential {
+            access: "tok-codex".into(),
+            refresh: "ref-codex".into(),
+            expires,
+            account_id: None,
+        };
+        oauth
+            .activate(OAuthProvider::OpenAiCodex, &codex_without_account)
+            .unwrap();
+
+        // Case 1: oauth_request fails (missing Codex account_id).
+        let (sink, control_rx, data_rx) = test_sink();
+        let mut startup = test_startup(OAuthProvider::OpenAiCodex, codex_without_account.clone());
+        let mut next_run_id = 1;
+        let mut active = None;
+        start_idle_compaction(
+            String::new(),
+            &mut startup,
+            &oauth,
+            &sink,
+            SharedContentStore::default(),
+            &mut next_run_id,
+            &mut active,
+        )
+        .await;
+        assert!(active.is_none());
+        let data_events: Vec<_> = data_rx.try_iter().collect();
+        let control_events: Vec<_> = control_rx.try_iter().collect();
+        assert!(
+            data_events.iter().any(|ev| matches!(
+                ev,
+                UiEvent::RunFailed { run_id: None, message } if message.contains("Codex OAuth account id is missing")
+            )),
+            "expected RunFailed on oauth_request error, got data={data_events:?} control={control_events:?}"
+        );
+        assert!(
+            !control_events
+                .iter()
+                .any(|ev| matches!(ev, UiEvent::Notification { .. })),
+            "unexpected Notification for oauth_request error: {control_events:?}"
+        );
+
+        // Case 2: oauth.fresh_credential fails (service shut down).
+        let _ = oauth.shutdown().await;
+        let (sink, control_rx, data_rx) = test_sink();
+        let mut startup = test_startup(OAuthProvider::OpenAiCodex, codex_without_account);
+        let mut next_run_id = 1;
+        let mut active = None;
+        start_idle_compaction(
+            String::new(),
+            &mut startup,
+            &oauth,
+            &sink,
+            SharedContentStore::default(),
+            &mut next_run_id,
+            &mut active,
+        )
+        .await;
+        assert!(startup.oauth_session.is_some());
+        let data_events: Vec<_> = data_rx.try_iter().collect();
+        let control_events: Vec<_> = control_rx.try_iter().collect();
+        assert!(
+            data_events
+                .iter()
+                .any(|ev| matches!(ev, UiEvent::RunFailed { run_id: None, .. })),
+            "expected RunFailed on fresh_credential error, got data={data_events:?} control={control_events:?}"
+        );
+        assert!(
+            !control_events
+                .iter()
+                .any(|ev| matches!(ev, UiEvent::Notification { .. })),
+            "unexpected Notification for fresh_credential error: {control_events:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

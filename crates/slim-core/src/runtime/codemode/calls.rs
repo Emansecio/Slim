@@ -377,6 +377,9 @@ impl Runtime {
                         self.codemode.session_read_cache.clear();
                         self.codemode.global_rev = self.codemode.global_rev.saturating_add(1);
                         self.codemode.last_opaque_mutation_at = Some(Instant::now());
+                        if let Ok(ws) = scope.workspace.as_deref() {
+                            self.tools.invalidate_after_opaque_shell(ws);
+                        }
                     }
                 }
             }
@@ -852,8 +855,13 @@ impl Runtime {
         let mut diff = None;
         let (status, response, step_preview) = match finished {
             Ok(Finished::Mcp(outcome)) => {
-                let (status, response, result_bytes, step_preview) =
-                    self.mcp_response(outcome, &running, cell, state);
+                let (status, response, result_bytes, step_preview) = self.mcp_response(
+                    outcome,
+                    &running,
+                    cell,
+                    state,
+                    scope.workspace.as_deref().ok(),
+                );
                 if let Some(fact) = fact.as_mut() {
                     match &response {
                         Ok(_) => {
@@ -1599,6 +1607,7 @@ impl Runtime {
         running: &Running,
         cell: &engine::Cell,
         state: &mut CellState,
+        canonical_workspace: Option<&Path>,
     ) -> (&'static str, Result<Payload, String>, usize, String) {
         if !running.is_read_only {
             // An MCP call may have mutated external/workspace state while running
@@ -1610,6 +1619,9 @@ impl Runtime {
             self.codemode.last_opaque_mutation_at = Some(Instant::now());
             state.mutation_epoch = state.mutation_epoch.saturating_add(1);
             state.global_mutation_epoch = state.global_mutation_epoch.saturating_add(1);
+            if let Some(ws) = canonical_workspace {
+                self.tools.invalidate_after_opaque_shell(ws);
+            }
         }
         self.refresh_mcp_secrets();
         match outcome {

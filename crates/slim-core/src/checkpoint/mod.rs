@@ -10,6 +10,7 @@ mod git_shadow;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -226,22 +227,63 @@ fn is_safe_workspace_rel_path(rel: &str) -> bool {
 }
 
 fn ensure_no_symlink_parent_components(canonical_root: &Path, rel: &str) -> Result<PathBuf, String> {
+    ensure_no_symlink_parent_components_inner(canonical_root, rel, None)
+}
+
+fn ensure_no_symlink_parent_components_allowing_removed(
+    canonical_root: &Path,
+    rel: &str,
+    scheduled_removals: &HashSet<&str>,
+) -> Result<PathBuf, String> {
+    ensure_no_symlink_parent_components_inner(canonical_root, rel, Some(scheduled_removals))
+}
+
+fn ensure_no_symlink_parent_components_inner(
+    canonical_root: &Path,
+    rel: &str,
+    scheduled_removals: Option<&HashSet<&str>>,
+) -> Result<PathBuf, String> {
     if !is_safe_workspace_rel_path(rel) {
         return Err(format!("unsafe checkpoint relative path: {rel}"));
     }
     let rel_path = Path::new(rel);
     let mut cur = canonical_root.to_path_buf();
+    let mut cur_rel = String::new();
     let comps: Vec<_> = rel_path.components().collect();
     for (idx, comp) in comps.iter().enumerate() {
         let Component::Normal(part) = comp else {
             return Err(format!("unsafe checkpoint path component in {rel}"));
         };
         cur.push(part);
+        if !cur_rel.is_empty() {
+            cur_rel.push('/');
+        }
+        cur_rel.push_str(&part.to_string_lossy());
         let is_last = idx + 1 == comps.len();
         if !is_last {
             match std::fs::symlink_metadata(&cur) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing symlink or non-directory parent in checkpoint path: {rel}"
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        if scheduled_removals
+                            .is_some_and(|removed| removed.contains(cur_rel.as_str()))
+                        {
+                            // A non-symlink file scheduled in `removed_files` will be removed
+                            // before `ensure_safe_write_target` recreates parent dirs.
+                            for rest in &comps[idx + 1..] {
+                                let Component::Normal(part) = rest else {
+                                    return Err(format!(
+                                        "unsafe checkpoint path component in {rel}"
+                                    ));
+                                };
+                                cur.push(part);
+                            }
+                            return Ok(cur);
+                        }
                         return Err(format!(
                             "refusing symlink or non-directory parent in checkpoint path: {rel}"
                         ));

@@ -985,6 +985,17 @@ fn persist_jwt_to_disk_gen(
     let Some(path) = devin_jwt_disk_cache_path() else {
         return;
     };
+    persist_jwt_to_disk_gen_at(&path, key, expected_gen, user_jwt, base_url, ttl);
+}
+
+fn persist_jwt_to_disk_gen_at(
+    path: &std::path::Path,
+    key: &[u8; 32],
+    expected_gen: u64,
+    user_jwt: &str,
+    base_url: &str,
+    ttl: Duration,
+) {
     let now = now_unix_secs();
     let expires_at_unix = now.saturating_add(ttl.as_secs());
     let _guard = JWT_DISK_LOCK
@@ -995,7 +1006,7 @@ fn persist_jwt_to_disk_gen(
     if current_jwt_gen(key) != Some(expected_gen) {
         return;
     }
-    let mut doc = load_persisted_jwt_file(&path);
+    let mut doc = load_persisted_jwt_file(path);
     doc.version = 1;
     doc.entries.retain(|_, entry| entry.expires_at_unix > now);
     if doc.entries.len() >= 16 {
@@ -1009,7 +1020,7 @@ fn persist_jwt_to_disk_gen(
             expires_at_unix,
         },
     );
-    write_persisted_jwt_file(&path, &doc);
+    write_persisted_jwt_file(path, &doc);
 }
 
 fn remove_persisted_jwt_from_disk(key: &[u8; 32]) {
@@ -5215,12 +5226,57 @@ mod tests {
 
     #[test]
     fn ag5_stale_generation_does_not_overwrite_disk_jwt() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-devin-jwt-gen-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("devin-jwt-cache.json");
+        let empty_path = dir.join("empty-devin-jwt-cache.json");
+
         let key = [0x5au8; 32];
         let old_gen = bump_jwt_gen(&key);
-        let _new_gen = bump_jwt_gen(&key);
-        // Should be a no-op because old_gen is stale (`current_jwt_gen != old_gen`).
-        persist_jwt_to_disk_gen(&key, old_gen, "stale-jwt", "https://devin.invalid", Duration::from_secs(60));
+        let new_gen = bump_jwt_gen(&key);
         assert_ne!(current_jwt_gen(&key), Some(old_gen));
+
+        persist_jwt_to_disk_gen_at(
+            &path,
+            &key,
+            new_gen,
+            "fresh-jwt",
+            "https://devin.invalid",
+            Duration::from_secs(60),
+        );
+        // Should be a no-op because old_gen is stale (`current_jwt_gen != old_gen`).
+        persist_jwt_to_disk_gen_at(
+            &path,
+            &key,
+            old_gen,
+            "stale-jwt",
+            "https://devin.invalid",
+            Duration::from_secs(60),
+        );
+        persist_jwt_to_disk_gen_at(
+            &empty_path,
+            &key,
+            old_gen,
+            "stale-jwt",
+            "https://devin.invalid",
+            Duration::from_secs(60),
+        );
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("fresh-jwt"), "{on_disk}");
+        assert!(!on_disk.contains("stale-jwt"), "{on_disk}");
+        assert!(
+            !empty_path.exists(),
+            "stale generation write must not create cache file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "current_thread")]

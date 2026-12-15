@@ -1125,9 +1125,6 @@ impl LspProcessPool {
             state.closed = true;
             for entry in state.starting.values() {
                 entry.cancelled.store(true, Ordering::Release);
-                if let Some(abort) = &entry.abort {
-                    abort.abort();
-                }
                 entry.signal.notify_waiters();
             }
             let entries: Vec<PoolEntry> = state.entries.drain().map(|(_, entry)| entry).collect();
@@ -1165,17 +1162,36 @@ impl LspProcessPool {
             }
         })
         .await;
+        // Allow cooperatively cancelled startups up to 120ms to finish graceful
+        // `stop_server`, then abort any wedged startup tasks (`LSP-6`).
+        let starting_grace = tokio::time::Instant::now() + Duration::from_millis(120);
+        let mut aborted_starting = false;
         loop {
             let mut lifecycle = Box::pin(self.lifecycle.notified());
             lifecycle.as_mut().enable();
-            let complete = {
+            let (starting_empty, shutdowns_zero) = {
                 let state = self.state.lock().await;
-                state.starting.is_empty() && state.shutdowns_in_flight == 0
+                (state.starting.is_empty(), state.shutdowns_in_flight == 0)
             };
-            if complete {
+            if starting_empty && shutdowns_zero {
                 break;
             }
-            lifecycle.await;
+            if aborted_starting || starting_empty {
+                lifecycle.await;
+            } else {
+                tokio::select! {
+                    _ = lifecycle.as_mut() => {}
+                    _ = tokio::time::sleep_until(starting_grace) => {
+                        let state = self.state.lock().await;
+                        for entry in state.starting.values() {
+                            if let Some(abort) = &entry.abort {
+                                abort.abort();
+                            }
+                        }
+                        aborted_starting = true;
+                    }
+                }
+            }
         }
     }
 
@@ -1444,6 +1460,69 @@ mod tests {
             .await
             .expect("close_all must abort stuck starting tasks promptly");
         assert!(acq.await.unwrap().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn starting_cleanup_guard_cleans_up_on_spawn_panic() {
+        struct PanicOnceFactory {
+            should_panic: AtomicBool,
+        }
+        impl ProcessFactory for PanicOnceFactory {
+            fn spawn(&self, spec: &ServerSpec, root: &Path) -> Result<SpawnedServer, String> {
+                if self.should_panic.swap(false, Ordering::AcqRel) {
+                    panic!("simulated spawn panic");
+                }
+                InMemoryLspFactory.spawn(spec, root)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "slim-lsp-panic-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+        let pool = LspProcessPool::new(PoolConfig {
+            idle_shutdown: None,
+            max_servers: 1,
+            factory: Arc::new(PanicOnceFactory {
+                should_panic: AtomicBool::new(true),
+            }),
+            ..PoolConfig::default()
+        });
+        let spec = crate::discovery::rust_analyzer_spec("mock-panic".into());
+        let opts = crate::transport::TransportOptions::default();
+
+        let err = pool
+            .acquire(
+                canonical_dir.clone(),
+                spec.clone(),
+                &json!({}),
+                &json!({}),
+                opts.clone(),
+                4,
+            )
+            .await;
+        assert!(err.is_err(), "panicking spawn must return Err");
+        assert!(
+            pool.state.lock().await.starting.is_empty(),
+            "StartingCleanupGuard must remove key from state.starting on panic"
+        );
+
+        // Subsequent acquire at `max_servers = 1` succeeds because no starting slot leaked.
+        let lease = pool
+            .acquire(canonical_dir, spec, &json!({}), &json!({}), opts, 4)
+            .await
+            .expect("pool recovers cleanly after startup panic");
+        drop(lease);
+        tokio::time::timeout(Duration::from_millis(500), pool.close_all())
+            .await
+            .expect("close_all must not hang after startup panic");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

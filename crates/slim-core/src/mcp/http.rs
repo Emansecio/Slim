@@ -1936,4 +1936,160 @@ mod tests {
             "404 after pre-send renewal must expire s2 using reloaded epoch"
         );
     }
+
+    #[test]
+    fn notify_cancellable_invokes_send_authed_on_401_refresh_and_403_step_up() {
+        use crate::mcp::oauth::{
+            AuthServerMetadata, DiscoveryState, McpAuth, McpOAuthState, MemoryOAuthStore,
+            OAuthClient, OAuthTokens,
+        };
+        use crate::mcp::spec::McpOAuthSpec;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let mcp_url = format!("{base_url}/mcp");
+
+        let mcp_calls = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let force_403 = Arc::new(AtomicBool::new(false));
+
+        let mcp_calls_srv = Arc::clone(&mcp_calls);
+        let token_calls_srv = Arc::clone(&token_calls);
+        let force_403_srv = Arc::clone(&force_403);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mcp_calls = Arc::clone(&mcp_calls_srv);
+                let token_calls = Arc::clone(&token_calls_srv);
+                let force_403 = Arc::clone(&force_403_srv);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    let mut length = 0usize;
+                    let mut auth_header = None;
+                    let mut hdr = String::new();
+                    loop {
+                        hdr.clear();
+                        if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((name, val)) = hdr.split_once(':') {
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                length = val.trim().parse().unwrap_or(0);
+                            } else if name.trim().eq_ignore_ascii_case("authorization") {
+                                auth_header = Some(val.trim().to_owned());
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; length];
+                    let _ = reader.read_exact(&mut body);
+
+                    if path == "/token" {
+                        token_calls.fetch_add(1, Ordering::AcqRel);
+                        let reply = r#"{"access_token":"fresh-tok","token_type":"Bearer","refresh_token":"ref-2","expires_in":3600}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        );
+                        return;
+                    }
+
+                    mcp_calls.lock().unwrap().push(auth_header.clone());
+                    if force_403.load(Ordering::Acquire) {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"write\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                    } else if auth_header.as_deref() == Some("Bearer stale-tok") {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                    } else {
+                        reply_status(&mut stream, 202);
+                    }
+                });
+            }
+        });
+
+        let store = Arc::new(MemoryOAuthStore::with_state(McpOAuthState {
+            server_url: mcp_url.clone(),
+            tokens: Some(OAuthTokens {
+                access_token: "stale-tok".into(),
+                refresh_token: Some("ref-1".into()),
+                scope: Some("read".into()),
+                expires_at_ms: None,
+            }),
+            client: Some(OAuthClient {
+                client_id: "cid".into(),
+                client_secret: None,
+                redirect_uris: vec![],
+                token_endpoint_auth_method: Some("none".into()),
+            }),
+            discovery: Some(DiscoveryState {
+                authorization_server_url: base_url.clone(),
+                metadata: AuthServerMetadata {
+                    issuer: base_url.clone(),
+                    authorization_endpoint: format!("{base_url}/auth"),
+                    token_endpoint: format!("{base_url}/token"),
+                    registration_endpoint: None,
+                    scopes_supported: vec![],
+                    response_types_supported: vec!["code".into()],
+                    token_endpoint_auth_methods_supported: vec![],
+                    code_challenge_methods_supported: Some(vec!["S256".into()]),
+                    authorization_response_iss_parameter_supported: false,
+                },
+                resource: mcp_url.clone(),
+                resource_scopes: vec![],
+            }),
+            pending_scope: None,
+        }));
+        let auth = McpAuth::new("srv", &mcp_url, McpOAuthSpec::default(), store.clone()).unwrap();
+        let connection = HttpConnection::new(mcp_url, BTreeMap::new(), Duration::from_secs(5))
+            .expect("connection")
+            .with_auth(Arc::clone(&auth));
+
+        let runtime = multi_thread_runtime();
+        let outcome = runtime.block_on(connection.notify_cancellable(
+            "notifications/test",
+            json!({}),
+            McpCancellation::new(),
+        ));
+        assert!(
+            matches!(outcome, McpRequestOutcome::Completed(Ok(()))),
+            "{outcome:?}"
+        );
+        assert_eq!(token_calls.load(Ordering::Acquire), 1);
+        assert_eq!(auth.bearer().as_deref(), Some("fresh-tok"));
+        assert_eq!(
+            *mcp_calls.lock().unwrap(),
+            vec![
+                Some("Bearer stale-tok".to_owned()),
+                Some("Bearer fresh-tok".to_owned())
+            ]
+        );
+
+        force_403.store(true, Ordering::Release);
+        let outcome_403 = runtime.block_on(connection.notify_cancellable(
+            "notifications/test",
+            json!({}),
+            McpCancellation::new(),
+        ));
+        match outcome_403 {
+            McpRequestOutcome::Completed(Err(McpError::AuthRequired(reason))) => {
+                assert!(reason.contains("write"), "{reason}");
+            }
+            other => panic!("expected AuthRequired on 403 insufficient_scope, got {other:?}"),
+        }
+        assert_eq!(
+            store.snapshot().unwrap().pending_scope.as_deref(),
+            Some("read write")
+        );
+    }
 }

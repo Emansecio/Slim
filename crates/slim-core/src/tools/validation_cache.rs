@@ -636,6 +636,36 @@ mod tests {
         guard_ok = false;
         let _ = guard_ok;
 
+        let db = Arc::new(CacheDb::open_in_memory().expect("mem db"));
+        record_success_if_unchanged_in(
+            &db,
+            &canon,
+            "cargo check",
+            None,
+            "exit 0\nstdout:\nok\nstderr:\n",
+            120,
+            &pre,
+        );
+        assert!(
+            try_lookup_in(&db, &canon, "cargo check", None).is_none(),
+            "record_success_if_unchanged_in must refuse caching stale pre_run after edit"
+        );
+
+        let pre_after = capture_pre_run(&canon, "cargo check", None).expect("post-edit snapshot");
+        record_success_if_unchanged_in(
+            &db,
+            &canon,
+            "cargo check",
+            None,
+            "exit 0\nstdout:\nok\nstderr:\n",
+            120,
+            &pre_after,
+        );
+        assert!(
+            try_lookup_in(&db, &canon, "cargo check", None).is_some(),
+            "unchanged post-edit snapshot must cache cleanly"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

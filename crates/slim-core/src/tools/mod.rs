@@ -1584,12 +1584,20 @@ impl ToolRegistry {
         let fused_shell_opaque = fused_shell.as_ref().is_some_and(|boxed| {
             let (shell_prepared, _) = boxed.as_ref();
             process.is_some()
+                && !matches!(
+                    shell_prepared.spec.map(|s| s.effect_class),
+                    Some(ToolEffectClass::Validation)
+                )
                 && !crate::runtime::speculative::is_allowlisted_readonly_shell_prepared(
                     shell_prepared,
                 )
         });
         let shell_ran_opaque = (prepared.name == "shell"
             && process.is_some()
+            && !matches!(
+                prepared.spec.map(|s| s.effect_class),
+                Some(ToolEffectClass::Validation)
+            )
             && !crate::runtime::speculative::is_allowlisted_readonly_shell_prepared(prepared))
             || fused_shell_opaque;
         let changed = effects_uncertain || mutations.iter().any(MutationObservation::changed);
@@ -2086,8 +2094,13 @@ impl ToolRegistry {
             }));
         }
         let skip_image_probe = in_workspace
-            && crate::project_index::existing_for_workspace(&prepared.canonical_workspace)
-                .and_then(|daemon| daemon.peek_file_cached(&path))
+            && std::fs::symlink_metadata(&path)
+                .ok()
+                .filter(|m| !m.file_type().is_symlink() && m.is_file())
+                .and_then(|meta| {
+                    crate::project_index::existing_for_workspace(&prepared.canonical_workspace)
+                        .and_then(|daemon| daemon.read_file_cached_with_meta(&path, &meta).ok()?)
+                })
                 .is_some_and(|cached| {
                     !cached.has_nul
                         && crate::provider::image_limits::detect_image_media_type(
@@ -2122,23 +2135,26 @@ impl ToolRegistry {
         }
         let load_outline_file = || -> Result<LoadedOutlineFile, ToolExecutionError> {
             if in_workspace {
-                if let Some(daemon) =
-                    crate::project_index::existing_for_workspace(&prepared.canonical_workspace)
-                {
-                    if let Some(cached) = daemon.peek_file_cached(&path) {
-                        if !cached.has_nul {
-                            let bytes_read = cached.version.len;
-                            let dependency = DependencyObservation {
-                                path: path.clone(),
-                                stamp: FastStamp::from_cached_version(&cached.version),
-                            };
-                            return Ok(LoadedOutlineFile {
-                                content: Arc::clone(&cached.text),
-                                symbols: cached.outline(),
-                                line_count: cached.line_count(),
-                                dependency,
-                                bytes_read,
-                            });
+                if let (Some(daemon), Ok(meta)) = (
+                    crate::project_index::existing_for_workspace(&prepared.canonical_workspace),
+                    std::fs::symlink_metadata(&path),
+                ) {
+                    if !meta.file_type().is_symlink() {
+                        if let Ok(Some(cached)) = daemon.read_file_cached_with_meta(&path, &meta) {
+                            if !cached.has_nul {
+                                let bytes_read = cached.version.len;
+                                let dependency = DependencyObservation {
+                                    path: path.clone(),
+                                    stamp: FastStamp::from_cached_version(&cached.version),
+                                };
+                                return Ok(LoadedOutlineFile {
+                                    content: Arc::clone(&cached.text),
+                                    symbols: cached.outline(),
+                                    line_count: cached.line_count(),
+                                    dependency,
+                                    bytes_read,
+                                });
+                            }
                         }
                     }
                 }
@@ -5316,6 +5332,85 @@ mod regression_l2_tests {
             registry.try_lookup_cached_evidence(&list_prep).is_none(),
             "NT-1: cached page referencing evicted cursor snapshot must not be served"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_service_evicted_cursor_rejects_snapshot_and_cached_evidence() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "slim-search-evict-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let body = (0..20)
+            .map(|i| format!("needle_evict_tok line {i}\n"))
+            .collect::<String>();
+        fs::write(root.join("haystack.txt"), body).unwrap();
+        let canon = fs::canonicalize(&root).unwrap();
+
+        let registry = ToolRegistry::default();
+        let search_prep = registry.prepare_invocation(
+            OperatingMode::Auto,
+            &canon,
+            "search",
+            r#"{"query":"needle_evict_tok","max_hits":2}"#,
+        );
+        let first = registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
+        assert!(first.result.success, "{}", first.result.output);
+        let Some(ToolPresentationSource::Search { page, .. }) = first.receipt.presentation.as_ref()
+        else {
+            panic!("expected search presentation");
+        };
+        let cursor = page.next_cursor.clone().expect("first page must return next_cursor");
+        assert!(registry.services.search.has_live_snapshot(&page.snapshot_id));
+        assert!(registry.try_lookup_cached_evidence(&search_prep).is_some());
+
+        // Create 8 distinct search snapshots (`MAX_SEARCH_SNAPSHOTS = 8`) to evict the first.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        for i in 0..8 {
+            let _ = registry.services.search.page(
+                &canon,
+                vec![format!("evict_pattern_{i}")],
+                search::SearchPageOptions {
+                    offset: 1,
+                    max_hits: 2,
+                    context_lines: 0,
+                },
+                None,
+                None,
+            );
+        }
+
+        assert!(
+            !registry.services.search.has_live_snapshot(&page.snapshot_id),
+            "oldest search snapshot must be evicted after MAX_SEARCH_SNAPSHOTS newer snapshots"
+        );
+        assert!(
+            registry.try_lookup_cached_evidence(&search_prep).is_none(),
+            "cached search page referencing evicted cursor snapshot must not be served"
+        );
+        let err = registry
+            .services
+            .search
+            .page(
+                &canon,
+                vec!["needle_evict_tok".into()],
+                search::SearchPageOptions {
+                    offset: 3,
+                    max_hits: 2,
+                    context_lines: 0,
+                },
+                Some(&cursor),
+                None,
+            )
+            .expect_err("resuming an evicted search cursor must fail");
+        assert!(matches!(err.error, ToolError::InvalidInput { .. }));
 
         let _ = fs::remove_dir_all(&root);
     }

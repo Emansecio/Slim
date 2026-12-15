@@ -21,23 +21,6 @@ pub(crate) fn is_binary_bytes(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0)
 }
 
-pub(crate) fn is_binary_file_head(path: &Path) -> bool {
-    let Ok(file) = fs::File::open(path) else {
-        return true;
-    };
-    let mut buf = [0u8; BINARY_SNIFF_BYTES];
-    let mut read_len = 0usize;
-    let mut limited = file.take(BINARY_SNIFF_BYTES as u64);
-    while read_len < buf.len() {
-        match limited.read(&mut buf[read_len..]) {
-            Ok(0) => break,
-            Ok(n) => read_len += n,
-            Err(_) => return true,
-        }
-    }
-    buf[..read_len].contains(&0)
-}
-
 #[derive(Clone, Debug)]
 struct DocMeta {
     rel_path: String,

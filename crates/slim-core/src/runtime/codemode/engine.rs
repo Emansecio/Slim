@@ -4387,11 +4387,14 @@ pub(super) fn strip_typescript_annotations(code: &str) -> String {
                     prev_word(&without_name[..name_start]) == "function"
                 };
             if is_fn_before || is_arrow || return_type_end.is_some() {
+                let closed = close > i + 1 && b.get(close - 1) == Some(&b')');
                 out.push('(');
-                if close > i + 1 {
+                if closed {
                     out.push_str(&strip_param_list(&code[i + 1..close - 1]));
+                    out.push(')');
+                } else if close > i + 1 {
+                    out.push_str(&strip_param_list(&code[i + 1..close]));
                 }
-                out.push(')');
                 if let Some(ret_end) = return_type_end {
                     i = ret_end;
                 } else {
@@ -4888,4 +4891,18 @@ fn is_strictly_readonly_slice(b: &[u8], saw_readonly_call: &mut bool, depth: usi
         i += 1;
     }
     true
+}
+
+#[cfg(test)]
+mod ts_strip_regression_tests {
+    use super::*;
+
+    #[test]
+    fn strip_typescript_annotations_handles_unclosed_param_list_ending_with_multibyte_char() {
+        assert_eq!(strip_typescript_annotations("function f(x: é"), "function f(xé");
+        assert_eq!(
+            strip_typescript_annotations("function f(x: number // é"),
+            "function f(x // é"
+        );
+    }
 }

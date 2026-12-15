@@ -447,3 +447,301 @@ fn git_shadow_commits_refs_preserves_force_tracked_ignored_and_prunes_by_time() 
     std::env::remove_var("SLIM_HOME");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn file_backup_restores_same_dir_rename_replace_recreating_parent_dir() {
+    let root = std::env::temp_dir().join(format!("slim-cp-rename-dir-{}", now_ms()));
+    let slim_home = root.join(".slim-home");
+    let work = root.join("workspace");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(work.join("sub")).unwrap();
+    std::fs::write(work.join("sub/old.txt"), "old-v1").unwrap();
+
+    let _guard = lock_slim_home(&slim_home);
+    let cp = capture_turn_checkpoint(&work, "rename-dir", 1).expect("capture");
+
+    // Same-dir rename/replace removes `sub/old.txt` and leaves only `sub/new.txt`.
+    std::fs::remove_file(work.join("sub/old.txt")).unwrap();
+    std::fs::write(work.join("sub/new.txt"), "new-v2").unwrap();
+
+    let summary = restore_turn_checkpoint(&work, "rename-dir", &cp).expect("restore");
+    assert!(work.join("sub").is_dir());
+    assert_eq!(std::fs::read_to_string(work.join("sub/old.txt")).unwrap(), "old-v1");
+    assert!(!work.join("sub/new.txt").exists());
+
+    let undo = summary.undo_checkpoint.expect("undo checkpoint");
+    restore_turn_checkpoint(&work, "rename-dir", &undo).expect("undo");
+    assert_eq!(std::fs::read_to_string(work.join("sub/new.txt")).unwrap(), "new-v2");
+    assert!(!work.join("sub/old.txt").exists());
+
+    std::env::remove_var("SLIM_HOME");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn file_backup_restores_file_dir_swaps_in_both_directions() {
+    let root = std::env::temp_dir().join(format!("slim-cp-swap-{}", now_ms()));
+    let slim_home = root.join(".slim-home");
+    let work = root.join("workspace");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("foo"), "as-file").unwrap();
+
+    let _guard = lock_slim_home(&slim_home);
+    let cp_file = capture_turn_checkpoint(&work, "swap", 1).expect("capture file");
+
+    // Replace file `foo` with directory `foo/bar.txt`.
+    std::fs::remove_file(work.join("foo")).unwrap();
+    std::fs::create_dir_all(work.join("foo")).unwrap();
+    std::fs::write(work.join("foo/bar.txt"), "as-dir-child").unwrap();
+    let cp_dir = capture_turn_checkpoint(&work, "swap", 2).expect("capture dir");
+
+    // Dir -> File swap.
+    restore_turn_checkpoint(&work, "swap", &cp_file).expect("restore file over dir");
+    assert!(work.join("foo").is_file());
+    assert_eq!(std::fs::read_to_string(work.join("foo")).unwrap(), "as-file");
+    assert!(!work.join("foo/bar.txt").exists());
+
+    // File -> Dir swap.
+    restore_turn_checkpoint(&work, "swap", &cp_dir).expect("restore dir over file");
+    assert!(work.join("foo").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(work.join("foo/bar.txt")).unwrap(),
+        "as-dir-child"
+    );
+
+    std::env::remove_var("SLIM_HOME");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_backup_restore_turn_checkpoint_rejects_symlink_parent_and_guards_leaf_symlink() {
+    let root = std::env::temp_dir().join(format!("slim-cp-sym-restore-{}", now_ms()));
+    let slim_home = root.join(".slim-home");
+    let work = root.join("workspace");
+    let outside = root.join("outside");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(work.join("sub")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(work.join("sub/file.txt"), "sub-v1").unwrap();
+    std::fs::write(work.join("leaf.txt"), "leaf-v1").unwrap();
+    std::fs::write(outside.join("file.txt"), "outside-keep").unwrap();
+    std::fs::write(outside.join("secret.txt"), "do-not-touch").unwrap();
+
+    let _guard = lock_slim_home(&slim_home);
+    let cp = capture_turn_checkpoint(&work, "sym", 1).expect("capture");
+
+    // Replace `sub` with a symlink pointing outside the workspace.
+    std::fs::remove_dir_all(work.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&outside, work.join("sub")).unwrap();
+    let err = restore_turn_checkpoint(&work, "sym", &cp).unwrap_err();
+    assert!(err.contains("symlink"), "unexpected error: {err}");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("file.txt")).unwrap(),
+        "outside-keep"
+    );
+
+    // Restore real `sub` directory, and replace `leaf.txt` with a symlink to `outside/secret.txt`.
+    std::fs::remove_file(work.join("sub")).unwrap();
+    std::fs::create_dir_all(work.join("sub")).unwrap();
+    std::fs::write(work.join("sub/file.txt"), "sub-v1").unwrap();
+    std::fs::remove_file(work.join("leaf.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.txt"), work.join("leaf.txt")).unwrap();
+
+    restore_turn_checkpoint(&work, "sym", &cp).expect("leaf symlink replaced atomically");
+    assert!(
+        !std::fs::symlink_metadata(work.join("leaf.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "leaf symlink must be replaced with a regular file"
+    );
+    assert_eq!(std::fs::read_to_string(work.join("leaf.txt")).unwrap(), "leaf-v1");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+        "do-not-touch"
+    );
+
+    std::env::remove_var("SLIM_HOME");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn file_backup_corrupt_or_missing_blob_fails_before_deleting_removed_files() {
+    let root = std::env::temp_dir().join(format!("slim-cp-blob-err-{}", now_ms()));
+    let slim_home = root.join(".slim-home");
+    let work = root.join("workspace");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("keep.txt"), "v1").unwrap();
+
+    let _guard = lock_slim_home(&slim_home);
+    let cp = capture_turn_checkpoint(&work, "blob-err", 1).expect("capture");
+    let files = manifest_hashes(&cp);
+    let sha = files["keep.txt"]["sha256"].as_str().unwrap().to_owned();
+    let canon_work = std::fs::canonicalize(&work).unwrap();
+    let blob_path = slim_home
+        .join("checkpoints")
+        .join(project_hash(&canon_work))
+        .join("blobs")
+        .join(&sha);
+
+    std::fs::write(work.join("keep.txt"), "v2").unwrap();
+    std::fs::write(work.join("added.txt"), "must-survive").unwrap();
+
+    // Missing blob must fail in pre-validation before deleting `added.txt`.
+    std::fs::remove_file(&blob_path).unwrap();
+    let missing_err = restore_turn_checkpoint(&work, "blob-err", &cp).unwrap_err();
+    assert!(missing_err.contains("missing checkpoint blob"), "{missing_err}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("added.txt")).unwrap(),
+        "must-survive"
+    );
+    assert_eq!(std::fs::read_to_string(work.join("keep.txt")).unwrap(), "v2");
+
+    // Corrupt blob must also fail before deleting `added.txt`.
+    std::fs::write(&blob_path, b"corrupt-bytes").unwrap();
+    let corrupt_err = restore_turn_checkpoint(&work, "blob-err", &cp).unwrap_err();
+    assert!(corrupt_err.contains("corrupt checkpoint blob"), "{corrupt_err}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("added.txt")).unwrap(),
+        "must-survive"
+    );
+    assert_eq!(std::fs::read_to_string(work.join("keep.txt")).unwrap(), "v2");
+
+    std::env::remove_var("SLIM_HOME");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_shadow_prune_respects_max_age_undo_priority_and_suppresses_hooks() {
+    let root = std::env::temp_dir().join(format!("slim-cp-gitprune-{}", now_ms()));
+    let slim_home = root.join(".slim-home");
+    let repo = root.join("repo");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&repo).unwrap();
+
+    run_git_ok(&repo, &["init"]);
+    run_git_ok(&repo, &["config", "user.name", "Slim Test"]);
+    run_git_ok(&repo, &["config", "user.email", "slim@example.com"]);
+    std::fs::write(repo.join("app.rs"), "fn v1() {}\n").unwrap();
+    run_git_ok(&repo, &["add", "app.rs"]);
+    run_git_ok(&repo, &["commit", "-m", "init"]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let hooks_dir = repo.join(".git/hooks");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        let marker = hooks_dir.join("hook-ran");
+        for hook_name in ["pre-commit", "post-checkout", "reference-transaction"] {
+            let hook_path = hooks_dir.join(hook_name);
+            let script = format!("#!/bin/sh\ntouch \"{}\"\nexit 1\n", marker.display());
+            std::fs::write(&hook_path, script).unwrap();
+            std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    let _guard = lock_slim_home(&slim_home);
+    let cp1 = capture_turn_checkpoint(&repo, "age", 1).expect("cp1");
+    let CheckpointPayload::GitShadow { tree_sha, .. } = &cp1.payload else {
+        panic!("expected git shadow");
+    };
+    std::fs::write(repo.join("app.rs"), "fn v2() {}\n").unwrap();
+    let summary = restore_turn_checkpoint(&repo, "age", &cp1).expect("restore suppresses hooks");
+    assert!(summary.undo_checkpoint.is_some());
+
+    // Add a ref dated well in the past (2020) and prune with keep_latest=100, max_age_days=7.
+    let old_commit_out = Command::new("git")
+        .args(["commit-tree", tree_sha, "-m", "old"])
+        .current_dir(&repo)
+        .env("GIT_AUTHOR_NAME", "Slim")
+        .env("GIT_AUTHOR_EMAIL", "slim@local")
+        .env("GIT_COMMITTER_NAME", "Slim")
+        .env("GIT_COMMITTER_EMAIL", "slim@local")
+        .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+        .output()
+        .unwrap();
+    assert!(old_commit_out.status.success());
+    let old_commit = String::from_utf8_lossy(&old_commit_out.stdout).trim().to_owned();
+    run_git_ok(
+        &repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "update-ref",
+            "refs/slim/checkpoints/age/old-0",
+            &old_commit,
+        ],
+    );
+
+    prune_old_checkpoints(&repo, 100, 7);
+    let refs_after_age = Command::new("git")
+        .args(["for-each-ref", "--format=%(refname)", "refs/slim/checkpoints"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let refs_str = String::from_utf8_lossy(&refs_after_age.stdout);
+    assert!(!refs_str.contains("refs/slim/checkpoints/age/old-0"), "{refs_str}");
+    assert!(refs_str.contains("refs/slim/checkpoints/age/1"), "{refs_str}");
+
+    // At identical timestamp + sequence, `undo-50` takes priority over `50` when keeping 1.
+    let same_date = "2099-01-01T00:00:00Z";
+    let tie_commit_out = Command::new("git")
+        .args(["commit-tree", tree_sha, "-m", "tie"])
+        .current_dir(&repo)
+        .env("GIT_AUTHOR_NAME", "Slim")
+        .env("GIT_AUTHOR_EMAIL", "slim@local")
+        .env("GIT_COMMITTER_NAME", "Slim")
+        .env("GIT_COMMITTER_EMAIL", "slim@local")
+        .env("GIT_COMMITTER_DATE", same_date)
+        .output()
+        .unwrap();
+    assert!(tie_commit_out.status.success());
+    let tie_commit = String::from_utf8_lossy(&tie_commit_out.stdout).trim().to_owned();
+    run_git_ok(
+        &repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "update-ref",
+            "refs/slim/checkpoints/tie/50",
+            &tie_commit,
+        ],
+    );
+    run_git_ok(
+        &repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "update-ref",
+            "refs/slim/checkpoints/tie/undo-50",
+            &tie_commit,
+        ],
+    );
+    prune_old_checkpoints(&repo, 1, 0);
+    let refs_after_tie = Command::new("git")
+        .args(["for-each-ref", "--format=%(refname)", "refs/slim/checkpoints"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let tie_str = String::from_utf8_lossy(&refs_after_tie.stdout);
+    assert!(
+        tie_str.contains("refs/slim/checkpoints/tie/undo-50"),
+        "undo-50 should win tie-breaker: {tie_str}"
+    );
+    assert!(
+        !tie_str.contains("refs/slim/checkpoints/tie/50"),
+        "non-undo 50 should be pruned: {tie_str}"
+    );
+
+    #[cfg(unix)]
+    assert!(
+        !repo.join(".git/hooks/hook-ran").exists(),
+        "shadow git must suppress repo hooks"
+    );
+
+    std::env::remove_var("SLIM_HOME");
+    let _ = std::fs::remove_dir_all(&root);
+}

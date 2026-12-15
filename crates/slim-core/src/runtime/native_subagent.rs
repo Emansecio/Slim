@@ -4522,4 +4522,134 @@ mod tests {
         assert!(line.contains("10.0 min wall time"), "{line}");
         assert!(line.contains("75000 total tokens"), "{line}");
     }
+
+    #[tokio::test]
+    async fn fast_model_rejection_fallback_preserves_monotonic_next_seq() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_models = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_models_srv = Arc::clone(&seen_models);
+        let server = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                let mut len = 0usize;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; len];
+                reader.read_exact(&mut body).expect("read body");
+                let parsed: Value = serde_json::from_slice(&body).expect("json body");
+                if let Some(model) = parsed.get("model").and_then(Value::as_str) {
+                    seen_models_srv.lock().unwrap().push(model.to_owned());
+                }
+                if attempt == 0 {
+                    let err_body = r#"{"error":{"type":"not_found_error","message":"model not found"}}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                        err_body.len()
+                    )
+                    .unwrap();
+                } else {
+                    let sse = concat!(
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"fallback ok\"}}\n\n",
+                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    );
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    )
+                    .unwrap();
+                }
+            }
+        });
+
+        let root = crate::runtime::temp_root::TempRoot::new("subagent-fast-fallback-seq");
+        let base_url = format!("http://{addr}");
+        let adapter = crate::provider::CommandCodeAdapter::new(
+            &base_url,
+            "claude-sonnet-4-6",
+            "fixture-key",
+            None,
+        )
+        .expect("adapter");
+        let client = HttpProviderClient::new(adapter, Duration::from_secs(5)).expect("client");
+        let parent_handle = crate::context::CompactionHandle::default();
+        let reg = SubagentRegistry::new();
+        reg.set_spawner(
+            Arc::new(ConcreteSubagentSpawner {
+                client,
+                mode: crate::OperatingMode::Auto,
+                cwd: root.to_path_buf(),
+                base_config: AgentLoopConfig {
+                    max_turns: 4,
+                    provider_recovery_backoff: Duration::from_millis(2),
+                    ..AgentLoopConfig::default()
+                },
+                artifact_store: None,
+                sensitive_values: SensitiveValues::default(),
+                code_intel: None,
+                mcp: None,
+                compaction_policy: crate::context::CompactionPolicy::default(),
+                initial_workspace_snapshot: None,
+                skill_discovery: None,
+                parent_tools: None,
+                parent_tool_registry: Runtime::new().tools.clone(),
+                parent_warm_caches: Vec::new(),
+                parent_compaction_handle: Some(parent_handle.clone()),
+            }),
+            crate::OperatingMode::Auto,
+        );
+
+        let id = reg
+            .spawn(
+                SubagentSpawnRequest {
+                    role: "Audit".into(),
+                    prompt: "check".into(),
+                    model_tier: SubagentModelTier::Fast,
+                    max_turns: 4,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let done = reg.wait_one(&id, None).await.unwrap();
+        server.join().expect("server");
+
+        assert_eq!(done.status, SubagentStatus::Completed);
+        assert_eq!(done.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert!(
+            done.result
+                .as_deref()
+                .is_some_and(|r| r.contains("fallback ok")),
+            "{:?}",
+            done.result
+        );
+        assert!(parent_handle.is_fast_model_failed("command-code", "claude-haiku-4-5-20251001"));
+        let models = seen_models.lock().unwrap().clone();
+        assert_eq!(
+            models,
+            vec![
+                "claude-haiku-4-5-20251001".to_owned(),
+                "claude-sonnet-4-6".to_owned()
+            ]
+        );
+    }
 }

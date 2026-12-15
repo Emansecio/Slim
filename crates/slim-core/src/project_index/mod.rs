@@ -296,6 +296,7 @@ pub struct ProjectIndexDaemon {
     self_weak: OnceLock<Weak<Self>>,
     canonical_root: PathBuf,
     fs_epoch: AtomicU64,
+    any_fsevent_epoch: AtomicU64,
     external_fs_epoch: AtomicU64,
     same_tick_write_epoch: AtomicU64,
     raw_dir_epoch: AtomicU64,
@@ -318,6 +319,8 @@ pub struct ProjectIndexDaemon {
     wake_hooks: Mutex<Vec<WakeHookEntry>>,
     next_hook_id: AtomicU64,
     _watcher: Mutex<Option<fsevents::WatcherGuard>>,
+    #[cfg(test)]
+    warm_test_hook: Mutex<Option<Arc<dyn Fn(&Self) + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for ProjectIndexDaemon {
@@ -456,6 +459,7 @@ impl ProjectIndexDaemon {
             self_weak: OnceLock::new(),
             canonical_root: canonical_root.clone(),
             fs_epoch: AtomicU64::new(1),
+            any_fsevent_epoch: AtomicU64::new(1),
             external_fs_epoch: AtomicU64::new(1),
             same_tick_write_epoch: AtomicU64::new(0),
             raw_dir_epoch: AtomicU64::new(1),
@@ -476,6 +480,8 @@ impl ProjectIndexDaemon {
             wake_hooks: Mutex::new(Vec::new()),
             next_hook_id: AtomicU64::new(1),
             _watcher: Mutex::new(None),
+            #[cfg(test)]
+            warm_test_hook: Mutex::new(None),
         });
         let _ = daemon.self_weak.set(Arc::downgrade(&daemon));
 
@@ -564,6 +570,13 @@ impl ProjectIndexDaemon {
 
     pub fn fs_epoch(&self) -> u64 {
         self.fs_epoch.load(Ordering::Acquire)
+    }
+
+    /// Monotonic epoch bumped on any non-`.slim` FSEvent under `canonical_root`
+    /// (including ignored build/cache directories) so shadow-tree caches never
+    /// miss changes in ignored/force-tracked paths.
+    pub fn any_fsevent_epoch(&self) -> u64 {
+        self.any_fsevent_epoch.load(Ordering::Acquire)
     }
 
     pub fn git_dirty_epoch(&self) -> u64 {
@@ -1237,13 +1250,28 @@ impl ProjectIndexDaemon {
                 let (secs, nanos) = trigram::extract_mtime_parts(meta);
                 (bytes, meta.len(), secs, nanos)
             });
+            let head_binary = if indexed.is_none() && full_meta.is_some() {
+                sniff_file_head_is_binary(abs_path)
+            } else {
+                None
+            };
             {
                 let mut tri = write_or_recover(&self.trigrams);
                 if tri.is_ready() {
                     if let Some((bytes, len, secs, nanos)) = indexed {
                         tri.upsert_bytes(rel_str.clone(), abs_path.to_path_buf(), len, secs, nanos, bytes);
-                    } else if full_meta.is_some() && !trigram::is_binary_file_head(abs_path) {
-                        tri.record_fallback_scan_path(abs_path.to_path_buf(), rel_str.clone());
+                    } else if full_meta.is_some() {
+                        match head_binary {
+                            Some(false) => tri.record_fallback_scan_path(
+                                abs_path.to_path_buf(),
+                                rel_str.clone(),
+                            ),
+                            Some(true) => tri.record_binary_path(
+                                abs_path.to_path_buf(),
+                                rel_str.clone(),
+                            ),
+                            None => tri.remove_path(abs_path),
+                        }
                     } else {
                         tri.remove_path(abs_path);
                     }
@@ -1345,6 +1373,7 @@ impl ProjectIndexDaemon {
     /// Marks the whole workspace index dirty (e.g. after an opaque shell mutation).
     pub fn invalidate_workspace(&self) {
         self.fs_epoch.fetch_add(1, Ordering::AcqRel);
+        self.any_fsevent_epoch.fetch_add(1, Ordering::AcqRel);
         self.external_fs_epoch.fetch_add(1, Ordering::AcqRel);
         self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
         self.raw_dir_epoch.fetch_add(1, Ordering::AcqRel);
@@ -1439,6 +1468,7 @@ impl ProjectIndexDaemon {
             lock_or_recover(&self.raw_dir_cache).clear();
             lock_or_recover(&self.slab).clear();
             self.fs_epoch.fetch_add(1, Ordering::AcqRel);
+            self.any_fsevent_epoch.fetch_add(1, Ordering::AcqRel);
             self.external_fs_epoch.fetch_add(1, Ordering::AcqRel);
             self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
             self.tree_dirty.store(true, Ordering::Release);
@@ -1472,17 +1502,103 @@ impl ProjectIndexDaemon {
                 });
             }
         }
+        let mut ignored_paths = Vec::new();
         let mut relevant_paths = Vec::new();
         let mut git_touched = false;
+        let mut saw_non_slim = false;
         for raw in paths {
             let rel = match raw.strip_prefix(&self.canonical_root) {
                 Ok(r) => r,
                 Err(_) => continue,
             };
+            if !rel.components().any(|c| c.as_os_str() == ".slim") {
+                saw_non_slim = true;
+            }
             if is_ignored_fsevent_rel(rel, &mut git_touched) {
+                ignored_paths.push(raw.clone());
                 continue;
             }
             relevant_paths.push((raw.clone(), rel.to_path_buf()));
+        }
+        if saw_non_slim {
+            self.any_fsevent_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        if !ignored_paths.is_empty() {
+            // Evict matching paths/prefixes from `self.slab` (respecting the
+            // `matches_local_write_meta` echo check) BEFORE skipping ignored folders
+            // (`node_modules`, `dist`, `target`, `.git`, `.slim`) (`GAP-A3-2`).
+            let candidate_ignored: Vec<PathBuf> = {
+                let slab = lock_or_recover(&self.slab);
+                if slab.stats().0 == 0 {
+                    Vec::new()
+                } else {
+                    ignored_paths
+                        .into_iter()
+                        .filter(|p| !slab.keys_with_prefix(p).is_empty())
+                        .collect()
+                }
+            };
+            if !candidate_ignored.is_empty() {
+                let ignored_metas: Vec<(PathBuf, Option<fs::Metadata>)> = candidate_ignored
+                    .into_iter()
+                    .map(|p| {
+                        let meta = fs::metadata(&p).ok();
+                        (p, meta)
+                    })
+                    .collect();
+                let mut ignored_dir_candidates: Vec<PathBuf> = Vec::new();
+                {
+                    let mut slab = lock_or_recover(&self.slab);
+                    for (path, meta) in &ignored_metas {
+                        let echoed_local = meta
+                            .as_ref()
+                            .is_some_and(|m| slab.matches_local_write_meta(path, m));
+                        if echoed_local {
+                            continue;
+                        }
+                        match meta {
+                            Some(m) if m.is_file() => {
+                                if slab.get_matching_meta(path, m).is_none() {
+                                    slab.remove(path);
+                                }
+                            }
+                            Some(m) if m.is_dir() => {
+                                ignored_dir_candidates.extend(slab.keys_with_prefix(path));
+                            }
+                            _ => {
+                                slab.remove_path_or_prefix(path);
+                            }
+                        }
+                    }
+                }
+                if !ignored_dir_candidates.is_empty() {
+                    ignored_dir_candidates.sort();
+                    ignored_dir_candidates.dedup();
+                    let dir_child_metas: Vec<(PathBuf, Option<fs::Metadata>)> =
+                        ignored_dir_candidates
+                            .into_iter()
+                            .map(|p| {
+                                let m = fs::metadata(&p).ok();
+                                (p, m)
+                            })
+                            .collect();
+                    let mut slab = lock_or_recover(&self.slab);
+                    for (child_path, child_meta) in dir_child_metas {
+                        let echoed_local = child_meta
+                            .as_ref()
+                            .is_some_and(|m| slab.matches_local_write_meta(&child_path, m));
+                        if echoed_local {
+                            continue;
+                        }
+                        let still_fresh = child_meta.as_ref().is_some_and(|m| {
+                            m.is_file() && slab.get_matching_meta(&child_path, m).is_some()
+                        });
+                        if !still_fresh {
+                            slab.remove(&child_path);
+                        }
+                    }
+                }
+            }
         }
         if relevant_paths.is_empty() && !git_touched {
             return;
@@ -1586,7 +1702,7 @@ impl ProjectIndexDaemon {
                 len: u64,
                 secs: u64,
                 nanos: u32,
-                trigrams: Option<Option<Vec<[u8; 3]>>>,
+                trigrams: Option<Vec<[u8; 3]>>,
                 is_binary: bool,
                 graph_node: Option<graph::FileGraphNode>,
             }
@@ -1595,6 +1711,7 @@ impl ProjectIndexDaemon {
                 path: PathBuf,
                 live_meta: Option<fs::Metadata>,
                 oversized_text: bool,
+                oversized_binary: bool,
                 snapshot: Option<FsFileSnapshot>,
             }
             let mut fs_payloads: Vec<FsEventPayload> = Vec::with_capacity(external_paths.len());
@@ -1615,18 +1732,23 @@ impl ProjectIndexDaemon {
                 }
                 let live_meta = cached_meta.filter(|m| m.is_file());
                 let mut oversized_text = false;
+                let mut oversized_binary = false;
                 let snapshot = live_meta.as_ref().and_then(|meta| {
                     if meta.len() > trigram::MAX_INDEXED_FILE_BYTES as u64 {
-                        oversized_text = !trigram::is_binary_file_head(&path);
+                        match sniff_file_head_is_binary(&path) {
+                            Some(true) => oversized_binary = true,
+                            Some(false) => oversized_text = true,
+                            None => {}
+                        }
                         return None;
                     }
                     let (secs, nanos) = trigram::extract_mtime_parts(meta);
                     let bytes = fs::read(&path).ok()?;
                     let is_binary = trigram::is_binary_bytes(&bytes);
                     let trigrams = if is_binary {
-                        Some(None)
+                        None
                     } else {
-                        Some(trigram::extract_unique_trigrams(&bytes))
+                        trigram::extract_unique_trigrams(&bytes)
                     };
                     let graph_node = graph::SemanticGraph::parse_bytes(
                         &rel_str,
@@ -1649,6 +1771,7 @@ impl ProjectIndexDaemon {
                     path,
                     live_meta,
                     oversized_text,
+                    oversized_binary,
                     snapshot,
                 });
             }
@@ -1677,10 +1800,10 @@ impl ProjectIndexDaemon {
                     for item in &fs_payloads {
                         if let Some(snap) = &item.snapshot {
                             if snap.is_binary {
-                                tri.remove_path(&item.path);
+                                tri.record_binary_path(item.path.clone(), item.rel_str.clone());
                             } else {
                                 match &snap.trigrams {
-                                    Some(Some(tris)) => tri.upsert_precomputed(
+                                    Some(tris) => tri.upsert_precomputed(
                                         item.rel_str.clone(),
                                         item.path.clone(),
                                         snap.len,
@@ -1688,11 +1811,7 @@ impl ProjectIndexDaemon {
                                         snap.nanos,
                                         tris.clone(),
                                     ),
-                                    Some(None) => tri.record_fallback_scan_path(
-                                        item.path.clone(),
-                                        item.rel_str.clone(),
-                                    ),
-                                    None => tri.record_binary_path(
+                                    None => tri.record_fallback_scan_path(
                                         item.path.clone(),
                                         item.rel_str.clone(),
                                     ),
@@ -1701,6 +1820,11 @@ impl ProjectIndexDaemon {
                         } else if item.live_meta.is_some() {
                             if item.oversized_text {
                                 tri.record_fallback_scan_path(
+                                    item.path.clone(),
+                                    item.rel_str.clone(),
+                                );
+                            } else if item.oversized_binary {
+                                tri.record_binary_path(
                                     item.path.clone(),
                                     item.rel_str.clone(),
                                 );
@@ -1771,12 +1895,14 @@ impl ProjectIndexDaemon {
         let mut graph_changed = false;
 
         // Track any non-binary files past TRIGRAM_WARM_MAX_FILES as fallback scan paths so
-        // fast-path search never skips them.
+        // fast-path search never skips them, and record readable binary files too.
         for rel in tree.files.iter().skip(TRIGRAM_WARM_MAX_FILES) {
             let abs = self.canonical_root.join(rel);
             live_set.insert(abs.clone());
-            if !trigram::is_binary_file_head(&abs) {
-                idx.record_fallback_scan_path(abs, rel.clone());
+            match sniff_file_head_is_binary(&abs) {
+                Some(false) => idx.record_fallback_scan_path(abs, rel.clone()),
+                Some(true) => idx.record_binary_path(abs, rel.clone()),
+                None => {}
             }
         }
 
@@ -1795,6 +1921,10 @@ impl ProjectIndexDaemon {
                 slab_seed: Option<Arc<CachedFile>>,
             },
             OversizedFallback {
+                rel: String,
+                abs: PathBuf,
+            },
+            OversizedBinary {
                 rel: String,
                 abs: PathBuf,
             },
@@ -1826,11 +1956,16 @@ impl ProjectIndexDaemon {
                 }
                 if meta.len() > trigram::MAX_INDEXED_FILE_BYTES as u64 {
                     local_live.push(abs.clone());
-                    if !trigram::is_binary_file_head(&abs) {
-                        items.push(WarmItem::OversizedFallback {
+                    match sniff_file_head_is_binary(&abs) {
+                        Some(false) => items.push(WarmItem::OversizedFallback {
                             rel: rel.clone(),
                             abs,
-                        });
+                        }),
+                        Some(true) => items.push(WarmItem::OversizedBinary {
+                            rel: rel.clone(),
+                            abs,
+                        }),
+                        None => {}
                     }
                     continue;
                 }
@@ -1923,6 +2058,9 @@ impl ProjectIndexDaemon {
                     WarmItem::OversizedFallback { rel, abs } => {
                         idx.record_fallback_scan_path(abs, rel);
                     }
+                    WarmItem::OversizedBinary { rel, abs } => {
+                        idx.record_binary_path(abs, rel);
+                    }
                     WarmItem::Indexed {
                         rel,
                         abs,
@@ -1975,6 +2113,11 @@ impl ProjectIndexDaemon {
             graph_changed = true;
         }
 
+        #[cfg(test)]
+        if let Some(hook) = lock_or_recover(&self.warm_test_hook).clone() {
+            hook(self);
+        }
+
         if self.trigram_warm_requested.load(Ordering::Acquire)
             || self.fs_epoch() != epoch_before
         {
@@ -2017,6 +2160,22 @@ impl ProjectIndexDaemon {
             let _ = graph::SemanticGraph::write_snapshot_bytes(&self.canonical_root, &buf);
         }
     }
+}
+
+fn sniff_file_head_is_binary(path: &Path) -> Option<bool> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 8 * 1024];
+    let mut read_len = 0usize;
+    let mut limited = file.take(buf.len() as u64);
+    while read_len < buf.len() {
+        match limited.read(&mut buf[read_len..]) {
+            Ok(0) => break,
+            Ok(n) => read_len += n,
+            Err(_) => return None,
+        }
+    }
+    Some(buf[..read_len].contains(&0))
 }
 
 fn read_meta_and_bounded_bytes(
@@ -2811,6 +2970,158 @@ mod tests {
         let defs = daemon.graph_definitions("renamed_token_xyz", 4);
         assert!(defs.iter().any(|d| d.rel_path == "new_pkg/mod.rs"));
         assert!(!defs.iter().any(|d| d.rel_path == "old_pkg/mod.rs"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_trigram_index_aborts_on_concurrent_fs_epoch_bump() {
+        let dir = make_temp_dir("warm-epoch-abort");
+        let file = dir.join("a.rs");
+        fs::write(&file, "pub fn warm_hook_target() {}\n").unwrap();
+        let daemon = for_workspace(&dir).expect("daemon");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !daemon.stats().trigram_ready {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(daemon.stats().trigram_ready);
+
+        // Reset trigram index and trigger a concurrent `fs_epoch` bump mid-warm.
+        *write_or_recover(&daemon.trigrams) = trigram::TrigramIndex::default();
+        daemon.trigram_warm_requested.store(false, Ordering::Release);
+        *lock_or_recover(&daemon.warm_test_hook) = Some(Arc::new(|d| {
+            d.fs_epoch.fetch_add(1, Ordering::AcqRel);
+        }));
+
+        daemon.warm_trigram_index();
+        assert!(
+            !daemon.stats().trigram_ready,
+            "warm_trigram_index must not publish stale ready=true index after fs_epoch bump"
+        );
+        assert!(
+            daemon.trigram_warm_requested.load(Ordering::Acquire),
+            "warm_trigram_index must re-request warm when aborted by fs_epoch bump"
+        );
+
+        // Clear hook and re-run warm cleanly.
+        *lock_or_recover(&daemon.warm_test_hook) = None;
+        daemon.trigram_warm_requested.store(false, Ordering::Release);
+        daemon.warm_trigram_index();
+        assert!(daemon.stats().trigram_ready);
+        let canon_file = fs::canonicalize(&file).unwrap();
+        assert_eq!(
+            daemon.search_candidates("warm_hook_target"),
+            Some(vec![canon_file])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handle_fs_events_evicts_ignored_dir_slab_and_tracks_any_fsevent_epoch() {
+        let dir = make_temp_dir("ignored-slab-evict");
+        fs::create_dir_all(dir.join("dist")).unwrap();
+        fs::create_dir_all(dir.join(".slim")).unwrap();
+        let dist_file = dir.join("dist/bundle.js");
+        let slim_file = dir.join(".slim/session.jsonl");
+        fs::write(&dist_file, "console.log('v1');").unwrap();
+        fs::write(&slim_file, "s1").unwrap();
+
+        let daemon = for_workspace(&dir).expect("daemon");
+        let canon_dist = fs::canonicalize(&dist_file).unwrap();
+        let canon_slim = fs::canonicalize(&slim_file).unwrap();
+
+        let first = daemon
+            .read_file_cached(&canon_dist)
+            .unwrap()
+            .expect("cached dist file");
+        assert_eq!(&*first.text, "console.log('v1');");
+        assert!(lock_or_recover(&daemon.slab).contains_key(&canon_dist));
+
+        // `.slim` events must NOT bump `any_fsevent_epoch`.
+        let any_before_slim = daemon.any_fsevent_epoch();
+        daemon.handle_fs_events(std::slice::from_ref(&canon_slim), false);
+        assert_eq!(daemon.any_fsevent_epoch(), any_before_slim);
+
+        // External edit inside `dist/` evicts `self.slab` and bumps `any_fsevent_epoch`
+        // without bumping `fs_epoch`.
+        let fs_before = daemon.fs_epoch();
+        let any_before = daemon.any_fsevent_epoch();
+        fs::write(&canon_dist, "console.log('v2');").unwrap();
+        daemon.handle_fs_events(std::slice::from_ref(&canon_dist), false);
+        assert_eq!(daemon.fs_epoch(), fs_before);
+        assert!(daemon.any_fsevent_epoch() > any_before);
+        assert!(
+            !lock_or_recover(&daemon.slab).contains_key(&canon_dist),
+            "stale dist/ entry must be evicted from slab"
+        );
+        let refreshed = daemon
+            .read_file_cached(&canon_dist)
+            .unwrap()
+            .expect("reread dist file");
+        assert_eq!(&*refreshed.text, "console.log('v2');");
+
+        // Local write echo on `dist/` preserves the warm slab entry via `matches_local_write_meta`.
+        fs::write(&canon_dist, "console.log('v3');").unwrap();
+        daemon.notify_local_write(&canon_dist, Some(b"console.log('v3');"));
+        daemon.handle_fs_events(std::slice::from_ref(&canon_dist), false);
+        assert!(lock_or_recover(&daemon.slab).contains_key(&canon_dist));
+        let warm = daemon
+            .read_file_cached(&canon_dist)
+            .unwrap()
+            .expect("warm dist file");
+        assert_eq!(&*warm.text, "console.log('v3');");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trigram_records_binary_paths_for_regular_and_oversized_binaries() {
+        let dir = make_temp_dir("binary-paths");
+        let reg_warm = dir.join("reg_warm.bin");
+        let big_warm = dir.join("big_warm.bin");
+        fs::write(&reg_warm, b"\x00\x01reg_warm").unwrap();
+        let mut oversized = vec![b'a'; trigram::MAX_INDEXED_FILE_BYTES + 32];
+        oversized[0] = 0;
+        fs::write(&big_warm, &oversized).unwrap();
+
+        let daemon = for_workspace(&dir).expect("daemon");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !daemon.stats().trigram_ready {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(daemon.stats().trigram_ready);
+
+        let canon_reg_warm = fs::canonicalize(&reg_warm).unwrap();
+        let canon_big_warm = fs::canonicalize(&big_warm).unwrap();
+        let bins = daemon.binary_paths_under(daemon.canonical_root());
+        assert!(bins.contains(&canon_reg_warm), "warm regular binary missing: {bins:?}");
+        assert!(bins.contains(&canon_big_warm), "warm oversized binary missing: {bins:?}");
+
+        // External FSEvents for regular + oversized binary.
+        let reg_fs = dir.join("reg_fs.bin");
+        let big_fs = dir.join("big_fs.bin");
+        fs::write(&reg_fs, b"\x00fs_reg").unwrap();
+        fs::write(&big_fs, &oversized).unwrap();
+        let canon_reg_fs = fs::canonicalize(&reg_fs).unwrap();
+        let canon_big_fs = fs::canonicalize(&big_fs).unwrap();
+        daemon.handle_fs_events(&[canon_reg_fs.clone(), canon_big_fs.clone()], false);
+        let bins = daemon.binary_paths_under(daemon.canonical_root());
+        assert!(bins.contains(&canon_reg_fs), "fsevent regular binary missing: {bins:?}");
+        assert!(bins.contains(&canon_big_fs), "fsevent oversized binary missing: {bins:?}");
+
+        // Local writes for regular + oversized binary.
+        let reg_local = dir.join("reg_local.bin");
+        let big_local = dir.join("big_local.bin");
+        fs::write(&reg_local, b"\x00local_reg").unwrap();
+        fs::write(&big_local, &oversized).unwrap();
+        let canon_reg_local = fs::canonicalize(&reg_local).unwrap();
+        let canon_big_local = fs::canonicalize(&big_local).unwrap();
+        daemon.notify_local_write(&canon_reg_local, None);
+        daemon.notify_local_write(&canon_big_local, None);
+        let bins = daemon.binary_paths_under(daemon.canonical_root());
+        assert!(bins.contains(&canon_reg_local), "local regular binary missing: {bins:?}");
+        assert!(bins.contains(&canon_big_local), "local oversized binary missing: {bins:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }

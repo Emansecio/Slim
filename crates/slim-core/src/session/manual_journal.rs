@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 use std::time::Instant;
@@ -35,6 +35,9 @@ pub struct ManualRunJournal {
     /// result has been appended, so replay can select it without replacing
     /// the authoritative capture.
     tool_entries: BTreeMap<String, String>,
+    /// O(1) index of each `tool_entries` record inside `self.repo.records()`
+    /// so `record_tool_presentation` never linearly rescans the journal.
+    tool_entry_indices: HashMap<String, usize>,
     presentation_fact_keys: BTreeSet<String>,
     process_fact_keys: BTreeSet<String>,
     job_output_fact_keys: BTreeSet<String>,
@@ -49,9 +52,12 @@ pub struct ManualRunJournal {
     /// Calls of the open batch that only read (`tool_call_is_read_only`):
     /// their results may be re-executed on replay, so they skip the data sync.
     read_only_calls: BTreeSet<String>,
+    /// True while a parallel mutation wave is streaming results into the
+    /// journal; defers per-call barriers until the wave calls `sync_barrier()`.
+    defer_wave_sync: bool,
     /// A fact still being computed off the critical path (the turn's
-    /// workspace checkpoint): recorded before the first tool batch and before
-    /// the run's terminal records, whichever comes first.
+    /// workspace checkpoint): recorded before the first mutating tool batch
+    /// and before the run's terminal records, whichever comes first.
     deferred_fact: Option<DeferredFact>,
 }
 
@@ -82,6 +88,7 @@ impl ManualRunJournal {
             call_ids: BTreeMap::new(),
             event_call_ids: BTreeMap::new(),
             tool_entries: BTreeMap::new(),
+            tool_entry_indices: HashMap::new(),
             presentation_fact_keys: BTreeSet::new(),
             process_fact_keys: BTreeSet::new(),
             job_output_fact_keys: BTreeSet::new(),
@@ -94,6 +101,7 @@ impl ManualRunJournal {
             artifact_store: None,
             max_result_bytes: usize::MAX,
             read_only_calls: BTreeSet::new(),
+            defer_wave_sync: false,
             deferred_fact: None,
         })
     }
@@ -122,6 +130,22 @@ impl ManualRunJournal {
         }
     }
 
+    fn settle_deferred_fact_unsynced(&mut self) -> io::Result<()> {
+        let Some(pending) = self.deferred_fact.take() else {
+            return Ok(());
+        };
+        match pending.recv() {
+            Ok(Some(fact)) => self.record_fact_unsynced(fact),
+            Ok(None) | Err(_) => Ok(()),
+        }
+    }
+
+    /// Defers per-call `ToolOutput` barriers while a parallel mutation wave is
+    /// draining; caller must flush with [`Self::sync_barrier`] after the wave.
+    pub(crate) fn set_defer_wave_sync(&mut self, defer: bool) {
+        self.defer_wave_sync = defer;
+    }
+
     pub fn repo(&self) -> &JsonlRepo {
         &self.repo
     }
@@ -144,6 +168,43 @@ impl ManualRunJournal {
         self.remember_failure(result)
     }
 
+    pub(crate) fn record_facts_unsynced_batch(
+        &mut self,
+        facts: Vec<DurableFact>,
+    ) -> io::Result<()> {
+        self.check()?;
+        if facts.is_empty() {
+            return Ok(());
+        }
+        let mut seq = self.repo.next_seq()?;
+        let mut records = Vec::with_capacity(facts.len());
+        for (idx, fact) in facts.into_iter().enumerate() {
+            let record_seq = if idx == 0 {
+                seq
+            } else {
+                seq = seq.checked_add(1).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "durable session sequence overflowed",
+                    )
+                })?;
+                seq
+            };
+            records.push(DurableRecord::Fact {
+                seq: record_seq,
+                fact,
+            });
+        }
+        let result = self.repo.append_unsynced_batch(records);
+        self.remember_failure(result)
+    }
+
+    pub(crate) fn sync_barrier(&mut self) -> io::Result<()> {
+        self.check()?;
+        let result = self.repo.sync_barrier();
+        self.remember_failure(result)
+    }
+
     pub(crate) fn configure_output(&mut self, store: Option<ArtifactStore>, max_bytes: usize) {
         self.artifact_store = store;
         self.max_result_bytes = max_bytes;
@@ -156,8 +217,6 @@ impl ManualRunJournal {
         original_calls: &[ProviderToolCall],
     ) -> io::Result<()> {
         self.check()?;
-        // The turn checkpoint must describe the workspace before any effect.
-        self.settle_deferred_fact()?;
         if !self.pending.is_empty() {
             return Err(io::Error::other(
                 "previous durable tool batch is incomplete",
@@ -185,14 +244,19 @@ impl ManualRunJournal {
         let read_only_calls: BTreeSet<String> = original_calls
             .iter()
             .zip(&assistant.tool_calls)
-            .filter(|(original, _)| crate::runtime::tool_call_is_read_only(&original.name))
+            .filter(|(original, _)| call_is_read_only_for_journal(original))
             .map(|(_, redacted)| redacted.id.clone())
             .collect();
         // The only entry written ahead of external effects: it must reach
         // stable storage (full sync), not just be ordered. A batch that only
         // reads has no effect to protect: replay may re-run it, so ordering
-        // the entry (barrier) is enough.
+        // the entry (barrier) is enough and we do not block on the deferred
+        // turn checkpoint until the first mutating batch (or run finish).
         let full_sync = read_only_calls.len() != original_calls.len();
+        if full_sync {
+            // The turn checkpoint must describe the workspace before any mutating batch.
+            self.settle_deferred_fact_unsynced()?;
+        }
         self.append_entry(assistant, full_sync)?;
         self.batch_id = Some(batch_id.to_owned());
         self.pending = pending;
@@ -224,20 +288,45 @@ impl ManualRunJournal {
     pub fn event_reaches_disk(event: &EventKind) -> bool {
         matches!(
             event,
-            EventKind::ShellJobChanged { .. }
-                | EventKind::ToolOutput { .. }
-                | EventKind::ToolFinished { .. }
-                | EventKind::ToolProcessFinished { .. }
-                | EventKind::ArtifactStored { .. }
-                | EventKind::ToolJobOutput { .. }
+            EventKind::ToolOutput { .. } | EventKind::ToolJobOutput { .. }
         )
+    }
+
+    /// Whether [`Self::record_event`] will perform a blocking disk sync (or
+    /// artifact spill write) for `event` given the journal's current batch state.
+    pub fn will_sync_event(&self, event: &EventKind) -> bool {
+        match event {
+            EventKind::ToolJobOutput { .. } => true,
+            EventKind::ToolOutput {
+                batch_id,
+                call_id,
+                output,
+                ..
+            } => {
+                if output.len() > self.max_result_bytes && self.artifact_store.is_some() {
+                    return true;
+                }
+                let call_id = self.call_ids.get(call_id).unwrap_or(call_id);
+                if self.batch_id.as_ref() != Some(batch_id) || !self.pending.contains_key(call_id) {
+                    return false;
+                }
+                let all_read_only = self.read_only_calls.len() == self.call_ids.len();
+                let defer_sync = self.defer_wave_sync
+                    || (self.read_only_calls.contains(call_id)
+                        && (all_read_only || self.pending.len() > 1));
+                !defer_sync
+            }
+            _ => false,
+        }
     }
 
     pub fn record_event(&mut self, event: &EventKind) -> io::Result<()> {
         self.check()?;
         match event {
             EventKind::ShellJobChanged { job } => {
-                self.record_fact(DurableFact {
+                // Transient job state updates are flushed by the subsequent
+                // synced `ToolOutput` / `ToolJobOutput` or terminal barrier.
+                self.record_fact_unsynced(DurableFact {
                     namespace: "shell_job.v1".into(),
                     key: job.id.clone(),
                     value: serde_json::to_value(job).map_err(io::Error::other)?,
@@ -276,17 +365,22 @@ impl ManualRunJournal {
                 // Model-facing projection is selected later by the aggregate
                 // planner, so a cursor or head/tail preview can never become
                 // the replay source of truth.
-                // A read-only result is not synced on its own while other
-                // results of the batch are still due: the batch's last result
-                // (or any effectful one) is a barrier that flushes it too.
-                let defer_sync =
-                    self.read_only_calls.contains(&call_id) && self.pending.len() > 1;
+                // Purely read-only tool outputs may be re-executed on replay, so
+                // they skip per-output barriers (flushed by the next barrier or
+                // terminal commit). Parallel mutation waves also coalesce their
+                // per-output barriers into one wave-end `sync_barrier()`.
+                let all_read_only = self.read_only_calls.len() == self.call_ids.len();
+                let defer_sync = self.defer_wave_sync
+                    || (self.read_only_calls.contains(&call_id)
+                        && (all_read_only || self.pending.len() > 1));
                 let message = ProviderMessage::tool(name, &call_id, output.clone());
                 let entry_id = if defer_sync {
                     self.append_entry_unsynced(message)?
                 } else {
                     self.append(message)?
                 };
+                let entry_idx = self.repo.records().len().saturating_sub(1);
+                self.tool_entry_indices.insert(entry_id.clone(), entry_idx);
                 self.tool_entries.insert(call_id.clone(), entry_id);
                 self.pending.remove(&call_id);
                 if let Some(error) = artifact_error {
@@ -393,7 +487,9 @@ impl ManualRunJournal {
             }
             EventKind::ArtifactStored { id, size } => {
                 let seq = self.repo.next_seq()?;
-                let result = self.repo.append(DurableRecord::Fact {
+                // Artifact bytes are already durably materialized in ArtifactStore;
+                // the index fact flushes on the next synced entry/terminal barrier.
+                let result = self.repo.append_unsynced(DurableRecord::Fact {
                     seq,
                     fact: DurableFact {
                         namespace: "artifact.v1".into(),
@@ -558,6 +654,60 @@ impl ManualRunJournal {
         self.append(message).map(|_| ())
     }
 
+    /// Appends a mid-run compaction checkpoint immediately to the durable
+    /// journal so a crash or interruption before run completion never loses it.
+    /// Returns `Ok(true)` when anchored and persisted, or `Ok(false)` when no
+    /// durable anchor matches yet (leaving end-of-run persistence to retry).
+    pub fn record_compaction_commit(
+        &mut self,
+        commit: &crate::context::CompactionCommit,
+    ) -> io::Result<bool> {
+        self.check()?;
+        self.close_pending()?;
+        let rebuilt = super::rebuild_provider_history(self.repo.records())
+            .map_err(|error| io::Error::other(format!("durable history rebuild failed: {error}")))?;
+        let messages = &rebuilt.messages;
+        let entry_ids = &rebuilt.entry_ids;
+        if messages.len() != entry_ids.len()
+            || commit.first_kept_index >= messages.len()
+            || messages[commit.first_kept_index].role == "tool"
+            || crate::context::canonical_prefix_fingerprint(&messages[..commit.first_kept_index])
+                != commit.canonical_prefix_fingerprint
+        {
+            return Ok(false);
+        }
+        let Some(first_kept_entry_id) = entry_ids
+            .get(commit.first_kept_index)
+            .and_then(|id| id.clone())
+        else {
+            return Ok(false);
+        };
+        let seq = self.repo.next_seq()?;
+        let checkpoint_id = format!("compact-{}-{seq}", self.repo.header().id);
+        let prefix_fingerprint =
+            crate::context::compaction_prefix_fingerprint(&messages[..commit.first_kept_index]);
+        let result = self.repo.append(DurableRecord::Compaction {
+            seq,
+            checkpoint: super::CompactionCheckpoint {
+                checkpoint_id,
+                summary: commit.summary.clone(),
+                first_kept_entry_id,
+                prefix_fingerprint,
+                previous_checkpoint_id: rebuilt.applied_checkpoint_id,
+                tokens_before: commit.tokens_before,
+                tokens_after: commit.tokens_after,
+                input_tokens: Some(commit.input_tokens),
+                output_tokens: Some(commit.output_tokens),
+                duration_ms: commit.duration_ms,
+                reason: commit.reason,
+                read_files: commit.read_files.clone(),
+                modified_files: commit.modified_files.clone(),
+            },
+        });
+        self.remember_failure(result)?;
+        Ok(true)
+    }
+
     pub fn set_run_telemetry_terminal(
         &mut self,
         terminal: super::RunTelemetryTerminal,
@@ -579,10 +729,13 @@ impl ManualRunJournal {
 
     pub fn finish(&mut self, mut response: ProviderResponse) -> io::Result<()> {
         self.check()?;
-        self.settle_deferred_fact()?;
-        self.close_pending()?;
+        // Fold deferred checkpoint, unclosed pending tool stubs, and any
+        // fallback assistant entry into unsynced appends flushed together by
+        // `persist_manual_terminal_with_facts`'s single terminal barrier.
+        self.settle_deferred_fact_unsynced()?;
+        self.close_pending_with(EntrySync::None)?;
         if self.entries_written == 0 {
-            self.append(ProviderMessage::assistant(
+            self.append_entry_unsynced(ProviderMessage::assistant(
                 response.content.clone(),
                 Vec::new(),
             ))?;
@@ -619,7 +772,7 @@ impl ManualRunJournal {
 
     pub fn fail_attempt(&mut self, error: super::DurableErrorClass) -> io::Result<()> {
         self.check()?;
-        self.settle_deferred_fact()?;
+        self.settle_deferred_fact_unsynced()?;
         let (outcome, stop) = match &error {
             super::DurableErrorClass::Cancelled => (DurableOutcome::Cancelled, "cancelled"),
             _ => (DurableOutcome::Failed, "provider_error"),
@@ -671,6 +824,10 @@ impl ManualRunJournal {
     }
 
     fn close_pending(&mut self) -> io::Result<()> {
+        self.close_pending_with(EntrySync::Barrier)
+    }
+
+    fn close_pending_with(&mut self, sync: EntrySync) -> io::Result<()> {
         for (id, (name, started)) in self.pending.clone() {
             let output = if started {
                 self.uncertain = true;
@@ -678,7 +835,7 @@ impl ManualRunJournal {
             } else {
                 "[Not executed] This call did not start before the run stopped. No tool effect was performed."
             };
-            self.append(ProviderMessage::tool(name, &id, output))?;
+            self.append_entry_with(ProviderMessage::tool(name, &id, output), sync)?;
             self.pending.remove(&id);
         }
         Ok(())
@@ -703,32 +860,55 @@ impl ManualRunJournal {
         if !self.presentation_fact_keys.insert(entry_id.clone()) {
             return Ok(());
         }
+        let recorded_blocks = message
+            .recorded_content_blocks
+            .as_deref()
+            .unwrap_or(&message.content_blocks);
         // A projection identical to the raw entry adds nothing on replay; the
-        // key above is already marked so a repeat stays deduplicated.
+        // key above is already marked so a repeat stays deduplicated. Look up
+        // the entry in O(1) via its recorded journal index.
+        let records = self.repo.records();
         let is_raw = self
-            .repo
-            .records()
-            .iter()
-            .rev()
-            .find_map(|record| match record {
-                DurableRecord::Entry { entry, .. } if entry.entry_id == entry_id => {
-                    Some(entry.content == message.content)
-                }
+            .tool_entry_indices
+            .get(&entry_id)
+            .and_then(|&idx| records.get(idx))
+            .and_then(|record| match record {
+                DurableRecord::Entry { entry, .. } if entry.entry_id == entry_id => Some(
+                    entry.content == message.content
+                        && entry.content_blocks.as_slice() == recorded_blocks,
+                ),
                 _ => None,
             })
-            .unwrap_or(false);
+            .unwrap_or_else(|| {
+                records
+                    .iter()
+                    .rev()
+                    .find_map(|record| match record {
+                        DurableRecord::Entry { entry, .. } if entry.entry_id == entry_id => Some(
+                            entry.content == message.content
+                                && entry.content_blocks.as_slice() == recorded_blocks,
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or(false)
+            });
         if is_raw {
             return Ok(());
         }
         let seq = self.repo.next_seq()?;
+        let mut fact_value = serde_json::json!({
+            "name": name,
+            "call_id": call_id,
+            "output": message.content,
+        });
+        if !recorded_blocks.is_empty() {
+            fact_value["content_blocks"] = serde_json::to_value(recorded_blocks)
+                .map_err(|err| io::Error::other(format!("failed to encode tool media: {err}")))?;
+        }
         let fact = DurableFact {
             namespace: "tool.presentation.v1".into(),
             key: entry_id,
-            value: serde_json::json!({
-                "name": name,
-                "call_id": call_id,
-                "output": message.content,
-            }),
+            value: fact_value,
         };
         let result = self.repo.append_unsynced(DurableRecord::Fact { seq, fact });
         self.remember_failure(result)
@@ -775,30 +955,31 @@ impl ManualRunJournal {
             message,
         )
         .map_err(io::Error::other)?;
-        let record = DurableRecord::Entry { seq, entry };
-        let result = match sync {
-            EntrySync::Full => self.repo.append_full_sync(record),
-            EntrySync::Barrier => self.repo.append(record),
-            EntrySync::None => self.repo.append_unsynced(record),
-        };
-        self.remember_failure(result)?;
+        let mut records = Vec::with_capacity(if thinking_blocks.is_empty() { 1 } else { 2 });
+        records.push(DurableRecord::Entry { seq, entry });
         if !thinking_blocks.is_empty() {
             let value = serde_json::to_value(&thinking_blocks).map_err(io::Error::other)?;
-            let fact_seq = self.repo.next_seq()?;
-            let fact_record = DurableRecord::Fact {
+            let fact_seq = seq.checked_add(1).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "durable session sequence exhausted",
+                )
+            })?;
+            records.push(DurableRecord::Fact {
                 seq: fact_seq,
                 fact: DurableFact {
                     namespace: "thinking.blocks.v1".into(),
                     key: entry_id.clone(),
                     value,
                 },
-            };
-            let fact_result = match sync {
-                EntrySync::None => self.repo.append_unsynced(fact_record),
-                EntrySync::Barrier | EntrySync::Full => self.repo.append(fact_record),
-            };
-            self.remember_failure(fact_result)?;
+            });
         }
+        let result = match sync {
+            EntrySync::Full => self.repo.append_full_sync_batch(records),
+            EntrySync::Barrier => self.repo.append_batch(records),
+            EntrySync::None => self.repo.append_unsynced_batch(records),
+        };
+        self.remember_failure(result)?;
         self.parent = entry_id;
         self.entries_written += 1;
         Ok(self.parent.clone())
@@ -827,6 +1008,22 @@ enum EntrySync {
     None,
     Barrier,
     Full,
+}
+
+fn call_is_read_only_for_journal(original: &ProviderToolCall) -> bool {
+    crate::runtime::tool_call_is_read_only(&original.name)
+        || matches!(original.name.as_str(), "todo" | "artifact_read")
+        || (original.name == "shell"
+            && crate::runtime::speculative::is_allowlisted_readonly_shell(&original.arguments))
+        || (matches!(original.name.as_str(), "codemode" | "batch_code")
+            && serde_json::from_str::<serde_json::Value>(&original.arguments)
+                .ok()
+                .and_then(|v| {
+                    v.get("code")
+                        .and_then(serde_json::Value::as_str)
+                        .map(crate::runtime::speculative::is_strictly_readonly_codemode_program)
+                })
+                .unwrap_or(false))
 }
 
 #[cfg(test)]
@@ -1885,7 +2082,11 @@ mod tests {
         for id in ["a", "b", "c"] {
             journal.record_event(&output(id, "result")).unwrap();
         }
-        assert_eq!(take_append_sync_calls(), 1, "one barrier for the whole batch");
+        assert_eq!(
+            take_append_sync_calls(),
+            0,
+            "purely read-only tool outputs skip per-call barriers until the next barrier"
+        );
         journal
             .record_message(ProviderMessage::assistant("done", Vec::new()))
             .unwrap();
@@ -1903,10 +2104,30 @@ mod tests {
     }
 
     #[test]
-    fn a_deferred_fact_lands_before_the_first_tool_batch() {
+    fn a_deferred_fact_does_not_block_readonly_batch_and_lands_before_first_mutating_batch() {
         let (root, mut journal) = fixture();
         let (tx, rx) = std::sync::mpsc::channel();
         journal.defer_fact(rx);
+        // A purely read-only batch must NOT block on an unresolved deferred checkpoint!
+        let ro_calls = vec![call("a")];
+        journal
+            .begin_tools(
+                "ro-batch",
+                ProviderMessage::assistant("readonly-first", ro_calls.clone()),
+                &ro_calls,
+            )
+            .unwrap();
+        journal
+            .record_event(&EventKind::ToolOutput {
+                batch_id: "ro-batch".into(),
+                call_id: "a".into(),
+                name: "read".into(),
+                output: "result".into(),
+            })
+            .unwrap();
+
+        // Now deliver the deferred checkpoint and start a mutating batch: the
+        // checkpoint must be recorded before the mutating batch entry.
         let worker = std::thread::spawn(move || {
             tx.send(Some(DurableFact {
                 namespace: crate::checkpoint::TURN_CHECKPOINT_NAMESPACE.into(),
@@ -1915,16 +2136,27 @@ mod tests {
             }))
             .unwrap();
         });
-        let calls = vec![call("a")];
+        let mut_calls = vec![ProviderToolCall {
+            id: "w1".into(),
+            name: "write".into(),
+            arguments: r#"{"path":"x.txt","content":"hi"}"#.into(),
+        }];
         journal
             .begin_tools(
-                "batch",
-                ProviderMessage::assistant("first", calls.clone()),
-                &calls,
+                "mut-batch",
+                ProviderMessage::assistant("mutate-second", mut_calls.clone()),
+                &mut_calls,
             )
             .unwrap();
         worker.join().unwrap();
-        journal.record_event(&output("a", "result")).unwrap();
+        journal
+            .record_event(&EventKind::ToolOutput {
+                batch_id: "mut-batch".into(),
+                call_id: "w1".into(),
+                name: "write".into(),
+                output: "written".into(),
+            })
+            .unwrap();
         journal.finish(ProviderResponse::new("done", None)).unwrap();
         drop(journal);
 
@@ -1932,13 +2164,20 @@ mod tests {
         let position = |pred: &dyn Fn(&DurableRecord) -> bool| {
             report.records.iter().position(|record| pred(record)).unwrap()
         };
+        let ro_batch = position(&|record| {
+            matches!(record, DurableRecord::Entry { entry, .. } if entry.content == "readonly-first")
+        });
         let fact = position(&|record| {
             matches!(record, DurableRecord::Fact { fact, .. } if fact.namespace == crate::checkpoint::TURN_CHECKPOINT_NAMESPACE)
         });
-        let batch = position(&|record| {
-            matches!(record, DurableRecord::Entry { entry, .. } if entry.content == "first")
+        let mut_batch = position(&|record| {
+            matches!(record, DurableRecord::Entry { entry, .. } if entry.content == "mutate-second")
         });
-        assert!(fact < batch, "the checkpoint precedes the tool batch");
+        assert!(ro_batch < fact, "read-only batch did not wait on checkpoint");
+        assert!(
+            fact < mut_batch,
+            "the checkpoint precedes the first mutating tool batch"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1967,6 +2206,476 @@ mod tests {
         drop(journal);
         let report = preflight_session(root.join("session.jsonl")).unwrap();
         assert!(!report.records.iter().any(|record| matches!(record, DurableRecord::Fact { fact, .. } if fact.namespace == crate::checkpoint::TURN_CHECKPOINT_NAMESPACE)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tool_finished_and_process_finished_do_not_require_disk_sync() {
+        assert!(!ManualRunJournal::event_reaches_disk(&EventKind::ToolFinished {
+            batch_id: "b".into(),
+            call_id: "c".into(),
+            name: "read".into(),
+            success: true,
+            duration_ms: 1,
+        }));
+        assert!(!ManualRunJournal::event_reaches_disk(
+            &EventKind::ToolProcessFinished {
+                batch_id: "b".into(),
+                call_id: "c".into(),
+                name: "shell".into(),
+                process: crate::process::ProcessExecutionFacts {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    cancelled: false,
+                    capture_may_be_incomplete: false,
+                    stdout_bytes: 0,
+                    stderr_bytes: 0,
+                    stdout_discarded_bytes: 0,
+                    stderr_discarded_bytes: 0,
+                },
+            }
+        ));
+    }
+
+    #[test]
+    fn anthropic_thinking_blocks_persist_atomically_with_assistant_entry() {
+        use crate::session::jsonl_repo::take_append_sync_calls;
+
+        let (root, mut journal) = fixture();
+        let mut assistant = ProviderMessage::assistant("final answer", Vec::new());
+        assistant
+            .responses_reasoning
+            .push(crate::provider::ResponsesReasoning::anthropic_thinking(
+                1,
+                "claude-sonnet-4-6".into(),
+                serde_json::json!({
+                    "type": "thinking",
+                    "thinking": "thought",
+                    "signature": "sig_123",
+                }),
+                1,
+            ));
+        let _ = take_append_sync_calls();
+        journal.record_message(assistant).unwrap();
+        assert_eq!(
+            take_append_sync_calls(),
+            1,
+            "entry + thinking.blocks.v1 must flush in a single batched sync"
+        );
+        drop(journal);
+
+        let report = preflight_session(root.join("session.jsonl")).unwrap();
+        let entry_seq = report
+            .records
+            .iter()
+            .find_map(|r| match r {
+                DurableRecord::Entry { seq, entry } if entry.content == "final answer" => {
+                    Some((*seq, entry.entry_id.clone()))
+                }
+                _ => None,
+            })
+            .expect("assistant entry");
+        let fact_seq = report
+            .records
+            .iter()
+            .find_map(|r| match r {
+                DurableRecord::Fact { seq, fact }
+                    if fact.namespace == "thinking.blocks.v1" && fact.key == entry_seq.1 =>
+                {
+                    Some(*seq)
+                }
+                _ => None,
+            })
+            .expect("thinking fact");
+        assert_eq!(fact_seq, entry_seq.0 + 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn readonly_codemode_todo_and_artifact_read_skip_full_sync_while_mutating_codemode_keeps_full_sync() {
+        use crate::session::jsonl_repo::{take_append_full_sync_calls, take_append_sync_calls};
+
+        let (root, mut journal) = fixture();
+        let ro_calls = vec![
+            ProviderToolCall {
+                id: "todo-1".into(),
+                name: "todo".into(),
+                arguments: r#"{"todos":[]}"#.into(),
+            },
+            ProviderToolCall {
+                id: "art-1".into(),
+                name: "artifact_read".into(),
+                arguments: r#"{"id":"a1"}"#.into(),
+            },
+            ProviderToolCall {
+                id: "cm-ro".into(),
+                name: "codemode".into(),
+                arguments: serde_json::json!({
+                    "code": "const f = await slim.read({path: 'src/lib.rs'}); return f;"
+                })
+                .to_string(),
+            },
+        ];
+        let _ = take_append_full_sync_calls();
+        let _ = take_append_sync_calls();
+        journal
+            .begin_tools(
+                "ro-batch",
+                ProviderMessage::assistant("inspect", ro_calls.clone()),
+                &ro_calls,
+            )
+            .unwrap();
+        assert_eq!(
+            take_append_full_sync_calls(),
+            0,
+            "readonly codemode + todo + artifact_read must skip F_FULLFSYNC"
+        );
+        assert_eq!(
+            take_append_sync_calls(),
+            1,
+            "readonly batch still writes with an ordering barrier"
+        );
+        for c in &ro_calls {
+            journal
+                .record_event(&EventKind::ToolOutput {
+                    batch_id: "ro-batch".into(),
+                    call_id: c.id.clone(),
+                    name: c.name.clone(),
+                    output: "ok".into(),
+                })
+                .unwrap();
+        }
+        assert_eq!(take_append_sync_calls(), 0);
+
+        let mut_calls = vec![ProviderToolCall {
+            id: "cm-mut".into(),
+            name: "codemode".into(),
+            arguments: serde_json::json!({
+                "code": "await slim.patch({path:'src/lib.rs', edits:[]}); return true;"
+            })
+            .to_string(),
+        }];
+        let _ = take_append_full_sync_calls();
+        let _ = take_append_sync_calls();
+        journal
+            .begin_tools(
+                "mut-batch",
+                ProviderMessage::assistant("edit", mut_calls.clone()),
+                &mut_calls,
+            )
+            .unwrap();
+        assert_eq!(
+            take_append_full_sync_calls(),
+            1,
+            "mutating codemode must still force F_FULLFSYNC"
+        );
+        drop(journal);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn record_facts_unsynced_batch_writes_all_facts_in_order_without_sync() {
+        use crate::session::jsonl_repo::take_append_sync_calls;
+
+        let (root, mut journal) = fixture();
+        let _ = take_append_sync_calls();
+        journal.record_facts_unsynced_batch(Vec::new()).unwrap();
+        assert_eq!(take_append_sync_calls(), 0);
+
+        let facts = vec![
+            DurableFact {
+                namespace: "codemode.call.v1".into(),
+                key: "k1".into(),
+                value: serde_json::json!({"tool": "read", "ok": true}),
+            },
+            DurableFact {
+                namespace: "codemode.call.v1".into(),
+                key: "k2".into(),
+                value: serde_json::json!({"tool": "glob", "ok": true}),
+            },
+            DurableFact {
+                namespace: "codemode.call.v1".into(),
+                key: "k3".into(),
+                value: serde_json::json!({"tool": "grepIndex", "ok": true}),
+            },
+        ];
+        journal.record_facts_unsynced_batch(facts).unwrap();
+        assert_eq!(take_append_sync_calls(), 0, "unsynced batch must not fsync");
+        journal.sync_barrier().unwrap();
+        assert_eq!(take_append_sync_calls(), 1);
+        drop(journal);
+
+        let report = preflight_session(root.join("session.jsonl")).unwrap();
+        let persisted: Vec<(&str, u64)> = report
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                DurableRecord::Fact { seq, fact } if fact.namespace == "codemode.call.v1" => {
+                    Some((fact.key.as_str(), *seq))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(persisted.len(), 3);
+        assert_eq!(persisted[0].0, "k1");
+        assert_eq!(persisted[1].0, "k2");
+        assert_eq!(persisted[2].0, "k3");
+        assert_eq!(persisted[1].1, persisted[0].1 + 1);
+        assert_eq!(persisted[2].1, persisted[1].1 + 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn artifact_stored_is_unsynced_and_finish_folds_terminal_into_one_barrier() {
+        use crate::session::jsonl_repo::take_append_sync_calls;
+
+        let (root, mut journal) = fixture();
+        let (tx, rx) = std::sync::mpsc::channel();
+        journal.defer_fact(rx);
+        tx.send(Some(DurableFact {
+            namespace: crate::checkpoint::TURN_CHECKPOINT_NAMESPACE.into(),
+            key: "0".into(),
+            value: serde_json::json!({"ok": true}),
+        }))
+        .unwrap();
+        let _ = take_append_sync_calls();
+        journal
+            .record_event(&EventKind::ArtifactStored {
+                id: "art-1".into(),
+                size: 128,
+            })
+            .unwrap();
+        assert_eq!(
+            take_append_sync_calls(),
+            0,
+            "ArtifactStored must not trigger a standalone fsync"
+        );
+        assert!(!ManualRunJournal::event_reaches_disk(
+            &EventKind::ArtifactStored {
+                id: "art-1".into(),
+                size: 128,
+            }
+        ));
+        journal.finish(ProviderResponse::new("final", None)).unwrap();
+        assert_eq!(
+            take_append_sync_calls(),
+            1,
+            "finish() must fold deferred checkpoint + fallback entry + terminal into 1 barrier"
+        );
+        drop(journal);
+        let report = preflight_session(root.join("session.jsonl")).unwrap();
+        assert!(report.records.iter().any(|r| matches!(
+            r,
+            DurableRecord::Fact { fact, .. } if fact.namespace == "artifact.v1" && fact.key == "art-1"
+        )));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wave_defer_sync_coalesces_parallel_mutation_outputs_into_one_barrier() {
+        use crate::session::jsonl_repo::take_append_sync_calls;
+
+        let (root, mut journal) = fixture();
+        let mut_calls = vec![
+            ProviderToolCall {
+                id: "w1".into(),
+                name: "write".into(),
+                arguments: r#"{"path":"a.txt","content":"a"}"#.into(),
+            },
+            ProviderToolCall {
+                id: "w2".into(),
+                name: "write".into(),
+                arguments: r#"{"path":"b.txt","content":"b"}"#.into(),
+            },
+        ];
+        journal
+            .begin_tools(
+                "wave",
+                ProviderMessage::assistant("write two", mut_calls.clone()),
+                &mut_calls,
+            )
+            .unwrap();
+        let _ = take_append_sync_calls();
+        journal.set_defer_wave_sync(true);
+        for id in ["w1", "w2"] {
+            journal
+                .record_event(&EventKind::ToolOutput {
+                    batch_id: "wave".into(),
+                    call_id: id.into(),
+                    name: "write".into(),
+                    output: "written".into(),
+                })
+                .unwrap();
+        }
+        assert_eq!(take_append_sync_calls(), 0, "wave outputs defer sync");
+        journal.set_defer_wave_sync(false);
+        journal.sync_barrier().unwrap();
+        assert_eq!(take_append_sync_calls(), 1, "wave flushes in 1 barrier");
+        drop(journal);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shell_job_changed_is_unsynced_and_will_sync_event_tracks_batch_state() {
+        use crate::session::jsonl_repo::take_append_sync_calls;
+
+        let (root, mut journal) = fixture();
+        let job_event = EventKind::ShellJobChanged {
+            job: crate::runtime::ShellJobInfo {
+                id: "job-1".into(),
+                state: "running".into(),
+                command: "echo hi".into(),
+                origin: "model".into(),
+                elapsed_ms: 5,
+                exit_code: None,
+                output_bytes: 0,
+            },
+        };
+        assert!(!ManualRunJournal::event_reaches_disk(&job_event));
+        assert!(!journal.will_sync_event(&job_event));
+        let _ = take_append_sync_calls();
+        journal.record_event(&job_event).unwrap();
+        assert_eq!(
+            take_append_sync_calls(),
+            0,
+            "ShellJobChanged must not trigger F_BARRIERFSYNC"
+        );
+
+        // Read-only ToolOutput defers sync -> will_sync_event == false.
+        let ro_calls = vec![ProviderToolCall {
+            id: "r1".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"a.txt"}"#.into(),
+        }];
+        journal
+            .begin_tools(
+                "ro-batch",
+                ProviderMessage::assistant("read", ro_calls.clone()),
+                &ro_calls,
+            )
+            .unwrap();
+        let ro_out = EventKind::ToolOutput {
+            batch_id: "ro-batch".into(),
+            call_id: "r1".into(),
+            name: "read".into(),
+            output: "ok".into(),
+        };
+        assert!(!journal.will_sync_event(&ro_out));
+        journal.record_event(&ro_out).unwrap();
+
+        // Mutating ToolOutput syncs unless defer_wave_sync is enabled.
+        let mut_calls = vec![ProviderToolCall {
+            id: "m1".into(),
+            name: "shell".into(),
+            arguments: r#"{"command":"echo hi"}"#.into(),
+        }];
+        journal
+            .begin_tools(
+                "mut-batch",
+                ProviderMessage::assistant("shell", mut_calls.clone()),
+                &mut_calls,
+            )
+            .unwrap();
+        let mut_out = EventKind::ToolOutput {
+            batch_id: "mut-batch".into(),
+            call_id: "m1".into(),
+            name: "shell".into(),
+            output: "exit 0".into(),
+        };
+        assert!(journal.will_sync_event(&mut_out));
+        journal.set_defer_wave_sync(true);
+        assert!(!journal.will_sync_event(&mut_out));
+        journal.set_defer_wave_sync(false);
+        assert!(journal.will_sync_event(&mut_out));
+        journal.record_event(&mut_out).unwrap();
+        journal.finish(ProviderResponse::new("done", None)).unwrap();
+        drop(journal);
+
+        // ShellJobChanged fact was still persisted on flush.
+        let report = preflight_session(root.join("session.jsonl")).unwrap();
+        assert!(report.records.iter().any(|r| matches!(
+            r,
+            DurableRecord::Fact { fact, .. } if fact.namespace == "shell_job.v1" && fact.key == "job-1"
+        )));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mid_run_compaction_commit_replays_after_crash_without_finish() {
+        let (root, mut journal) = fixture();
+        let calls = vec![call("c1")];
+        journal
+            .begin_tools(
+                "batch",
+                ProviderMessage::assistant("", calls.clone()),
+                &calls,
+            )
+            .unwrap();
+        journal.record_event(&output("c1", "first read")).unwrap();
+        journal
+            .record_message(ProviderMessage::tool("read", "c1", "first read"))
+            .unwrap();
+        journal
+            .record_message(ProviderMessage::assistant("mid answer", Vec::new()))
+            .unwrap();
+        journal
+            .record_message(ProviderMessage::user("second step"))
+            .unwrap();
+
+        let report_before = preflight_session(root.join("session.jsonl")).unwrap();
+        let rebuilt_before = crate::session::rebuild_provider_history(&report_before.records).unwrap();
+        assert_eq!(rebuilt_before.messages.len(), 5);
+
+        // Anchor targeting a `"tool"` message (index 2) is refused.
+        let bad_commit = crate::context::CompactionCommit {
+            summary: "## Goal\nbad".into(),
+            canonical_prefix_fingerprint: crate::context::canonical_prefix_fingerprint(
+                &rebuilt_before.messages[..2],
+            ),
+            first_kept_index: 2,
+            tokens_before: 1000,
+            tokens_after: 100,
+            input_tokens: 50,
+            output_tokens: 20,
+            duration_ms: 5,
+            reason: crate::context::CompactionReason::Threshold,
+            read_files: vec!["a.rs".into()],
+            modified_files: Vec::new(),
+        };
+        assert!(!journal.record_compaction_commit(&bad_commit).unwrap());
+
+        // Anchor targeting user message at index 4 commits immediately on disk.
+        let good_commit = crate::context::CompactionCommit {
+            summary: "## Goal\ncompacted mid-run".into(),
+            canonical_prefix_fingerprint: crate::context::canonical_prefix_fingerprint(
+                &rebuilt_before.messages[..4],
+            ),
+            first_kept_index: 4,
+            tokens_before: 1000,
+            tokens_after: 120,
+            input_tokens: 60,
+            output_tokens: 30,
+            duration_ms: 7,
+            reason: crate::context::CompactionReason::Threshold,
+            read_files: vec!["a.rs".into()],
+            modified_files: vec!["b.rs".into()],
+        };
+        assert!(journal.record_compaction_commit(&good_commit).unwrap());
+
+        // Simulate crash/cancel before `finish()` is called.
+        drop(journal);
+
+        let report_after = preflight_session(root.join("session.jsonl")).unwrap();
+        let rebuilt_after = crate::session::rebuild_provider_history(&report_after.records).unwrap();
+        assert!(rebuilt_after.applied_checkpoint_id.is_some());
+        assert_eq!(rebuilt_after.messages.len(), 2);
+        assert!(rebuilt_after.messages[0]
+            .content
+            .contains("## Goal\ncompacted mid-run"));
+        assert!(!rebuilt_after.messages[0].content.contains("first read"));
+        assert_eq!(rebuilt_after.messages[1].role, "user");
+        assert_eq!(rebuilt_after.messages[1].content, "second step");
+
         fs::remove_dir_all(root).unwrap();
     }
 }

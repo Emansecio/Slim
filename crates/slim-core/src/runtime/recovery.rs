@@ -11,6 +11,7 @@ pub(super) const MAX_ARGUMENT_REPAIRS: u32 = 2;
 pub(super) enum ProviderTurnStop {
     Normal,
     Truncated,
+    ContextWindowExceeded,
     Filtered,
 }
 
@@ -19,6 +20,7 @@ impl ProviderTurnStop {
         match self {
             Self::Normal => "provider turn did not stop with a non-normal reason",
             Self::Truncated => "provider response was truncated",
+            Self::ContextWindowExceeded => "provider response exceeded the model context window",
             Self::Filtered => "provider response was filtered",
         }
     }
@@ -42,11 +44,10 @@ pub(super) fn classify_provider_stop_reason(
     match stop_reason.as_str() {
         "stop" | "tool_calls" | "function_call" | "end_turn" | "tool_use" | "stop_sequence"
         | "completed" | "complete" => Ok(ProviderTurnStop::Normal),
+        "model_context_window_exceeded" => Ok(ProviderTurnStop::ContextWindowExceeded),
         reason
             if reason == "length"
                 || reason == "incomplete"
-                // Anthropic: the context window, not `max_tokens`, ended the response.
-                || reason == "model_context_window_exceeded"
                 || reason.contains("max_tokens")
                 || reason.contains("max_output_tokens")
                 || reason.contains("max_completion_tokens")
@@ -90,6 +91,8 @@ pub(super) struct RecoveryBudget {
     pub(super) initial_context_reserve: u64,
     /// The single overflow recovery of this run was spent (a limit).
     pub(super) overflow_retry_used: bool,
+    /// Next `shrink_history_to_fit` step to apply on overflow fallback.
+    pub(super) overflow_shrink_step: usize,
     /// The next preflight compacts because of that overflow (consumed there).
     pub(super) overflow_compaction_pending: bool,
     pub(super) provider_recoveries: u32,
@@ -108,6 +111,7 @@ impl RecoveryBudget {
         Self {
             initial_context_reserve,
             overflow_retry_used: false,
+            overflow_shrink_step: 0,
             overflow_compaction_pending: false,
             provider_recoveries: 0,
             truncation_recoveries: 0,
@@ -131,6 +135,7 @@ impl RecoveryBudget {
         self.truncation_recoveries = 0;
         self.argument_repairs = 0;
         self.overflow_retry_used = false;
+        self.overflow_shrink_step = 0;
     }
 
     /// Another retry fits under the given consecutive counter's limit and the
@@ -187,15 +192,20 @@ pub(super) fn is_context_overflow_error(error: &ProviderError) -> bool {
         return false;
     }
     if let ProviderError::Api { metadata, .. } = error {
-        if matches!(
-            metadata.classification_code(),
-            Some(
+        let is_overflow_code = |raw: &str| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
                 "context_length_exceeded"
                     | "context_window_exceeded"
                     | "model_context_window_exceeded"
                     | "prompt_too_long"
+                    | "request_too_large"
             )
-        ) {
+        };
+        if metadata.detail_code.as_deref().is_some_and(is_overflow_code)
+            || metadata.code.as_deref().is_some_and(is_overflow_code)
+            || metadata.error_type.as_deref().is_some_and(is_overflow_code)
+        {
             return true;
         }
     }
@@ -484,21 +494,32 @@ impl Runtime {
             && !has_causal_provider_output(&self.app, event_start);
         // Pi compacts for an overflow only when compaction is enabled; with it
         // off the next request would be the rejected one again.
-        if overflow
-            && !recovery.overflow_retry_used
-            && st.config.context_compaction_enabled
-            && self.compaction_policy().enabled
-            && self.compaction_handle.is_some()
-            && self.has_compactable_history(st.messages)
-        {
-            return self.settle_context_overflow(st);
+        if overflow && !st.recovery.overflow_retry_used {
+            let can_compact = st.config.context_compaction_enabled
+                && self.compaction_policy().enabled
+                && self.compaction_handle.is_some()
+                && self.has_compactable_history(st.messages, st.config.context_window_tokens);
+            if can_compact {
+                return self.settle_context_overflow(st);
+            }
+            if shrink_history_for_overflow(st.messages, &mut st.recovery.overflow_shrink_step) {
+                st.usage_anchor = None;
+                if let Some(handle) = &self.compaction_handle {
+                    handle.clear_usage_anchor();
+                }
+                st.governor.forget_compacted_evidence();
+                st.recovery.overflow_retry_used = true;
+                st.routing.reset_delta_chain();
+                st.next_seq = self.observed_next_seq(st.next_seq);
+                return Ok(ProviderAttempt::Retry);
+            }
         }
-        let error = if overflow && recovery.overflow_retry_used {
+        let error = if overflow && st.recovery.overflow_retry_used {
             error.with_suffix(OVERFLOW_RECOVERY_FAILED_SUFFIX)
         } else {
             error
         };
-        if recovery.can_retry(recovery.provider_recoveries)
+        if st.recovery.can_retry(st.recovery.provider_recoveries)
             && recoverable_provider_error(&error)
             && !request_emitted_tools(&self.app, event_start)
         {
@@ -778,5 +799,67 @@ impl Runtime {
             _ = CancellationToken::cancelled_or_pending(self.cancellation.clone()) => {},
         }
         self.is_cancelled()
+    }
+}
+
+/// Advances `shrink_history_to_fit` across steps until meaningful bytes (>= 5%
+/// of message payload) are freed or all elision steps are exhausted, so a tiny
+/// step-0 reasoning drop does not burn the single overflow retry while leaving
+/// huge tool results unshrunk.
+pub(super) fn shrink_history_for_overflow(
+    messages: &mut [ProviderMessage],
+    step: &mut usize,
+) -> bool {
+    let initial_bytes = super::message_payload_bytes(messages) as u64;
+    let min_freed = (initial_bytes / 20).max(1);
+    let mut freed = 0u64;
+    let mut changed = false;
+    while let Some(stats) = super::history_elision::shrink_history_to_fit(messages, step) {
+        changed = true;
+        freed = freed.saturating_add(stats.original_bytes.saturating_sub(stats.emitted_bytes));
+        if freed >= min_freed {
+            break;
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shrink_history_for_overflow_advances_past_tiny_reasoning_to_cut_large_tool_result() {
+        let mut earlier = ProviderMessage::assistant(
+            "checking",
+            vec![ProviderToolCall {
+                id: "call-1".into(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        earlier.chat_reasoning = Some(crate::provider::ChatReasoning {
+            scope_id: 1,
+            model: "m".into(),
+            provenance: 0,
+            content: "tiny".into(),
+            details: Vec::new(),
+        });
+        let huge = "x".repeat(40 * 1024);
+        let mut messages = vec![
+            ProviderMessage::user("go"),
+            earlier,
+            ProviderMessage::tool("read", "call-1", huge.clone()),
+            ProviderMessage::assistant("ok", Vec::new()),
+        ];
+        let mut step = 0usize;
+        assert!(shrink_history_for_overflow(&mut messages, &mut step));
+        assert!(messages[1].chat_reasoning.is_none());
+        assert!(
+            messages[2].content.len() < huge.len() / 2,
+            "must advance past tiny step-0 reasoning drop to cap huge tool output: len={}",
+            messages[2].content.len()
+        );
+        assert!(step >= 3, "step must persist past step 0 and 2: {step}");
     }
 }

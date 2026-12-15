@@ -226,10 +226,11 @@ pub(crate) fn apply_atomic_multi_file_patches(
         .into());
     }
     let mut order: Vec<usize> = (0..targets.len()).collect();
-    order.sort_by_key(|&idx| path_identity(&targets[idx].0));
+    order.sort_by_key(|&idx| super::write::mutation_lock_key(&targets[idx].0));
     #[cfg(unix)]
     let mut unique_physical = std::collections::HashSet::with_capacity(targets.len());
     let mut seen_slots = std::collections::HashSet::with_capacity(targets.len());
+    let mut seen_lock_keys = std::collections::HashSet::with_capacity(targets.len());
     let mut slots = Vec::with_capacity(targets.len());
     for &idx in &order {
         let (path, display, _) = &targets[idx];
@@ -253,7 +254,9 @@ pub(crate) fn apply_atomic_multi_file_patches(
                 .into());
             }
         }
-        slots.push(super::write::mutation_lock_slot(path));
+        if seen_lock_keys.insert(super::write::mutation_lock_key(path)) {
+            slots.push(super::write::mutation_lock_slot(path));
+        }
     }
     let mut _guards = Vec::with_capacity(slots.len());
     for slot in &slots {
@@ -349,12 +352,12 @@ pub(crate) fn restore_patched_files_atomic(
     snapshots: &[(PathBuf, String)],
 ) -> Result<Vec<String>, String> {
     let mut order: Vec<usize> = (0..snapshots.len()).collect();
-    order.sort_by_key(|&idx| path_identity(&snapshots[idx].0));
-    let mut seen_ids = std::collections::HashSet::with_capacity(snapshots.len());
+    order.sort_by_key(|&idx| super::write::mutation_lock_key(&snapshots[idx].0));
+    let mut seen_lock_keys = std::collections::HashSet::with_capacity(snapshots.len());
     let mut slots = Vec::with_capacity(snapshots.len());
     for &idx in &order {
-        let id = path_identity(&snapshots[idx].0);
-        if seen_ids.insert(id) {
+        let lock_key = super::write::mutation_lock_key(&snapshots[idx].0);
+        if seen_lock_keys.insert(lock_key) {
             slots.push(super::write::mutation_lock_slot(&snapshots[idx].0));
         }
     }
@@ -2019,6 +2022,80 @@ mod tolerant_and_atomic_tests {
         .err()
         .expect("cancelled patch must abort");
         assert!(matches!(cancelled.error, crate::tools::ToolError::Cancelled));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn multi_file_patch_and_restore_deduplicate_and_order_case_differing_lock_keys() {
+        let dir = temp_dir("pt-lock-case-order");
+        let upper = dir.join("Foo.txt");
+        let mid = dir.join("bar.txt");
+        let lower = dir.join("foo.txt");
+        std::fs::write(&upper, "upper_orig\n").unwrap();
+        std::fs::write(&mid, "mid_orig\n").unwrap();
+
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            assert!(
+                crate::tools::write::mutation_lock_key(&mid)
+                    < crate::tools::write::mutation_lock_key(&upper)
+            );
+            assert_eq!(
+                crate::tools::write::mutation_lock_key(&upper),
+                crate::tools::write::mutation_lock_key(&lower)
+            );
+            assert!(std::sync::Arc::ptr_eq(
+                &crate::tools::write::mutation_lock_slot(&upper),
+                &crate::tools::write::mutation_lock_slot(&lower)
+            ));
+        }
+
+        // Case-differing targets sharing a lock key must not self-deadlock on restore.
+        let restore_snapshots = vec![
+            (upper.clone(), "upper_restored\n".to_owned()),
+            (mid.clone(), "mid_restored\n".to_owned()),
+        ];
+        super::restore_patched_files_atomic(&restore_snapshots)
+            .expect("restore with distinct lock keys must not self-deadlock");
+        assert_eq!(std::fs::read_to_string(&mid).unwrap(), "mid_restored\n");
+
+        // On case-sensitive filesystems (or case-sensitive APFS), patching distinct Foo.txt/bar.txt/foo.txt
+        // also acquires deduplicated locks in mutation_lock_key order without deadlock.
+        if !lower.exists() {
+            std::fs::write(&lower, "lower_orig\n").unwrap();
+            let three_file_snapshots = vec![
+                (upper.clone(), "upper_restored\n".to_owned()),
+                (mid.clone(), "mid_restored\n".to_owned()),
+                (lower.clone(), "lower_restored\n".to_owned()),
+            ];
+            super::restore_patched_files_atomic(&three_file_snapshots)
+                .expect("restore with case-differing lock keys must not self-deadlock");
+            let outcomes = apply_atomic_multi_file_patches(
+                &[
+                    (
+                        upper.clone(),
+                        PathBuf::from("Foo.txt"),
+                        vec![("upper_restored".into(), "upper_new".into(), false)],
+                    ),
+                    (
+                        mid.clone(),
+                        PathBuf::from("bar.txt"),
+                        vec![("mid_restored".into(), "mid_new".into(), false)],
+                    ),
+                    (
+                        lower.clone(),
+                        PathBuf::from("foo.txt"),
+                        vec![("lower_orig".into(), "lower_new".into(), false)],
+                    ),
+                ],
+                false,
+                None,
+                &mut || {},
+            )
+            .expect("case-differing multi-file patch must not self-deadlock");
+            assert_eq!(outcomes.len(), 3);
+        }
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

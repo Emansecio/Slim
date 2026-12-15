@@ -218,12 +218,11 @@ impl NotificationSender {
     ) {
         while state.queued_bytes > self.inner.max_bytes {
             let Some(evict_idx) = Self::eviction_index_excluding(state, class, Some(coalesced_idx)) else {
-                // If the single coalesced entry itself exceeds `max_bytes`, drop it to preserve the cap.
-                if state.queue.get(coalesced_idx).is_some_and(|q| q.approx_bytes > self.inner.max_bytes) {
-                    if let Some(removed) = state.queue.remove(coalesced_idx) {
-                        state.queued_bytes = state.queued_bytes.saturating_sub(removed.approx_bytes);
-                        self.inner.record_drop(1);
-                    }
+                // Nothing else in the queue may be displaced by this class; drop the
+                // coalesced entry itself so `queued_bytes` stays within `max_bytes`.
+                if let Some(removed) = state.queue.remove(coalesced_idx) {
+                    state.queued_bytes = state.queued_bytes.saturating_sub(removed.approx_bytes);
+                    self.inner.record_drop(1);
                 }
                 break;
             };
@@ -790,6 +789,13 @@ impl LspTransport {
                 break;
             };
             let Value::Object(mut obj) = message else {
+                notify_tx.send(
+                    ServerNotification {
+                        method: String::new(),
+                        params: Value::Null,
+                    },
+                    wire_bytes,
+                );
                 continue;
             };
             let has_id = obj.contains_key("id");
@@ -2316,5 +2322,69 @@ mod tests {
         let state = sender.inner.lock();
         assert!(state.queued_bytes <= 150);
         assert_eq!(state.queue.len(), 1);
+    }
+
+    #[test]
+    fn progress_coalescing_enforces_max_bytes_budget() {
+        let (sender, _rx) = NotificationSender::channel(8, 150);
+        // Diagnostics (wire=60 -> approx=92) + intermediate Progress (wire=10 -> approx=42) = 134 <= 150.
+        sender.send(
+            ServerNotification {
+                method: "textDocument/publishDiagnostics".into(),
+                params: json!({ "uri": "file:///a.rs" }),
+            },
+            60,
+        );
+        sender.send(
+            ServerNotification {
+                method: "$/progress".into(),
+                params: json!({ "token": "t1", "value": { "kind": "report" } }),
+            },
+            10,
+        );
+        // Coalescing `t1` to wire=60 (approx=92 <= 150) would bring queued_bytes to 184 > 150.
+        // Because Progress may not displace Diagnostics, the coalesced Progress itself is dropped.
+        sender.send(
+            ServerNotification {
+                method: "$/progress".into(),
+                params: json!({ "token": "t1", "value": { "kind": "report" } }),
+            },
+            60,
+        );
+        {
+            let state = sender.inner.lock();
+            assert_eq!(state.queued_bytes, 92);
+            assert_eq!(state.queue.len(), 1);
+            assert_eq!(state.queue[0].notification.method, "textDocument/publishDiagnostics");
+        }
+        assert!(sender.dropped() >= 2);
+
+        // Terminal Progress coalescing displaces lower-value `Other` traffic to stay under `max_bytes`.
+        let (sender2, _rx2) = NotificationSender::channel(8, 150);
+        sender2.send(
+            ServerNotification {
+                method: "window/logMessage".into(),
+                params: json!({ "message": "log" }),
+            },
+            50,
+        );
+        sender2.send(
+            ServerNotification {
+                method: "$/progress".into(),
+                params: json!({ "token": "t2", "value": { "kind": "begin" } }),
+            },
+            10,
+        );
+        sender2.send(
+            ServerNotification {
+                method: "$/progress".into(),
+                params: json!({ "token": "t2", "value": { "kind": "end" } }),
+            },
+            60,
+        );
+        let state2 = sender2.inner.lock();
+        assert_eq!(state2.queued_bytes, 92);
+        assert_eq!(state2.queue.len(), 1);
+        assert_eq!(state2.queue[0].notification.method, "$/progress");
     }
 }

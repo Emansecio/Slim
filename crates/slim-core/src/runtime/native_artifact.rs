@@ -6,11 +6,18 @@ use super::*;
 const MAX_ARTIFACT_PATTERN_BYTES: usize = 1024;
 const MAX_CANONICAL_PATH_CACHE: usize = 16;
 
-fn canonical_path_cached(path: &Path) -> Option<PathBuf> {
+fn canonical_path_cached_in(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
     static CACHE: OnceLock<Mutex<VecDeque<(PathBuf, PathBuf)>>> = OnceLock::new();
+    let key: std::borrow::Cow<'_, Path> = if path.is_absolute() {
+        std::borrow::Cow::Borrowed(path)
+    } else if let Some(base) = cwd {
+        std::borrow::Cow::Owned(base.join(path))
+    } else {
+        std::borrow::Cow::Owned(std::env::current_dir().ok()?.join(path))
+    };
     let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_CANONICAL_PATH_CACHE)));
     if let Ok(mut guard) = cache.lock() {
-        if let Some(pos) = guard.iter().position(|(key, _)| key == path) {
+        if let Some(pos) = guard.iter().position(|(cached_key, _)| cached_key == key.as_ref()) {
             if let Some(entry) = guard.remove(pos) {
                 let resolved = entry.1.clone();
                 guard.push_back(entry);
@@ -18,15 +25,19 @@ fn canonical_path_cached(path: &Path) -> Option<PathBuf> {
             }
         }
     }
-    let resolved = std::fs::canonicalize(path).ok()?;
+    let resolved = std::fs::canonicalize(key.as_ref()).ok()?;
     if let Ok(mut guard) = cache.lock() {
-        guard.retain(|(key, _)| key != path);
+        guard.retain(|(cached_key, _)| cached_key != key.as_ref());
         if guard.len() >= MAX_CANONICAL_PATH_CACHE {
             guard.pop_front();
         }
-        guard.push_back((path.to_path_buf(), resolved.clone()));
+        guard.push_back((key.into_owned(), resolved.clone()));
     }
     Some(resolved)
+}
+
+fn canonical_path_cached(path: &Path) -> Option<PathBuf> {
+    canonical_path_cached_in(path, None)
 }
 
 fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool {
@@ -464,6 +475,7 @@ fn search_artifact_content(
         Box::new(content.split_inclusive('\n'))
     };
 
+    let mut lower = String::new();
     for (idx, line_text) in chunks.enumerate() {
         let next_off = byte_off.saturating_add(line_text.len());
         let stripped = line_text.trim_end_matches(['\r', '\n']);
@@ -474,7 +486,10 @@ fn search_artifact_content(
                 .iter()
                 .any(|t| contains_ascii_case_insensitive(stripped, t.as_bytes()))
         } else {
-            let lower = stripped.to_lowercase();
+            lower.clear();
+            for ch in stripped.chars() {
+                lower.extend(ch.to_lowercase());
+            }
             terms.iter().any(|t| lower.contains(t.as_str()))
         };
 
@@ -761,5 +776,47 @@ mod tests {
             )
             .unwrap();
         assert!(out.contains("not sent inline"), "{out}");
+    }
+
+    #[test]
+    fn canonical_path_cached_resolves_relative_dot_against_current_dir() {
+        let root = TempRoot::new("art-canonical-dot");
+        let dir_a = root.join("dir_a");
+        let dir_b = root.join("dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let resolved_a = canonical_path_cached_in(Path::new("."), Some(&dir_a)).unwrap();
+        let resolved_b = canonical_path_cached_in(Path::new("."), Some(&dir_b)).unwrap();
+        assert_eq!(resolved_a, std::fs::canonicalize(&dir_a).unwrap());
+        assert_eq!(resolved_b, std::fs::canonicalize(&dir_b).unwrap());
+        assert_ne!(resolved_a, resolved_b);
+    }
+
+    #[test]
+    fn search_artifact_unicode_case_insensitive_reuses_scratch_across_lines() {
+        let content = "PRIMEIRA LINHA: Café\nLinha comum sem match\nTERCEIRA: Ação e Coração\nQuarta: İstanbul\n";
+        let raw = search_artifact_content(
+            "a-uni",
+            content,
+            "CAFÉ|coração|istanbul",
+            true,
+            0,
+            10,
+            4096,
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["total_matches"], 2);
+        assert_eq!(parsed["matches"][0]["line"], 1);
+        assert_eq!(parsed["matches"][1]["line"], 3);
+
+        // Multi-char Unicode lowercase (`İ` -> `i\u{307}`) also matches and clears buffer cleanly.
+        let dotted =
+            search_artifact_content("a-uni", content, "i\u{307}stanbul", true, 0, 10, 4096)
+                .unwrap();
+        let dotted_json: Value = serde_json::from_str(&dotted).unwrap();
+        assert_eq!(dotted_json["total_matches"], 1);
+        assert_eq!(dotted_json["matches"][0]["line"], 4);
     }
 }

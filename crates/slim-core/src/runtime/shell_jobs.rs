@@ -690,7 +690,11 @@ fn execute_read_window(
         }
         // If `offset` landed inside a single multi-byte scalar right before `end`,
         // back up up to 3 bytes so `output_before` and `tail` still return that char.
-        if before.is_some() && leading == bytes.len() && offset > 0 && end > offset {
+        if (before.is_some() || tail.is_some())
+            && leading == bytes.len()
+            && offset > 0
+            && end > offset
+        {
             offset = offset.saturating_sub(3);
             bytes = read_from_source(offset)?;
             // Walk forward only past any continuation bytes of an even earlier char,
@@ -1601,7 +1605,7 @@ impl ShellJobs {
     }
 }
 pub(super) fn definition() -> Value {
-    json!({"name":"shell_job","description":"Control shell jobs: list, status, output (since/offset/tail/max_bytes), wait (default 25s), interrupt, cancel, input (text/eof). Completions arrive automatically; never poll.",
+    json!({"name":"shell_job","description":"Control shell jobs: list, status, output (since/offset/tail/max_bytes), wait (default 25000ms), interrupt, cancel, input (text/eof). Completions arrive automatically; never poll.",
         "input_schema":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"type":"string","enum":["status","cancel","interrupt","output","wait","list","input"]},"since":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"tail":{"type":"integer","minimum":1,"maximum":1000},"max_bytes":{"type":"integer","minimum":1,"maximum":65536},"timeout_ms":{"type":"integer","minimum":0,"maximum":60000},"text":{"type":"string"},"eof":{"type":"boolean","default":false}},"required":["action"],"additionalProperties":false}})
 }
 
@@ -2424,6 +2428,29 @@ mod tests {
                 output.tail_as_str()
             );
             assert!(output.tail_as_str().contains("[REDACTED]"));
+        }
+
+        // `[REG-A1-1]` A 200-byte string preceding a split `\u0041uthorization` key
+        // pushes the prior string's closing quote into the 128-byte tail window;
+        // `job_pending_key_start` and streaming `JobOutput` must still catch and redact it.
+        let prefix = format!("{{\"note\":\"{}\",\"\\u0041uth", "a".repeat(200));
+        let expected_open = prefix.len() - "\"\\u0041uth".len();
+        assert_eq!(
+            crate::redaction::job_pending_key_start(&prefix),
+            Some(expected_open)
+        );
+        for suffix in [
+            "orization\":\"alphaBETA\"}\n",
+            "orization\"\n : \"alphaBETA\"}\n",
+        ] {
+            let mut output = JobOutput::new(4096, vec![], None);
+            for byte in prefix.bytes().chain(suffix.bytes()) {
+                output.append(0, &[byte], false).unwrap();
+            }
+            output.append(0, b"", true).unwrap();
+            let tail = output.tail_as_str();
+            assert!(!tail.contains("alphaBETA"), "{tail}");
+            assert!(tail.contains("[REDACTED]"), "{tail}");
         }
         let root = crate::runtime::temp_root::TempRoot::new("job-capacity");
         let mut output = JobOutput::new(
@@ -3470,6 +3497,11 @@ mod tests {
         assert_eq!(bwd.text, "é");
         assert_eq!(bwd.start_offset, 0);
         assert_eq!(bwd.next_offset, 2);
+
+        let tail_one = output.read(None, Some(1), 1).unwrap();
+        assert_eq!(tail_one.text, "é");
+        assert_eq!(tail_one.start_offset, 2);
+        assert_eq!(tail_one.next_offset, 4);
 
         // Unaligned middle offset on forward read still rejects.
         assert!(output.read(Some(1), None, 1).is_err());

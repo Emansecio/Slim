@@ -667,6 +667,29 @@ async fn mcp_pool_outcome(
             v.get("resources").and_then(Value::as_bool) == Some(true)
                 || v.get("resource_templates").and_then(Value::as_bool) == Some(true)
         });
+    let mcp_may_mutate = prepared.error.is_none()
+        && mcp_allowed
+        && !is_resource_listing
+        && if super::native_mcp_direct::is_direct_mcp_call(name) {
+            !env.mcp
+                .as_ref()
+                .is_some_and(|m| m.is_direct_tool_read_only(name))
+        } else if let Some((server, tool)) = parsed_args.and_then(|v| {
+            Some((
+                v.get("server").and_then(Value::as_str)?,
+                v.get("tool").and_then(Value::as_str)?,
+            ))
+        }) {
+            !env.mcp
+                .as_ref()
+                .is_some_and(|m| m.is_tool_read_only(server, tool))
+        } else {
+            false
+        };
+    if mcp_may_mutate {
+        env.tools
+            .invalidate_after_opaque_shell(&prepared.canonical_workspace);
+    }
     let effective_secrets = super::native_mcp::render::merge_mcp_secrets(
         &env.sensitive_values,
         env.mcp.as_deref(),
@@ -1189,9 +1212,11 @@ impl Runtime {
         if result.is_err() || cancellation.is_cancelled() {
             cancellation.cancel();
             self.clear_speculative_reads();
+            self.drain_pending_lsp_syncs().await;
             cancellation.wait_for_native_work().await;
         } else {
             self.clear_speculative_reads();
+            self.drain_pending_lsp_syncs().await;
             // Managed jobs outlive a batch, but remain owned by the run.
             cancellation.wait_for_foreground_work().await;
         }
@@ -2362,7 +2387,7 @@ impl Runtime {
                 .execute_tool_call_async(invocation, prepared, next_seq)
                 .await?;
             // Queue async LSP didChange/didSave sync into `pending_lsp_syncs`;
-            // drained lazily before `code_intel`, post-edit diagnostics, or run teardown.
+            // drained before `code_intel` or at batch teardown.
             if let Some(task) =
                 self.prepare_code_intel_sync_task(cwd, invocation.name, prepared, &outcome)
             {

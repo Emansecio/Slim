@@ -259,6 +259,39 @@ impl<'de> Deserialize<'de> for OrderedArguments {
 fn render_tool_call(call: &ProviderToolCall) -> String {
     let rendered = if call.arguments.trim().is_empty() {
         String::new()
+    } else if matches!(call.name.as_str(), "codemode" | "batch_code") {
+        if let Ok(OrderedArguments(entries)) =
+            serde_json::from_str::<OrderedArguments>(&call.arguments)
+        {
+            entries
+                .iter()
+                .map(|(key, value)| {
+                    if key == "code" {
+                        if let OrderedValue::String(code) = value {
+                            if code.len() > 240 {
+                                let preview = truncate_for_summary(code, 240);
+                                let compact = OrderedValue::String(format!(
+                                    "{preview} [{}B]",
+                                    code.len()
+                                ));
+                                let mut json = String::new();
+                                write_json(&compact, &mut json);
+                                return format!("{key}={json}");
+                            }
+                        }
+                    }
+                    let mut json = String::new();
+                    write_json(value, &mut json);
+                    format!("{key}={json}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            format!(
+                "arguments={}",
+                serde_json::Value::String(truncate_for_summary(&call.arguments, 240))
+            )
+        }
     } else if let Ok(OrderedArguments(entries)) =
         serde_json::from_str::<OrderedArguments>(&call.arguments)
     {

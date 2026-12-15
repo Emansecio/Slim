@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    ensure_no_symlink_parent_components, ensure_safe_write_target, is_safe_workspace_rel_path,
-    now_ms, project_hash, remove_file_and_empty_parents, sanitize_ref_component, slim_data_root,
-    CheckpointPayload, RestoreSummary, TurnCheckpoint, CHECKPOINT_VERSION,
+    ensure_no_symlink_parent_components, ensure_no_symlink_parent_components_allowing_removed,
+    ensure_safe_write_target, is_safe_workspace_rel_path, now_ms, project_hash,
+    remove_file_and_empty_parents, sanitize_ref_component, slim_data_root, CheckpointPayload,
+    RestoreSummary, TurnCheckpoint, CHECKPOINT_VERSION,
 };
 use crate::tools::SKIP_DIR_NAMES;
 
@@ -386,15 +387,21 @@ pub(super) fn restore(
     let (restored_files, removed_files) = compute_diff_manifests(&undo_manifest, &manifest);
 
     // Pre-validate every path and verify every blob hash/size BEFORE mutating disk (`CP-2`, `CP-4`).
+    let removed_set: HashSet<&str> = removed_files.iter().map(String::as_str).collect();
     for rel in &removed_files {
         let _ = ensure_no_symlink_parent_components(&canonical_root, rel)?;
     }
-    let mut staged_restores: Vec<(String, PathBuf, Vec<u8>, Option<u32>)> =
+    let mut staged_restores: Vec<(String, Vec<u8>, Option<u32>)> =
         Vec::with_capacity(restored_files.len());
     for rel in &restored_files {
         if !is_safe_workspace_rel_path(rel) {
-            continue;
+            return Err(format!("unsafe checkpoint relative path: {rel}"));
         }
+        let _ = ensure_no_symlink_parent_components_allowing_removed(
+            &canonical_root,
+            rel,
+            &removed_set,
+        )?;
         let Some(meta) = manifest.files.get(rel) else {
             continue;
         };
@@ -404,8 +411,7 @@ pub(super) fn restore(
         if bytes.len() as u64 != meta.size || sha256_hex(&bytes) != meta.sha256 {
             return Err(format!("corrupt checkpoint blob integrity mismatch for {rel}"));
         }
-        let dest = ensure_safe_write_target(&canonical_root, rel)?;
-        staged_restores.push((rel.clone(), dest, bytes, manifest.modes.get(rel).copied()));
+        staged_restores.push((rel.clone(), bytes, manifest.modes.get(rel).copied()));
     }
 
     for rel in &removed_files {
@@ -415,8 +421,9 @@ pub(super) fn restore(
             ));
         }
     }
-    for (rel, dest, bytes, mode) in staged_restores {
+    for (rel, bytes, mode) in staged_restores {
         let write_res = (|| -> Result<(), String> {
+            let dest = ensure_safe_write_target(&canonical_root, &rel)?;
             // `write_atomic` replaces a leaf symlink atomically inside verified
             // `canonical_parent` without ever following the symlink (`CP-2`).
             write_atomic(&dest, &bytes)?;

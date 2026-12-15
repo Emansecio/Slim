@@ -534,9 +534,9 @@ pub(crate) fn present_unstructured(
         .len();
         let content_budget = budget.max_bytes.saturating_sub(max_marker_len);
         if content_budget == 0 {
-            let short_notice = "[truncated by result limit]";
-            if short_notice.len() <= budget.max_bytes {
-                return ToolPresentation::bounded(short_notice.to_owned(), 0, false);
+            const SHORT_NOTICE: &str = "[truncated by result limit]";
+            if SHORT_NOTICE.len() <= budget.max_bytes || output.len() <= SHORT_NOTICE.len() {
+                return ToolPresentation::bounded(SHORT_NOTICE.to_owned(), 0, false);
             }
             let mut end = budget.max_bytes.min(output.len());
             while end > 0 && !output.is_char_boundary(end) {
@@ -4547,13 +4547,17 @@ mod tests {
     fn unstructured_budget_shell_bool_validation_then_run_and_whitespace_patterns() {
         // NT-13: shell/codemode truncation must stay strictly within budget.max_bytes.
         let big = "line of output\n".repeat(400);
-        for max_bytes in [32usize, 80, 140, 500] {
+        for max_bytes in [10usize, 20, 32, 80, 140, 500] {
             let p = present_unstructured("shell", &big, PresentationBudget { max_bytes });
             assert!(
                 p.text.len() <= max_bytes,
                 "max_bytes={max_bytes} exceeded with len={}: {}",
                 p.text.len(),
                 p.text
+            );
+            assert!(
+                p.text.len() < big.len(),
+                "max_bytes={max_bytes} must stay shorter than input"
             );
         }
 

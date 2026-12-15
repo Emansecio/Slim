@@ -81,14 +81,21 @@ impl SummaryRequest {
             conversation,
             conversation.len().saturating_sub(keep - keep / 2),
         );
-        let bounded = if head_end >= tail_start {
+        let bounded = if conversation.len() <= CONVERSATION_BOUNDED_MARKER.len()
+            || head_end >= tail_start
+        {
             conversation.to_owned()
         } else {
-            format!(
+            let candidate = format!(
                 "{}{CONVERSATION_BOUNDED_MARKER}{}",
                 &conversation[..head_end],
                 &conversation[tail_start..]
-            )
+            );
+            if candidate.len() >= conversation.len() {
+                conversation.to_owned()
+            } else {
+                candidate
+            }
         };
         let end = self.conversation.end;
         self.conversation = self.conversation.start..self.conversation.start + bounded.len();
@@ -321,8 +328,20 @@ impl CompactionPreparation {
         turn_prefix_text: Option<&str>,
     ) -> Result<String, &'static str> {
         if self.summarizes_turn_prefix() {
+            let stripped_previous;
             let history = if self.messages_to_summarize.is_empty() {
-                self.previous_summary.as_deref().unwrap_or(NO_PRIOR_HISTORY)
+                match self.previous_summary.as_deref() {
+                    Some(previous) => {
+                        stripped_previous =
+                            super::file_ops::strip_file_operation_blocks(previous);
+                        if stripped_previous.trim().is_empty() {
+                            NO_PRIOR_HISTORY
+                        } else {
+                            stripped_previous.as_str()
+                        }
+                    }
+                    None => NO_PRIOR_HISTORY,
+                }
             } else {
                 history_text.ok_or("missing history summary")?
             };
@@ -470,8 +489,32 @@ pub fn validate_and_repair_summary(
         .iter()
         .map(String::as_str)
         .filter(|path| {
+            if summary.contains(path) {
+                return false;
+            }
+            if !path.contains('/') {
+                return true;
+            }
+            // Only accept a bare basename match when no other tracked path shares
+            // the same basename and the summary does not mention it under a
+            // different directory path.
             let basename = path.rsplit('/').next().unwrap_or(path);
-            !summary.contains(path) && (basename.is_empty() || !summary.contains(basename))
+            if basename.is_empty() {
+                return true;
+            }
+            let colliding = modified_files
+                .iter()
+                .filter(|other| other.as_str() != *path && other.rsplit('/').next() == Some(basename))
+                .count()
+                > 0;
+            if colliding {
+                return true;
+            }
+            let slash_basename = format!("/{basename}");
+            if summary.contains(&slash_basename) {
+                return true;
+            }
+            !summary.contains(basename)
         })
         .collect();
     let lower_summary = summary.to_ascii_lowercase();
@@ -494,8 +537,51 @@ pub fn validate_and_repair_summary(
     if missing_files.is_empty() && missing_todos.is_empty() {
         return summary.to_owned();
     }
+    const HEADER: &str = "### Preserved State (auto-verified)";
+    if let Some(header_pos) = summary.find(HEADER) {
+        let after_header = header_pos + HEADER.len();
+        let tail = &summary[after_header..];
+        // Skip leading blank lines right after the heading so `\n\n` after the
+        // heading does not truncate the section to empty and duplicate bullets.
+        let leading_newlines = tail.bytes().take_while(|&b| b == b'\n').count();
+        let body_start = after_header + leading_newlines;
+        let section_end = summary[body_start..]
+            .find("\n\n")
+            .map_or(summary.len(), |rel| body_start + rel);
+        let mut section = summary[after_header..section_end].to_owned();
+        if !missing_files.is_empty() {
+            if let Some(line_start) = section.find("\n- Modified files: ") {
+                let line_end = section[line_start + 1..]
+                    .find('\n')
+                    .map_or(section.len(), |rel| line_start + 1 + rel);
+                let suffix = format!(", {}", missing_files.join(", "));
+                section.insert_str(line_end, &suffix);
+            } else {
+                section.push_str("\n- Modified files: ");
+                section.push_str(&missing_files.join(", "));
+            }
+        }
+        if !missing_todos.is_empty() {
+            if let Some(line_start) = section.find("\n- Open tasks: ") {
+                let line_end = section[line_start + 1..]
+                    .find('\n')
+                    .map_or(section.len(), |rel| line_start + 1 + rel);
+                let suffix = format!("; {}", missing_todos.join("; "));
+                section.insert_str(line_end, &suffix);
+            } else {
+                section.push_str("\n- Open tasks: ");
+                section.push_str(&missing_todos.join("; "));
+            }
+        }
+        let mut repaired = String::with_capacity(summary.len() + 64);
+        repaired.push_str(&summary[..after_header]);
+        repaired.push_str(&section);
+        repaired.push_str(&summary[section_end..]);
+        return repaired;
+    }
     let mut repaired = summary.trim_end().to_owned();
-    repaired.push_str("\n\n### Preserved State (auto-verified)");
+    repaired.push_str("\n\n");
+    repaired.push_str(HEADER);
     if !missing_files.is_empty() {
         repaired.push_str("\n- Modified files: ");
         repaired.push_str(&missing_files.join(", "));
@@ -1024,5 +1110,78 @@ mod tests {
         assert!(!repaired.contains("Modified files: src/api.rs,"));
         assert!(repaired.contains("Modified files: src/config.rs"));
         assert!(repaired.contains("Open tasks: [pending] write integration test"));
+    }
+
+    #[test]
+    fn validate_and_repair_summary_is_idempotent_and_merges_without_duplicate_heading() {
+        let base = "Implemented API handler.";
+        let first = validate_and_repair_summary(
+            base,
+            &["src/api.rs".into()],
+            &["[in_progress] add tests".into()],
+        );
+        let second_same = validate_and_repair_summary(
+            &first,
+            &["src/api.rs".into()],
+            &["[in_progress] add tests".into()],
+        );
+        assert_eq!(second_same, first);
+
+        let second_new = validate_and_repair_summary(
+            &first,
+            &["src/api.rs".into(), "src/db.rs".into()],
+            &[
+                "[in_progress] add tests".into(),
+                "[pending] run lint".into(),
+            ],
+        );
+        assert_eq!(
+            second_new.matches("### Preserved State (auto-verified)").count(),
+            1
+        );
+        assert!(second_new.contains("Modified files: src/api.rs, src/db.rs"));
+        assert!(second_new.contains("Open tasks: [in_progress] add tests; [pending] run lint"));
+    }
+
+    #[test]
+    fn lote1_split_turn_strips_previous_xml_blocks_bounds_short_text_and_repairs_colliding_basenames() {
+        // C2: split-turn with empty messages_to_summarize must strip XML blocks from previous_summary.
+        let prep = CompactionPreparation {
+            first_kept_index: 2,
+            messages_to_summarize: Vec::new(),
+            turn_prefix_messages: vec![ProviderMessage::user("work")],
+            is_split_turn: true,
+            tokens_before: 1000,
+            previous_summary: Some(
+                "Prior summary.\n\n<read-files>\na.rs\n</read-files>\n\n<modified-files>\nb.rs\n</modified-files>".into(),
+            ),
+            file_ops: FileOperations::new(),
+            settings: DEFAULT_COMPACTION_SETTINGS,
+        };
+        let assembled = prep.assemble_summary(None, Some("Prefix work.")).unwrap();
+        assert!(!assembled.contains("<read-files>"), "{assembled}");
+        assert!(!assembled.contains("<modified-files>"), "{assembled}");
+        assert!(assembled.contains("Prior summary."));
+
+        // C9: bound_conversation never expands a short conversation (< 30 B) past its original length.
+        let mut req = SummaryRequest {
+            system_prompt: "sys",
+            prompt: "prefix [tiny] suffix".into(),
+            conversation: 7..13,
+            max_output_tokens: 500,
+        };
+        let orig_len = req.prompt.len();
+        req.bound_conversation(10);
+        assert_eq!(req.prompt.len(), orig_len);
+
+        // C10: colliding basenames (crates/a/src/mod.rs vs crates/b/src/mod.rs) and blank line after heading.
+        let with_blank = "Edited crates/a/src/mod.rs.\n\n### Preserved State (auto-verified)\n\n- Modified files: crates/a/src/mod.rs";
+        let repaired = validate_and_repair_summary(
+            with_blank,
+            &["crates/a/src/mod.rs".into(), "crates/b/src/mod.rs".into()],
+            &[],
+        );
+        assert!(repaired.contains("crates/b/src/mod.rs"), "{repaired}");
+        assert_eq!(repaired.matches("- Modified files:").count(), 1, "{repaired}");
     }
 }

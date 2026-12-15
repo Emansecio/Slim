@@ -194,7 +194,7 @@ struct CompactionHandleState {
     policy: CompactionPolicy,
     status: CompactionStatus,
     manual_instructions: Option<String>,
-    commits: Vec<CompactionCommit>,
+    commits: Vec<(CompactionCommit, bool)>,
     usage_anchor: Option<StoredUsageAnchor>,
     compacted: Option<CompactedHistory>,
     channel_anchors: Vec<StoredChannelAnchor>,
@@ -231,6 +231,15 @@ pub struct PersistedChannelAnchor {
     pub text: String,
 }
 
+/// Durable snapshot of the last reported provider context usage anchor.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PersistedUsageAnchor {
+    pub source: String,
+    pub context_tokens: u64,
+    pub message_index: usize,
+    pub message_fingerprint: String,
+}
+
 /// Durable prefix state (`prefix.anchors.v1`) preserved across process restarts
 /// to keep prompt-cache prefixes intact on cold resume.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -239,6 +248,10 @@ pub struct PersistedPrefixAnchors {
     pub workspace_snapshot: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channel_anchors: Vec<PersistedChannelAnchor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warm_caches: Vec<WarmCacheEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_anchor: Option<PersistedUsageAnchor>,
 }
 
 /// Tracks when a `(provider, model)` last held a warm prompt cache in this
@@ -354,6 +367,27 @@ impl CompactionHandle {
                     text: anchor.text.clone(),
                 })
                 .collect(),
+            warm_caches: {
+                let skip = state.warm_caches.len().saturating_sub(16);
+                state.warm_caches[skip..].to_vec()
+            },
+            usage_anchor: state.usage_anchor.as_ref().map(|anchor| PersistedUsageAnchor {
+                source: anchor.source.clone(),
+                context_tokens: anchor.context_tokens,
+                message_index: anchor.message_index,
+                message_fingerprint: anchor.message_fingerprint.clone(),
+            }),
+        })
+    }
+
+    /// True once this handle holds restored or live session compaction/cache state.
+    pub fn has_session_state(&self) -> bool {
+        self.with_state(|state| {
+            state.initial_workspace_snapshot.is_some()
+                || !state.channel_anchors.is_empty()
+                || !state.warm_caches.is_empty()
+                || state.usage_anchor.is_some()
+                || state.speculative.is_some()
         })
     }
 
@@ -374,6 +408,50 @@ impl CompactionHandle {
                         text: anchor.text,
                     })
                     .collect();
+            }
+            if state.warm_caches.is_empty() && !persisted.warm_caches.is_empty() {
+                state.warm_caches = persisted
+                    .warm_caches
+                    .into_iter()
+                    .filter(|entry| entry.ttl_secs > 0 && entry.cached_tokens > 0)
+                    .take(16)
+                    .collect();
+            }
+            if state.usage_anchor.is_none() {
+                if let Some(anchor) = persisted.usage_anchor {
+                    if !anchor.source.is_empty()
+                        && anchor.context_tokens > 0
+                        && !anchor.message_fingerprint.is_empty()
+                    {
+                        state.usage_anchor = Some(StoredUsageAnchor {
+                            source: anchor.source,
+                            context_tokens: anchor.context_tokens,
+                            message_index: anchor.message_index,
+                            message_fingerprint: anchor.message_fingerprint,
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn seed_warm_caches(&self, entries: Vec<WarmCacheEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        self.with_state_mut(|state| {
+            for entry in entries {
+                if entry.ttl_secs == 0 || entry.cached_tokens == 0 {
+                    continue;
+                }
+                state
+                    .warm_caches
+                    .retain(|existing| !(existing.provider == entry.provider && existing.model == entry.model));
+                state.warm_caches.push(entry);
+            }
+            if state.warm_caches.len() > 32 {
+                let excess = state.warm_caches.len() - 32;
+                state.warm_caches.drain(..excess);
             }
         });
     }
@@ -418,6 +496,10 @@ impl CompactionHandle {
                 ttl_secs,
                 cached_tokens,
             });
+            if state.warm_caches.len() > 32 {
+                let excess = state.warm_caches.len() - 32;
+                state.warm_caches.drain(..excess);
+            }
         });
     }
 
@@ -425,7 +507,7 @@ impl CompactionHandle {
     pub fn warm_cache_ttl_secs(provider: &str) -> u64 {
         match provider {
             "anthropic" => 3600,
-            "openai-compatible" | "openai-codex" => 24 * 3600,
+            "openai-compatible" => 24 * 3600,
             _ => 300,
         }
     }
@@ -453,29 +535,30 @@ impl CompactionHandle {
     }
 
     pub fn warm_caches(&self, now_unix_secs: u64) -> Vec<WarmCacheEntry> {
-        self.with_state_mut(|state| {
+        self.with_state(|state| {
             state
                 .warm_caches
-                .retain(|entry| entry.last_hit_unix_secs.saturating_add(entry.ttl_secs) > now_unix_secs);
-            state.warm_caches.clone()
+                .iter()
+                .filter(|entry| entry.last_hit_unix_secs.saturating_add(entry.ttl_secs) > now_unix_secs)
+                .cloned()
+                .collect()
         })
     }
 
     pub fn has_warm_cache(&self, provider: &str, model: &str, now_unix_secs: u64) -> bool {
-        self.with_state_mut(|state| {
-            state
-                .warm_caches
-                .retain(|entry| entry.last_hit_unix_secs.saturating_add(entry.ttl_secs) > now_unix_secs);
-            state
-                .warm_caches
-                .iter()
-                .any(|entry| entry.provider == provider && entry.model == model)
+        self.with_state(|state| {
+            state.warm_caches.iter().any(|entry| {
+                entry.provider == provider
+                    && entry.model == model
+                    && entry.last_hit_unix_secs.saturating_add(entry.ttl_secs) > now_unix_secs
+            })
         })
     }
 
     /// True when the active cached prefix exceeds 50k tokens and the session has
-    /// been idle for at least 3 minutes on this provider/model, making a 1h TTL
-    /// breakpoint worthwhile on the next Anthropic request.
+    /// been idle for at least 3 minutes on this provider/model (while still
+    /// within the cache TTL), making a 1h TTL breakpoint worthwhile on the next
+    /// Anthropic request.
     pub fn should_promote_1h_ttl(
         &self,
         provider: &str,
@@ -493,7 +576,7 @@ impl CompactionHandle {
                 .filter(|entry| entry.provider == provider && entry.model == model)
                 .any(|entry| {
                     let idle = now_unix_secs.saturating_sub(entry.last_hit_unix_secs);
-                    idle >= 180
+                    idle >= 180 && idle < entry.ttl_secs
                 })
         })
     }
@@ -546,6 +629,16 @@ impl CompactionHandle {
         })
     }
 
+    pub fn export_failed_fast_models(&self) -> Vec<(String, String)> {
+        self.with_state(|state| state.failed_fast_models.iter().cloned().collect())
+    }
+
+    pub fn seed_failed_fast_models(&self, entries: impl IntoIterator<Item = (String, String)>) {
+        self.with_state_mut(|state| {
+            state.failed_fast_models.extend(entries);
+        });
+    }
+
     pub fn store_speculative(&self, entry: SpeculativeCompaction) {
         self.with_state_mut(|state| {
             state.speculative = Some(entry);
@@ -591,10 +684,10 @@ impl CompactionHandle {
         })
     }
 
-    /// Consumes a speculative compaction covering an earlier prefix of
-    /// `messages` (`0..spec.first_kept_index`, where `spec.first_kept_index < target_first_kept`)
-    /// so compaction only has to summarize the small trailing delta.
-    pub fn take_partial_speculative(
+    /// Peeks a speculative compaction covering an earlier prefix of `messages`
+    /// without consuming it so a failed/cancelled incremental summary does not
+    /// discard precomputed work.
+    pub fn peek_partial_speculative(
         &self,
         messages: &[ProviderMessage],
         target_first_kept: usize,
@@ -608,10 +701,35 @@ impl CompactionHandle {
         }
         let prefix_fp =
             canonical_prefix_fingerprint(&messages[..candidate.first_kept_index]);
-        if prefix_fp != candidate.canonical_prefix_fingerprint {
-            return None;
-        }
-        self.with_state_mut(|state| state.speculative.take())
+        (prefix_fp == candidate.canonical_prefix_fingerprint).then_some(candidate)
+    }
+
+    /// Consumes a speculative compaction covering an earlier prefix of
+    /// `messages` (`0..spec.first_kept_index`, where `spec.first_kept_index < target_first_kept`)
+    /// so compaction only has to summarize the small trailing delta.
+    pub fn take_partial_speculative(
+        &self,
+        messages: &[ProviderMessage],
+        target_first_kept: usize,
+    ) -> Option<SpeculativeCompaction> {
+        self.take_partial_speculative_with_hook(messages, target_first_kept, || {})
+    }
+
+    fn take_partial_speculative_with_hook(
+        &self,
+        messages: &[ProviderMessage],
+        target_first_kept: usize,
+        between_peek_and_take: impl FnOnce(),
+    ) -> Option<SpeculativeCompaction> {
+        let candidate = self.peek_partial_speculative(messages, target_first_kept)?;
+        between_peek_and_take();
+        self.with_state_mut(|state| {
+            let still_matches = state.speculative.as_ref().is_some_and(|spec| {
+                spec.first_kept_index == candidate.first_kept_index
+                    && spec.canonical_prefix_fingerprint == candidate.canonical_prefix_fingerprint
+            });
+            still_matches.then(|| state.speculative.take()).flatten()
+        })
     }
 
     pub fn invalidate_speculative(&self) {
@@ -662,21 +780,32 @@ impl CompactionHandle {
         messages: &[ProviderMessage],
         mode: crate::OperatingMode,
     ) -> Vec<(usize, String)> {
-        self.with_state_mut(|state| {
-            state.channel_anchors.retain(|anchor| {
-                anchor.mode == mode
-                    && messages.get(anchor.message_index).is_some_and(|message| {
-                        message.role == "user"
-                            && compaction_prefix_fingerprint(std::slice::from_ref(message))
-                                == anchor.message_fingerprint
-                    })
+        let snapshot = self.with_state(|state| state.channel_anchors.clone());
+        let mut kept_indices = Vec::with_capacity(snapshot.len());
+        let mut matched = Vec::with_capacity(snapshot.len());
+        for anchor in &snapshot {
+            let valid = anchor.mode == mode
+                && messages.get(anchor.message_index).is_some_and(|message| {
+                    message.role == "user"
+                        && compaction_prefix_fingerprint(std::slice::from_ref(message))
+                            == anchor.message_fingerprint
+                });
+            if valid {
+                kept_indices.push((anchor.message_index, anchor.message_fingerprint.clone()));
+                matched.push((anchor.message_index, anchor.text.clone()));
+            }
+        }
+        if kept_indices.len() != snapshot.len() {
+            self.with_state_mut(|state| {
+                state.channel_anchors.retain(|anchor| {
+                    anchor.mode == mode
+                        && kept_indices.iter().any(|(idx, fp)| {
+                            *idx == anchor.message_index && fp == &anchor.message_fingerprint
+                        })
+                });
             });
-            state
-                .channel_anchors
-                .iter()
-                .map(|anchor| (anchor.message_index, anchor.text.clone()))
-                .collect()
-        })
+        }
+        matched
     }
 
     /// Returns remembered anchors regardless of historical mode transitions,
@@ -685,40 +814,89 @@ impl CompactionHandle {
         &self,
         messages: &[ProviderMessage],
     ) -> Vec<(usize, String)> {
-        self.with_state_mut(|state| {
-            state.channel_anchors.retain(|anchor| {
+        let snapshot = self.with_state(|state| state.channel_anchors.clone());
+        let mut kept_indices = Vec::with_capacity(snapshot.len());
+        let mut matched = Vec::with_capacity(snapshot.len());
+        for anchor in &snapshot {
+            let valid = messages.get(anchor.message_index).is_some_and(|message| {
+                message.role == "user"
+                    && compaction_prefix_fingerprint(std::slice::from_ref(message))
+                        == anchor.message_fingerprint
+            });
+            if valid {
+                kept_indices.push((anchor.message_index, anchor.message_fingerprint.clone()));
+                matched.push((anchor.message_index, anchor.text.clone()));
+            }
+        }
+        if kept_indices.len() != snapshot.len() {
+            self.with_state_mut(|state| {
+                state.channel_anchors.retain(|anchor| {
+                    kept_indices.iter().any(|(idx, fp)| {
+                        *idx == anchor.message_index && fp == &anchor.message_fingerprint
+                    })
+                });
+            });
+        }
+        matched
+    }
+
+    /// Non-mutating variant of [`Self::channel_anchors`] for read-only callers
+    /// (keep-alive pings, speculative compaction) so they never evict anchors.
+    pub fn channel_anchors_readonly(
+        &self,
+        messages: &[ProviderMessage],
+        mode: crate::OperatingMode,
+    ) -> Vec<(usize, String)> {
+        let snapshot = self.with_state(|state| state.channel_anchors.clone());
+        snapshot
+            .into_iter()
+            .filter(|anchor| {
+                anchor.mode == mode
+                    && messages.get(anchor.message_index).is_some_and(|message| {
+                        message.role == "user"
+                            && compaction_prefix_fingerprint(std::slice::from_ref(message))
+                                == anchor.message_fingerprint
+                    })
+            })
+            .map(|anchor| (anchor.message_index, anchor.text))
+            .collect()
+    }
+
+    /// Non-mutating variant of [`Self::channel_anchors_preserving_modes`].
+    pub fn channel_anchors_preserving_modes_readonly(
+        &self,
+        messages: &[ProviderMessage],
+    ) -> Vec<(usize, String)> {
+        let snapshot = self.with_state(|state| state.channel_anchors.clone());
+        snapshot
+            .into_iter()
+            .filter(|anchor| {
                 messages.get(anchor.message_index).is_some_and(|message| {
                     message.role == "user"
                         && compaction_prefix_fingerprint(std::slice::from_ref(message))
                             == anchor.message_fingerprint
                 })
-            });
-            state
-                .channel_anchors
-                .iter()
-                .map(|anchor| (anchor.message_index, anchor.text.clone()))
-                .collect()
-        })
+            })
+            .map(|anchor| (anchor.message_index, anchor.text))
+            .collect()
     }
 
     pub fn export_channel_anchors(
         &self,
         messages: &[ProviderMessage],
     ) -> Vec<(usize, crate::OperatingMode, String)> {
-        self.with_state(|state| {
-            state
-                .channel_anchors
-                .iter()
-                .filter(|anchor| {
-                    messages.get(anchor.message_index).is_some_and(|message| {
-                        message.role == "user"
-                            && compaction_prefix_fingerprint(std::slice::from_ref(message))
-                                == anchor.message_fingerprint
-                    })
+        let snapshot = self.with_state(|state| state.channel_anchors.clone());
+        snapshot
+            .into_iter()
+            .filter(|anchor| {
+                messages.get(anchor.message_index).is_some_and(|message| {
+                    message.role == "user"
+                        && compaction_prefix_fingerprint(std::slice::from_ref(message))
+                            == anchor.message_fingerprint
                 })
-                .map(|anchor| (anchor.message_index, anchor.mode, anchor.text.clone()))
-                .collect()
-        })
+            })
+            .map(|anchor| (anchor.message_index, anchor.mode, anchor.text))
+            .collect()
     }
 
     pub fn seed_channel_anchors(
@@ -766,21 +944,43 @@ impl CompactionHandle {
     }
 
     pub fn commit_detailed(&self, commit: CompactionCommit) {
+        self.commit_detailed_with_persisted(commit, false);
+    }
+
+    pub fn commit_detailed_with_persisted(&self, commit: CompactionCommit, persisted: bool) {
         self.with_state_mut(|state| {
             state.status = CompactionStatus::Applied;
-            state.commits.push(commit);
+            state.commits.push((commit, persisted));
         });
     }
 
     pub fn take_commits(&self) -> Vec<CompactionCommit> {
-        self.with_state_mut(|state| std::mem::take(&mut state.commits))
+        self.with_state_mut(|state| {
+            std::mem::take(&mut state.commits)
+                .into_iter()
+                .map(|(commit, _)| commit)
+                .collect()
+        })
     }
 
-    pub fn request_manual(&self, instructions: impl Into<String>) -> Result<(), &'static str> {
+    /// Drains all commits from the handle, returning only those not already
+    /// durably appended mid-run by `ManualRunJournal`.
+    pub fn take_unpersisted_commits(&self) -> Vec<CompactionCommit> {
+        self.with_state_mut(|state| {
+            std::mem::take(&mut state.commits)
+                .into_iter()
+                .filter_map(|(commit, persisted)| (!persisted).then_some(commit))
+                .collect()
+        })
+    }
+
+    pub fn request_manual(&self, instructions: impl Into<String>) -> Result<(), String> {
         let instructions = instructions.into();
         let max_bytes = self.policy().manual_instructions_max_bytes;
         if instructions.len() > max_bytes {
-            return Err("manual compaction instructions exceed 4 KiB");
+            return Err(format!(
+                "manual compaction instructions exceed {max_bytes} bytes"
+            ));
         }
         self.with_state_mut(|state| state.manual_instructions = Some(instructions));
         Ok(())
@@ -803,14 +1003,14 @@ impl CompactionHandle {
         messages: &[ProviderMessage],
         anchor: UsageAnchor,
     ) {
-        let Some(message) = messages.get(anchor.message_index) else {
+        let Some(_message) = messages.get(anchor.message_index) else {
             return;
         };
         let stored = StoredUsageAnchor {
             source: source.to_owned(),
             context_tokens: anchor.context_tokens,
             message_index: anchor.message_index,
-            message_fingerprint: compaction_prefix_fingerprint(std::slice::from_ref(message)),
+            message_fingerprint: compaction_prefix_fingerprint(&messages[..=anchor.message_index]),
         };
         self.with_state_mut(|state| state.usage_anchor = Some(stored));
     }
@@ -827,7 +1027,7 @@ impl CompactionHandle {
         let message = messages.get(stored.message_index)?;
         let valid = message.role == "assistant"
             && source.is_none_or(|source| source == stored.source)
-            && compaction_prefix_fingerprint(std::slice::from_ref(message))
+            && compaction_prefix_fingerprint(&messages[..=stored.message_index])
                 == stored.message_fingerprint;
         valid.then_some(UsageAnchor {
             message_index: stored.message_index,
@@ -841,12 +1041,12 @@ impl CompactionHandle {
 
     /// Records the history a compaction just produced.
     pub fn mark_compacted(&self, messages: &[ProviderMessage]) {
-        let Some(last) = messages.last() else {
+        if messages.is_empty() {
             return;
-        };
+        }
         let marker = CompactedHistory {
             len: messages.len(),
-            last_message_fingerprint: compaction_prefix_fingerprint(std::slice::from_ref(last)),
+            last_message_fingerprint: compaction_prefix_fingerprint(messages),
         };
         self.with_state_mut(|state| {
             state.compacted = Some(marker);
@@ -861,10 +1061,7 @@ impl CompactionHandle {
             return false;
         };
         messages.len() == marker.len
-            && messages.last().is_some_and(|last| {
-                compaction_prefix_fingerprint(std::slice::from_ref(last))
-                    == marker.last_message_fingerprint
-            })
+            && compaction_prefix_fingerprint(messages) == marker.last_message_fingerprint
     }
 
     fn with_state<T>(&self, read: impl FnOnce(&CompactionHandleState) -> T) -> T {
@@ -1057,12 +1254,12 @@ fn fingerprint_messages<'a>(messages: impl Iterator<Item = &'a ProviderMessage>)
             hasher.update(id.as_bytes());
         }
         hasher.update([0]);
-        for call in &message.tool_calls {
+        for (idx, call) in message.tool_calls.iter().enumerate() {
             hasher.update(call.id.as_bytes());
             hasher.update([0]);
             hasher.update(call.name.as_bytes());
             hasher.update([0]);
-            hasher.update(journaled_text(&call.arguments).as_bytes());
+            hasher.update(journaled_text(message.recorded_tool_call_arguments(idx)).as_bytes());
             hasher.update([0xfe]);
         }
         for block in &message.content_blocks {
@@ -1308,5 +1505,161 @@ a.rs",
         let json = serde_json::to_string(&handle.export_speculative().unwrap()).unwrap();
         let decoded: SpeculativeCompaction = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, spec);
+    }
+
+    #[test]
+    fn warm_caches_persist_and_readonly_anchors_never_mutate_handle() {
+        let handle = CompactionHandle::default();
+        assert_eq!(CompactionHandle::warm_cache_ttl_secs("anthropic"), 3600);
+        assert_eq!(CompactionHandle::warm_cache_ttl_secs("openai-compatible"), 24 * 3600);
+        assert_eq!(CompactionHandle::warm_cache_ttl_secs("openai-codex"), 300);
+
+        handle.record_warm_cache("anthropic", "claude-opus-4-7", 2_000, 3600, 42_000);
+        let messages = vec![ProviderMessage::user("first")];
+        handle.record_channel_anchor(&messages, 0, crate::OperatingMode::Auto, "stanza-auto".into());
+        // Read-only lookup for another mode must NOT delete the stored Auto anchor.
+        assert!(handle
+            .channel_anchors_readonly(&messages, crate::OperatingMode::Plan)
+            .is_empty());
+        assert_eq!(
+            handle.channel_anchors_readonly(&messages, crate::OperatingMode::Auto),
+            vec![(0, "stanza-auto".to_owned())]
+        );
+
+        let exported = handle.export_prefix_anchors();
+        assert_eq!(exported.warm_caches.len(), 1);
+        let restored = CompactionHandle::default();
+        restored.restore_prefix_anchors(exported);
+        assert!(restored.has_warm_cache("anthropic", "claude-opus-4-7", 3_000));
+    }
+
+    #[test]
+    fn lote1_warm_cache_non_destructive_ttl_promo_bounds_and_prefix_anchors() {
+        // C4: has_warm_cache must not erase expired entries before warm_cache_expired checks them,
+        // and should_promote_1h_ttl must reject already-expired caches.
+        let handle = CompactionHandle::default();
+        handle.record_warm_cache("anthropic", "claude-opus-4-7", 1_000, 300, 55_000);
+        assert!(!handle.has_warm_cache("anthropic", "claude-opus-4-7", 1_400));
+        assert!(handle.warm_cache_expired("anthropic", "claude-opus-4-7", 1_400));
+        assert!(!handle.should_promote_1h_ttl("anthropic", "claude-opus-4-7", 60_000, 1_400));
+
+        // C6: usage_anchor invalidates when an earlier message before anchor.message_index mutates.
+        let mut msgs = vec![
+            ProviderMessage::user("original prefix"),
+            ProviderMessage::assistant("reply", Vec::new()),
+        ];
+        handle.record_usage_anchor(
+            "anthropic/claude",
+            &msgs,
+            UsageAnchor {
+                message_index: 1,
+                context_tokens: 5_000,
+            },
+        );
+        assert!(handle.usage_anchor(Some("anthropic/claude"), &msgs).is_some());
+        msgs[0] = ProviderMessage::user("mutated prefix");
+        assert!(handle.usage_anchor(Some("anthropic/claude"), &msgs).is_none());
+
+        // P9a: request_manual error message reports configured manual_instructions_max_bytes.
+        let custom = CompactionHandle::new(CompactionPolicy {
+            manual_instructions_max_bytes: 16,
+            ..CompactionPolicy::default()
+        });
+        let err = custom.request_manual("x".repeat(32)).unwrap_err();
+        assert!(err.contains("16"), "expected configured limit in error: {err}");
+    }
+
+    #[test]
+    fn lote4_usage_anchor_persists_and_unpersisted_commits_filter() {
+        let handle = CompactionHandle::default();
+        assert!(!handle.has_session_state());
+        let msgs = vec![
+            ProviderMessage::user("hello"),
+            ProviderMessage::assistant("world", Vec::new()),
+        ];
+        handle.record_usage_anchor(
+            "anthropic/claude-opus-4-7",
+            &msgs,
+            UsageAnchor {
+                message_index: 1,
+                context_tokens: 12_345,
+            },
+        );
+        assert!(handle.has_session_state());
+        let exported = handle.export_prefix_anchors();
+        assert!(exported.usage_anchor.is_some());
+
+        let restored = CompactionHandle::default();
+        restored.restore_prefix_anchors(exported);
+        assert!(restored.has_session_state());
+        let anchor = restored
+            .usage_anchor(Some("anthropic/claude-opus-4-7"), &msgs)
+            .expect("usage anchor round-tripped");
+        assert_eq!(anchor.context_tokens, 12_345);
+        assert_eq!(anchor.message_index, 1);
+
+        let dummy = CompactionCommit {
+            summary: "## Goal\nok".into(),
+            canonical_prefix_fingerprint: "0123456789abcdef".into(),
+            first_kept_index: 1,
+            tokens_before: 100,
+            tokens_after: 50,
+            input_tokens: 10,
+            output_tokens: 5,
+            duration_ms: 1,
+            reason: CompactionReason::Manual,
+            read_files: Vec::new(),
+            modified_files: Vec::new(),
+        };
+        restored.commit_detailed_with_persisted(dummy.clone(), true);
+        restored.commit_detailed_with_persisted(dummy.clone(), false);
+        let unpersisted = restored.take_unpersisted_commits();
+        assert_eq!(unpersisted.len(), 1);
+    }
+
+    #[test]
+    fn take_partial_speculative_rejects_toctou_slot_change_between_peek_and_take() {
+        let messages = vec![
+            ProviderMessage::user("u1"),
+            ProviderMessage::assistant("a1", Vec::new()),
+            ProviderMessage::user("u2"),
+            ProviderMessage::assistant("a2", Vec::new()),
+            ProviderMessage::user("u3"),
+        ];
+        let handle = CompactionHandle::default();
+        let spec_a = SpeculativeCompaction {
+            canonical_prefix_fingerprint: canonical_prefix_fingerprint(&messages[..2]),
+            first_kept_index: 2,
+            summary: "older partial".into(),
+            read_files: Vec::new(),
+            modified_files: Vec::new(),
+            tokens_before: 100,
+            input_tokens: 10,
+            output_tokens: 5,
+            created_at_unix_secs: 1,
+        };
+        let spec_b = SpeculativeCompaction {
+            canonical_prefix_fingerprint: canonical_prefix_fingerprint(&messages[..3]),
+            first_kept_index: 3,
+            summary: "newer partial".into(),
+            read_files: Vec::new(),
+            modified_files: Vec::new(),
+            tokens_before: 150,
+            input_tokens: 15,
+            output_tokens: 8,
+            created_at_unix_secs: 2,
+        };
+        handle.store_speculative(spec_a);
+
+        // Slot changes between peek and take: must return None and preserve spec_b.
+        let taken = handle.take_partial_speculative_with_hook(&messages, 4, || {
+            handle.store_speculative(spec_b.clone());
+        });
+        assert!(taken.is_none());
+        assert_eq!(handle.export_speculative(), Some(spec_b.clone()));
+
+        // Without concurrent change, take_partial_speculative consumes spec_b cleanly.
+        assert_eq!(handle.take_partial_speculative(&messages, 4), Some(spec_b));
+        assert!(handle.export_speculative().is_none());
     }
 }

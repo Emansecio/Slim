@@ -22,21 +22,50 @@ pub(crate) const ESTIMATED_ATTACHMENT_CHARS: u64 = 4800;
 /// reasoning text, tool-call names and arguments, plus 4800 characters per
 /// attachment. There is no per-message overhead.
 pub fn estimate_tokens(message: &ProviderMessage) -> u64 {
-    let mut chars = message.content.chars().count() as u64;
+    collect_message_chars(message, |_| ESTIMATED_ATTACHMENT_CHARS).div_ceil(4)
+}
+
+/// Characters of one message as a provider request carries them: text,
+/// content blocks, tool calls and reasoning, plus the serialized payload of
+/// each attachment (quotes included). The runtime discounts the image payload
+/// back to [`ESTIMATED_ATTACHMENT_CHARS`], so adapters whose wire is not a
+/// JSON body can count the same basis the compaction estimate uses.
+pub(crate) fn estimate_message_request_chars(message: &ProviderMessage) -> u64 {
+    collect_message_chars(message, |data| data.len() as u64 + 2)
+}
+
+fn collect_message_chars(
+    message: &ProviderMessage,
+    mut attachment_chars: impl FnMut(&str) -> u64,
+) -> u64 {
+    // Use UTF-8 byte length: identical to char count for ASCII, and tracks
+    // 3-4 byte CJK/emoji scripts far closer to real BPE token counts.
+    let mut chars = message.content.len() as u64;
     for block in &message.content_blocks {
         match block {
-            ProviderContentBlock::Text(text) => chars += text.chars().count() as u64,
-            ProviderContentBlock::Image { .. }
-            | ProviderContentBlock::Audio { .. }
-            | ProviderContentBlock::File { .. } => chars += ESTIMATED_ATTACHMENT_CHARS,
+            ProviderContentBlock::Text(text) => chars += text.len() as u64,
+            ProviderContentBlock::Image { data, .. }
+            | ProviderContentBlock::Audio { data, .. }
+            | ProviderContentBlock::File { data, .. } => chars += attachment_chars(data),
             ProviderContentBlock::Unsupported { .. } => {}
         }
     }
     for call in &message.tool_calls {
-        chars += (call.name.chars().count() + call.arguments.chars().count()) as u64;
+        chars += (call.name.len() + call.arguments.len()) as u64;
     }
     if let Some(reasoning) = &message.chat_reasoning {
-        chars += reasoning.content.chars().count() as u64;
+        chars += reasoning.content.len() as u64;
+        for detail in &reasoning.details {
+            if let Some(text) = detail
+                .get("text")
+                .or_else(|| detail.get("summary"))
+                .and_then(serde_json::Value::as_str)
+            {
+                chars += text.len() as u64;
+            } else if let Some(opaque) = detail.get("data").and_then(serde_json::Value::as_str) {
+                chars += (opaque.len() as u64).min(ESTIMATED_ATTACHMENT_CHARS * 4) / 2;
+            }
+        }
     }
     for reasoning in &message.responses_reasoning {
         if let Some(thinking) = reasoning
@@ -44,7 +73,7 @@ pub fn estimate_tokens(message: &ProviderMessage) -> u64 {
             .get("thinking")
             .and_then(serde_json::Value::as_str)
         {
-            chars += thinking.chars().count() as u64;
+            chars += thinking.len() as u64;
         } else if let Some(summary) = reasoning
             .item
             .get("summary")
@@ -52,22 +81,38 @@ pub fn estimate_tokens(message: &ProviderMessage) -> u64 {
         {
             for part in summary {
                 if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
-                    chars += text.chars().count() as u64;
+                    chars += text.len() as u64;
                 }
             }
         }
+        if let Some(encrypted) = reasoning
+            .item
+            .get("encrypted_content")
+            .or_else(|| reasoning.item.get("data"))
+            .and_then(serde_json::Value::as_str)
+        {
+            chars += (encrypted.len() as u64).min(ESTIMATED_ATTACHMENT_CHARS * 4) / 2;
+        }
     }
-    chars.div_ceil(4)
+    chars
+}
+
+/// Characters of the system prompt and the tool schemas, which the message
+/// estimate does not cover. Used only when no provider usage anchors the
+/// estimate.
+pub(crate) fn estimate_system_and_tools_chars(
+    system_prompt: &str,
+    tools: &[serde_json::Value],
+) -> u64 {
+    let tool_chars: u64 = tools.iter().map(json_chars).sum();
+    (system_prompt.chars().count() as u64).saturating_add(tool_chars)
 }
 
 /// Estimated tokens of the system prompt and the tool schemas, which the
 /// message estimate does not cover. Used only when no provider usage anchors
 /// the estimate.
 pub fn estimate_system_and_tools_tokens(system_prompt: &str, tools: &[serde_json::Value]) -> u64 {
-    let tool_chars: u64 = tools.iter().map(json_chars).sum();
-    (system_prompt.chars().count() as u64)
-        .saturating_add(tool_chars)
-        .div_ceil(4)
+    estimate_system_and_tools_chars(system_prompt, tools).div_ceil(4)
 }
 
 /// Characters of the compact JSON text of `value` (what `to_string()` would
@@ -524,5 +569,24 @@ mod tests {
     #[test]
     fn a_reserve_beyond_the_window_always_compacts() {
         assert!(should_compact(0, 8_000, &settings(true, 16_384)));
+    }
+
+    #[test]
+    fn estimates_non_ascii_and_opaque_reasoning_non_zero() {
+        // C7: CJK characters (3 UTF-8 bytes each) score closer to BPE than chars/4.
+        let cjk = ProviderMessage::user("你好世界".repeat(10)); // 40 chars, 120 UTF-8 bytes
+        assert_eq!(estimate_tokens(&cjk), 30);
+
+        let mut msg = ProviderMessage::assistant("ok", Vec::new());
+        msg.responses_reasoning
+            .push(crate::provider::ResponsesReasoning::responses_item(
+                1,
+                "m".into(),
+                serde_json::json!({
+                    "type": "reasoning",
+                    "encrypted_content": "A".repeat(400),
+                }),
+            ));
+        assert!(estimate_tokens(&msg) > estimate_tokens(&ProviderMessage::assistant("ok", Vec::new())));
     }
 }

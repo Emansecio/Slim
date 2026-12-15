@@ -173,10 +173,16 @@ pub fn rebuild_provider_history(records: &[DurableRecord]) -> Result<RebuiltHist
     // kept only while the checkpoints so far could be the old writer's.
     let mut legacy: Vec<LegacyView> = Vec::new();
     let mut skipped = Vec::new();
-    for checkpoint in records.iter().filter_map(|record| match record {
-        DurableRecord::Compaction { checkpoint, .. } => Some(checkpoint),
-        _ => None,
-    }) {
+    let checkpoints: Vec<&CompactionCheckpoint> = records
+        .iter()
+        .filter_map(|record| match record {
+            DurableRecord::Compaction { checkpoint, .. } => Some(checkpoint),
+            _ => None,
+        })
+        .collect();
+    let total_checkpoints = checkpoints.len();
+    for (cp_idx, checkpoint) in checkpoints.into_iter().enumerate() {
+        let has_more_checkpoints = cp_idx + 1 < total_checkpoints;
         let mut skip = |reason| {
             skipped.push(SkippedCheckpoint {
                 checkpoint_id: checkpoint.checkpoint_id.clone(),
@@ -219,18 +225,28 @@ pub fn rebuild_provider_history(records: &[DurableRecord]) -> Result<RebuiltHist
             };
             Some(legacy.swap_remove(found))
         };
-        let next_legacy = match (&legacy_source, applied.is_none()) {
-            (Some(view), _) => legacy_views_after(&view.history, &view.ids, checkpoint),
-            (None, true) => legacy_views_after(&history, &entry_ids, checkpoint),
-            (None, false) => Vec::new(),
+        // Only construct legacy compatibility views when another checkpoint
+        // actually follows; avoids 2× deep clones of the entire tail on the final checkpoint.
+        let next_legacy = if has_more_checkpoints {
+            match (&legacy_source, applied.is_none()) {
+                (Some(view), _) => legacy_views_after(&view.history, &view.ids, checkpoint),
+                (None, true) => legacy_views_after(&history, &entry_ids, checkpoint),
+                (None, false) => Vec::new(),
+            }
+        } else {
+            Vec::new()
         };
-        let mut restored = vec![compaction_summary_message(&checkpoint.summary)];
-        let mut restored_ids = vec![None];
-        restored.extend(history[anchor_index..].iter().cloned());
-        rewrite_stale_duplicate_pointers(&mut restored[1..]);
-        restored_ids.extend(entry_ids[anchor_index..].iter().cloned());
-        history = restored;
-        entry_ids = restored_ids;
+        // Rewrite history and entry_ids in place via `drain` (zero deep clones of kept tail).
+        if anchor_index > 0 {
+            history[anchor_index - 1] = compaction_summary_message(&checkpoint.summary);
+            history.drain(..anchor_index - 1);
+            entry_ids[anchor_index - 1] = None;
+            entry_ids.drain(..anchor_index - 1);
+        } else {
+            history.insert(0, compaction_summary_message(&checkpoint.summary));
+            entry_ids.insert(0, None);
+        }
+        rewrite_stale_duplicate_pointers(&mut history[1..]);
         legacy = next_legacy;
         applied = Some(checkpoint);
     }

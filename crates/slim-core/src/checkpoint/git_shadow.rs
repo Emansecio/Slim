@@ -446,6 +446,7 @@ pub(super) fn fresh_tree_for_tests(repo_root: &Path) -> Result<String, String> {
 #[derive(Clone)]
 struct CachedShadowTree {
     fs_epoch: u64,
+    any_fsevent_epoch: u64,
     git_dirty_epoch: u64,
     head_stamp: Option<(u64, u64, u32)>,
     index_stamp: Option<(u64, u64, u32)>,
@@ -529,10 +530,12 @@ pub(super) fn capture(
 
     let cached_tree = daemon.as_ref().and_then(|d| {
         let fs_epoch = d.fs_epoch();
+        let any_fsevent_epoch = d.any_fsevent_epoch();
         let git_dirty_epoch = d.git_dirty_epoch();
         let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
         guard.get(repo_root).and_then(|entry| {
             (entry.fs_epoch == fs_epoch
+                && entry.any_fsevent_epoch == any_fsevent_epoch
                 && entry.git_dirty_epoch == git_dirty_epoch
                 && entry.head_stamp == head_stamp
                 && entry.index_stamp == index_stamp)
@@ -545,10 +548,13 @@ pub(super) fn capture(
         None => {
             let pre_epochs = daemon
                 .as_ref()
-                .map(|d| (d.fs_epoch(), d.git_dirty_epoch()));
+                .map(|d| (d.fs_epoch(), d.any_fsevent_epoch(), d.git_dirty_epoch()));
             let sha = write_transient_tree(repo_root)?;
-            if let (Some(d), Some((fs_e, git_e))) = (&daemon, pre_epochs) {
-                if d.fs_epoch() == fs_e && d.git_dirty_epoch() == git_e {
+            if let (Some(d), Some((fs_e, any_e, git_e))) = (&daemon, pre_epochs) {
+                if d.fs_epoch() == fs_e
+                    && d.any_fsevent_epoch() == any_e
+                    && d.git_dirty_epoch() == git_e
+                {
                     let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
                     if guard.len() >= 32 {
                         guard.clear();
@@ -557,6 +563,7 @@ pub(super) fn capture(
                         repo_root.to_path_buf(),
                         CachedShadowTree {
                             fs_epoch: fs_e,
+                            any_fsevent_epoch: any_e,
                             git_dirty_epoch: git_e,
                             head_stamp,
                             index_stamp,

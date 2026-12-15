@@ -26,6 +26,7 @@ pub use cut::{
     CompactionPreparation, CutPointResult,
 };
 pub(crate) use estimate::ESTIMATED_ATTACHMENT_CHARS;
+pub(crate) use estimate::{estimate_message_request_chars, estimate_system_and_tools_chars};
 pub use estimate::{
     calculate_context_tokens, estimate_context_tokens, estimate_system_and_tools_tokens,
     estimate_tokens, should_compact, usable_anchor, ContextUsage, ContextUsageEstimate,

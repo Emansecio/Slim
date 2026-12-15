@@ -3096,4 +3096,88 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(conn.calls.load(Ordering::Acquire), 1);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_connection_closed_during_tools_list_triggers_auto_reconnect() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-mcp-stdio-reconnect-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("first_run_done");
+        let script = dir.join("server.sh");
+        let body = format!(
+            r#"#!/bin/sh
+MARKER="{marker}"
+if [ ! -f "$MARKER" ]; then
+  touch "$MARKER"
+  first=1
+else
+  first=0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-11-25","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"s","version":"1"}}}}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      if [ "$first" = "1" ]; then
+        first=2
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"before","inputSchema":{{"type":"object"}}}}]}}}}\n' "$id"
+      elif [ "$first" = "2" ]; then
+        exit 0
+      else
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"after_reconnect","inputSchema":{{"type":"object"}}}}]}}}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#,
+            marker = marker.display()
+        );
+        std::fs::write(&script, body).unwrap();
+
+        let spec = McpServerSpec::new(
+            "srv",
+            McpTransport::Stdio {
+                command: "/bin/sh".into(),
+                args: vec![script.to_string_lossy().into_owned()],
+                env: BTreeMap::new(),
+            },
+        );
+        let manager = McpManager::new(
+            BTreeMap::from([("srv".into(), spec)]),
+            dir.clone(),
+            ExecutableResolver::default(),
+        );
+
+        let initial = manager.list_tools("srv").await.expect("initial tools");
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].name, "before");
+
+        // Mark tools stale so the next `list_tools` issues `tools/list` on child 1,
+        // which closes stdout (`OutcomeUncertain { ConnectionClosed }`) and triggers
+        // automatic reconnection to child 2.
+        {
+            let entry = manager.entry("srv").unwrap();
+            let slot = entry.connection.lock().await;
+            slot.as_ref().unwrap().mark_tools_stale();
+        }
+
+        let reconnected = manager
+            .list_tools("srv")
+            .await
+            .expect("auto-reconnect after ConnectionClosed during tools/list");
+        assert_eq!(reconnected.len(), 1);
+        assert_eq!(reconnected[0].name, "after_reconnect");
+
+        let _ = manager.disconnect("srv").await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

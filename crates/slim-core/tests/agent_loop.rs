@@ -199,6 +199,14 @@ fn strip_channel_from_user_items(json: &mut Value, items: &str) {
             if let Some(at) = content.find(MARKER) {
                 item["content"] = Value::String(content[..at].into());
             }
+        } else if let Some(blocks) = item.get_mut("content").and_then(Value::as_array_mut) {
+            for block in blocks {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    if let Some(at) = text.find(MARKER) {
+                        block["text"] = Value::String(text[..at].into());
+                    }
+                }
+            }
         }
     }
 }
@@ -2413,10 +2421,9 @@ fn large_tool_output_is_materialized_and_referenced_in_the_next_turn() {
         let mut artifact_wire = String::new();
         for turn in 0..2 {
             let mut stream = accept_with_deadline(&listener);
-            let mut request = [0_u8; 16 * 1024];
-            let size = stream.read(&mut request).expect("request");
+            let wire = read_http_request(&mut stream);
             if turn == 1 {
-                artifact_wire = String::from_utf8_lossy(&request[..size]).into_owned();
+                artifact_wire = wire;
                 assert!(artifact_wire.contains("artifact id="));
             }
             stream
@@ -2551,10 +2558,17 @@ fn context_below_threshold_sends_only_the_normal_request() {
     let request_body = body.split_once("\r\n\r\n").expect("HTTP body").1;
     let request = serde_json::from_str::<Value>(request_body).expect("request JSON");
     assert_eq!(request["messages"].as_array().unwrap().len(), 2);
-    assert!(request["messages"][1]["content"]
-        .as_str()
-        .unwrap()
-        .starts_with("small"));
+    let msg1_starts_with_small = match &request["messages"][1]["content"] {
+        Value::String(text) => text.starts_with("small"),
+        Value::Array(blocks) => blocks.iter().any(|block| {
+            block
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.starts_with("small"))
+        }),
+        _ => false,
+    };
+    assert!(msg1_starts_with_small, "{:?}", request["messages"][1]["content"]);
     let expected = slim_core::context::AdaptiveTokenEstimator::default().estimate(
         "openai-compatible",
         client.adapter().model(),
@@ -2575,6 +2589,72 @@ fn context_below_threshold_sends_only_the_normal_request() {
         .expect("context snapshot");
     assert_eq!(snapshot.0, expected);
     assert!(snapshot.1 > 0, "auto tool schema is present");
+}
+
+#[test]
+fn context_snapshot_reports_provider_anchored_context_over_local_estimate() {
+    let root = TempRoot::new("anchored-context");
+    std::fs::write(root.join("source.txt"), "verified source\n").expect("source");
+    let (listener, address) = bind_listener();
+    let server = thread::spawn(move || {
+        for turn in 0..2 {
+            let (mut stream, _request) = accept_request(&listener);
+            let response = if turn == 0 {
+                format!(
+                    "data: {}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":500000,\"completion_tokens\":1000,\"total_tokens\":501000}}}}\n\ndata: [DONE]\n\n",
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"read-1","function":{"name":"read","arguments":"{\"path\":\"source.txt\"}"}}]}}]})
+                )
+            } else {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":520000,\"completion_tokens\":50,\"total_tokens\":520050}}\n\ndata: [DONE]\n\n".to_owned()
+            };
+            write_sse(&mut stream, &response);
+        }
+    });
+    let client = fixture_client(format!("http://{address}"), Duration::from_secs(3));
+    let mut runtime = Runtime::new();
+    let result = run_loop(
+        &mut runtime,
+        &client,
+        "Read source.txt.",
+        OperatingMode::Auto,
+        &root,
+        1,
+        AgentLoopConfig {
+            context_window_tokens: 1_000_000,
+            ..test_loop_config()
+        },
+    )
+    .expect("loop");
+    server.join().expect("server");
+    assert_eq!(result.stop, AgentLoopStop::ProviderCompleted);
+    let snapshots: Vec<(u64, u64)> = runtime
+        .app
+        .events()
+        .iter()
+        .filter_map(|event| match event.kind {
+            EventKind::ContextSnapshot {
+                request_kind: slim_core::RequestKind::ProviderTurn,
+                estimated_tokens,
+                context_tokens,
+                ..
+            } => Some((estimated_tokens, context_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snapshots.len(), 2, "one snapshot per provider request");
+    let (estimated_second, effective_second) = snapshots[1];
+    assert!(
+        estimated_second < 500_000,
+        "local request estimate should stay far below the provider-reported context"
+    );
+    assert!(
+        effective_second >= 501_000,
+        "second snapshot must anchor on the previous response usage: {snapshots:?}"
+    );
+    assert!(
+        effective_second > estimated_second,
+        "anchored context must win over the local estimate: {snapshots:?}"
+    );
 }
 
 #[test]
@@ -2910,7 +2990,7 @@ fn economy_projection_keeps_written_bytes_and_reconciles_todo_in_normal_turn() {
             assert_eq!(wire["tools"], tools);
             assert!(!request.contains("[Todo final review]"));
             if turn == 1 {
-                assert!(request.contains("[Todo progress review]"));
+                assert!(!request.contains("[Todo progress review]"));
             }
             if turn == 2 {
                 let messages = wire["messages"].as_array().unwrap();
@@ -4809,7 +4889,7 @@ fn eliding_a_superseded_read_in_the_loop_drops_the_usage_anchor() {
         let (mut read, _) = accept_request(&listener);
         write_sse(
             &mut read,
-            &call("read-0", "read", json!({"path": "fixture.txt"}), 100_000),
+            &call("read-0", "read", json!({"path": "fixture.txt", "max_lines": 500}), 100_000),
         );
         // The line is 111_616 tokens: this response lands just under it with
         // the full read output counted, and the write that follows supersedes
@@ -4833,7 +4913,10 @@ fn eliding_a_superseded_read_in_the_loop_drops_the_usage_anchor() {
     });
 
     let client = fixture_client(format!("http://{address}"), Duration::from_secs(5));
-    let handle = CompactionHandle::new(eager_policy());
+    let handle = CompactionHandle::new(CompactionPolicy {
+        speculative: false,
+        ..eager_policy()
+    });
     let mut runtime = Runtime::new();
     runtime.set_compaction_handle(handle.clone());
     let result = run_loop(
@@ -4845,6 +4928,7 @@ fn eliding_a_superseded_read_in_the_loop_drops_the_usage_anchor() {
         1,
         AgentLoopConfig {
             max_turns: 4,
+            max_result_bytes: 32 * 1024,
             context_window_tokens: 128_000,
             context_reserve_tokens: 0,
             ..test_loop_config()
@@ -6949,18 +7033,20 @@ fn duplicate_read_injects_between_turns_steer_once() {
 }
 
 #[test]
-fn repeated_identical_reads_stop_with_no_progress_and_final_answer() {
-    let root = TempRoot::new("no-progress");
+fn repeated_identical_reads_warn_without_stopping_the_run() {
+    let root = TempRoot::new("repeat-warn");
     std::fs::write(root.join("a.txt"), "a").expect("a");
 
     let (listener, address) = bind_listener();
     let server = thread::spawn(move || {
-        for index in 0..4 {
+        let mut requests = Vec::new();
+        for index in 0..6 {
             let (mut stream, request) = accept_request(&listener);
-            if index == 3 {
-                assert!(request.contains(
-                    "Tool read call read-a repeated evidence without a relevant state change"
-                ));
+            requests.push(request);
+            if index == 5 {
+                let done = "data: {\"choices\":[{\"delta\":{\"content\":\"repeated-reads-final\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                write_sse(&mut stream, done);
+                continue;
             }
             let payload = json!({
                 "choices": [{
@@ -6979,13 +7065,7 @@ fn repeated_identical_reads_stop_with_no_progress_and_final_answer() {
             let body = sse_tool_calls(&payload);
             write_sse(&mut stream, &body);
         }
-
-        let mut final_stream = accept_with_deadline(&listener);
-        let final_request = read_http_request(&mut final_stream);
-        assert!(final_request.contains("Execution stopped because repeated tool work"));
-        assert!(!final_request.contains("Budget exhausted"));
-        let done = "data: {\"choices\":[{\"delta\":{\"content\":\"no-progress-final\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-        write_sse(&mut final_stream, done);
+        requests
     });
 
     let client = fixture_client(format!("http://{address}"), Duration::from_secs(5));
@@ -7004,11 +7084,25 @@ fn repeated_identical_reads_stop_with_no_progress_and_final_answer() {
             },
         ))
         .expect("loop");
-    server.join().expect("server");
+    let requests = server.join().expect("server");
 
-    assert_eq!(result.stop, AgentLoopStop::NoProgress);
-    assert_eq!(result.turns, 4);
-    assert_eq!(result.tool_results.len(), 4);
+    assert_eq!(requests.len(), 6);
+    assert!(!requests[1].contains("repeated evidence without a relevant state change"));
+    for (index, request) in requests.iter().enumerate().skip(2) {
+        assert!(
+            request.contains(
+                "Tool read call read-a repeated evidence without a relevant state change"
+            ),
+            "request {index} must carry the warning"
+        );
+        assert!(
+            !request.contains("Execution stopped because repeated tool work"),
+            "request {index} must not stop the run"
+        );
+    }
+    assert_eq!(result.stop, AgentLoopStop::ProviderCompleted);
+    assert_eq!(result.turns, 6);
+    assert_eq!(result.tool_results.len(), 5);
     assert!(result
         .tool_results
         .iter()
@@ -7019,7 +7113,7 @@ fn repeated_identical_reads_stop_with_no_progress_and_final_answer() {
         .map(|message| message.content.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(conversation_text.contains("no-progress-final"));
+    assert!(conversation_text.contains("repeated-reads-final"));
 }
 
 #[test]
@@ -10156,4 +10250,1227 @@ fn pre_threshold_micro_prune_saves_window_without_llm_call() {
         "expected context-trimmed event for pre-threshold micro-prune: {:?}",
         runtime.app.events()
     );
+}
+
+#[test]
+fn verify_before_finish_nudges_once_after_unvalidated_mutation() {
+    let root = TempRoot::new("verify-nudge-once");
+    let (listener, address) = bind_listener();
+    let server = thread::spawn(move || {
+        // Turn 1: write a file without running any check.
+        let mut s1 = accept_with_deadline(&listener);
+        let _ = read_http_request(&mut s1);
+        let write_call = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "w1",
+                        "function": {
+                            "name": "write",
+                            "arguments": "{\"path\":\"app.txt\",\"content\":\"hello\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        write_sse(&mut s1, &sse_tool_calls(&write_call));
+
+        // Turn 2: model attempts to finish without verifying -> receives [Final verification].
+        let mut s2 = accept_with_deadline(&listener);
+        let _ = read_http_request(&mut s2);
+        write_sse(&mut s2, &text_response("all done"));
+
+        // Turn 3: request contains [Final verification] and the edited filename; model replies.
+        let mut s3 = accept_with_deadline(&listener);
+        let r3 = read_http_request(&mut s3);
+        assert!(r3.contains("[Final verification]"), "{r3}");
+        assert!(r3.contains("app.txt"), "{r3}");
+        write_sse(&mut s3, &text_response("verified and done"));
+    });
+
+    let client = fixture_client(format!("http://{address}"), Duration::from_secs(5));
+    let tokio_runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let mut runtime = Runtime::new();
+    let result = tokio_runtime
+        .block_on(runtime.run_agent_loop(
+            &client,
+            "write app.txt",
+            OperatingMode::Auto,
+            root.path(),
+            1,
+            AgentLoopConfig {
+                max_turns: 5,
+                verify_before_finish: true,
+                ..test_loop_config()
+            },
+        ))
+        .expect("loop");
+    server.join().expect("server");
+    assert_eq!(result.stop, AgentLoopStop::ProviderCompleted);
+    assert_eq!(result.turns, 3);
+}
+
+#[test]
+fn verify_before_finish_skips_nudge_after_multimodal_image_inspection() {
+    let root = TempRoot::new("verify-nudge-image");
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(8u32.to_be_bytes());
+    png.extend(8u32.to_be_bytes());
+    std::fs::write(root.path().join("shot.png"), &png).expect("write png");
+
+    let (listener, address) = bind_listener();
+    let server = thread::spawn(move || {
+        // Turn 1: write a file.
+        let mut s1 = accept_with_deadline(&listener);
+        let _ = read_http_request(&mut s1);
+        let write_call = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "w1",
+                        "function": {
+                            "name": "write",
+                            "arguments": "{\"path\":\"ui.html\",\"content\":\"<h1>hi</h1>\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        write_sse(&mut s1, &sse_tool_calls(&write_call));
+
+        // Turn 2: inspect rendered screenshot via `read`.
+        let mut s2 = accept_with_deadline(&listener);
+        let _ = read_http_request(&mut s2);
+        let read_call = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "r1",
+                        "function": {
+                            "name": "read",
+                            "arguments": "{\"path\":\"shot.png\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        write_sse(&mut s2, &sse_tool_calls(&read_call));
+
+        // Turn 3: model finishes immediately with NO [Final verification] nudge.
+        let mut s3 = accept_with_deadline(&listener);
+        let r3 = read_http_request(&mut s3);
+        assert!(!r3.contains("[Final verification]"), "{r3}");
+        write_sse(&mut s3, &text_response("visually verified"));
+    });
+
+    let adapter = slim_core::provider::OpenCodeGoAdapter::new(
+        &format!("http://{address}/v1"),
+        "deepseek-v4.1-flash",
+        "fixture-key",
+        None,
+    )
+    .expect("opencode go adapter");
+    let client = HttpProviderClient::new(adapter, Duration::from_secs(5)).expect("client");
+    let tokio_runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let mut runtime = Runtime::new();
+    let result = tokio_runtime
+        .block_on(runtime.run_agent_loop(
+            &client,
+            "update ui and inspect shot.png",
+            OperatingMode::Auto,
+            root.path(),
+            1,
+            AgentLoopConfig {
+                max_turns: 5,
+                verify_before_finish: true,
+                ..test_loop_config()
+            },
+        ))
+        .expect("loop");
+    server.join().expect("server");
+    assert_eq!(result.stop, AgentLoopStop::ProviderCompleted);
+    assert_eq!(result.turns, 3);
+}
+
+#[test]
+fn then_run_final_does_not_bypass_unfinished_todos() {
+    let root = TempRoot::new("then-run-unfinished-todo");
+    let (listener, address) = bind_listener();
+    let server = thread::spawn(move || {
+        // Turn 1: create an unfinished todo.
+        let mut s1 = accept_with_deadline(&listener);
+        let _ = read_http_request(&mut s1);
+        let todo_call = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "t1",
+                        "function": {
+                            "name": "todo",
+                            "arguments": "{\"todos\":[{\"title\":\"follow up\",\"status\":\"pending\"}]}"
+                        }
+                    }]
+                }
+            }]
+        });
+        write_sse(&mut s1, &sse_tool_calls(&todo_call));
+
+        // Turn 2: call write with then_run.final; because todo is still pending,
+        // the loop must NOT end early at after_batch.
+        let mut s2 = accept_with_deadline(&listener);
+        let _ = read_http_request(&mut s2);
+        let write_call = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "w1",
+                        "function": {
+                            "name": "write",
+                            "arguments": "{\"path\":\"note.txt\",\"content\":\"ok\",\"then_run\":{\"command\":\"exit 0\",\"final\":\"early exit\"}}"
+                        }
+                    }]
+                }
+            }]
+        });
+        write_sse(&mut s2, &sse_tool_calls(&write_call));
+
+        // Turn 3: model tries to end -> receives [Todo final review].
+        let mut s3 = accept_with_deadline(&listener);
+        let _ = read_http_request(&mut s3);
+        write_sse(&mut s3, &text_response("almost done"));
+
+        // Turn 4: receives [Todo final review] and finishes.
+        let mut s4 = accept_with_deadline(&listener);
+        let r4 = read_http_request(&mut s4);
+        assert!(r4.contains("[Todo final review]"), "{r4}");
+        write_sse(&mut s4, &text_response("reconciled"));
+    });
+
+    let client = fixture_client(format!("http://{address}"), Duration::from_secs(5));
+    let tokio_runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let mut runtime = Runtime::new();
+    let result = tokio_runtime
+        .block_on(runtime.run_agent_loop(
+            &client,
+            "work with todos",
+            OperatingMode::Auto,
+            root.path(),
+            1,
+            AgentLoopConfig {
+                max_turns: 6,
+                ..test_loop_config()
+            },
+        ))
+        .expect("loop");
+    server.join().expect("server");
+    assert_eq!(result.stop, AgentLoopStop::ProviderCompleted);
+    assert_eq!(result.turns, 4);
+}
+
+#[test]
+fn rolling_speculative_compaction_uses_spec_file_lists() {
+    let (listener, address) = bind_listener();
+    let server = thread::spawn(move || {
+        let (mut stream, request) = accept_request(&listener);
+        assert!(!request.contains(SUMMARIZER_MARKER));
+        assert!(request.contains(COMPACTED_MARKER));
+        assert!(request.contains("speculative rolling"));
+        write_sse(&mut stream, &text_response("done rolling files"));
+    });
+    let client = fixture_client(format!("http://{address}"), Duration::from_secs(5));
+    let mut runtime = Runtime::new();
+    let handle = CompactionHandle::new(CompactionPolicy {
+        reserve_tokens: 7_500,
+        keep_recent_tokens: 100,
+        ..CompactionPolicy::default()
+    });
+    runtime.set_compaction_handle(handle.clone());
+    let history = vec![
+        ProviderMessage::user(format!("origin task {}", "o".repeat(200_000))),
+        ProviderMessage::assistant(
+            "",
+            vec![ProviderToolCall {
+                id: "c-old".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"old.rs"}"#.into(),
+            }],
+        ),
+        ProviderMessage::tool("read", "c-old", "old file content"),
+        ProviderMessage::user(format!("middle task {}", "m".repeat(400))),
+        ProviderMessage::assistant(
+            "",
+            vec![ProviderToolCall {
+                id: "c-tail".into(),
+                name: "write".into(),
+                arguments: r#"{"path":"tail_kept.rs","content":"ok"}"#.into(),
+            }],
+        ),
+        ProviderMessage::tool(
+            "write",
+            "c-tail",
+            "written tail_kept.rs; bytes=2; sha256=abc; exists=true;",
+        ),
+        ProviderMessage::user(format!("latest task {}", "l".repeat(400))),
+    ];
+    handle.store_speculative(slim_core::context::SpeculativeCompaction {
+        canonical_prefix_fingerprint: slim_core::context::canonical_prefix_fingerprint(
+            &history[..3],
+        ),
+        first_kept_index: 3,
+        summary: "## Goal\nspeculative rolling".into(),
+        read_files: vec!["old.rs".into()],
+        modified_files: Vec::new(),
+        tokens_before: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        created_at_unix_secs: 0,
+    });
+    let tools = runtime.advertised_tool_definitions(OperatingMode::Auto);
+    let pre_tokens = slim_core::context::estimate_text_tokens_from_chars(
+        client
+            .adapter()
+            .build_messages_request_with_tools_checked(&history, &tools)
+            .expect("pre request")
+            .body
+            .chars()
+            .count() as u64,
+    );
+    let result = run_loop_with_messages(
+        &mut runtime,
+        &client,
+        &history,
+        OperatingMode::Auto,
+        std::env::temp_dir(),
+        1,
+        AgentLoopConfig {
+            context_window_tokens: pre_tokens * 9 / 10,
+            context_reserve_tokens: 400,
+            ..test_loop_config()
+        },
+    )
+    .expect("loop");
+    server.join().expect("server");
+    assert_eq!(result.stop, AgentLoopStop::ProviderCompleted);
+    let commits = handle.take_commits();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].first_kept_index, 3);
+    assert_eq!(commits[0].read_files, vec!["old.rs".to_string()]);
+    assert!(
+        commits[0].modified_files.is_empty(),
+        "tail file kept verbatim must not leak into compacted modified_files: {:?}",
+        commits[0].modified_files
+    );
+}
+
+#[test]
+fn micro_prune_skips_when_warm_cache_invalidation_exceeds_savings() {
+    let (listener, address) = bind_listener();
+    let server = thread::spawn(move || {
+        // Warm cache triggers cache-preserving compaction (`IN_PLACE_MARKER`) instead of
+        // invalidating the large suffix via micro-prune.
+        let (mut summary, summary_request) = accept_request(&listener);
+        assert!(
+            summary_request.contains(IN_PLACE_MARKER) || summary_request.contains(SUMMARIZER_MARKER),
+            "warm cache micro-prune whose savings < invalidated suffix * penalty must defer to compaction"
+        );
+        assert!(
+            !summary_request.contains("[pruned old read output"),
+            "micro-prune must not rewrite prefix when invalidated suffix outweighs savings"
+        );
+        write_sse(&mut summary, &text_response("## Goal\ncompacted warm"));
+
+        let (mut turn, turn_request) = accept_request(&listener);
+        assert!(turn_request.contains(COMPACTED_MARKER));
+        write_sse(&mut turn, &text_response("done warm"));
+    });
+
+    let client = fixture_client(format!("http://{address}"), Duration::from_secs(5));
+    let mut runtime = Runtime::new();
+    let handle = CompactionHandle::new(CompactionPolicy {
+        reserve_tokens: 16_000,
+        keep_recent_tokens: 1_000,
+        ..CompactionPolicy::default()
+    });
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    handle.record_warm_cache("openai-compatible", "fixture-model", now, 3600, 40_000);
+    runtime.set_compaction_handle(handle.clone());
+
+    let history = vec![
+        ProviderMessage::user("start"),
+        ProviderMessage::assistant(
+            "",
+            vec![ProviderToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            }],
+        ),
+        // Large read early in history (~12k tokens), followed by a much larger tail (~30k tokens).
+        ProviderMessage::tool("read", "c1", "A".repeat(48_000)),
+        ProviderMessage::user(format!("large recent context {}", "q".repeat(120_000))),
+        ProviderMessage::assistant("ok", Vec::new()),
+        ProviderMessage::user("next step"),
+    ];
+    let tools = runtime.advertised_tool_definitions(OperatingMode::Auto);
+    let pre_tokens = slim_core::context::estimate_text_tokens_from_chars(
+        client
+            .adapter()
+            .build_messages_request_with_tools_checked(&history, &tools)
+            .expect("pre request")
+            .body
+            .chars()
+            .count() as u64,
+    );
+
+    let result = run_loop_with_messages(
+        &mut runtime,
+        &client,
+        &history,
+        OperatingMode::Auto,
+        std::env::temp_dir(),
+        1,
+        AgentLoopConfig {
+            context_window_tokens: pre_tokens + 5_000,
+            context_reserve_tokens: 400,
+            ..test_loop_config()
+        },
+    )
+    .expect("loop");
+    server.join().expect("server");
+    assert_eq!(result.stop, AgentLoopStop::ProviderCompleted);
+    assert_eq!(handle.take_commits().len(), 1);
+}
+
+#[test]
+fn micro_prune_and_shrink_do_not_trigger_false_cache_drift() {
+    let (listener, address) = bind_listener();
+    let server = thread::spawn(move || {
+        let (mut stream, request) = accept_request(&listener);
+        assert!(request.contains("[pruned old read output"));
+        let sse = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 10_000, "completion_tokens": 12}})
+        );
+        write_sse(&mut stream, &sse);
+    });
+
+    let client = fixture_client(format!("http://{address}"), Duration::from_secs(5));
+    let mut runtime = Runtime::new();
+    let handle = CompactionHandle::new(CompactionPolicy {
+        reserve_tokens: 12_000,
+        keep_recent_tokens: 200,
+        ..CompactionPolicy::default()
+    });
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    handle.record_warm_cache("openai-compatible", "fixture-model", now, 3600, 10_000);
+    runtime.set_compaction_handle(handle.clone());
+
+    let history = vec![
+        ProviderMessage::user("start"),
+        ProviderMessage::assistant(
+            "",
+            vec![ProviderToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            }],
+        ),
+        // Huge old read (~15k tokens) strictly before the cut point, with tiny tail (~270 tokens).
+        ProviderMessage::tool("read", "c1", "A".repeat(60_000)),
+        ProviderMessage::user(format!("interim question {}", "q".repeat(1_000))),
+        ProviderMessage::assistant("interim reply", Vec::new()),
+        ProviderMessage::user("tiny follow-up"),
+    ];
+    let tools = runtime.advertised_tool_definitions(OperatingMode::Auto);
+    let pre_tokens = slim_core::context::estimate_text_tokens_from_chars(
+        client
+            .adapter()
+            .build_messages_request_with_tools_checked(&history, &tools)
+            .expect("pre request")
+            .body
+            .chars()
+            .count() as u64,
+    );
+
+    let result = run_loop_with_messages(
+        &mut runtime,
+        &client,
+        &history,
+        OperatingMode::Auto,
+        std::env::temp_dir(),
+        1,
+        AgentLoopConfig {
+            context_window_tokens: pre_tokens + 5_000,
+            context_reserve_tokens: 400,
+            ..test_loop_config()
+        },
+    )
+    .expect("loop");
+    server.join().expect("server");
+    assert_eq!(result.stop, AgentLoopStop::ProviderCompleted);
+    assert!(
+        !runtime
+            .app
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::CacheDriftDetected { .. })),
+        "intentional micro-prune prefix rewrite must not emit false CacheDriftDetected: {:?}",
+        runtime.app.events()
+    );
+}
+
+#[test]
+fn verify_command_runs_objective_check_and_only_continues_on_failure() {
+    let root = TempRoot::new("verify-command");
+    let (listener, address) = bind_listener();
+    let seen_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_server = std::sync::Arc::clone(&seen_bodies);
+    let server = thread::spawn(move || {
+        // Turn 1: model writes code file without fixing the verify marker.
+        let (mut s1, req1) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req1);
+        let write_bad = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "w1",
+                        "function": {
+                            "name": "write",
+                            "arguments": json!({"path": "app.rs", "content": "bad\n"}).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        write_sse(&mut s1, &sse_tool_calls(&write_bad));
+
+        // Turn 2: model attempts to finish -> verify_command fails and injects concrete error.
+        let (mut s2, req2) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req2);
+        write_sse(&mut s2, &text_response("Done first try"));
+
+        // Turn 3: model receives `[Verification failed]`, fixes file.
+        let (mut s3, req3) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req3);
+        let write_ok = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "w2",
+                        "function": {
+                            "name": "write",
+                            "arguments": json!({"path": "app.rs", "content": "ok\n"}).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        write_sse(&mut s3, &sse_tool_calls(&write_ok));
+
+        // Turn 4: model finishes -> verify_command passes -> stops without Turn 5!
+        let (mut s4, req4) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req4);
+        write_sse(&mut s4, &text_response("Verified and fixed"));
+    });
+
+    let client = fixture_client(format!("http://{address}"), Duration::from_secs(5));
+    let mut runtime = Runtime::new();
+    runtime.set_verify_command(Some("grep -q '^ok$' app.rs".into()));
+    let result = run_loop(
+        &mut runtime,
+        &client,
+        "fix app.rs",
+        OperatingMode::Auto,
+        &root,
+        1,
+        AgentLoopConfig {
+            max_turns: 6,
+            ..test_loop_config()
+        },
+    )
+    .expect("loop");
+    server.join().expect("server");
+
+    assert_eq!(result.stop, AgentLoopStop::ProviderCompleted);
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 4, "passing verify_command must not force a 5th turn");
+    assert!(
+        bodies[2].contains("[Verification failed]"),
+        "failed verify_command must send concrete failure back to model: {}",
+        bodies[2]
+    );
+}
+
+#[test]
+fn budget_progress_signals_warn_at_thresholds_without_mutating_prior_messages() {
+    let root = TempRoot::new("budget-progress-signals");
+    std::fs::write(root.join("note.txt"), "hello").expect("write");
+    let (listener, address) = bind_listener();
+    let seen_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_server = std::sync::Arc::clone(&seen_bodies);
+    let server = thread::spawn(move || {
+        // Turn 1: model reads a file with usage reaching 60% of 1000-token budget.
+        let (mut s1, req1) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req1);
+        let read_call = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "r1",
+                        "function": {
+                            "name": "read",
+                            "arguments": json!({"path": "note.txt", "max_lines": 1}).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        let usage1 = json!({
+            "choices": [],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 100, "total_tokens": 600}
+        });
+        let sse1 = format!(
+            "data: {read_call}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: {usage1}\n\ndata: [DONE]\n\n"
+        );
+        write_sse(&mut s1, &sse1);
+
+        // Turn 2: model finishes cleanly after seeing the resource budget notice.
+        let (mut s2, req2) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req2);
+        write_sse(&mut s2, &text_response("All done"));
+    });
+
+    let client = fixture_client(format!("http://{address}"), Duration::from_secs(5));
+    let mut runtime = Runtime::new();
+    let result = run_loop(
+        &mut runtime,
+        &client,
+        "read note",
+        OperatingMode::Auto,
+        &root,
+        1,
+        AgentLoopConfig {
+            max_turns: 4,
+            max_total_tokens: Some(1_000),
+            ..test_loop_config()
+        },
+    )
+    .expect("loop");
+    server.join().expect("server");
+
+    assert_eq!(result.stop, AgentLoopStop::ProviderCompleted);
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[0].contains("[Resource budget] Limits for this run: up to 4 turns, 1000 total tokens"),
+        "initial prompt must expose real limits: {}",
+        bodies[0]
+    );
+    assert!(
+        bodies[1].contains("[Resource budget]") && bodies[1].contains("Tokens: 600 / 1000 used (60%)"),
+        "subsequent turn must include 50%+ token budget notice: {}",
+        bodies[1]
+    );
+    // Prefix of message 0 and 1 must remain identical across turn 1 and turn 2 (cache-safe).
+    let json_body = |raw: &str| -> serde_json::Value {
+        let (_, body) = raw.split_once("\r\n\r\n").expect("http request body");
+        serde_json::from_str(body).expect("valid json body")
+    };
+    let v1 = json_body(&bodies[0]);
+    let v2 = json_body(&bodies[1]);
+    assert_eq!(v1["messages"][0], v2["messages"][0]);
+    assert_eq!(v1["messages"][1], v2["messages"][1]);
+}
+
+#[test]
+fn verify_command_blocks_early_then_run_final_until_objective_check_passes() {
+    let root = TempRoot::new("verify-command-then-run-final");
+    let (listener, address) = bind_listener();
+    let seen_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_server = std::sync::Arc::clone(&seen_bodies);
+    let server = thread::spawn(move || {
+        // Turn 1: model writes bad file with a passing weaker `then_run` + `final` answer.
+        // The explicit `verify_command` must still run, fail, and prevent premature completion.
+        let (mut s1, req1) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req1);
+        let write_bad = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "w1",
+                        "function": {
+                            "name": "write",
+                            "arguments": json!({
+                                "path": "app.rs",
+                                "content": "bad\n",
+                                "then_run": {
+                                    "command": "true",
+                                    "final": "Prematurely done"
+                                }
+                            }).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        write_sse(&mut s1, &sse_tool_calls(&write_bad));
+
+        // Turn 2: model sees `[Verification failed]`, writes fixed file with `then_run.final`.
+        // Now `verify_command` passes and the run concludes cleanly without Turn 3.
+        let (mut s2, req2) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req2);
+        let write_ok = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "w2",
+                        "function": {
+                            "name": "write",
+                            "arguments": json!({
+                                "path": "app.rs",
+                                "content": "ok\n",
+                                "expected": "bad\n",
+                                "then_run": {
+                                    "command": "true",
+                                    "final": "Fixed and verified"
+                                }
+                            }).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        write_sse(&mut s2, &sse_tool_calls(&write_ok));
+    });
+
+    let client = fixture_client(format!("http://{address}"), Duration::from_secs(5));
+    let mut runtime = Runtime::new();
+    runtime.set_verify_command(Some("grep -q '^ok$' app.rs".into()));
+    let result = run_loop(
+        &mut runtime,
+        &client,
+        "fix app.rs",
+        OperatingMode::Auto,
+        &root,
+        1,
+        AgentLoopConfig {
+            max_turns: 4,
+            ..test_loop_config()
+        },
+    )
+    .expect("loop");
+    server.join().expect("server");
+
+    assert_eq!(result.stop, AgentLoopStop::ProviderCompleted);
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2, "must run verify_command before then_run.final and stop once passing");
+    assert!(
+        bodies[1].contains("[Verification failed]"),
+        "second turn must carry verify_command failure: {}",
+        bodies[1]
+    );
+    assert_eq!(std::fs::read_to_string(root.join("app.rs")).unwrap(), "ok\n");
+}
+
+#[test]
+fn budget_progress_steer_does_not_duplicate_when_token_limit_already_exhausted() {
+    let root = TempRoot::new("budget-exhausted-no-dup");
+    std::fs::write(root.join("note.txt"), "hello").expect("write");
+    let (listener, address) = bind_listener();
+    let seen_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_server = std::sync::Arc::clone(&seen_bodies);
+    let server = thread::spawn(move || {
+        // Turn 1 spends 1200 / 1000 tokens (already over hard TokenLimit).
+        let (mut s1, req1) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req1);
+        let read_call = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "r1",
+                        "function": {
+                            "name": "read",
+                            "arguments": json!({"path": "note.txt", "max_lines": 1}).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        let usage_over = json!({
+            "choices": [],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 200, "total_tokens": 1200}
+        });
+        let sse1 = format!(
+            "data: {read_call}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: {usage_over}\n\ndata: [DONE]\n\n"
+        );
+        write_sse(&mut s1, &sse1);
+
+        // Finalization turn triggered by TokenLimit: must carry BUDGET_FINALIZE_PROMPT only,
+        // NOT a contradictory mid-run `Wrap up now` resource-budget steer.
+        let (mut s2, req2) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req2);
+        write_sse(&mut s2, &text_response("Budget stop final answer"));
+    });
+
+    let client = fixture_client(format!("http://{address}"), Duration::from_secs(5));
+    let mut runtime = Runtime::new();
+    let result = run_loop(
+        &mut runtime,
+        &client,
+        "read note",
+        OperatingMode::Auto,
+        &root,
+        1,
+        AgentLoopConfig {
+            max_turns: 4,
+            max_total_tokens: Some(1_000),
+            ..test_loop_config()
+        },
+    )
+    .expect("loop");
+    server.join().expect("server");
+
+    assert_eq!(result.stop, AgentLoopStop::TokenLimit);
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        !bodies[1].contains("Wrap up now"),
+        "exhausted token limit must not also emit mid-run 80% steer: {}",
+        bodies[1]
+    );
+    assert!(
+        bodies[1].contains("Budget exhausted"),
+        "exhausted token limit must still send finalize prompt: {}",
+        bodies[1]
+    );
+}
+
+#[test]
+fn overflow_fallback_shrinks_tool_results_past_tiny_reasoning_and_scales_small_windows() {
+    use slim_core::provider::OpenCodeGoAdapter;
+
+    // Part 1: When compaction is disabled, a tiny step-0 reasoning drop must not burn the
+    // single overflow retry while leaving a ~45 KiB tool result unshrunk.
+    let root = TempRoot::new("overflow-shrink-past-reasoning");
+    let big_log: String = (0..500)
+        .map(|i| format!("line {i:03} {}\n", "X".repeat(80)))
+        .collect();
+    std::fs::write(root.join("big.log"), &big_log).unwrap();
+    std::fs::write(root.join("small.txt"), "ok\n").unwrap();
+
+    let (listener, address) = bind_listener();
+    let seen_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_server = Arc::clone(&seen_bodies);
+    let server = thread::spawn(move || {
+        let send_deltas = |stream: &mut TcpStream, deltas: Vec<Value>, finish: &str| {
+            let mut body = String::new();
+            for delta in deltas {
+                body.push_str(&format!(
+                    "data: {}\n\n",
+                    json!({"choices": [{"delta": delta, "finish_reason": null}]})
+                ));
+            }
+            body.push_str(&format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices": [{"delta": {}, "finish_reason": finish}]})
+            ));
+            write_sse(stream, &body);
+        };
+
+        // Turn 0: tiny reasoning + big read (~45 KiB).
+        let (mut s1, req1) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req1);
+        send_deltas(
+            &mut s1,
+            vec![
+                json!({"reasoning_content": "tiny-step0-thought"}),
+                json!({"tool_calls": [{
+                    "index": 0,
+                    "id": "r1",
+                    "function": {
+                        "name": "read",
+                        "arguments": json!({"path": "big.log", "max_lines": 1000}).to_string()
+                    }
+                }]}),
+            ],
+            "tool_calls",
+        );
+
+        // Turn 1: second assistant message so Turn 0's assistant becomes `earlier` reasoning.
+        let (mut s2, req2) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req2);
+        send_deltas(
+            &mut s2,
+            vec![
+                json!({"reasoning_content": "latest-thought"}),
+                json!({"tool_calls": [{
+                    "index": 0,
+                    "id": "r2",
+                    "function": {
+                        "name": "read",
+                        "arguments": json!({"path": "small.txt", "max_lines": 10}).to_string()
+                    }
+                }]}),
+            ],
+            "tool_calls",
+        );
+
+        // Turn 2: provider rejects with context overflow.
+        let (mut s3, req3) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req3);
+        let err_body = r#"{"error":{"message":"This model's maximum context length is 4096 tokens.","code":"context_length_exceeded"}}"#;
+        write!(
+            s3,
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+            err_body.len()
+        )
+        .expect("write overflow");
+
+        // Turn 2 retry: receives shrunk history and completes.
+        let (mut s4, req4) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req4);
+        write_sse(&mut s4, &text_response("Recovered via overflow shrink"));
+    });
+
+    let base_url = format!("http://{address}");
+    let adapter = OpenCodeGoAdapter::new(
+        &base_url,
+        "deepseek-v4-flash",
+        "fixture-key",
+        Some("high"),
+    )
+    .expect("adapter");
+    let client = HttpProviderClient::new(adapter, Duration::from_secs(5)).expect("client");
+    let mut runtime = Runtime::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let handle = CompactionHandle::new(CompactionPolicy {
+        enabled: false,
+        ..CompactionPolicy::default()
+    });
+    // Keep prompt_cache_active = true so pre-request `drop_earlier_reasoning` preserves
+    // Turn 0's tiny reasoning until the overflow fallback handles it.
+    handle.record_warm_cache("opencode-go", "deepseek-v4-flash", now, 3600, 5_000);
+    runtime.set_compaction_handle(handle);
+    runtime.set_read_presentation_bytes(64 * 1024).unwrap();
+
+    let result = run_loop(
+        &mut runtime,
+        &client,
+        "read big.log then small.txt",
+        OperatingMode::Auto,
+        &root,
+        1,
+        AgentLoopConfig {
+            max_turns: 4,
+            max_result_bytes: 64 * 1024,
+            context_window_tokens: 128_000,
+            context_reserve_tokens: 2_000,
+            context_compaction_enabled: false,
+            ..test_loop_config()
+        },
+    )
+    .expect("overflow fallback succeeds");
+    server.join().expect("server");
+
+    assert_eq!(result.stop, AgentLoopStop::ProviderCompleted);
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 4);
+    assert!(
+        bodies[2].contains("tiny-step0-thought"),
+        "overflow request must still carry step-0 reasoning"
+    );
+    assert!(
+        bodies[2].contains("line 499 "),
+        "overflow request must still carry full 45 KiB tool output"
+    );
+    assert!(
+        !bodies[3].contains("tiny-step0-thought"),
+        "step-0 reasoning must be dropped on overflow retry"
+    );
+    assert!(
+        !bodies[3].contains("line 499 "),
+        "tool output must be shrunk past step-0 reasoning drop"
+    );
+    assert!(bodies[3].contains("[truncated]"));
+
+    // Part 2: `has_compactable_history` applies small-window scaling (`effective_settings_for_window`)
+    // so a 24k window with default 20k `keep_recent_tokens` still compacts ~12k tokens of history.
+    let (listener2, address2) = bind_listener();
+    let seen_bodies2 = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_server2 = Arc::clone(&seen_bodies2);
+    let server2 = thread::spawn(move || {
+        let (mut s1, req1) = accept_request(&listener2);
+        seen_server2.lock().unwrap().push(req1);
+        let err_body = r#"{"error":{"message":"prompt too long","code":"context_length_exceeded"}}"#;
+        write!(
+            s1,
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+            err_body.len()
+        )
+        .expect("write overflow");
+
+        let (mut s2, req2) = accept_request(&listener2);
+        seen_server2.lock().unwrap().push(req2);
+        write_sse(&mut s2, &text_response("## Goal\nsmall window summary"));
+
+        let (mut s3, req3) = accept_request(&listener2);
+        seen_server2.lock().unwrap().push(req3);
+        write_sse(&mut s3, &text_response("Compacted on small window"));
+    });
+
+    let mut small_history = Vec::new();
+    for i in 0..6 {
+        small_history.push(ProviderMessage::user(format!(
+            "turn {i}: {}",
+            "d".repeat(4_000)
+        )));
+        small_history.push(ProviderMessage::assistant(
+            format!("reply {i}: {}", "e".repeat(4_000)),
+            Vec::new(),
+        ));
+    }
+    small_history.push(ProviderMessage::user("final ask"));
+
+    let client2 = fixture_client(format!("http://{address2}"), Duration::from_secs(5));
+    let mut runtime2 = Runtime::new();
+    runtime2.set_compaction_handle(CompactionHandle::new(CompactionPolicy::default()));
+    let result2 = run_loop_with_messages(
+        &mut runtime2,
+        &client2,
+        &small_history,
+        OperatingMode::ReadOnly,
+        std::env::temp_dir(),
+        1,
+        AgentLoopConfig {
+            max_turns: 2,
+            context_window_tokens: 24_000,
+            context_reserve_tokens: 1_024,
+            context_compaction_enabled: true,
+            ..test_loop_config()
+        },
+    )
+    .expect("small window overflow compacts");
+    server2.join().expect("server2");
+
+    assert_eq!(result2.stop, AgentLoopStop::ProviderCompleted);
+    let bodies2 = seen_bodies2.lock().unwrap();
+    assert_eq!(bodies2.len(), 3);
+    assert!(bodies2[1].contains(SUMMARIZER_MARKER));
+    assert!(bodies2[2].contains(COMPACTED_MARKER));
+}
+
+#[test]
+fn proactive_observation_masking_is_skipped_when_compaction_trigger_fires() {
+    let (listener, address) = bind_listener();
+    let seen_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_server = Arc::clone(&seen_bodies);
+    let server = thread::spawn(move || {
+        // Turn 0 triggers required threshold compaction: summarizer must receive the unmasked
+        // 12 KiB tool output without proactive observation masking running beforehand.
+        let (mut s1, req1) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req1);
+        write_sse(&mut s1, &text_response("## Goal\nsummarized unmasked"));
+
+        let (mut s2, req2) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req2);
+        write_sse(&mut s2, &text_response("Done after compaction"));
+    });
+
+    let client = fixture_client(format!("http://{address}"), Duration::from_secs(5));
+    let mut runtime = Runtime::new();
+    let tools = runtime.advertised_tool_definitions(OperatingMode::Auto);
+    let fixed_tokens = slim_core::context::estimate_text_tokens_from_chars(
+        client
+            .adapter()
+            .build_messages_request_with_tools_checked(&[], &tools)
+            .expect("fixed request")
+            .body
+            .chars()
+            .count() as u64,
+    );
+    runtime.set_compaction_handle(CompactionHandle::new(CompactionPolicy {
+        keep_recent_tokens: 6_500,
+        reserve_tokens: 2_000,
+        ..CompactionPolicy::default()
+    }));
+
+    let messages = vec![
+        ProviderMessage::user("start"),
+        ProviderMessage::assistant(
+            "",
+            vec![ProviderToolCall {
+                id: "c0".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"big.rs"}"#.into(),
+            }],
+        ),
+        ProviderMessage::tool("read", "c0", "R".repeat(12_000)),
+        ProviderMessage::user(format!("t1 {}", "a".repeat(10_000))),
+        ProviderMessage::assistant("a1", Vec::new()),
+        ProviderMessage::user(format!("t2 {}", "b".repeat(10_000))),
+        ProviderMessage::assistant("a2", Vec::new()),
+        ProviderMessage::user(format!("t3 {}", "c".repeat(10_000))),
+        ProviderMessage::assistant("a3", Vec::new()),
+        ProviderMessage::user("finish"),
+    ];
+
+    let result = run_loop_with_messages(
+        &mut runtime,
+        &client,
+        &messages,
+        OperatingMode::Auto,
+        std::env::temp_dir(),
+        1,
+        AgentLoopConfig {
+            max_turns: 2,
+            context_window_tokens: fixed_tokens + 11_000,
+            context_reserve_tokens: 2_000,
+            context_compaction_enabled: true,
+            ..test_loop_config()
+        },
+    )
+    .expect("compaction completes");
+    server.join().expect("server");
+
+    assert_eq!(result.stop, AgentLoopStop::ProviderCompleted);
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].contains(SUMMARIZER_MARKER));
+    assert!(
+        bodies[0].contains(&"R".repeat(1_000)),
+        "summarizer must see unmasked tool output when compaction trigger fires"
+    );
+    assert!(!bodies[0].contains("[pruned old "));
+    assert!(bodies[1].contains(COMPACTED_MARKER));
+    assert!(runtime
+        .app
+        .events()
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::CompactionCompleted)));
+}
+
+#[test]
+fn soft_compaction_window_cap_triggers_rolling_compaction_at_185k_on_1m_window() {
+    use slim_core::provider::CommandCodeAdapter;
+
+    let (listener, address) = bind_listener();
+    let seen_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_server = Arc::clone(&seen_bodies);
+    let server = thread::spawn(move || {
+        let (mut s1, req1) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req1);
+        write_sse(&mut s1, &anthropic_text_sse("## Goal\ncapped compaction"));
+
+        let (mut s2, req2) = accept_request(&listener);
+        seen_server.lock().unwrap().push(req2);
+        write_sse(&mut s2, &anthropic_text_sse("Completed under soft cap"));
+    });
+
+    let base_url = format!("http://{address}");
+    let adapter = CommandCodeAdapter::new(
+        &base_url,
+        "claude-sonnet-4-6",
+        "fixture-key",
+        None,
+    )
+    .expect("command code adapter");
+    assert_eq!(adapter.soft_compaction_window_cap(), Some(185_000));
+    let client = HttpProviderClient::new(adapter, Duration::from_secs(5)).expect("client");
+
+    let messages = vec![
+        ProviderMessage::user("start"),
+        ProviderMessage::assistant("ok1", Vec::new()),
+        ProviderMessage::user("P".repeat(680_000)),
+        ProviderMessage::assistant("ok2", Vec::new()),
+        ProviderMessage::user("continue"),
+    ];
+    let policy = CompactionPolicy {
+        keep_recent_tokens: 10_000,
+        reserve_tokens: 20_000,
+        ..CompactionPolicy::default()
+    };
+    let config = AgentLoopConfig {
+        max_turns: 2,
+        context_window_tokens: 1_000_000,
+        context_reserve_tokens: 20_000,
+        context_compaction_enabled: true,
+        ..test_loop_config()
+    };
+
+    let mut runtime = Runtime::new();
+    runtime.set_compaction_handle(CompactionHandle::new(policy.clone()));
+    let result = run_loop_with_messages(
+        &mut runtime,
+        &client,
+        &messages,
+        OperatingMode::ReadOnly,
+        std::env::temp_dir(),
+        1,
+        config.clone(),
+    )
+    .expect("soft cap compaction completes");
+    server.join().expect("server");
+
+    assert_eq!(result.stop, AgentLoopStop::ProviderCompleted);
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].contains(SUMMARIZER_MARKER));
+    assert!(bodies[1].contains(COMPACTED_MARKER));
+
+    // Same ~172k history on an uncapped 1M Anthropic adapter must NOT compact.
+    let (listener2, address2) = bind_listener();
+    let seen_bodies2 = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_server2 = Arc::clone(&seen_bodies2);
+    let server2 = thread::spawn(move || {
+        let (mut s1, req1) = accept_request(&listener2);
+        seen_server2.lock().unwrap().push(req1);
+        write_sse(&mut s1, &anthropic_text_sse("Completed without cap"));
+    });
+    let uncapped_adapter = AnthropicAdapter::new(ProviderConfig::anthropic(
+        format!("http://{address2}"),
+        "claude-sonnet-4-6",
+        "fixture-key",
+    ))
+    .expect("anthropic adapter");
+    assert_eq!(uncapped_adapter.soft_compaction_window_cap(), None);
+    let uncapped_client =
+        HttpProviderClient::new(uncapped_adapter, Duration::from_secs(5)).expect("client");
+    let mut runtime2 = Runtime::new();
+    runtime2.set_compaction_handle(CompactionHandle::new(policy));
+    let result2 = run_loop_with_messages(
+        &mut runtime2,
+        &uncapped_client,
+        &messages,
+        OperatingMode::ReadOnly,
+        std::env::temp_dir(),
+        1,
+        config,
+    )
+    .expect("uncapped run completes without compaction");
+    server2.join().expect("server2");
+
+    assert_eq!(result2.stop, AgentLoopStop::ProviderCompleted);
+    let bodies2 = seen_bodies2.lock().unwrap();
+    assert_eq!(bodies2.len(), 1);
+    assert!(!bodies2[0].contains(SUMMARIZER_MARKER));
 }

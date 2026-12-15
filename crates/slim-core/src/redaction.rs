@@ -152,7 +152,7 @@ pub(crate) fn job_pending_key_start(text: &str) -> Option<usize> {
         let mut parser = serde_json::Deserializer::from_str(&text[abs_at..]).into_iter::<String>();
         match parser.next() {
             Some(Ok(_key)) => {
-                from = rel_at + parser.byte_offset();
+                from = rel_at + 1;
             }
             Some(Err(error)) if error.is_eof() => return Some(abs_at),
             _ => from = rel_at + 1,

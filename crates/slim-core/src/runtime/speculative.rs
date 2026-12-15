@@ -697,7 +697,13 @@ impl StreamSpeculator {
         if matches!(name, "history_recall" | "todo" | "artifact_read") {
             return;
         }
-        if super::mode::code_mode_direct_refusal(self.cfg.mode, name).is_some() {
+        if super::mode::code_mode_direct_refusal_for(
+            self.cfg.mode,
+            name,
+            self.cfg.mcp.as_deref(),
+        )
+        .is_some()
+        {
             self.hazards.force_barrier();
             return;
         }
@@ -1946,5 +1952,37 @@ mod tests {
         assert!(!is_allowlisted_readonly_shell(r#"{"command":"tail -n10f app.log"}"#));
         assert!(is_allowlisted_readonly_shell(r#"{"command":"tail -n 20 app.log"}"#));
         assert!(is_allowlisted_readonly_shell(r#"{"command":"cat app.log"}"#));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_cancel_propagates_to_spec_cancel_and_drains_native_work() {
+        let root = TempRoot::new("spec-cancel-child");
+        std::fs::write(root.join("sample.txt"), "ok\n").unwrap();
+        let run_cancel = CancellationToken::new();
+        let spec_cancel = run_cancel.child();
+        let mut cfg = make_cfg(&root, crate::OperatingMode::Auto);
+        cfg.spec_cancel = spec_cancel.clone();
+        cfg.run_cancel = Some(run_cancel.clone());
+        let mut spec = StreamSpeculator::new(cfg);
+
+        spec.on_event(&ProviderEvent::ToolCallComplete {
+            index: 0,
+            id: "r1".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"sample.txt"}"#.into(),
+        });
+        spec.on_event(&ProviderEvent::ToolCallComplete {
+            index: 1,
+            id: "s1".into(),
+            name: "shell".into(),
+            arguments: r#"{"command":"ls"}"#.into(),
+        });
+
+        run_cancel.cancel();
+        drop(spec);
+        assert!(spec_cancel.is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(5), run_cancel.wait_for_native_work())
+            .await
+            .expect("wait_for_native_work completes promptly after run_cancel");
     }
 }

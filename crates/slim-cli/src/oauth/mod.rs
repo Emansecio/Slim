@@ -261,6 +261,17 @@ impl OAuthService {
         Ok(())
     }
 
+    async fn activate_async(
+        &self,
+        provider: OAuthProvider,
+        credential: OAuthCredential,
+    ) -> Result<(), OAuthError> {
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || service.activate(provider, &credential))
+            .await
+            .map_err(|_| OAuthError::Store("OAuth activation task failed".into()))?
+    }
+
     pub fn save_api_key(&self, provider: &str, key: &str) -> Result<(), OAuthError> {
         self.worker.store.save_api_key(provider, key)?;
         if provider == OAuthProvider::Xai.key() {
@@ -344,7 +355,7 @@ impl OAuthService {
                 ));
             }
         };
-        self.activate(provider, &credential)?;
+        self.activate_async(provider, credential.clone()).await?;
         Ok(credential)
     }
 
@@ -364,7 +375,8 @@ impl OAuthService {
             manual_code_rx,
         )
         .await?;
-        self.activate(OAuthProvider::AntigravityCli, &credential)?;
+        self.activate_async(OAuthProvider::AntigravityCli, credential.clone())
+            .await?;
         Ok(credential)
     }
 
@@ -1527,7 +1539,13 @@ fn select_credential_sync(
     }
     let locked_stat = || -> Option<(std::time::SystemTime, u64)> {
         let meta = std::fs::symlink_metadata(store.path()).ok()?;
-        meta.is_file().then(|| meta.modified().ok()).flatten().map(|m| (m, meta.len()))
+        let modified = meta.is_file().then(|| meta.modified().ok()).flatten()?;
+        // Only record a stat fingerprint once mtime is strictly outside the
+        // 50ms racy-clean window so same-tick rewrites can never poison cache hits.
+        modified
+            .elapsed()
+            .is_ok_and(|age| age >= Duration::from_millis(50))
+            .then(|| (modified, meta.len()))
     };
     // Snapshot shared in-memory state under microsecond lock; keep `shared`
     // unlocked while reading/writing/fsyncing `auth.json` (`OA-B1`).
@@ -1882,6 +1900,14 @@ mod singleton_and_fast_cache_tests {
         )
         .unwrap();
         service.activate(OAuthProvider::Anthropic, &cred).unwrap();
+        // Move auth.json mtime past the 50ms racy-clean guard (OA-5) so last_verified caches it.
+        let past = std::time::SystemTime::now() - Duration::from_secs(1);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("auth.json"))
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
 
         let sibling = service.clone();
         // Shutting down one handle while another handle is alive must NOT poison the shared lifecycle.
@@ -1967,5 +1993,69 @@ mod singleton_and_fast_cache_tests {
         lifecycle.request_shutdown();
         assert!(lifecycle.is_shutting_down());
         assert!(!lifecycle.try_acquire_owner());
+    }
+
+    #[tokio::test]
+    async fn gap_a2_4_rapid_same_size_auth_json_rewrite_within_50ms_is_observed() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-oauth-racy-clean-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("auth.json");
+        let store = OAuthStore::at(auth_path.clone());
+        let expires = now_ms() + OAUTH_BACKGROUND_REFRESH_MS + 600_000;
+        let cred1 = OAuthCredential {
+            access: "tok-aaaa".into(),
+            refresh: "ref-aaaa".into(),
+            expires,
+            account_id: None,
+        };
+        let cred2 = OAuthCredential {
+            access: "tok-bbbb".into(),
+            refresh: "ref-bbbb".into(),
+            expires,
+            account_id: None,
+        };
+        let service = OAuthService::new(
+            OAuthEndpoints::default(),
+            Arc::new(SystemBrowser),
+            store,
+        )
+        .unwrap();
+        service.activate(OAuthProvider::Anthropic, &cred1).unwrap();
+
+        let first = service
+            .fresh_credential(OAuthProvider::Anthropic, cred1.clone())
+            .await
+            .unwrap();
+        assert_eq!(first.credential.access, "tok-aaaa");
+        let meta_before = std::fs::metadata(&auth_path).unwrap();
+        let orig_mtime = meta_before.modified().unwrap();
+
+        // Simulate an external rewrite within <50ms producing identical byte length and mtime.
+        let external_store = OAuthStore::at(auth_path.clone());
+        {
+            let _guard = external_store.lock_exclusive().unwrap();
+            external_store
+                .save_locked(OAuthProvider::Anthropic, &cred2)
+                .unwrap();
+        }
+        let meta_after = std::fs::metadata(&auth_path).unwrap();
+        assert_eq!(meta_before.len(), meta_after.len());
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&auth_path)
+            .and_then(|f| f.set_modified(orig_mtime));
+
+        let observed = service
+            .fresh_credential(OAuthProvider::Anthropic, cred1)
+            .await
+            .unwrap();
+        assert_eq!(observed.credential.access, "tok-bbbb");
+
+        let _ = service.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

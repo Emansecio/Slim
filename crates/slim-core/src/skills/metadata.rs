@@ -128,15 +128,14 @@ fn finish_block_scalar(lines: &[String], style: BlockStyle, chomp_strip: bool) -
     let base_indent = lines
         .iter()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| l.len() - l.trim_start().len())
+        .map(|l| l.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
         .min()
         .unwrap_or(0);
     let stripped: Vec<&str> = lines
         .iter()
         .map(|l| {
             let cut = base_indent.min(l.len());
-            let prefix = &l[..cut];
-            if prefix.chars().all(char::is_whitespace) {
+            if l.is_char_boundary(cut) && l[..cut].bytes().all(|b| b == b' ' || b == b'\t') {
                 l[cut..].trim_end_matches(&['\r', '\n'][..])
             } else {
                 l.trim_start().trim_end_matches(&['\r', '\n'][..])
@@ -365,6 +364,22 @@ mod tests {
         std::os::unix::fs::symlink(&target, &path).unwrap();
         assert!(read_metadata(&path).is_err());
         assert!(read_body(&path).is_err());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn block_scalar_handles_multibyte_whitespace_without_panicking() {
+        let lines = vec!["   foo\n".to_owned(), "  \u{2003}\n".to_owned()];
+        assert_eq!(finish_block_scalar(&lines, BlockStyle::Literal, true), "foo");
+
+        let path = temp_file("multibyte-indent");
+        fs::write(
+            &path,
+            "---\nname: mb-skill\ndescription: |-\n   foo\n  \u{2003}\n---\nbody\n",
+        )
+        .unwrap();
+        let meta = read_metadata(&path).expect("multibyte whitespace in block scalar");
+        assert_eq!(meta.description, "foo");
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

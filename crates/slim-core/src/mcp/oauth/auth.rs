@@ -837,3 +837,260 @@ impl fmt::Debug for McpAuthHandle {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::types::{AuthServerMetadata, DiscoveryState, OAuthClient};
+    use super::super::McpOAuthStore;
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Condvar;
+
+    struct GuardToken(Arc<AtomicUsize>);
+
+    impl Drop for GuardToken {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    #[derive(Default)]
+    struct PauseGate {
+        pause_clear: bool,
+        entered_clear: bool,
+        pause_save: bool,
+        entered_save: bool,
+    }
+
+    struct TrackingOAuthStore {
+        state: Mutex<Option<McpOAuthState>>,
+        lock_calls: AtomicUsize,
+        active_locks: Arc<AtomicUsize>,
+        max_active_locks: AtomicUsize,
+        gate: Mutex<PauseGate>,
+        cvar: Condvar,
+    }
+
+    impl TrackingOAuthStore {
+        fn new(initial: Option<McpOAuthState>) -> Self {
+            Self {
+                state: Mutex::new(initial),
+                lock_calls: AtomicUsize::new(0),
+                active_locks: Arc::new(AtomicUsize::new(0)),
+                max_active_locks: AtomicUsize::new(0),
+                gate: Mutex::new(PauseGate::default()),
+                cvar: Condvar::new(),
+            }
+        }
+
+        fn snapshot(&self) -> Option<McpOAuthState> {
+            lock_mutex(&self.state).clone()
+        }
+    }
+
+    impl McpOAuthStore for TrackingOAuthStore {
+        fn load(&self) -> Result<Option<McpOAuthState>, String> {
+            Ok(self.snapshot())
+        }
+
+        fn save(&self, state: &McpOAuthState) -> Result<(), String> {
+            {
+                let mut gate = lock_mutex(&self.gate);
+                if gate.pause_save {
+                    gate.entered_save = true;
+                    self.cvar.notify_all();
+                    while gate.pause_save {
+                        gate = self.cvar.wait(gate).unwrap();
+                    }
+                }
+            }
+            *lock_mutex(&self.state) = Some(state.clone());
+            Ok(())
+        }
+
+        fn clear(&self) -> Result<bool, String> {
+            {
+                let mut gate = lock_mutex(&self.gate);
+                if gate.pause_clear {
+                    gate.entered_clear = true;
+                    self.cvar.notify_all();
+                    while gate.pause_clear {
+                        gate = self.cvar.wait(gate).unwrap();
+                    }
+                }
+            }
+            Ok(lock_mutex(&self.state).take().is_some())
+        }
+
+        fn lock_refresh(&self) -> Result<Box<dyn Send>, String> {
+            self.lock_calls.fetch_add(1, Ordering::AcqRel);
+            let active = self.active_locks.fetch_add(1, Ordering::AcqRel) + 1;
+            self.max_active_locks.fetch_max(active, Ordering::AcqRel);
+            Ok(Box::new(GuardToken(Arc::clone(&self.active_locks))))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn complete_login_logout_and_step_up_serialize_under_gate_and_refresh_lock() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://{addr}");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            let mut content_length = 0usize;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut body);
+            let reply = r#"{"access_token":"tok-fresh","token_type":"Bearer","refresh_token":"ref-fresh","expires_in":3600}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        });
+
+        let store = Arc::new(TrackingOAuthStore::new(None));
+        {
+            let mut gate = lock_mutex(&store.gate);
+            gate.pause_clear = true;
+            gate.pause_save = true;
+        }
+        let mcp_url = format!("{base_url}/mcp");
+        let auth = McpAuth::new("srv", &mcp_url, McpOAuthSpec::default(), store.clone()).unwrap();
+
+        let pending = PendingAuthorization {
+            authorization_url: format!("{base_url}/authorize"),
+            state: "st-1".into(),
+            redirect_uri: "http://127.0.0.1:4321/cb".into(),
+            verifier: "a".repeat(43),
+            discovery: DiscoveryState {
+                authorization_server_url: base_url.clone(),
+                metadata: AuthServerMetadata {
+                    issuer: base_url.clone(),
+                    authorization_endpoint: format!("{base_url}/authorize"),
+                    token_endpoint: format!("{base_url}/token"),
+                    registration_endpoint: None,
+                    scopes_supported: vec![],
+                    response_types_supported: vec!["code".into()],
+                    token_endpoint_auth_methods_supported: vec![],
+                    code_challenge_methods_supported: Some(vec!["S256".into()]),
+                    authorization_response_iss_parameter_supported: false,
+                },
+                resource: mcp_url.clone(),
+                resource_scopes: vec![],
+            },
+            client: OAuthClient {
+                client_id: "cid".into(),
+                client_secret: None,
+                redirect_uris: vec!["http://127.0.0.1:4321/cb".into()],
+                token_endpoint_auth_method: Some("none".into()),
+            },
+            registered: true,
+            scope: Some("read".into()),
+        };
+
+        // 1. Start logout and pause it inside gate + lock_refresh -> clear().
+        let auth_logout = Arc::clone(&auth);
+        let logout_task = tokio::spawn(async move { auth_logout.logout().await });
+        {
+            let mut gate = lock_mutex(&store.gate);
+            while !gate.entered_clear {
+                gate = store.cvar.wait(gate).unwrap();
+            }
+        }
+        assert_eq!(store.lock_calls.load(Ordering::Acquire), 1);
+
+        // 2. Start complete_login concurrently; it exchanges the code and blocks on `self.gate`.
+        let auth_login = Arc::clone(&auth);
+        let login_task = tokio::spawn(async move {
+            auth_login
+                .complete_login(
+                    pending,
+                    AuthorizationResponse {
+                        code: "auth-code".into(),
+                        state: Some("st-1".into()),
+                        iss: Some(base_url),
+                    },
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            store.lock_calls.load(Ordering::Acquire),
+            1,
+            "complete_login must serialize behind logout via self.gate before lock_refresh"
+        );
+
+        // 3. Release logout -> complete_login enters save() and pauses inside gate + lock_refresh.
+        {
+            let mut gate = lock_mutex(&store.gate);
+            gate.pause_clear = false;
+            store.cvar.notify_all();
+        }
+        logout_task.await.unwrap().unwrap();
+        {
+            let mut gate = lock_mutex(&store.gate);
+            while !gate.entered_save {
+                gate = store.cvar.wait(gate).unwrap();
+            }
+        }
+        assert_eq!(store.lock_calls.load(Ordering::Acquire), 2);
+
+        // 4. Start step_up concurrently; it must block on `self.gate` until complete_login finishes.
+        let auth_step = Arc::clone(&auth);
+        let step_task = tokio::spawn(async move {
+            auth_step
+                .step_up(Challenge {
+                    scope: Some("admin".into()),
+                    error: Some("insufficient_scope".into()),
+                    error_description: None,
+                    resource_metadata: None,
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            store.lock_calls.load(Ordering::Acquire),
+            2,
+            "step_up must serialize behind complete_login via self.gate before lock_refresh"
+        );
+
+        // 5. Release complete_login -> step_up completes and merges pending_scope onto saved state.
+        {
+            let mut gate = lock_mutex(&store.gate);
+            gate.pause_save = false;
+            store.cvar.notify_all();
+        }
+        login_task.await.unwrap().unwrap();
+        let msg = step_task.await.unwrap();
+        assert!(msg.contains("admin"), "{msg}");
+
+        server.join().expect("token server");
+        assert_eq!(store.lock_calls.load(Ordering::Acquire), 3);
+        assert_eq!(
+            store.max_active_locks.load(Ordering::Acquire),
+            1,
+            "lock_refresh must never be held concurrently"
+        );
+        let saved = store.snapshot().expect("state persisted");
+        assert_eq!(
+            saved.tokens.as_ref().map(|t| t.access_token.as_str()),
+            Some("tok-fresh")
+        );
+        assert_eq!(saved.pending_scope.as_deref(), Some("read admin"));
+    }
+}

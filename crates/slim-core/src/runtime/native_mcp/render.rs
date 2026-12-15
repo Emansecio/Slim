@@ -428,16 +428,17 @@ pub(in crate::runtime) async fn render_call_tool_result_offloaded(
     if let Some(store) = store {
         let server_owned = server.to_owned();
         let tool_owned = tool.to_owned();
-        let secrets_owned = secrets.into_owned();
-        let value_fallback = value.clone();
-        let secrets_fallback = secrets_owned.clone();
+        let value = Arc::new(value);
+        let value_for_blocking = Arc::clone(&value);
+        let secrets = Arc::new(secrets.into_owned());
+        let secrets_for_blocking = Arc::clone(&secrets);
         match tokio::task::spawn_blocking(move || {
             let env = RenderEnv {
                 store: Some(&store),
-                secrets: &secrets_owned,
+                secrets: &secrets_for_blocking,
                 accepts_tool_result_images,
             };
-            render_call_tool_result(&value, &server_owned, &tool_owned, &env)
+            render_call_tool_result(&value_for_blocking, &server_owned, &tool_owned, &env)
         })
         .await
         {
@@ -445,10 +446,10 @@ pub(in crate::runtime) async fn render_call_tool_result_offloaded(
             Err(_) => {
                 let env = RenderEnv {
                     store: None,
-                    secrets: &secrets_fallback,
+                    secrets: &secrets,
                     accepts_tool_result_images,
                 };
-                render_call_tool_result(&value_fallback, server, tool, &env)
+                render_call_tool_result(&value, server, tool, &env)
             }
         }
     } else {
@@ -474,16 +475,17 @@ pub(in crate::runtime) async fn render_read_resource_result_offloaded(
     let secrets = merge_mcp_secrets(base_secrets, mcp);
     if let Some(store) = store {
         let uri_owned = uri.to_owned();
-        let secrets_owned = secrets.into_owned();
-        let value_fallback = value.clone();
-        let secrets_fallback = secrets_owned.clone();
+        let value = Arc::new(value);
+        let value_for_blocking = Arc::clone(&value);
+        let secrets = Arc::new(secrets.into_owned());
+        let secrets_for_blocking = Arc::clone(&secrets);
         match tokio::task::spawn_blocking(move || {
             let env = RenderEnv {
                 store: Some(&store),
-                secrets: &secrets_owned,
+                secrets: &secrets_for_blocking,
                 accepts_tool_result_images,
             };
-            render_read_resource_result(&value, &uri_owned, &env)
+            render_read_resource_result(&value_for_blocking, &uri_owned, &env)
         })
         .await
         {
@@ -491,10 +493,10 @@ pub(in crate::runtime) async fn render_read_resource_result_offloaded(
             Err(_) => {
                 let env = RenderEnv {
                     store: None,
-                    secrets: &secrets_fallback,
+                    secrets: &secrets,
                     accepts_tool_result_images,
                 };
-                render_read_resource_result(&value_fallback, uri, &env)
+                render_read_resource_result(&value, uri, &env)
             }
         }
     } else {

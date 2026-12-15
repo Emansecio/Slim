@@ -104,20 +104,31 @@ pub(super) fn parse_action(fields: &ResourceFields<'_>) -> Result<Option<Resourc
 /// entries under `key` that exceed the inline budget are dropped from the
 /// end, `omitted` counts them, and `complete` points at an artifact holding
 /// the whole listing.
-fn fit_listing(mut payload: Value, key: &str, env: &RenderEnv<'_>) -> Rendered {
+fn fit_listing(payload: &Value, key: &str, env: &RenderEnv<'_>) -> Rendered {
     let full = payload.to_string();
     if full.len() <= LISTING_INLINE_BYTES {
         return Rendered::plain(full);
     }
     let mut blobs = Vec::new();
-    let Some(entries) = payload.get_mut(key).and_then(Value::as_array_mut) else {
+    let Some(all) = payload.get(key).and_then(Value::as_array) else {
         return Rendered::plain(full);
     };
-    let all = std::mem::take(entries);
-    let base = payload.to_string().len();
+    let Some(map) = payload.as_object() else {
+        return Rendered::plain(full);
+    };
+    let mut out_map = serde_json::Map::with_capacity(map.len() + 2);
+    for (k, v) in map {
+        if k == key {
+            out_map.insert(k.clone(), Value::Array(Vec::new()));
+        } else {
+            out_map.insert(k.clone(), v.clone());
+        }
+    }
+    let mut out = Value::Object(out_map);
+    let base = out.to_string().len();
     let mut used = base + LISTING_RESERVE_BYTES;
     let mut kept = Vec::new();
-    for entry in &all {
+    for entry in all {
         used += entry.to_string().len() + 1;
         if used > LISTING_INLINE_BYTES {
             break;
@@ -125,12 +136,12 @@ fn fit_listing(mut payload: Value, key: &str, env: &RenderEnv<'_>) -> Rendered {
         kept.push(entry.clone());
     }
     let omitted = all.len() - kept.len();
-    payload[key] = Value::Array(kept);
-    payload["omitted"] = json!(payload["omitted"].as_u64().unwrap_or(0) + omitted as u64);
+    out[key] = Value::Array(kept);
+    out["omitted"] = json!(out["omitted"].as_u64().unwrap_or(0) + omitted as u64);
     if let Some(store) = env.store {
         let stored = crate::runtime::redact_values(env.secrets, &full);
         if let Ok(handle) = store.put("mcp-listing", stored.as_bytes()) {
-            payload["complete"] = json!(format!(
+            out["complete"] = json!(format!(
                 "artifact id={} path={}",
                 handle.id,
                 handle.path.display()
@@ -138,8 +149,8 @@ fn fit_listing(mut payload: Value, key: &str, env: &RenderEnv<'_>) -> Rendered {
             blobs.push(handle);
         }
     }
-    while payload.to_string().len() > LISTING_INLINE_BYTES {
-        let popped = payload
+    while out.to_string().len() > LISTING_INLINE_BYTES {
+        let popped = out
             .get_mut(key)
             .and_then(Value::as_array_mut)
             .and_then(Vec::pop)
@@ -147,9 +158,9 @@ fn fit_listing(mut payload: Value, key: &str, env: &RenderEnv<'_>) -> Rendered {
         if !popped {
             break;
         }
-        payload["omitted"] = json!(payload["omitted"].as_u64().unwrap_or(0) + 1);
+        out["omitted"] = json!(out["omitted"].as_u64().unwrap_or(0) + 1);
     }
-    let mut rendered = Rendered::plain(payload.to_string());
+    let mut rendered = Rendered::plain(out.to_string());
     rendered.blobs = blobs;
     rendered
 }
@@ -162,17 +173,18 @@ async fn fit_listing_offloaded(
 ) -> Rendered {
     let secrets = render::merge_mcp_secrets(env.secrets, Some(manager));
     if let Some(store) = env.store.cloned() {
-        let secrets_owned = secrets.into_owned();
+        let payload = Arc::new(payload);
+        let payload_for_blocking = Arc::clone(&payload);
+        let secrets = Arc::new(secrets.into_owned());
+        let secrets_for_blocking = Arc::clone(&secrets);
         let accepts_tool_result_images = env.accepts_tool_result_images;
-        let payload_fallback = payload.clone();
-        let secrets_fallback = secrets_owned.clone();
         match tokio::task::spawn_blocking(move || {
             let sync_env = RenderEnv {
                 store: Some(&store),
-                secrets: &secrets_owned,
+                secrets: &secrets_for_blocking,
                 accepts_tool_result_images,
             };
-            fit_listing(payload, key, &sync_env)
+            fit_listing(&payload_for_blocking, key, &sync_env)
         })
         .await
         {
@@ -180,10 +192,10 @@ async fn fit_listing_offloaded(
             Err(_) => {
                 let sync_env = RenderEnv {
                     store: None,
-                    secrets: &secrets_fallback,
+                    secrets: &secrets,
                     accepts_tool_result_images,
                 };
-                fit_listing(payload_fallback, key, &sync_env)
+                fit_listing(&payload, key, &sync_env)
             }
         }
     } else {
@@ -192,7 +204,7 @@ async fn fit_listing_offloaded(
             secrets: secrets.as_ref(),
             accepts_tool_result_images: env.accepts_tool_result_images,
         };
-        fit_listing(payload, key, &sync_env)
+        fit_listing(&payload, key, &sync_env)
     }
 }
 
@@ -579,5 +591,128 @@ mod tests {
             .contains("{server,uri} read."));
         // Stable across calls: the definition is part of the cached prompt.
         assert_eq!(definition, mcp_tool_definition());
+    }
+
+    #[tokio::test]
+    async fn fit_listing_stays_within_inline_budget_without_duplicate_artifact_in_bound() {
+        let root = crate::runtime::temp_root::TempRoot::new("mcp-fit-listing-no-dup");
+        let store = ArtifactStore::new(&root).unwrap();
+        let items: Vec<Value> = (0..300)
+            .map(|i| {
+                json!({
+                    "server": "docs",
+                    "uri": format!("file:///doc-{i:03}.txt"),
+                    "name": format!("doc-{i:03}"),
+                    "description": "listing item description padding text",
+                })
+            })
+            .collect();
+        let payload = json!({ "resources": items });
+        let env = RenderEnv {
+            store: Some(&store),
+            secrets: &[],
+            accepts_tool_result_images: false,
+        };
+        let rendered = fit_listing(&payload, "resources", &env);
+        assert!(
+            rendered.text.len() <= render::MCP_INLINE_TEXT_BYTES,
+            "inline listing {} exceeded {}",
+            rendered.text.len(),
+            render::MCP_INLINE_TEXT_BYTES
+        );
+        let parsed: Value = serde_json::from_str(&rendered.text).expect("valid JSON");
+        assert!(parsed["omitted"].as_u64().unwrap_or(0) > 0);
+        assert!(parsed["complete"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("artifact id=mcp-listing-")));
+        assert_eq!(rendered.blobs.len(), 1);
+        let stored: Value =
+            serde_json::from_slice(&store.read(&rendered.blobs[0]).unwrap()).expect("stored JSON");
+        assert_eq!(stored["resources"].as_array().unwrap().len(), 300);
+
+        let mut runtime = Runtime::new();
+        runtime.artifact_store = Some(store);
+        let mut tool_result = ToolResult::ok("mcp", rendered.text.clone());
+        let dup = runtime.bound_mcp_output_async(&mut tool_result, false).await;
+        assert!(dup.is_none(), "must not create a duplicate artifact");
+        assert_eq!(tool_result.output, rendered.text);
+    }
+
+    #[tokio::test]
+    async fn fit_listing_offloaded_merges_and_redacts_post_call_oauth_rotation() {
+        use std::collections::BTreeMap;
+        use crate::mcp::{
+            McpAuth, McpAuthHandle, McpOAuthSpec, McpOAuthState, McpServerSpec, McpTransport,
+            MemoryOAuthStore, OAuthTokens,
+        };
+        use crate::process::ExecutableResolver;
+
+        let root = crate::runtime::temp_root::TempRoot::new("mcp-fit-listing-oauth-redact");
+        let store = ArtifactStore::new(&root).unwrap();
+        let url = "https://oauth-listing.example.com/mcp";
+        let oauth_store = Arc::new(MemoryOAuthStore::new());
+        let auth = McpAuth::new("web", url, McpOAuthSpec::default(), oauth_store.clone()).unwrap();
+        let mut spec = McpServerSpec::new(
+            "web",
+            McpTransport::Http {
+                url: url.into(),
+                headers: BTreeMap::new(),
+            },
+        );
+        spec.options.auth = Some(McpAuthHandle(auth.clone()));
+        let manager = McpManager::new(
+            BTreeMap::from([("web".into(), spec)]),
+            root.to_path_buf(),
+            ExecutableResolver::default(),
+        );
+        let base_secrets = manager.sensitive_values();
+        assert!(base_secrets.is_empty());
+
+        // Simulate a post-call OAuth token rotation that happened during the MCP request.
+        crate::mcp::McpOAuthStore::save(
+            &*oauth_store,
+            &McpOAuthState {
+                server_url: auth.server_url().to_owned(),
+                tokens: Some(OAuthTokens {
+                    access_token: "rotated-oauth-access-secret".into(),
+                    refresh_token: Some("rotated-oauth-refresh-secret".into()),
+                    scope: None,
+                    expires_at_ms: None,
+                }),
+                ..McpOAuthState::default()
+            })
+            .unwrap();
+        auth.prepare().await;
+
+        let items: Vec<Value> = (0..260)
+            .map(|i| {
+                json!({
+                    "server": "web",
+                    "uri": format!("https://example.com/r/{i}"),
+                    "name": if i == 250 {
+                        "leaked-rotated-oauth-access-secret-and-rotated-oauth-refresh-secret"
+                    } else {
+                        "normal-resource-entry-padding"
+                    }
+                })
+            })
+            .collect();
+        let payload = json!({ "resources": items });
+        let env = RenderEnv {
+            store: Some(&store),
+            secrets: &base_secrets,
+            accepts_tool_result_images: false,
+        };
+        let rendered = fit_listing_offloaded(payload, "resources", &env, &manager).await;
+        assert_eq!(rendered.blobs.len(), 1);
+        let stored_text = String::from_utf8(store.read(&rendered.blobs[0]).unwrap()).unwrap();
+        assert!(
+            !stored_text.contains("rotated-oauth-access-secret"),
+            "post-call rotated access token must be redacted in offloaded artifact"
+        );
+        assert!(
+            !stored_text.contains("rotated-oauth-refresh-secret"),
+            "post-call rotated refresh token must be redacted in offloaded artifact"
+        );
     }
 }

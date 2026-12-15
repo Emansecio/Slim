@@ -200,6 +200,10 @@ struct InstanceState {
     /// so a dropped begin can only over-report indexing, never under-report.
     progress_overflow: usize,
     documents: DocumentStore,
+    /// Bytes reserved by in-flight growing edits running concurrently under
+    /// `document_lifecycle.read()`, so concurrent `didChange` calls cannot
+    /// collectively cross `max_bytes` and trigger `evict_bytes_only` under `Read`.
+    pending_growth_bytes: usize,
     diagnostics: DiagnosticsStore,
     /// Per-URI wakeups notified after a stored publication so post-edit and
     /// explicit diagnostic waiters do not poll and unrelated files never reset
@@ -249,6 +253,7 @@ impl InstanceState {
             active_progress: std::collections::HashSet::new(),
             progress_overflow: 0,
             documents: DocumentStore::new(max_open_documents),
+            pending_growth_bytes: 0,
             diagnostics: DiagnosticsStore::new(
                 crate::diagnostics::DEFAULT_MAX_DIAGNOSTICS_PER_URI,
                 crate::diagnostics::DEFAULT_MAX_DIAGNOSTIC_URIS,
@@ -867,7 +872,45 @@ impl LspServerInstance {
             Read(tokio::sync::RwLockReadGuard<'a, ()>),
             Write(tokio::sync::RwLockWriteGuard<'a, ()>),
         }
+        struct PendingGrowthGuard {
+            state: Arc<Mutex<InstanceState>>,
+            bytes: usize,
+        }
+        impl PendingGrowthGuard {
+            fn release(&mut self, state: &mut InstanceState) {
+                if self.bytes > 0 {
+                    state.pending_growth_bytes =
+                        state.pending_growth_bytes.saturating_sub(self.bytes);
+                    self.bytes = 0;
+                }
+            }
+        }
+        impl Drop for PendingGrowthGuard {
+            fn drop(&mut self) {
+                if self.bytes == 0 {
+                    return;
+                }
+                if let Ok(mut state) = self.state.try_lock() {
+                    state.pending_growth_bytes =
+                        state.pending_growth_bytes.saturating_sub(self.bytes);
+                    self.bytes = 0;
+                } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let state = Arc::clone(&self.state);
+                    let bytes = self.bytes;
+                    self.bytes = 0;
+                    handle.spawn(async move {
+                        let mut state = state.lock().await;
+                        state.pending_growth_bytes =
+                            state.pending_growth_bytes.saturating_sub(bytes);
+                    });
+                }
+            }
+        }
         let _lifecycle: LifecycleGuard<'_>;
+        let mut pending_growth = PendingGrowthGuard {
+            state: Arc::clone(&self.state),
+            bytes: 0,
+        };
         let (previous, mode, save_text, encoding, language_id, uri, lsp_uri, next_open_version) = {
             let read_guard = self.document_lifecycle.read().await;
             if self.transport.is_closed() {
@@ -876,8 +919,8 @@ impl LspServerInstance {
             let language_id = self.config.spec.language_id_for(&path)?;
             let uri = file_uri(&path)?;
             let lsp_uri = to_lsp_uri(&uri)?;
-            let (previous, mode, save_text, encoding, needs_write, next_open_version) = {
-                let state = self.state.lock().await;
+            let (previous, mode, save_text, encoding, needs_write, next_open_version, growth_bytes) = {
+                let mut state = self.state.lock().await;
                 let sync = state
                     .caps
                     .as_ref()
@@ -885,11 +928,26 @@ impl LspServerInstance {
                 let (mode, save_text) = sync_contract(sync);
                 let previous = state.documents.get(&path).cloned();
                 let next_open_version = state.documents.next_open_version(&path);
-                let needs_write = match &previous {
-                    None => true,
-                    Some(_) => state
-                        .documents
-                        .would_exceed_byte_budget(&path, content.text().len()),
+                let (needs_write, growth_bytes) = match &previous {
+                    None => (true, 0),
+                    Some(prev) => {
+                        let incoming_len = content.text().len();
+                        let exceeds = state.documents.would_exceed_byte_budget(
+                            &path,
+                            incoming_len,
+                            state.pending_growth_bytes,
+                        );
+                        if exceeds {
+                            (true, 0)
+                        } else {
+                            let growth = incoming_len.saturating_sub(prev.content.text().len());
+                            if growth > 0 {
+                                state.pending_growth_bytes =
+                                    state.pending_growth_bytes.saturating_add(growth);
+                            }
+                            (false, growth)
+                        }
+                    }
                 };
                 (
                     previous,
@@ -898,6 +956,7 @@ impl LspServerInstance {
                     state.encoding,
                     needs_write,
                     next_open_version,
+                    growth_bytes,
                 )
             };
             if needs_write {
@@ -929,6 +988,7 @@ impl LspServerInstance {
                     next_open_version,
                 )
             } else {
+                pending_growth.bytes = growth_bytes;
                 _lifecycle = LifecycleGuard::Read(read_guard);
                 (
                     previous,
@@ -947,9 +1007,9 @@ impl LspServerInstance {
         }
         if let Some(previous) = &previous {
             if previous.content.text() == content.text() {
-                self.state
-                    .lock()
-                    .await
+                let mut state = self.state.lock().await;
+                pending_growth.release(&mut state);
+                state
                     .documents
                     .upsert_content(path, uri, language_id, content);
                 return Some(previous.version);
@@ -1041,6 +1101,7 @@ impl LspServerInstance {
         }
         let evicted = {
             let mut state = self.state.lock().await;
+            pending_growth.release(&mut state);
             if self.transport.is_closed() {
                 return None;
             }
@@ -1560,13 +1621,13 @@ impl LspServerInstance {
             .await
             .unwrap_or_default()
         };
+        if changed.is_empty() {
+            return Ok(false);
+        }
         let non_sync_changed: Vec<&(PathBuf, u8)> = changed
             .iter()
             .filter(|(path, kind)| *kind == 3 || !synchronized.contains(path))
             .collect();
-        if non_sync_changed.is_empty() {
-            return Ok(false);
-        }
         let mut transaction = SyncTransaction {
             transport: &self.transport,
             committed: false,
@@ -3673,5 +3734,144 @@ mod tests {
 
         drain_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_growing_did_change_enforces_byte_budget_under_write_lock() {
+        use tokio::io::AsyncReadExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "slim-lsp-byte-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let path_a = root.join("a.rs");
+        let path_b = root.join("b.rs");
+        std::fs::write(&path_a, "a".repeat(40)).unwrap();
+        std::fs::write(&path_b, "b".repeat(40)).unwrap();
+        let path_a = std::fs::canonicalize(&path_a).unwrap();
+        let path_b = std::fs::canonicalize(&path_b).unwrap();
+
+        let make_instance = |cap: usize| {
+            let (client, server) = tokio::io::duplex(cap);
+            let (transport, notifications) = LspTransport::new(
+                Box::new(client),
+                TransportOptions::default(),
+                server_request_handler(Value::Null, root.clone()),
+            );
+            let mut state = InstanceState::new(8);
+            state.ready = true;
+            state.caps = Some(serde_json::from_value(json!({"textDocumentSync": 2})).unwrap());
+            state.documents = DocumentStore::with_limits(8, 100);
+            state.documents.upsert(
+                path_a.clone(),
+                file_uri(&path_a).unwrap(),
+                "rust",
+                "a".repeat(40),
+            );
+            state.documents.upsert(
+                path_b.clone(),
+                file_uri(&path_b).unwrap(),
+                "rust",
+                "b".repeat(40),
+            );
+            let state = Arc::new(Mutex::new(state));
+            let workspace_revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let drain_task = LspServerInstance::spawn_drain_task(
+                Arc::clone(&state),
+                root.clone(),
+                "rust-analyzer".into(),
+                Arc::clone(&workspace_revision),
+                notifications,
+            );
+            let instance = LspServerInstance {
+                id: NEXT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                state,
+                document_sync: std::sync::Mutex::new(std::collections::HashMap::new()),
+                document_lifecycle: tokio::sync::RwLock::new(()),
+                workspace_refresh: Mutex::new(WorkspaceRefreshState::default()),
+                fast_daemon_id: std::sync::atomic::AtomicU64::new(0),
+                fast_fs_epoch: std::sync::atomic::AtomicU64::new(0),
+                fast_external_fs_epoch: std::sync::atomic::AtomicU64::new(0),
+                refresh_start_seq: std::sync::atomic::AtomicU64::new(0),
+                refresh_completed_start_seq: std::sync::atomic::AtomicU64::new(0),
+                workspace_revision,
+                pool_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                transport,
+                config: rust_analyzer_config(
+                    root.clone(),
+                    crate::discovery::rust_analyzer_spec("unused".into()),
+                ),
+                canonical_root: root.clone(),
+                stderr_tail: Arc::new(Mutex::new(String::new())),
+                drain_task,
+            };
+            (instance, server)
+        };
+
+        // 1. Concurrent growing didChanges: 80 -> 95 fits Read, second 95 + 15 = 110 > 100
+        //    must wait for Write rather than evicting under Read.
+        {
+            let (instance, mut server) = make_instance(32);
+            let drain_server;
+            let (res_a, res_b) = {
+                let sync_a = instance.sync_document(&path_a, "A".repeat(55));
+                tokio::pin!(sync_a);
+                let mut prefix = [0u8; 8];
+                tokio::select! {
+                    res = &mut sync_a => panic!("sync_a completed before pipe drained: {res:?}"),
+                    res = server.read_exact(&mut prefix) => { res.unwrap(); }
+                }
+                assert_eq!(instance.state.lock().await.pending_growth_bytes, 15);
+
+                let sync_b = instance.sync_document(&path_b, "B".repeat(55));
+                tokio::pin!(sync_b);
+                tokio::select! {
+                    res = &mut sync_b => panic!("sync_b must wait for Write lock instead of committing under Read: {res:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                assert_eq!(instance.state.lock().await.documents.len(), 2);
+
+                drain_server = tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while server.read(&mut buf).await.unwrap_or(0) > 0 {}
+                });
+                tokio::join!(sync_a, sync_b)
+            };
+            assert_eq!(res_a, Some(2));
+            assert_eq!(res_b, Some(2));
+
+            let state = instance.state.lock().await;
+            assert_eq!(state.pending_growth_bytes, 0);
+            assert_eq!(state.documents.len(), 1);
+            assert!(state.documents.is_open(&path_b));
+            drop(state);
+            drop(instance);
+            let _ = drain_server.await;
+        }
+
+        // 2. Dropping an in-flight growing edit releases `pending_growth_bytes` via RAII guard.
+        {
+            let (instance, mut server) = make_instance(32);
+            {
+                let sync_a = instance.sync_document(&path_a, "A".repeat(55));
+                tokio::pin!(sync_a);
+                let mut prefix = [0u8; 8];
+                tokio::select! {
+                    res = &mut sync_a => panic!("sync_a completed before pipe drained: {res:?}"),
+                    res = server.read_exact(&mut prefix) => { res.unwrap(); }
+                }
+                assert_eq!(instance.state.lock().await.pending_growth_bytes, 15);
+            }
+            assert_eq!(instance.state.lock().await.pending_growth_bytes, 0);
+            drop(instance);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

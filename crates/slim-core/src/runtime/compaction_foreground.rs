@@ -48,12 +48,32 @@ fn truncate_working_set_bytes(text: &str, max_bytes: usize) -> &str {
 }
 
 pub(super) fn is_fast_model_rejection(error: &ProviderError) -> bool {
+    if super::recovery::is_context_overflow_error(error) {
+        return false;
+    }
+    let message_rejects_model = |msg: &str| {
+        (msg.contains("model")
+            && (msg.contains("invalid")
+                || msg.contains("not found")
+                || msg.contains("not_found")
+                || msg.contains("unsupported")
+                || msg.contains("permission")
+                || msg.contains("does not exist")
+                || msg.contains("unknown")
+                || msg.contains("unavailable")
+                || msg.contains("deprecated")))
+            || msg.contains("not_found_error")
+            || msg.contains("model_not_found")
+    };
     match error {
         ProviderError::Http {
             status, message, ..
         } => {
             let msg = message.to_ascii_lowercase();
-            matches!(status, 400 | 404 | 422) && !msg.contains("context") && !msg.contains("token")
+            matches!(status, 400 | 404 | 422)
+                && !msg.contains("context")
+                && !msg.contains("token")
+                && message_rejects_model(&msg)
         }
         ProviderError::Api { metadata, message } => {
             if metadata
@@ -69,21 +89,13 @@ pub(super) fn is_fast_model_rejection(error: &ProviderError) -> bool {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let msg = message.to_ascii_lowercase();
-            code.contains("model")
+            (code.contains("model") && !code.contains("context"))
                 || err_type.contains("not_found")
-                || (msg.contains("model")
-                    && (msg.contains("invalid")
-                        || msg.contains("not found")
-                        || msg.contains("unsupported")
-                        || msg.contains("permission")))
+                || message_rejects_model(&msg)
         }
         ProviderError::Remote { message } | ProviderError::InvalidResponse { message } => {
             let msg = message.to_ascii_lowercase();
-            (msg.contains("model")
-                && (msg.contains("invalid")
-                    || msg.contains("not found")
-                    || msg.contains("unsupported")))
-                || msg.contains("not_found_error")
+            message_rejects_model(&msg)
         }
         _ => false,
     }
@@ -100,6 +112,7 @@ struct SummarySnapshotMeta {
     serialized_chars: u64,
     estimated_tokens: u64,
     context_window_tokens: u64,
+    sent_output_limit: Option<u64>,
 }
 
 /// Output of streaming a single summarization call without holding `&mut Runtime`.
@@ -110,7 +123,23 @@ struct RawSummaryStream {
     latency_ms: u64,
     stream_result: Result<(), ProviderError>,
     calibration_eligible: bool,
+    cache_ttl_secs: u64,
     early_tool_abort: bool,
+}
+
+pub(super) fn effective_request_cache_ttl_secs<A: ProviderAdapter>(
+    adapter: &A,
+    promoted_1h: bool,
+) -> u64 {
+    if adapter.kind() == crate::provider::ProviderKind::Anthropic {
+        if promoted_1h && adapter.capabilities().supports_cache_ttl {
+            3600
+        } else {
+            300
+        }
+    } else {
+        adapter.warm_cache_ttl_secs()
+    }
 }
 
 /// Splits a multi-message span into sequential slices each fitting roughly
@@ -174,6 +203,7 @@ async fn execute_summary_stream<A: ProviderAdapter>(
     call: PreparedSummaryCall,
     parent_cancel: Option<CancellationToken>,
     run_journal: Option<std::sync::Arc<std::sync::Mutex<crate::session::ManualRunJournal>>>,
+    live_events: Option<crate::SessionEventSender>,
     calibration_eligible: bool,
 ) -> RawSummaryStream {
     let started = Instant::now();
@@ -187,12 +217,37 @@ async fn execute_summary_stream<A: ProviderAdapter>(
         }
     };
     let mut collected = CompactionSummary::default();
+    let mut last_pulse: Option<Instant> = None;
     let stream_result = client
         .stream_prepared_cancellable_observed(
             call.request,
             cancellation,
             |event| {
+                let is_liveness = matches!(
+                    event,
+                    ProviderEvent::TextDelta(_)
+                        | ProviderEvent::ReasoningDelta(_)
+                        | ProviderEvent::ReasoningStarted
+                        | ProviderEvent::Heartbeat
+                        | ProviderEvent::Phase { .. }
+                );
                 collected.push(event);
+                if is_liveness
+                    && last_pulse
+                        .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2))
+                {
+                    last_pulse = Some(Instant::now());
+                    if let Some(sender) = &live_events {
+                        let _ = sender.try_send(crate::SessionEvent::new(
+                            0,
+                            crate::EventKind::ProviderPhase {
+                                phase: ProviderPhase::Compacting,
+                                elapsed_ms: elapsed_millis(started).max(1),
+                                detail: None,
+                            },
+                        ));
+                    }
+                }
                 if collected.saw_tool_call {
                     early_abort.cancel();
                 }
@@ -205,6 +260,7 @@ async fn execute_summary_stream<A: ProviderAdapter>(
         matches!(&stream_result, Err(ProviderError::Cancelled))
             && collected.saw_tool_call
             && !parent_cancelled;
+    let cache_ttl_secs = effective_request_cache_ttl_secs(client.adapter(), false);
     RawSummaryStream {
         snapshot: call.snapshot,
         collected,
@@ -212,6 +268,7 @@ async fn execute_summary_stream<A: ProviderAdapter>(
         latency_ms: elapsed_millis(started),
         stream_result,
         calibration_eligible,
+        cache_ttl_secs,
         early_tool_abort,
     }
 }
@@ -251,15 +308,17 @@ impl Runtime {
             .is_some_and(|handle| handle.is_already_compacted(messages))
     }
 
-    /// Whether a compaction of `messages` would replace anything.
-    pub(super) fn has_compactable_history(&self, messages: &[ProviderMessage]) -> bool {
+    /// Whether a compaction of `messages` would replace anything for `context_window_tokens`.
+    pub(super) fn has_compactable_history(
+        &self,
+        messages: &[ProviderMessage],
+        context_window_tokens: u64,
+    ) -> bool {
+        let settings = self
+            .compaction_policy()
+            .effective_settings_for_window(context_window_tokens);
         !self.is_already_compacted(messages)
-            && prepare_compaction(
-                messages,
-                &self.compaction_policy().settings(),
-                ContextUsage::default(),
-            )
-            .is_some()
+            && prepare_compaction(messages, &settings, ContextUsage::default()).is_some()
     }
 
     /// The context estimate the trigger and the compaction share: the last
@@ -312,10 +371,14 @@ impl Runtime {
         labels
     }
 
-    async fn collect_compaction_working_set(&self, cwd: &Path) -> Option<String> {
+    async fn collect_compaction_working_set(
+        &self,
+        cwd: &Path,
+        include_git_diff: bool,
+    ) -> Option<String> {
         let scratch = self.scratchpad.render_compact(1200);
         let todos = self.collect_open_todo_labels();
-        let git_diff_stat = if cwd.exists() {
+        let git_diff_stat = if include_git_diff && cwd.exists() {
             let mut cmd = tokio::process::Command::new("git");
             cmd.arg("-C").arg(cwd).args(["diff", "--stat"]);
             cmd.kill_on_drop(true);
@@ -395,9 +458,30 @@ impl Runtime {
             .filter(|text| !text.trim().is_empty());
 
         // Wave 4: apply a pre-computed speculative checkpoint instantaneously
-        // when no custom `/compact <instructions>` override was given.
+        // when no custom `/compact <instructions>` override was given. If a
+        // mid-run speculative compaction is already in-flight, await it rather
+        // than launching a second duplicate foreground compaction LLM call.
         let mut partial_speculative_applied = false;
         if instructions.is_none() {
+            if let Some((spec_cancel, join)) = st.mid_run_speculative.take() {
+                if !join.is_finished() {
+                    let parent_cancel = self.cancellation.clone();
+                    let spec_abort = join.abort_handle();
+                    tokio::pin!(join);
+                    tokio::select! {
+                        _ = tokio::time::timeout(std::time::Duration::from_secs(10), &mut join) => {}
+                        _ = CancellationToken::cancelled_or_pending(parent_cancel) => {
+                            spec_cancel.cancel();
+                            spec_abort.abort();
+                            return Ok(CompactionOutcome::Cancelled);
+                        }
+                    }
+                    if !join.is_finished() {
+                        spec_cancel.cancel();
+                        spec_abort.abort();
+                    }
+                }
+            }
             let prefix_fp = canonical_prefix_fingerprint(
                 &st.messages[..preparation.first_kept_index],
             );
@@ -415,38 +499,64 @@ impl Runtime {
                 );
             }
             if let Some(spec) = self.compaction_handle.as_ref().and_then(|handle| {
-                handle.take_partial_speculative(st.messages, preparation.first_kept_index)
+                handle.peek_partial_speculative(st.messages, preparation.first_kept_index)
             }) {
                 // Rolling compaction: at the automatic threshold, a checkpoint
-                // that already brings the context under 70% of the trigger is
-                // taken at its own, earlier cut. No summarizer call; what it
-                // leaves is summarized by the next compaction.
-                let limit = st
-                    .config
-                    .context_window_tokens
-                    .saturating_sub(effective_settings.reserve_tokens);
+                // that already brings the context under 70% of the trigger
+                // (respecting `soft_compaction_window_cap`) is taken at its
+                // earlier cut. No summarizer call; what it leaves is summarized
+                // by the next compaction.
+                let soft_window = ctx
+                    .client
+                    .adapter()
+                    .soft_compaction_window_cap()
+                    .map_or(st.config.context_window_tokens, |cap| {
+                        st.config.context_window_tokens.min(cap)
+                    });
+                let soft_settings = policy.effective_settings_for_window(soft_window);
+                let limit = soft_window.saturating_sub(soft_settings.reserve_tokens);
+                let estimated_after = if trigger.reason == CompactionReason::Threshold {
+                    let summary_msg = crate::context::compaction_summary_message(&spec.summary);
+                    let fixed = Self::fixed_context_tokens(ctx.client.adapter(), tools);
+                    let prefix_sys: u64 = st.messages[..spec.first_kept_index]
+                        .iter()
+                        .filter(|m| matches!(m.role.as_str(), "system" | "developer"))
+                        .map(crate::context::estimate_tokens)
+                        .sum();
+                    let tail_tokens: u64 = st.messages[spec.first_kept_index..]
+                        .iter()
+                        .map(crate::context::estimate_tokens)
+                        .sum();
+                    fixed
+                        .saturating_add(prefix_sys)
+                        .saturating_add(crate::context::estimate_tokens(&summary_msg))
+                        .saturating_add(tail_tokens)
+                } else {
+                    u64::MAX
+                };
                 if trigger.reason == CompactionReason::Threshold
-                    && estimate_context_tokens(
-                        &apply_compaction(st.messages, spec.first_kept_index, &spec.summary),
-                        ContextUsage {
-                            anchor: None,
-                            fixed_tokens: Self::fixed_context_tokens(ctx.client.adapter(), tools),
-                        },
-                    )
-                    .tokens
-                    .saturating_mul(10)
-                        < limit.saturating_mul(7)
+                    && estimated_after.saturating_mul(10) < limit.saturating_mul(7)
                 {
-                    preparation.first_kept_index = spec.first_kept_index;
-                    return self.apply_speculative(
-                        ctx,
-                        st,
-                        tools,
-                        &policy,
-                        (trigger.reason, trigger.build_next_request),
-                        preparation,
-                        spec,
-                    );
+                    if let Some(spec) = self.compaction_handle.as_ref().and_then(|handle| {
+                        handle.take_partial_speculative(st.messages, preparation.first_kept_index)
+                    }) {
+                        preparation.first_kept_index = spec.first_kept_index;
+                        let mut spec_file_ops = crate::context::FileOperations::new();
+                        spec_file_ops.add_previous(&crate::context::FileLists {
+                            read_files: spec.read_files.clone(),
+                            modified_files: spec.modified_files.clone(),
+                        });
+                        preparation.file_ops = spec_file_ops;
+                        return self.apply_speculative(
+                            ctx,
+                            st,
+                            tools,
+                            &policy,
+                            (trigger.reason, trigger.build_next_request),
+                            preparation,
+                            spec,
+                        );
+                    }
                 }
                 let history_end = if preparation.is_split_turn {
                     find_turn_start_index(st.messages, preparation.first_kept_index, 0)
@@ -465,6 +575,9 @@ impl Runtime {
                     partial_speculative_applied = true;
                 }
             }
+        } else if let Some((spec_cancel, join)) = st.mid_run_speculative.take() {
+            spec_cancel.cancel();
+            join.abort();
         }
 
         push_runtime_event(
@@ -477,7 +590,9 @@ impl Runtime {
             },
         )?;
         let started = Instant::now();
-        let working_set = self.collect_compaction_working_set(ctx.cwd).await;
+        let working_set = self
+            .collect_compaction_working_set(ctx.cwd, ctx.mode.allows_mutation() && st.had_mutation)
+            .await;
         let effective_instructions =
             merge_compaction_instructions(instructions.as_deref(), working_set.as_deref());
         let (try_in_place, fast_model) =
@@ -634,6 +749,26 @@ impl Runtime {
         anchor: Option<UsageAnchor>,
         channel: mode::ChannelFrame,
     ) -> Result<Option<SpeculativeCompaction>, ProviderError> {
+        let saved_sender = self.app.replace_event_sender(None);
+        let saved_journal = self.app.run_journal.take();
+        let next_seq = self.observed_next_seq(1);
+        let result = self
+            .run_speculative_compaction_body(ctx, messages, config, anchor, channel, next_seq)
+            .await;
+        self.app.replace_event_sender(saved_sender);
+        self.app.run_journal = saved_journal;
+        result
+    }
+
+    async fn run_speculative_compaction_body<A: ProviderAdapter + Send + Sync + 'static>(
+        &mut self,
+        ctx: &LoopCtx<'_, A>,
+        messages: &mut Vec<ProviderMessage>,
+        config: AgentLoopConfig,
+        anchor: Option<UsageAnchor>,
+        channel: mode::ChannelFrame,
+        next_seq: u64,
+    ) -> Result<Option<SpeculativeCompaction>, ProviderError> {
         let policy = self.compaction_policy();
         if self.is_cancelled() || !config.context_compaction_enabled || !policy.enabled || !policy.speculative {
             return Ok(None);
@@ -641,8 +776,12 @@ impl Runtime {
         if self.is_already_compacted(messages) {
             return Ok(None);
         }
-        let tools = self.workspace_tool_definitions(ctx.mode, ctx.cwd);
-        let mut st = LoopState::new(messages, 1, config, anchor, channel);
+        let tools = self.workspace_tool_definitions_for(
+            ctx.mode,
+            ctx.cwd,
+            config.stable_tool_envelope,
+        );
+        let mut st = LoopState::new(messages, next_seq, config, anchor, channel);
         let usage = self.context_usage(ctx.client.adapter(), &st, &tools);
         let effective_settings =
             policy.effective_settings_for_window(st.config.context_window_tokens);
@@ -660,7 +799,9 @@ impl Runtime {
         {
             return Ok(None);
         }
-        let working_set = self.collect_compaction_working_set(ctx.cwd).await;
+        let working_set = self
+            .collect_compaction_working_set(ctx.cwd, ctx.mode.allows_mutation() && st.had_mutation)
+            .await;
         let (try_in_place, fast_model) =
             self.resolve_compaction_routing(ctx.client.adapter(), &st, &policy);
         let in_place = if try_in_place {
@@ -770,16 +911,23 @@ impl Runtime {
         let provider = crate::provider::provider_kind_name(adapter.kind());
         let model = adapter.model();
         let window = st.config.context_window_tokens;
+        let estimated_chars = request
+            .serialized_chars
+            .saturating_sub(super::request_estimate::image_payload_discount_chars(&messages));
         let estimated_tokens =
             self.token_estimator
-                .estimate(provider, model, request.serialized_chars);
+                .estimate(provider, model, estimated_chars);
         let output_room = request.output_token_limit().unwrap_or(output_cap);
         if estimated_tokens.saturating_add(output_room) > window {
             return None;
         }
-        let request = request
-            .with_estimated_tokens(estimated_tokens)
-            .with_turn_routing(&st.routing);
+        let request = if capabilities.supports_previous_response_id {
+            request.with_estimated_tokens(estimated_tokens)
+        } else {
+            request
+                .with_estimated_tokens(estimated_tokens)
+                .with_turn_routing(&st.routing)
+        };
         let ProviderRequestComponents {
             system_bytes,
             tool_schema_bytes,
@@ -796,6 +944,7 @@ impl Runtime {
             serialized_chars: request.serialized_chars,
             estimated_tokens,
             context_window_tokens: window,
+            sent_output_limit: request.output_token_limit(),
         };
         push_runtime_event(
             &mut self.app,
@@ -811,6 +960,7 @@ impl Runtime {
                 serialized_chars: request.serialized_chars,
                 estimated_tokens,
                 context_window_tokens: window,
+                context_tokens: estimated_tokens,
             },
         )
         .ok()?;
@@ -824,6 +974,7 @@ impl Runtime {
             call,
             self.cancellation.clone(),
             self.app.run_journal.clone(),
+            self.app.event_sender(),
             calibration_eligible,
         )
         .await;
@@ -895,9 +1046,20 @@ impl Runtime {
         instructions: Option<&str>,
         model_override: Option<(&str, u64)>,
     ) -> Result<SummaryAnswers, ProviderError> {
-        let mut serialized_prep = preparation.clone();
-        elide_superseded_tool_outputs(&mut serialized_prep.messages_to_summarize);
-        elide_superseded_tool_outputs(&mut serialized_prep.turn_prefix_messages);
+        let has_multi_tools = |msgs: &[ProviderMessage]| {
+            msgs.iter().filter(|m| m.role == "tool").take(2).count() >= 2
+        };
+        let cloned_prep = if has_multi_tools(&preparation.messages_to_summarize)
+            || has_multi_tools(&preparation.turn_prefix_messages)
+        {
+            let mut copy = preparation.clone();
+            elide_superseded_tool_outputs(&mut copy.messages_to_summarize);
+            elide_superseded_tool_outputs(&mut copy.turn_prefix_messages);
+            Some(copy)
+        } else {
+            None
+        };
+        let serialized_prep = cloned_prep.as_ref().unwrap_or(preparation);
         let requests = serialized_prep.summary_requests(instructions);
         let mut answers = SummaryAnswers::default();
         let target_override = model_override.map(|(model, _)| model);
@@ -942,27 +1104,32 @@ impl Runtime {
                 )?;
                 let cancel = self.cancellation.clone();
                 let journal = self.app.run_journal.clone();
+                let live = self.app.event_sender();
                 let (raw_hist, raw_prefix) = tokio::join!(
-                    execute_summary_stream(ctx.client, hist_call, cancel.clone(), journal.clone(), true),
-                    execute_summary_stream(ctx.client, prefix_call, cancel, journal, true),
+                    execute_summary_stream(ctx.client, hist_call, cancel.clone(), journal.clone(), live.clone(), true),
+                    execute_summary_stream(ctx.client, prefix_call, cancel, journal, live, true),
                 );
                 st.next_seq = self.observed_next_seq(st.next_seq);
+                // Record telemetry and completion events for BOTH completed sibling
+                // streams before propagating any retry or error on either leg.
+                let hist_initial = self.finish_parallel_leg(raw_hist, &mut st.next_seq)?;
+                let prefix_initial = self.finish_parallel_leg(raw_prefix, &mut st.next_seq)?;
                 let hist_answer = self
-                    .complete_or_retry_leg(
+                    .resolve_or_retry_leg(
                         ctx,
                         st,
                         hist_req,
-                        raw_hist,
+                        hist_initial,
                         effective_window,
                         target_override,
                     )
                     .await?;
                 let prefix_answer = self
-                    .complete_or_retry_leg(
+                    .resolve_or_retry_leg(
                         ctx,
                         st,
                         prefix_req,
-                        raw_prefix,
+                        prefix_initial,
                         effective_window,
                         target_override,
                     )
@@ -1010,19 +1177,101 @@ impl Runtime {
         Ok(answers)
     }
 
-    async fn complete_or_retry_leg<A: ProviderAdapter>(
+    fn finish_parallel_leg(
+        &mut self,
+        raw: RawSummaryStream,
+        next_seq: &mut u64,
+    ) -> Result<(Option<u64>, Result<SummaryAnswer, ProviderError>), ProviderError> {
+        let sent_limit = raw.snapshot.sent_output_limit;
+        self.emit_summary_snapshot(&raw.snapshot, next_seq)?;
+        let outcome = self.finish_summary_stream(raw, next_seq);
+        Ok((sent_limit, outcome))
+    }
+
+    async fn resolve_or_retry_leg<A: ProviderAdapter>(
         &mut self,
         ctx: &LoopCtx<'_, A>,
         st: &mut LoopState<'_>,
         request: &SummaryRequest,
-        raw: RawSummaryStream,
+        initial: (Option<u64>, Result<SummaryAnswer, ProviderError>),
         effective_window: u64,
         model_override: Option<&str>,
     ) -> Result<SummaryAnswer, ProviderError> {
-        self.emit_summary_snapshot(&raw.snapshot, &mut st.next_seq)?;
-        match self.finish_summary_stream(raw, &mut st.next_seq) {
+        let (sent_limit, outcome) = initial;
+        match outcome {
             Ok(answer) => Ok(answer),
-            Err(error) if !self.is_cancelled() && (is_truncated_summary(&error) || recoverable_provider_error(&error)) => {
+            Err(error) if !self.is_cancelled() && is_truncated_summary(&error) => {
+                let raise_cap = if sent_limit
+                    .is_some_and(|sent| sent >= INITIAL_IN_PLACE_SUMMARY_MAX_TOKENS)
+                {
+                    request.max_output_tokens.max(32_768)
+                } else {
+                    request.max_output_tokens
+                };
+                let Some(raised) = sent_limit.and_then(|sent| {
+                    raised_summary_limit(
+                        sent,
+                        raise_cap,
+                        effective_window,
+                        ctx.client.known_max_output_tokens(),
+                    )
+                }) else {
+                    return Err(error);
+                };
+                self.summarize_with_retry_from(
+                    ctx,
+                    st,
+                    request,
+                    effective_window,
+                    model_override,
+                    Some(raised),
+                )
+                .await
+            }
+            Err(error)
+                if !self.is_cancelled()
+                    && st.recovery.can_retry(st.recovery.compaction_recoveries)
+                    && recoverable_provider_error(&error) =>
+            {
+                let delay = match provider_recovery_delay(
+                    &error,
+                    st.recovery.compaction_recoveries + 1,
+                    st.recovery.provider_recovery_wait,
+                    st.config.provider_recovery_backoff,
+                ) {
+                    Ok(delay) => delay,
+                    Err(blocked) => {
+                        return Err(annotate_provider_recovery_error(
+                            blocked,
+                            "compaction",
+                            1,
+                            st.recovery.automatic_recoveries,
+                            st.recovery.compaction_recoveries,
+                            "retry wait budget exhausted",
+                        ))
+                    }
+                };
+                st.recovery.compaction_recoveries += 1;
+                st.recovery.automatic_recoveries += 1;
+                st.recovery.provider_recovery_wait += delay;
+                self.announce_retry(
+                    &mut st.next_seq,
+                    &error,
+                    RetryNotice {
+                        phase: ProviderPhase::Compacting,
+                        detail: format!(
+                            "Retrying foreground compaction ({}/{MAX_PROVIDER_RECOVERIES}); waiting {} ms",
+                            st.recovery.compaction_recoveries,
+                            delay.as_millis()
+                        ),
+                        attempt: st.recovery.compaction_recoveries,
+                        limit: MAX_PROVIDER_RECOVERIES,
+                        wait: delay,
+                    },
+                )?;
+                if self.sleep_or_cancel(delay).await {
+                    return Err(ProviderError::Cancelled);
+                }
                 self.summarize_with_retry(ctx, st, request, effective_window, model_override)
                     .await
             }
@@ -1115,14 +1364,19 @@ impl Runtime {
             }
             let cancel = self.cancellation.clone();
             let journal = self.app.run_journal.clone();
+            let live = self.app.event_sender();
             let futures = prepared_batch.into_iter().map(|call| {
-                execute_summary_stream(ctx.client, call, cancel.clone(), journal.clone(), true)
+                execute_summary_stream(ctx.client, call, cancel.clone(), journal.clone(), live.clone(), true)
             });
             let raws = futures_util::future::join_all(futures).await;
             st.next_seq = self.observed_next_seq(st.next_seq);
-            for (req, raw) in batch.iter().zip(raws.into_iter()) {
+            let mut finished_legs = Vec::with_capacity(raws.len());
+            for raw in raws {
+                finished_legs.push(self.finish_parallel_leg(raw, &mut st.next_seq)?);
+            }
+            for (req, initial) in batch.iter().zip(finished_legs.into_iter()) {
                 let answer = self
-                    .complete_or_retry_leg(ctx, st, req, raw, window, target_override)
+                    .resolve_or_retry_leg(ctx, st, req, initial, window, target_override)
                     .await?;
                 total_usage.absorb(answer.usage);
                 chunk_summaries.push(answer.text);
@@ -1156,8 +1410,21 @@ impl Runtime {
         effective_window: u64,
         model_override: Option<&str>,
     ) -> Result<SummaryAnswer, ProviderError> {
+        self.summarize_with_retry_from(ctx, st, request, effective_window, model_override, None)
+            .await
+    }
+
+    async fn summarize_with_retry_from<A: ProviderAdapter>(
+        &mut self,
+        ctx: &LoopCtx<'_, A>,
+        st: &mut LoopState<'_>,
+        request: &SummaryRequest,
+        effective_window: u64,
+        model_override: Option<&str>,
+        initial_raised_limit: Option<u64>,
+    ) -> Result<SummaryAnswer, ProviderError> {
         let mut attempts = 0_u32;
-        let mut raised_limit = None;
+        let mut raised_limit = initial_raised_limit;
         loop {
             attempts += 1;
             let mut sent_limit = None;
@@ -1276,6 +1543,7 @@ impl Runtime {
             call,
             self.cancellation.clone(),
             self.app.run_journal.clone(),
+            self.app.event_sender(),
             true,
         )
         .await;
@@ -1301,6 +1569,7 @@ impl Runtime {
                 serialized_chars: snapshot.serialized_chars,
                 estimated_tokens: snapshot.estimated_tokens,
                 context_window_tokens: snapshot.context_window_tokens,
+                context_tokens: snapshot.estimated_tokens,
             },
         )
     }
@@ -1321,7 +1590,7 @@ impl Runtime {
                     failed: true,
                 },
             )?;
-            self.calibrate_latest_request(raw.calibration_eligible);
+            self.calibrate_latest_request(raw.calibration_eligible, raw.cache_ttl_secs);
             return Err(ProviderError::InvalidResponse {
                 message: "summary provider attempted to call a tool".into(),
             });
@@ -1342,7 +1611,7 @@ impl Runtime {
                 failed: request_failed,
             },
         )?;
-        self.calibrate_latest_request(raw.calibration_eligible);
+        self.calibrate_latest_request(raw.calibration_eligible, raw.cache_ttl_secs);
         if let Err(error) = raw.stream_result {
             return Err(self.redact_provider_error(error));
         }
@@ -1401,44 +1670,49 @@ impl Runtime {
                 });
             }
             let (small_len, full_len) = (smallest.prompt.len(), request.prompt.len());
-            let growth_per_mille = u128::from(
-                prepared
-                    .serialized_chars
-                    .saturating_sub(smallest_request.serialized_chars),
-            ) * 1_100
-                / (full_len - small_len).max(1) as u128;
-            let modeled_tokens = |length: usize| {
-                let grown = (length - small_len) as u128 * growth_per_mille / 1_000;
-                let chars = u128::from(smallest_request.serialized_chars) + grown;
-                self.token_estimator.estimate(
-                    provider,
-                    model,
-                    u64::try_from(chars).unwrap_or(u64::MAX),
-                )
-            };
-            let (mut low, mut high) = (small_len, full_len);
-            while high - low > 256 {
-                let middle = low + (high - low) / 2;
-                if fits(modeled_tokens(middle)) {
-                    low = middle;
-                } else {
-                    high = middle;
+            if small_len >= full_len {
+                (prepared, estimated_tokens) = (smallest_request, smallest_tokens);
+            } else {
+                let growth_per_mille = u128::from(
+                    prepared
+                        .serialized_chars
+                        .saturating_sub(smallest_request.serialized_chars),
+                ) * 1_100
+                    / full_len.saturating_sub(small_len).max(1) as u128;
+                let modeled_tokens = |length: usize| {
+                    let grown =
+                        length.saturating_sub(small_len) as u128 * growth_per_mille / 1_000;
+                    let chars = u128::from(smallest_request.serialized_chars) + grown;
+                    self.token_estimator.estimate(
+                        provider,
+                        model,
+                        u64::try_from(chars).unwrap_or(u64::MAX),
+                    )
+                };
+                let (mut low, mut high) = (small_len, full_len);
+                while high.saturating_sub(low) > 256 {
+                    let middle = low + (high - low) / 2;
+                    if fits(modeled_tokens(middle)) {
+                        low = middle;
+                    } else {
+                        high = middle;
+                    }
                 }
-            }
-            (prepared, estimated_tokens) = (smallest_request, smallest_tokens);
-            let mut length = low;
-            for _ in 0..8 {
-                if length <= small_len {
-                    break;
+                (prepared, estimated_tokens) = (smallest_request, smallest_tokens);
+                let mut length = low;
+                for _ in 0..8 {
+                    if length <= small_len {
+                        break;
+                    }
+                    let mut trial = request.clone();
+                    trial.bound_conversation(length);
+                    let (trial_request, trial_tokens) = prepare(&trial)?;
+                    if fits(trial_tokens) {
+                        (prepared, estimated_tokens) = (trial_request, trial_tokens);
+                        break;
+                    }
+                    length = small_len + (length - small_len) / 10 * 9;
                 }
-                let mut trial = request.clone();
-                trial.bound_conversation(length);
-                let (trial_request, trial_tokens) = prepare(&trial)?;
-                if fits(trial_tokens) {
-                    (prepared, estimated_tokens) = (trial_request, trial_tokens);
-                    break;
-                }
-                length = small_len + (length - small_len) / 10 * 9;
             }
         }
         prepared.estimated_tokens = estimated_tokens;
@@ -1458,6 +1732,7 @@ impl Runtime {
                 serialized_chars: prepared.serialized_chars,
                 estimated_tokens,
                 context_window_tokens: window,
+                sent_output_limit: prepared.output_token_limit(),
             },
             request: prepared,
             estimated_tokens,
@@ -1597,25 +1872,6 @@ impl Runtime {
         )
         .tokens;
         let duration_ms = elapsed_millis(started);
-        if let Some(handle) = &self.compaction_handle {
-            handle.commit_detailed(CompactionCommit {
-                summary: fitted.summary,
-                canonical_prefix_fingerprint,
-                first_kept_index,
-                tokens_before: preparation.tokens_before,
-                tokens_after,
-                input_tokens: answers.usage.total_input_tokens(),
-                output_tokens: answers.usage.output_tokens,
-                duration_ms,
-                reason,
-                read_files: fitted.files.read_files,
-                modified_files: fitted.files.modified_files,
-            });
-            handle.clear_manual();
-            // The summary replaces what the last response's usage described.
-            handle.clear_usage_anchor();
-            handle.mark_compacted(&compacted);
-        }
         push_runtime_event(
             &mut self.app,
             &mut st.next_seq,
@@ -1632,6 +1888,37 @@ impl Runtime {
             &mut st.next_seq,
             crate::EventKind::CompactionCompleted,
         )?;
+        if let Some(handle) = &self.compaction_handle {
+            let commit = CompactionCommit {
+                summary: fitted.summary,
+                canonical_prefix_fingerprint,
+                first_kept_index,
+                tokens_before: preparation.tokens_before,
+                tokens_after,
+                input_tokens: answers.usage.total_input_tokens(),
+                output_tokens: answers.usage.output_tokens,
+                duration_ms,
+                reason,
+                read_files: fitted.files.read_files,
+                modified_files: fitted.files.modified_files,
+            };
+            let persisted = self
+                .app
+                .run_journal
+                .as_ref()
+                .and_then(|journal| {
+                    journal
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.record_compaction_commit(&commit).ok())
+                })
+                .unwrap_or(false);
+            handle.commit_detailed_with_persisted(commit, persisted);
+            handle.clear_manual();
+            // The summary replaces what the last response's usage described.
+            handle.clear_usage_anchor();
+            handle.mark_compacted(&compacted);
+        }
         *st.messages = compacted;
         st.channel = channel;
         st.usage_anchor = None;
@@ -1641,7 +1928,11 @@ impl Runtime {
         Ok(CompactionOutcome::Applied(request))
     }
 
-    pub(super) fn calibrate_latest_request(&mut self, calibration_eligible: bool) {
+    pub(super) fn calibrate_latest_request(
+        &mut self,
+        calibration_eligible: bool,
+        cache_ttl_secs: u64,
+    ) {
         let events = self.app.events();
         let Some((start, provider, model, serialized_chars)) = events
             .iter()
@@ -1667,7 +1958,10 @@ impl Runtime {
         else {
             return;
         };
-        if calibration_eligible && request.usable_for_calibration() {
+        if calibration_eligible
+            && crate::provider::usage_measures_serialized_request(provider)
+            && request.usable_for_calibration()
+        {
             let total_input = request.total_input_tokens();
             self.token_estimator
                 .observe(provider, model, serialized_chars, total_input);
@@ -1681,9 +1975,100 @@ impl Runtime {
         if cached > 0 {
             self.prompt_cache_active = true;
             if let Some(handle) = &self.compaction_handle {
-                let ttl_secs = crate::context::CompactionHandle::warm_cache_ttl_secs(provider);
-                handle.record_warm_cache(provider, model, current_unix_secs(), ttl_secs, cached);
+                handle.record_warm_cache(
+                    provider,
+                    model,
+                    current_unix_secs(),
+                    cache_ttl_secs,
+                    cached,
+                );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{AnthropicAdapter, OpenAiCompatibleAdapter, ProviderConfig};
+
+    #[test]
+    fn effective_request_cache_ttl_secs_records_300s_vs_3600s_for_anthropic() {
+        let official = AnthropicAdapter::new(ProviderConfig::anthropic(
+            "https://api.anthropic.com/v1/messages",
+            "claude-sonnet-4-6",
+            "key",
+        ))
+        .expect("official anthropic adapter");
+        assert_eq!(effective_request_cache_ttl_secs(&official, false), 300);
+        assert_eq!(effective_request_cache_ttl_secs(&official, true), 3600);
+
+        let custom = AnthropicAdapter::new(ProviderConfig::anthropic(
+            "http://127.0.0.1:8080/v1/messages",
+            "claude-sonnet-4-6",
+            "key",
+        ))
+        .expect("custom anthropic adapter");
+        assert_eq!(effective_request_cache_ttl_secs(&custom, false), 300);
+        assert_eq!(effective_request_cache_ttl_secs(&custom, true), 300);
+
+        let openai = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
+            "https://api.openai.com/v1/chat/completions",
+            "gpt-5",
+            "key",
+        ))
+        .expect("openai adapter");
+        assert_eq!(
+            effective_request_cache_ttl_secs(&openai, true),
+            openai.warm_cache_ttl_secs()
+        );
+
+        let mut runtime = Runtime::new();
+        let handle = CompactionHandle::default();
+        runtime.set_compaction_handle(handle.clone());
+        let mut seq = 1u64;
+        push_runtime_event(
+            &mut runtime.app,
+            &mut seq,
+            crate::EventKind::ContextSnapshot {
+                request_kind: crate::RequestKind::ProviderTurn,
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                system_bytes: 100,
+                tool_schema_bytes: 100,
+                history_bytes: 1000,
+                tool_result_bytes: 0,
+                serialized_chars: 1200,
+                estimated_tokens: 300,
+                context_window_tokens: 200_000,
+                context_tokens: 300,
+            },
+        )
+        .unwrap();
+        push_runtime_event(
+            &mut runtime.app,
+            &mut seq,
+            crate::EventKind::UsageBreakdown {
+                usage: crate::UsageBreakdown {
+                    uncached_input_tokens: 100,
+                    cache_write_tokens: 0,
+                    cache_read_tokens: 5_000,
+                    output_tokens: 50,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+
+        runtime.calibrate_latest_request(false, effective_request_cache_ttl_secs(&official, false));
+        let now = current_unix_secs();
+        let short = handle.warm_caches(now);
+        assert_eq!(short.len(), 1);
+        assert_eq!(short[0].ttl_secs, 300);
+
+        runtime.calibrate_latest_request(false, effective_request_cache_ttl_secs(&official, true));
+        let promoted = handle.warm_caches(now);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].ttl_secs, 3600);
     }
 }

@@ -49,7 +49,7 @@ pub(crate) const SKIP_DIR_NAMES: &[&str] = &[
 ];
 // `.gitignore` is honored only inside a git repository; `.ignore` anywhere.
 const SEARCH_SKIP_FOOTER: &str =
-    "[skipped: node_modules, target, dist, .git, .slim, .pi, .venv, *.lock/*.map/*.min.js, .ignore and .gitignore'd files; use read/list/shell]";
+    "[skipped: node_modules, target, dist, .git, .slim, .pi, .venv, *.lock/*.map/*.min.js, .ignore'd files, plus .gitignore'd files inside a git repository; use read/list/shell]";
 const CASE_VARIANT_NOTE_CHARS: usize = 80;
 const HIT_WINDOW_CONTEXT_BYTES: usize = 256;
 
@@ -966,7 +966,7 @@ fn measure_search_batch_hits_len(
                     if !seen[index] {
                         // "[pattern N: P]\n"
                         legend_len = legend_len
-                            .saturating_add(12 + decimal_digits_usize(index + 1) + pattern.len());
+                            .saturating_add(13 + decimal_digits_usize(index + 1) + pattern.len());
                         seen[index] = true;
                     }
                 }
@@ -1023,7 +1023,7 @@ fn measure_search_batch_hits_len(
         .and_then(|coverage| coverage.case_variant.as_ref())
         .filter(|_| page.total > 0 && !multiple)
     {
-        len += 59 + page.patterns[0].len() + variant.spelling.len();
+        len += 62 + page.patterns[0].len() + variant.spelling.len();
     }
 
     if page.total == 0
@@ -1679,20 +1679,22 @@ fn search_with_index_or_walker(
                 cancellation,
                 entries,
                 move |path, evidence| {
-                    if let Ok(meta) = std::fs::metadata(path) {
-                        let lookup = canonical_lookup_path(path, root, canon_read);
-                        if let Ok(Some(cached)) =
-                            daemon_read.read_file_cached_with_meta(lookup.as_ref(), &meta)
-                        {
-                            if evidence.record_file_metadata(path, &meta) {
-                                let len = cached.text.len() as u64;
-                                return Ok(SearchOpenedFile {
-                                    reader: IndexedOrFileReader::Slab(SlabBytesReader {
-                                        text: Arc::clone(&cached.text),
-                                        pos: 0,
-                                    }),
-                                    len,
-                                });
+                    if let Ok(meta) = std::fs::symlink_metadata(path) {
+                        if !meta.file_type().is_symlink() && meta.is_file() {
+                            let lookup = canonical_lookup_path(path, root, canon_read);
+                            if let Ok(Some(cached)) =
+                                daemon_read.read_file_cached_with_meta(lookup.as_ref(), &meta)
+                            {
+                                if evidence.record_file_metadata(path, &meta) {
+                                    let len = cached.text.len() as u64;
+                                    return Ok(SearchOpenedFile {
+                                        reader: IndexedOrFileReader::Slab(SlabBytesReader {
+                                            text: Arc::clone(&cached.text),
+                                            pos: 0,
+                                        }),
+                                        len,
+                                    });
+                                }
                             }
                         }
                     }
@@ -3531,6 +3533,84 @@ mod tests {
         let _ = fs::remove_dir_all(base);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn trigram_fast_path_and_case_variants_reject_symlinks() {
+        let base = temp_root("trigram-symlinks");
+        let root = base.join("workspace");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).expect("root");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(root.join("inside.txt"), "inside_marker\nInsideCase\n").expect("inside");
+        fs::write(outside.join("secret.txt"), "outside_marker\nOutsideCase\n").expect("secret");
+        let replaced = root.join("replaced.txt");
+        fs::write(&replaced, "outside_marker\nOutsideCase\n").expect("replaced");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("file-link.txt"))
+            .expect("file symlink");
+
+        let canonical = root.canonicalize().expect("canonical");
+        let daemon = crate::project_index::for_workspace(&canonical).expect("daemon");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !daemon.stats().trigram_ready {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(daemon.stats().trigram_ready, "trigram index should warm");
+        let _ = daemon.read_file_cached(&canonical.join("replaced.txt"));
+
+        // Replace an indexed regular file with a symlink while the trigram index
+        // still lists `replaced.txt` as a candidate.
+        fs::remove_file(&replaced).expect("remove regular file");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), &replaced).expect("symlink swap");
+
+        let service = SearchService::default();
+        let outside_page = service
+            .page(
+                &canonical,
+                vec!["outside_marker".into()],
+                SearchPageOptions {
+                    offset: 1,
+                    max_hits: DEFAULT_MAX_HITS,
+                    context_lines: 0,
+                },
+                None,
+                None,
+            )
+            .expect("search");
+        assert!(
+            outside_page.hits.is_empty(),
+            "symlinks must not return hits via trigram fast path or slab: {:?}",
+            outside_page.hits
+        );
+
+        let variants = find_case_variants(
+            &canonical,
+            &["outsidecase".into()],
+            &[0],
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .expect("find_case_variants");
+        assert!(
+            variants.is_empty(),
+            "find_case_variants must reject symlinks on trigram fast path: {variants:?}"
+        );
+
+        let inside_variants = find_case_variants(
+            &canonical,
+            &["insidecase".into()],
+            &[0],
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .expect("find_case_variants inside");
+        assert_eq!(inside_variants.len(), 1);
+        assert_eq!(inside_variants[0].1.spelling, "InsideCase");
+
+        let _ = fs::remove_dir_all(base);
+    }
+
     #[test]
     fn glob_filters_files_without_overriding_gitignore() {
         let root = temp_root("glob");
@@ -4634,6 +4714,151 @@ mod tests {
             let measured = measure_search_batch_hits_len(&page, count, &root);
             assert_eq!(measured, formatted.len(), "count={count}\n{formatted}");
         }
+
+        // Legend-active multi-pattern page including the exact `legend_len == repeated_bytes - 1`
+        // boundary (`legend_len` = (13+1+11) + (13+1+10) = 49, `repeated_bytes` = 2*(11+2) + 2*(10+2) = 50).
+        let p0 = "aaaaaaaaaaa";
+        let p1 = "bbbbbbbbbb";
+        let legend_hits = vec![
+            MatchedSearchHit {
+                hit: SearchHit {
+                    path: root.join("c.rs"),
+                    line: 1,
+                    text: format!("one {p0}"),
+                },
+                pattern_index: 0,
+                context: Vec::new(),
+            },
+            MatchedSearchHit {
+                hit: SearchHit {
+                    path: root.join("c.rs"),
+                    line: 2,
+                    text: format!("two {p0}"),
+                },
+                pattern_index: 0,
+                context: Vec::new(),
+            },
+            MatchedSearchHit {
+                hit: SearchHit {
+                    path: root.join("c.rs"),
+                    line: 3,
+                    text: format!("three {p1}"),
+                },
+                pattern_index: 1,
+                context: Vec::new(),
+            },
+            MatchedSearchHit {
+                hit: SearchHit {
+                    path: root.join("c.rs"),
+                    line: 4,
+                    text: format!("four {p1}"),
+                },
+                pattern_index: 1,
+                context: Vec::new(),
+            },
+        ];
+        let legend_page = SearchBatchPage {
+            context_lines: 0,
+            hits: legend_hits,
+            patterns: Arc::new(vec![p0.into(), p1.into()]),
+            first: 1,
+            total: 4,
+            capped: false,
+            scan_complete: true,
+            work_limited: false,
+            unsearched_files: 0,
+            coverage: Arc::new(vec![
+                SearchPatternCoverage {
+                    observed: 2,
+                    retained: 2,
+                    omitted: 0,
+                    case_variant: None,
+                },
+                SearchPatternCoverage {
+                    observed: 2,
+                    retained: 2,
+                    omitted: 0,
+                    case_variant: None,
+                },
+            ]),
+            io_failures: Arc::new(SearchIoSummary::default()),
+            next_cursor: None,
+            snapshot_id: "search-2".into(),
+            dependency: page.dependency.clone(),
+            bytes_read: 100,
+        };
+        for count in 0..=legend_page.hits.len() {
+            let next = legend_page.first.saturating_add(count);
+            let next_cursor = (next <= legend_page.total)
+                .then(|| format!("{}:{next:x}", legend_page.snapshot_id));
+            let formatted = format_search_batch_hits(
+                &legend_page,
+                &legend_page.hits[..count],
+                next_cursor.as_deref(),
+                &root,
+            );
+            let measured = measure_search_batch_hits_len(&legend_page, count, &root);
+            assert_eq!(
+                measured,
+                formatted.len(),
+                "legend count={count}\n{formatted}"
+            );
+        }
+
+        // Single-pattern `case_variant` page.
+        let variant_page = SearchBatchPage {
+            context_lines: 0,
+            hits: vec![MatchedSearchHit {
+                hit: SearchHit {
+                    path: root.join("d.rs"),
+                    line: 7,
+                    text: "struct Alpha;".into(),
+                },
+                pattern_index: 0,
+                context: Vec::new(),
+            }],
+            patterns: Arc::new(vec!["alpha".into()]),
+            first: 1,
+            total: 1,
+            capped: false,
+            scan_complete: true,
+            work_limited: false,
+            unsearched_files: 0,
+            coverage: Arc::new(vec![SearchPatternCoverage {
+                observed: 0,
+                retained: 1,
+                omitted: 0,
+                case_variant: Some(CaseVariant {
+                    path: root.join("d.rs"),
+                    line: 7,
+                    spelling: "Alpha".into(),
+                    raw_spelling: "Alpha".into(),
+                }),
+            }]),
+            io_failures: Arc::new(SearchIoSummary::default()),
+            next_cursor: None,
+            snapshot_id: "search-3".into(),
+            dependency: page.dependency,
+            bytes_read: 50,
+        };
+        for count in 0..=variant_page.hits.len() {
+            let next = variant_page.first.saturating_add(count);
+            let next_cursor = (next <= variant_page.total)
+                .then(|| format!("{}:{next:x}", variant_page.snapshot_id));
+            let formatted = format_search_batch_hits(
+                &variant_page,
+                &variant_page.hits[..count],
+                next_cursor.as_deref(),
+                &root,
+            );
+            let measured = measure_search_batch_hits_len(&variant_page, count, &root);
+            assert_eq!(
+                measured,
+                formatted.len(),
+                "variant count={count}\n{formatted}"
+            );
+        }
+
         let _ = fs::remove_dir_all(root.parent().expect("parent"));
     }
 }

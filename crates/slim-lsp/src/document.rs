@@ -298,7 +298,12 @@ impl DocumentStore {
             .unwrap_or(1)
     }
 
-    pub(crate) fn would_exceed_byte_budget(&self, path: &Path, incoming_len: usize) -> bool {
+    pub(crate) fn would_exceed_byte_budget(
+        &self,
+        path: &Path,
+        incoming_len: usize,
+        pending_growth_bytes: usize,
+    ) -> bool {
         if self.order.len() <= 1 {
             return false;
         }
@@ -306,6 +311,7 @@ impl DocumentStore {
         self.total_bytes
             .saturating_sub(current_len)
             .saturating_add(incoming_len)
+            .saturating_add(pending_growth_bytes)
             > self.max_bytes
     }
 
@@ -824,9 +830,10 @@ mod tests {
         let p1 = PathBuf::from("D:/demo/a.rs");
         let p2 = PathBuf::from("D:/demo/b.rs");
         store.upsert(p1.clone(), uri_for(&p1), "rust", "12345".into());
-        assert!(!store.would_exceed_byte_budget(&p1, 50));
+        assert!(!store.would_exceed_byte_budget(&p1, 50, 0));
         store.upsert(p2.clone(), uri_for(&p2), "rust", "12345".into());
-        assert!(!store.would_exceed_byte_budget(&p1, 5));
-        assert!(store.would_exceed_byte_budget(&p1, 6));
+        assert!(!store.would_exceed_byte_budget(&p1, 5, 0));
+        assert!(store.would_exceed_byte_budget(&p1, 6, 0));
+        assert!(store.would_exceed_byte_budget(&p1, 5, 1));
     }
 }
