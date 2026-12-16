@@ -394,6 +394,22 @@ where
                     oauth: false,
                 }
             }
+            Ok(None) if kind == ProviderKind::QoderCli => {
+                if slim_core::provider::probe_qoder_cli_status_cached()
+                    .is_ok_and(|status| status.logged_in)
+                {
+                    crate::auth::ProviderCredential {
+                        access: slim_core::provider::QODER_LOCAL_CLI_SENTINEL.into(),
+                        account_id: None,
+                        oauth: false,
+                    }
+                } else {
+                    return failure(
+                        ExitCode::Auth,
+                        "Qoder CLI is not authenticated (run `qodercli login`, set QODER_PERSONAL_ACCESS_TOKEN, or connect in Settings)\n",
+                    );
+                }
+            }
             Ok(None) => {
                 return failure(
                     ExitCode::Auth,
@@ -770,6 +786,7 @@ pub(crate) fn parse_provider_kind(name: &str) -> Result<ProviderKind, &'static s
         "open-design" | "opendesign" | "od" => Ok(ProviderKind::OpenDesign),
         "devin" | "devin-agent" | "swe" => Ok(ProviderKind::Devin),
         "antigravity-cli" | "antigravity" | "agy" => Ok(ProviderKind::AntigravityCli),
+        "qoder-cli" | "qoder" | "qoder_cli" => Ok(ProviderKind::QoderCli),
         _ => Err(UNSUPPORTED_PROVIDER_MESSAGE),
     }
 }
@@ -797,6 +814,7 @@ pub(crate) fn default_provider_endpoint(kind: ProviderKind) -> &'static str {
         ProviderKind::OpenDesign => slim_core::provider::OPEN_DESIGN_BASE_URL,
         ProviderKind::Devin => slim_core::provider::DEVIN_DEFAULT_BASE_URL,
         ProviderKind::AntigravityCli => slim_core::provider::ANTIGRAVITY_DEFAULT_BASE_URL,
+        ProviderKind::QoderCli => slim_core::provider::QODER_DEFAULT_BASE_URL,
     }
 }
 
@@ -813,6 +831,7 @@ pub(crate) fn default_provider_model(kind: ProviderKind) -> &'static str {
         ProviderKind::OpenDesign => slim_core::provider::OPEN_DESIGN_DEFAULT_MODEL,
         ProviderKind::Devin => slim_core::provider::DEVIN_DEFAULT_MODEL,
         ProviderKind::AntigravityCli => slim_core::provider::ANTIGRAVITY_DEFAULT_MODEL,
+        ProviderKind::QoderCli => slim_core::provider::QODER_DEFAULT_MODEL,
     }
 }
 

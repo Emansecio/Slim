@@ -37,7 +37,8 @@ impl Wire {
         match kind {
             ProviderKind::OpenAiCompatible
             | ProviderKind::Devin
-            | ProviderKind::AntigravityCli => Self::Chat,
+            | ProviderKind::AntigravityCli
+            | ProviderKind::QoderCli => Self::Chat,
             ProviderKind::OpenAiCodex => Self::Responses,
             ProviderKind::Anthropic => Self::Anthropic,
             _ => Self::Other,

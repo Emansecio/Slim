@@ -50,6 +50,23 @@ pub async fn resolve_fast_provider_auth_async(
             account_id: None,
             oauth: false,
         },
+        Ok(None) if provider == ProviderKind::QoderCli => {
+            let logged_in =
+                tokio::task::spawn_blocking(slim_core::provider::probe_qoder_cli_status_cached)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some_and(|status| status.logged_in);
+            if logged_in {
+                ProviderCredential {
+                    access: slim_core::provider::QODER_LOCAL_CLI_SENTINEL.into(),
+                    account_id: None,
+                    oauth: false,
+                }
+            } else {
+                return Err("Qoder CLI não autenticado (execute `qodercli login` ou defina QODER_PERSONAL_ACCESS_TOKEN)".into());
+            }
+        }
         Ok(None) => return Err("nenhuma credencial encontrada para o provedor escolhido".into()),
         Err(e) => return Err(format!("não consegui ler o login do provedor: {e}")),
     };
@@ -238,6 +255,7 @@ pub(crate) fn fast_micro_reasoning_effort(
             pick_lowest_micro_effort_owned(&routes)
         }),
         ProviderKind::AntigravityCli => Some("low"),
+        ProviderKind::QoderCli => Some("low"),
     }
 }
 
@@ -369,6 +387,17 @@ pub fn run_fast_micro_completion(
                 }
                 let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
                 let adapter = slim_core::provider::AntigravityCliAdapter::new(config, cred, cwd)
+                    .with_ephemeral(true);
+                execute_adapter(adapter, &prompt, timeout, cancel).await
+            }
+            ProviderKind::QoderCli => {
+                let mut config = ProviderConfig::openai(endpoint, model, "")
+                    .with_max_output_tokens(max_output_tokens)
+                    .with_system_prompt(system_prompt);
+                if let Some(effort) = effort {
+                    config = config.with_reasoning_effort(effort);
+                }
+                let adapter = slim_core::provider::QoderCliAdapter::new(config, Some(api_key))
                     .with_ephemeral(true);
                 execute_adapter(adapter, &prompt, timeout, cancel).await
             }
@@ -520,6 +549,20 @@ mod tests {
                 model.id,
                 effort
             );
+        }
+
+        // Qoder CLI (all bundled models)
+        for model in slim_core::provider::qoder_models() {
+            let effort = fast_micro_reasoning_effort(ProviderKind::QoderCli, model.id);
+            let mut cfg = ProviderConfig::openai(
+                slim_core::provider::QODER_DEFAULT_BASE_URL,
+                model.id,
+                "",
+            );
+            if let Some(e) = effort {
+                cfg = cfg.with_reasoning_effort(e);
+            }
+            let _adapter = slim_core::provider::QoderCliAdapter::new(cfg, None).with_ephemeral(true);
         }
     }
 }

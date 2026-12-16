@@ -270,6 +270,13 @@ impl SubagentClientFactory for CliSubagentClientFactory {
                         slim_core::provider::AntigravityCliAdapter::new(config, cred, child_cwd);
                     run_adapter!(Ok::<_, slim_core::ProviderError>(adapter))
                 }
+                ProviderKind::QoderCli => {
+                    let config = ProviderConfig::openai(endpoint, model, "")
+                        .with_max_output_tokens(max_output_tokens);
+                    let adapter =
+                        slim_core::provider::QoderCliAdapter::new(config, Some(auth.api_key));
+                    run_adapter!(Ok::<_, slim_core::ProviderError>(adapter))
+                }
             }
         })
     }

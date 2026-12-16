@@ -132,6 +132,14 @@ struct AuthProviders {
         skip_serializing_if = "Option::is_none"
     )]
     antigravity_cli: Option<AuthProvider>,
+    #[serde(
+        rename = "qoder-cli",
+        alias = "qoder",
+        alias = "qoder_cli",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    qoder_cli: Option<AuthProvider>,
     /// Legacy controller credential. Slim no longer reads or writes it, but the
     /// entry is preserved so existing auth files keep parsing under
     /// `deny_unknown_fields` and no stored model credential is lost.
@@ -299,6 +307,7 @@ pub(crate) fn resolve_env_credential_scoped(
         ProviderKind::OpenDesign => "OPEN_DESIGN_API_KEY",
         ProviderKind::Devin => "DEVIN_API_KEY",
         ProviderKind::AntigravityCli => "ANTIGRAVITY_CLI_TOKEN",
+        ProviderKind::QoderCli => "QODER_PERSONAL_ACCESS_TOKEN",
     };
     if !ignore_generic_slim_api_key {
         if let Some(value) = non_empty_environment_value("SLIM_API_KEY") {
@@ -592,6 +601,7 @@ pub(crate) fn provider_aliases(canonical: &str) -> &'static [&'static str] {
         "command-code" => &["commandcode", "command_code"],
         "open-design" => &["opendesign", "open_design"],
         "antigravity-cli" => &["antigravity"],
+        "qoder-cli" => &["qoder", "qoder_cli"],
         _ => &[],
     }
 }
@@ -650,6 +660,7 @@ fn provider_name(kind: ProviderKind) -> &'static str {
         ProviderKind::OpenDesign => "open-design",
         ProviderKind::Devin => "devin",
         ProviderKind::AntigravityCli => "antigravity-cli",
+        ProviderKind::QoderCli => "qoder-cli",
     }
 }
 
@@ -666,6 +677,7 @@ fn provider_slot(providers: &AuthProviders, kind: ProviderKind) -> Option<&AuthP
         ProviderKind::OpenDesign => providers.open_design.as_ref(),
         ProviderKind::Devin => providers.devin.as_ref(),
         ProviderKind::AntigravityCli => providers.antigravity_cli.as_ref(),
+        ProviderKind::QoderCli => providers.qoder_cli.as_ref(),
     }
 }
 
@@ -685,6 +697,7 @@ fn provider_slot_mut(
         ProviderKind::OpenDesign => &mut providers.open_design,
         ProviderKind::Devin => &mut providers.devin,
         ProviderKind::AntigravityCli => &mut providers.antigravity_cli,
+        ProviderKind::QoderCli => &mut providers.qoder_cli,
     }
 }
 
@@ -1814,5 +1827,40 @@ mod tests {
         );
         assert!(formatted.contains("[REDACTED]"), "{formatted}");
         assert!(formatted.contains("acct-visible"), "{formatted}");
+    }
+
+    #[test]
+    fn qoder_auth_entry_roundtrips_and_canonicalizes_aliases() {
+        let dir = std::env::temp_dir().join(format!("slim-auth-qoder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("auth.json");
+        save_api_key_file(
+            &auth_path,
+            ProviderKind::QoderCli,
+            slim_core::provider::QODER_LOCAL_CLI_SENTINEL,
+        )
+        .unwrap();
+        let snapshot = load_auth_snapshot_at(&auth_path).unwrap();
+        assert_eq!(snapshot.active_provider_key(), Some("qoder-cli"));
+        assert_eq!(
+            snapshot
+                .resolve_provider_credential(ProviderKind::QoderCli)
+                .unwrap()
+                .map(|c| c.access)
+                .as_deref(),
+            Some(slim_core::provider::QODER_LOCAL_CLI_SENTINEL)
+        );
+        let mut doc = serde_json::json!({
+            "version": 1,
+            "active_provider": "qoder",
+            "providers": { "qoder": { "api_key": "pat-qoder" } }
+        });
+        canonicalize_provider_entry(&mut doc, "qoder-cli");
+        assert_eq!(doc["active_provider"], "qoder-cli");
+        assert!(doc["providers"]["qoder"].is_null());
+        assert_eq!(doc["providers"]["qoder-cli"]["api_key"], "pat-qoder");
+        validate_auth_document_value(&doc).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

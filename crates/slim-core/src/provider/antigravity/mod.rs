@@ -115,15 +115,15 @@ static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 /// cache hit) is evicted by later ones.
 const MAX_PENDING_REQUESTS: usize = 8;
 
-struct PendingAcpPayload {
-    model: String,
-    effort: Option<String>,
-    system_prompt: String,
-    messages: Vec<Arc<Value>>,
-    message_ids: Vec<u64>,
-    tools: Arc<Vec<McpToolDefinition>>,
-    tools_key: String,
-    ephemeral: bool,
+pub(crate) struct PendingAcpPayload {
+    pub(crate) model: String,
+    pub(crate) effort: Option<String>,
+    pub(crate) system_prompt: String,
+    pub(crate) messages: Vec<Arc<Value>>,
+    pub(crate) message_ids: Vec<u64>,
+    pub(crate) tools: Arc<Vec<McpToolDefinition>>,
+    pub(crate) tools_key: String,
+    pub(crate) ephemeral: bool,
 }
 
 /// The adapter's key into the host's live ACP sessions.
@@ -142,13 +142,13 @@ impl Drop for SessionLease {
     }
 }
 
-struct CachedAcpMessage {
-    fp: u64,
-    msg_id: u64,
-    value: Arc<Value>,
+pub(crate) struct CachedAcpMessage {
+    pub(crate) fp: u64,
+    pub(crate) msg_id: u64,
+    pub(crate) value: Arc<Value>,
     /// 0 = system/developer, 1 = tool, 2 = history (user/assistant).
-    bucket: u8,
-    estimated_bytes: u64,
+    pub(crate) bucket: u8,
+    pub(crate) estimated_bytes: u64,
 }
 
 pub struct AntigravityCliAdapter {
@@ -624,7 +624,7 @@ fn unique_wire_body(request_id: u64) -> Vec<u8> {
     format!("agy-{}-{run}-{request_id}", std::process::id()).into_bytes()
 }
 
-fn acp_effort_rank(effort: &str) -> Option<u8> {
+pub(crate) fn acp_effort_rank(effort: &str) -> Option<u8> {
     match effort.trim().to_ascii_lowercase().as_str() {
         "low" => Some(0),
         "medium" => Some(1),
@@ -681,7 +681,7 @@ pub fn parse_antigravity_tool_definitions(tools: &[Value]) -> Vec<McpToolDefinit
         .collect()
 }
 
-fn acp_message_fingerprint(m: &ProviderMessage) -> u64 {
+pub(crate) fn acp_message_fingerprint(m: &ProviderMessage) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     m.role.hash(&mut h);
@@ -719,7 +719,7 @@ fn acp_message_fingerprint(m: &ProviderMessage) -> u64 {
     h.finish()
 }
 
-fn add_acp_component_bytes(
+pub(crate) fn add_acp_component_bytes(
     components: &mut super::ProviderRequestComponents,
     bucket: u8,
     bytes: u64,
@@ -731,7 +731,7 @@ fn add_acp_component_bytes(
     }
 }
 
-fn build_cached_acp_message(m: &ProviderMessage, fp: u64) -> CachedAcpMessage {
+pub(crate) fn build_cached_acp_message(m: &ProviderMessage, fp: u64) -> CachedAcpMessage {
     let bucket = match m.role.as_str() {
         "system" | "developer" => 0,
         "tool" => 1,
@@ -830,7 +830,7 @@ fn serialize_acp_message(m: &ProviderMessage) -> Value {
     obj
 }
 
-fn serialize_acp_messages(messages: &[ProviderMessage]) -> Vec<Value> {
+pub(crate) fn serialize_acp_messages(messages: &[ProviderMessage]) -> Vec<Value> {
     messages.iter().map(serialize_acp_message).collect()
 }
 
@@ -879,7 +879,7 @@ fn hash_json_value(hasher: &mut impl std::hash::Hasher, value: &Value) {
     }
 }
 
-fn tools_value_fingerprint(tools: &[Value]) -> u64 {
+pub(crate) fn tools_value_fingerprint(tools: &[Value]) -> u64 {
     use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     hasher.write_usize(tools.len());

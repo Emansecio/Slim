@@ -17,6 +17,7 @@ pub mod oauth;
 pub mod open_design_catalog;
 pub mod opencode_go_catalog;
 pub mod opencode_zen_catalog;
+pub mod qoder_catalog;
 mod subagent_client;
 mod tui;
 
@@ -101,6 +102,7 @@ pub(crate) fn provider_compatible_model(
         ProviderKind::OpenDesign => slim_core::provider::is_open_design_model_id(model),
         ProviderKind::Devin => slim_core::provider::is_devin_model_id(model),
         ProviderKind::AntigravityCli => slim_core::provider::is_antigravity_model_id(model),
+        ProviderKind::QoderCli => slim_core::provider::is_qoder_model_id(model),
         ProviderKind::Anthropic | ProviderKind::OpenAiCompatible => true,
     }
 }

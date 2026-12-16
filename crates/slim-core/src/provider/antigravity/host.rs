@@ -1594,7 +1594,7 @@ pub fn quota_notice_error(text: &str) -> Option<ProviderError> {
     None
 }
 
-fn extract_config_option_values(payload: &Value, config_id: &str) -> Option<Vec<String>> {
+pub(crate) fn extract_config_option_values(payload: &Value, config_id: &str) -> Option<Vec<String>> {
     let options = payload.get("configOptions")?.as_array()?;
     let opt = options
         .iter()
@@ -2149,7 +2149,7 @@ fn write_bridge_agent(gemini_dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to write bridge agent definition: {e}"))
 }
 
-pub(super) fn tools_fingerprint(tools: &[McpToolDefinition]) -> String {
+pub(crate) fn tools_fingerprint(tools: &[McpToolDefinition]) -> String {
     let mut s = String::new();
     for t in tools {
         s.push_str(&t.name);

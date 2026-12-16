@@ -895,6 +895,7 @@ pub fn parse_provider_key(raw: &str) -> Option<slim_core::provider::ProviderKind
         "open-design" | "open_design" => Some(ProviderKind::OpenDesign),
         "devin" => Some(ProviderKind::Devin),
         "antigravity-cli" | "antigravity_cli" => Some(ProviderKind::AntigravityCli),
+        "qoder-cli" | "qoder" | "qoder_cli" => Some(ProviderKind::QoderCli),
         _ => None,
     }
 }
@@ -3227,6 +3228,18 @@ command = \"y\"
         assert_eq!(
             parse_provider_key("cline-pass"),
             Some(slim_core::provider::ProviderKind::ClinePass)
+        );
+        assert_eq!(
+            parse_provider_key("qoder-cli"),
+            Some(slim_core::provider::ProviderKind::QoderCli)
+        );
+        assert_eq!(
+            parse_provider_key("qoder"),
+            Some(slim_core::provider::ProviderKind::QoderCli)
+        );
+        assert_eq!(
+            parse_provider_key("qoder_cli"),
+            Some(slim_core::provider::ProviderKind::QoderCli)
         );
 
         let _ = fs::remove_dir_all(&dir);

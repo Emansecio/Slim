@@ -552,6 +552,7 @@ fn validate_api_key_provider(provider: &str) -> Result<(), OAuthError> {
             | "xai"
             | "open-design"
             | "devin"
+            | "qoder-cli"
     ) {
         Ok(())
     } else {

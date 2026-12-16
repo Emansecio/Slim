@@ -2490,6 +2490,7 @@ fn provider_kind_name(provider: ProviderKind) -> &'static str {
         ProviderKind::OpenDesign => "open-design",
         ProviderKind::Devin => "devin",
         ProviderKind::AntigravityCli => "antigravity-cli",
+        ProviderKind::QoderCli => "qoder-cli",
     }
 }
 
@@ -2825,7 +2826,10 @@ pub(crate) async fn execute_provider_turn_async(
             &request.api_key,
             connect_timeout,
         );
-    } else if request.kind != ProviderKind::AntigravityCli {
+    } else if !matches!(
+        request.kind,
+        ProviderKind::AntigravityCli | ProviderKind::QoderCli
+    ) {
         slim_core::provider::prewarm_connection(&request.endpoint, connect_timeout);
     }
     let open_code_spec = match request.kind {
@@ -3455,6 +3459,20 @@ async fn dispatch_bound_adapter(
                 None => adapter,
             };
             run_loop!(adapter, AntigravityCliAdapter)
+        }
+        ProviderKind::QoderCli => {
+            use slim_core::provider::QoderCliAdapter;
+            let mut config = ProviderConfig::openai(endpoint, model, "")
+                .with_max_output_tokens(max_output_tokens);
+            if let Some(effort) = reasoning_effort {
+                config = config.with_reasoning_effort(effort);
+            }
+            let adapter = QoderCliAdapter::new(config, Some(api_key));
+            let adapter = match provider_session_id {
+                Some(id) => adapter.with_session_id(id),
+                None => adapter,
+            };
+            run_loop!(adapter, QoderCliAdapter)
         }
     }
 }
@@ -4643,6 +4661,11 @@ pub(crate) fn known_model_context_window(
                 .or_else(|| slim_core::provider::antigravity_model(model).map(|m| m.context_window))
                 .or(Some(200_000))
         }
+        ProviderKind::QoderCli => crate::qoder_catalog::QoderCatalog::production()
+            .ok()
+            .and_then(|c| c.load_or_fallback().find(model).map(|m| m.context_window))
+            .or_else(|| slim_core::provider::qoder_model(model).map(|m| m.context_window))
+            .or(Some(200_000)),
         ProviderKind::Anthropic => command_code_model(model)
             .map(|model| model.context_window)
             .or_else(|| claude_context_window(model)),
@@ -4784,6 +4807,15 @@ fn known_model_max_output_tokens(kind: ProviderKind, model: &str) -> Option<u32>
                 })
                 .or(Some(64_000))
         }
+        ProviderKind::QoderCli => crate::qoder_catalog::QoderCatalog::production()
+            .ok()
+            .and_then(|c| {
+                c.load_or_fallback()
+                    .find(model)
+                    .map(|m| m.max_output_tokens)
+            })
+            .or_else(|| slim_core::provider::qoder_model(model).map(|m| m.max_output_tokens))
+            .or(Some(64_000)),
         // Claude's documented limits; a Command Code model that is not Claude
         // keeps the default.
         ProviderKind::Anthropic | ProviderKind::CommandCode => claude_max_output_tokens(model),

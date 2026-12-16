@@ -3890,6 +3890,7 @@ pub fn prewarm_provider_with_flags(
                     );
                 }
             }
+            "qoder-cli" | "qoder" | "qoder_cli" => {}
             _ => {
                 if let Some(ep) = endpoint.as_deref() {
                     slim_core::provider::prewarm_connection(ep, connect);
@@ -3976,7 +3977,7 @@ fn run_worker(
                         ),
                     );
                 }
-            } else {
+            } else if request.kind != ProviderKind::QoderCli {
                 slim_core::provider::prewarm_connection(&request.endpoint, connect);
             }
         }
@@ -4178,6 +4179,7 @@ fn run_worker(
                 // so the status bar reflects who is connected.
                 startup.request.as_ref().and_then(|request| match request.kind {
                     ProviderKind::OpenAiCodex => Some(LoginProvider::OpenAiCodex),
+                    ProviderKind::QoderCli => Some(LoginProvider::QoderCli),
                     kind => api_key_spec_for_kind(kind).map(|spec| spec.login),
                 })
             });
@@ -5929,6 +5931,97 @@ fn run_worker(
                             );
                         }
                     }
+                    let _ = sink.send(UiEvent::Notification {
+                        message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
+                    });
+                    let _ = sink.send(UiEvent::ModelChanged {
+                        model: resolved_model,
+                    });
+                    if let Some(eff) = effort {
+                        let _ = sink.send(UiEvent::EffortChanged { effort: eff });
+                    }
+                }
+                UiCommand::SetQoderModel { model, effort } => {
+                    let resolved_model = if model.trim().is_empty() {
+                        crate::cli::resolve_provider_model(ProviderKind::QoderCli, None)
+                    } else {
+                        model.trim().to_owned()
+                    };
+                    if !crate::provider_compatible_model(ProviderKind::QoderCli, &resolved_model) {
+                        let _ = sink.send(UiEvent::Notification {
+                            message: "Unsupported Qoder CLI model".into(),
+                        });
+                        continue;
+                    }
+                    let switching_provider = !startup
+                        .request
+                        .as_ref()
+                        .is_some_and(|request| request.kind == ProviderKind::QoderCli);
+                    if switching_provider {
+                        let activated = match oauth.activate_api_key("qoder-cli") {
+                            Ok(Some(api_key)) => Ok(api_key),
+                            Ok(None) => match crate::auth::resolve_env_credential(
+                                ProviderKind::QoderCli,
+                            ) {
+                                Some(credential) => Ok(credential.access),
+                                None => {
+                                    let logged_in = tokio::task::spawn_blocking(
+                                        slim_core::provider::probe_qoder_cli_status_cached,
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                                    .is_some_and(|status| status.logged_in);
+                                    if logged_in {
+                                        Ok(slim_core::provider::QODER_LOCAL_CLI_SENTINEL.into())
+                                    } else {
+                                        Err(
+                                            "Qoder CLI login is not saved. Run qodercli login or connect in Settings."
+                                                .into(),
+                                        )
+                                    }
+                                }
+                            },
+                            Err(error) => Err(format!("Authentication: {error}")),
+                        };
+                        match activated {
+                            Ok(api_key) => {
+                                startup.request = Some(ProviderRequest {
+                                    prompt: String::new(),
+                                    mode: startup.mode,
+                                    kind: ProviderKind::QoderCli,
+                                    endpoint: crate::cli::default_provider_endpoint(
+                                        ProviderKind::QoderCli,
+                                    )
+                                    .into(),
+                                    model: resolved_model.clone(),
+                                    api_key,
+                                    account_id: None,
+                                    timeout: Duration::from_secs(120),
+                                });
+                                startup.oauth_session = None;
+                                let _ = sink.send(UiEvent::AuthStateChanged {
+                                    provider: Some(LoginProvider::QoderCli),
+                                    authenticated: true,
+                                });
+                                let _ = sink.send(UiEvent::Notification {
+                                    message: "Connected: Qoder CLI".into(),
+                                });
+                            }
+                            Err(message) => {
+                                let _ = sink.send(UiEvent::Notification { message });
+                                continue;
+                            }
+                        }
+                    } else if let Some(req) = startup.request.as_mut() {
+                        req.model.clone_from(&resolved_model);
+                    }
+                    startup.model_override = Some(resolved_model.clone());
+                    if let Some(eff) = effort {
+                        startup.effort = eff;
+                        startup.options.reasoning_effort = Some(eff.id().to_owned());
+                    }
+                    startup.options.context_window_tokens = None;
                     let _ = sink.send(UiEvent::Notification {
                         message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
                     });
@@ -7717,7 +7810,8 @@ fn oauth_provider(provider: LoginProvider) -> Option<OAuthProvider> {
         | LoginProvider::ClinePass
         | LoginProvider::CommandCode
         | LoginProvider::OpenDesign
-        | LoginProvider::Devin => None,
+        | LoginProvider::Devin
+        | LoginProvider::QoderCli => None,
     }
 }
 
@@ -8571,6 +8665,7 @@ fn cancels_speculative_job(command: &UiCommand) -> bool {
             | UiCommand::SetOpenDesignModel { .. }
             | UiCommand::SetDevinModel { .. }
             | UiCommand::SetAntigravityModel { .. }
+            | UiCommand::SetQoderModel { .. }
             | UiCommand::SetXaiModel { .. }
             | UiCommand::SetThinkingDisplay { .. }
             | UiCommand::SetAnthropicFast { .. }

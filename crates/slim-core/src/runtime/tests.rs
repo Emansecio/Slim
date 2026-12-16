@@ -4002,6 +4002,9 @@ fn only_providers_whose_usage_measures_the_serialized_request_calibrate() {
     assert!(!usage_measures_serialized_request(provider_kind_name(
         ProviderKind::AntigravityCli
     )));
+    assert!(!usage_measures_serialized_request(provider_kind_name(
+        ProviderKind::QoderCli
+    )));
     for kind in [
         ProviderKind::OpenAiCompatible,
         ProviderKind::OpenAiCodex,

@@ -7465,7 +7465,7 @@ fn model_group_of(provider: LoginProvider) -> usize {
         LoginProvider::OpenCodeZen => 4,
         LoginProvider::OpenDesign => 5,
         LoginProvider::Devin => 6,
-        LoginProvider::AntigravityCli => 0,
+        LoginProvider::AntigravityCli | LoginProvider::QoderCli => 0,
     }
 }
 
@@ -8566,6 +8566,7 @@ fn render_login_overlay(
             LoginProvider::OpenDesign => " Open Design API key ",
             LoginProvider::Devin => " Devin API key ",
             LoginProvider::AntigravityCli => " Antigravity CLI code ",
+            LoginProvider::QoderCli => " Qoder CLI token ",
         };
         let area = centered(frame.area(), 58, 8);
         let inner = ratatui::layout::Rect {

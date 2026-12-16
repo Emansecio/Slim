@@ -27,6 +27,7 @@ mod opencode_go;
 mod opencode_zen;
 #[cfg(test)]
 mod performance;
+mod qoder;
 mod wire;
 mod xai;
 pub use antigravity::{
@@ -66,6 +67,13 @@ pub use open_design::{
     fetch_open_design_catalog, is_open_design_model_id, open_design_model, open_design_models,
     parse_open_design_catalog, OpenDesignAdapter, OpenDesignCatalogEntry, OpenDesignModel,
     OPEN_DESIGN_BASE_URL, OPEN_DESIGN_DEFAULT_MODEL, OPEN_DESIGN_MODELS_URL,
+};
+pub use qoder::{
+    invalidate_qoder_cli_status_cache, is_qoder_model_id, probe_qoder_cli_status_cached,
+    probe_qoder_cli_status_sync, probe_qoder_models, qoder_model, qoder_models,
+    resolve_qoder_cli_binary, run_qoder_cli_login, shutdown_qoder_cli_pool, QoderCatalogEntry,
+    QoderCliAdapter, QoderCliStatus, QoderModel, QODER_DEFAULT_BASE_URL, QODER_DEFAULT_MODEL,
+    QODER_LOCAL_CLI_SENTINEL,
 };
 pub use opencode_go::{
     is_trusted_opencode_base_url, open_code_model, open_code_models, register_open_code_models,
@@ -761,6 +769,7 @@ pub enum ProviderKind {
     OpenDesign,
     Devin,
     AntigravityCli,
+    QoderCli,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -5015,7 +5024,9 @@ impl RequestCompressionPolicy {
     pub fn from_env_for(kind: ProviderKind) -> Self {
         match std::env::var("SLIM_REQUEST_COMPRESSION") {
             Ok(value) => Self::parse(&value),
-            Err(_) if kind == ProviderKind::AntigravityCli => Self::default(),
+            Err(_) if matches!(kind, ProviderKind::AntigravityCli | ProviderKind::QoderCli) => {
+                Self::default()
+            }
             Err(_) => Self {
                 codec: Some(RequestCompression::Gzip),
                 providers: Vec::new(),
@@ -6044,6 +6055,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             ProviderKind::AntigravityCli => {
                 antigravity::antigravity_model(model).map(|m| m.max_output_tokens)
             }
+            ProviderKind::QoderCli => qoder::qoder_model(model).map(|m| m.max_output_tokens),
         }
         .map(u64::from)
     }
@@ -8214,16 +8226,18 @@ pub fn provider_kind_name(kind: ProviderKind) -> &'static str {
         ProviderKind::OpenDesign => "open-design",
         ProviderKind::Devin => "devin",
         ProviderKind::AntigravityCli => "antigravity-cli",
+        ProviderKind::QoderCli => "qoder-cli",
     }
 }
 
 /// Whether a provider's reported input usage describes the request Slim
 /// serialized locally, so it may calibrate the adaptive token estimator.
-/// Stateful ACP providers (`antigravity-cli`) keep the real conversation on
+/// Stateful ACP providers (`antigravity-cli`, `qoder-cli`) keep the real conversation on
 /// the server and report that context; the local prompt is a delta, so the
 /// two figures are not comparable.
 pub(crate) fn usage_measures_serialized_request(provider: &str) -> bool {
     provider != provider_kind_name(ProviderKind::AntigravityCli)
+        && provider != provider_kind_name(ProviderKind::QoderCli)
 }
 
 fn is_sensitive_header_name(name: &str) -> bool {

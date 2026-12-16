@@ -15,6 +15,7 @@ pub enum LoginProvider {
     OpenDesign,
     Devin,
     AntigravityCli,
+    QoderCli,
 }
 
 impl LoginProvider {
@@ -30,6 +31,7 @@ impl LoginProvider {
             Self::OpenDesign => "Open Design — API key",
             Self::Devin => "Devin — Cognition account",
             Self::AntigravityCli => "Antigravity CLI — Google account (agy acp)",
+            Self::QoderCli => "Qoder CLI — qodercli ACP",
         }
     }
 }
@@ -1712,6 +1714,10 @@ pub enum UiCommand {
         effort: Option<ReasoningEffort>,
     },
     SetAntigravityModel {
+        model: String,
+        effort: Option<ReasoningEffort>,
+    },
+    SetQoderModel {
         model: String,
         effort: Option<ReasoningEffort>,
     },
