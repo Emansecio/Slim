@@ -964,19 +964,22 @@ pub fn save_global_subagent_config_to(
     write_config_atomic(path, serialized.as_bytes())
 }
 
-/// Returns a deterministic content hash of the TOML file at `path` with the
-/// `[subagents]` table stripped, or `None` when missing, unreadable, or invalid TOML.
-pub fn global_config_fingerprint_without_subagents(path: &Path) -> Option<u64> {
+/// Returns `Some(Some(hash))` when non-`[subagents]` config exists, `Some(None)` when
+/// only `[subagents]` (or an empty table) is present, and `None` when missing/invalid TOML.
+pub fn global_config_fingerprint_without_subagents(path: &Path) -> Option<Option<u64>> {
     let contents = read_config(path).ok()?;
     let mut table: toml::Table = contents.parse().ok()?;
     table.remove("subagents");
+    if table.is_empty() {
+        return Some(None);
+    }
     let serialized = toml::to_string(&table).ok()?;
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for b in serialized.as_bytes() {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    Some(h)
+    Some(Some(h))
 }
 
 /// Path of the project config layer for `workspace`.
@@ -3148,6 +3151,22 @@ command = \"y\"
         let global_path = dir.join("global.toml");
         let project_path = dir.join("project.toml");
 
+        assert_eq!(global_config_fingerprint_without_subagents(&global_path), None);
+        save_global_subagent_config_to(
+            &global_path,
+            &SubagentDefaultConfig {
+                enabled: true,
+                provider: Some("anthropic".into()),
+                model: Some("claude-sonnet-4-6".into()),
+            },
+        )
+        .expect("save only subagents");
+        assert_eq!(
+            global_config_fingerprint_without_subagents(&global_path),
+            Some(None),
+            "subagents-only global config must keep empty base fingerprint"
+        );
+
         fs::write(
             &global_path,
             "model = \"gpt-5\"\n\n[subagents]\nenabled = true\nprovider = \"devin\"\nmodel = \"claude-sonnet-4-6\"\n",
@@ -3168,7 +3187,9 @@ command = \"y\"
         assert_eq!(layered.subagents.provider.as_deref(), Some("devin"));
         assert_eq!(layered.subagents.model.as_deref(), Some("claude-sonnet-4-6"));
 
-        let fp_before = global_config_fingerprint_without_subagents(&global_path).unwrap();
+        let fp_before = global_config_fingerprint_without_subagents(&global_path)
+            .unwrap()
+            .unwrap();
         save_global_subagent_config_to(
             &global_path,
             &SubagentDefaultConfig {
@@ -3179,14 +3200,14 @@ command = \"y\"
         )
         .expect("save subagents");
         assert_eq!(
-            global_config_fingerprint_without_subagents(&global_path).unwrap(),
-            fp_before,
+            global_config_fingerprint_without_subagents(&global_path),
+            Some(Some(fp_before)),
             "editing [subagents] alone must not change fingerprint"
         );
         save_global_model_to(&global_path, "gpt-5.6-sol", "high", None).expect("save model");
         assert_ne!(
-            global_config_fingerprint_without_subagents(&global_path).unwrap(),
-            fp_before,
+            global_config_fingerprint_without_subagents(&global_path),
+            Some(Some(fp_before)),
             "changing model must change fingerprint"
         );
 
@@ -3195,6 +3216,9 @@ command = \"y\"
         assert!(!reloaded.subagents.enabled);
         assert_eq!(reloaded.subagents.provider.as_deref(), Some("clinepass"));
         assert_eq!(reloaded.subagents.model, None);
+
+        fs::write(&global_path, "broken = [\n").unwrap();
+        assert_eq!(global_config_fingerprint_without_subagents(&global_path), None);
 
         assert_eq!(
             parse_provider_key("clinepass"),

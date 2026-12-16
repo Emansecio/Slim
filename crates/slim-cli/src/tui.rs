@@ -6096,6 +6096,9 @@ fn run_worker(
                 }
                 UiCommand::SetAnthropicFast { fast } => {
                     startup.options.anthropic_fast = fast;
+                    if let Some(factory) = &startup.subagent_factory {
+                        factory.set_anthropic_fast(fast);
+                    }
                 }
                 UiCommand::PersistJobs => {
                     if let Err(message) = persist_job_metadata(&mut startup).await {
@@ -6596,6 +6599,9 @@ fn run_worker(
                         request.model.clone_from(&model);
                     }
                     startup.options.codex_fast = fast;
+                    if let Some(factory) = &startup.subagent_factory {
+                        factory.set_codex_fast(fast);
+                    }
                     let _ = sink.send(UiEvent::Notification {
                         message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
                     });
@@ -9791,6 +9797,9 @@ mod idle_compaction_tests {
         assert!(handled);
         assert!(control_rx.try_recv().is_err());
         assert!(data_rx.try_recv().is_err());
+
+        factory.set_codex_fast(true);
+        factory.set_anthropic_fast(true);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

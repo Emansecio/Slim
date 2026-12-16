@@ -1381,7 +1381,7 @@ pub async fn run_subagent_with_client<A: ProviderAdapter + Send + Sync + 'static
             {
                 retried_fast_fallback = true;
                 if let Some(failed_model) = runtime.model_override.as_deref() {
-                    let prov = canonical_subagent_provider_key(client.adapter().kind());
+                    let prov = provider_kind_name(client.adapter().kind());
                     if let Some(parent_handle) = &ctx.parent_compaction_handle {
                         parent_handle.mark_fast_model_failed(prov, failed_model);
                     }
@@ -5478,5 +5478,111 @@ mod tests {
         assert_eq!(done.model.as_deref(), Some("parent-model"));
         assert!(done.result.as_deref().is_some_and(|r| r.contains("parent rescued")));
         assert_eq!(notices.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn clinepass_fast_model_failure_uses_provider_kind_name_key() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                let mut len = 0usize;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                if attempt == 0 {
+                    let err_body = r#"{"error":{"code":"model_not_found","message":"model not found"}}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                        err_body.len()
+                    )
+                    .unwrap();
+                } else {
+                    let sse = concat!(
+                        "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"clinepass fallback ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    )
+                    .unwrap();
+                }
+            }
+        });
+
+        let root = crate::runtime::temp_root::TempRoot::new("subagent-clinepass-fast-key");
+        let endpoint = format!("http://{addr}/api/v1/chat/completions");
+        let adapter = crate::provider::ClinePassAdapter::new(
+            &endpoint,
+            "cline-pass/qwen3.7-max",
+            "fixture-key",
+            None,
+        )
+        .expect("clinepass adapter");
+        let client = HttpProviderClient::new(adapter, Duration::from_secs(5)).expect("client");
+        let parent_handle = crate::context::CompactionHandle::default();
+        let reg = SubagentRegistry::new();
+        reg.set_spawner(
+            Arc::new(ConcreteSubagentSpawner {
+                client,
+                mode: crate::OperatingMode::Auto,
+                cwd: root.to_path_buf(),
+                base_config: AgentLoopConfig {
+                    max_turns: 4,
+                    provider_recovery_backoff: Duration::from_millis(2),
+                    ..AgentLoopConfig::default()
+                },
+                artifact_store: None,
+                sensitive_values: SensitiveValues::default(),
+                code_intel: None,
+                mcp: None,
+                compaction_policy: crate::context::CompactionPolicy::default(),
+                initial_workspace_snapshot: None,
+                skill_discovery: None,
+                parent_tools: None,
+                parent_tool_registry: Runtime::new().tools.clone(),
+                parent_warm_caches: Vec::new(),
+                parent_compaction_handle: Some(parent_handle.clone()),
+            }),
+            crate::OperatingMode::Auto,
+        );
+
+        let id = reg
+            .spawn(
+                SubagentSpawnRequest {
+                    role: "Audit".into(),
+                    prompt: "check".into(),
+                    model_tier: SubagentModelTier::Fast,
+                    max_turns: 4,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let done = reg.wait_one(&id, None).await.unwrap();
+        server.join().expect("server");
+
+        assert_eq!(done.status, SubagentStatus::Completed);
+        assert!(parent_handle.is_fast_model_failed("cline-pass", "cline-pass/deepseek-v4-flash"));
+        assert!(!parent_handle.is_fast_model_failed("clinepass", "cline-pass/deepseek-v4-flash"));
     }
 }

@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -25,8 +26,8 @@ use crate::headless::{
 pub(crate) struct CliSubagentClientFactory {
     config: Arc<RwLock<SubagentDefaultConfig>>,
     timeout: Duration,
-    codex_fast: bool,
-    anthropic_fast: bool,
+    codex_fast: AtomicBool,
+    anthropic_fast: AtomicBool,
 }
 
 impl CliSubagentClientFactory {
@@ -39,8 +40,8 @@ impl CliSubagentClientFactory {
         Self {
             config: Arc::new(RwLock::new(config)),
             timeout,
-            codex_fast,
-            anthropic_fast,
+            codex_fast: AtomicBool::new(codex_fast),
+            anthropic_fast: AtomicBool::new(anthropic_fast),
         }
     }
 
@@ -50,6 +51,14 @@ impl CliSubagentClientFactory {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = config;
+    }
+
+    pub(crate) fn set_codex_fast(&self, fast: bool) {
+        self.codex_fast.store(fast, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_anthropic_fast(&self, fast: bool) {
+        self.anthropic_fast.store(fast, Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> SubagentDefaultConfig {
@@ -100,8 +109,8 @@ impl SubagentClientFactory for CliSubagentClientFactory {
     ) -> Pin<Box<dyn Future<Output = SubagentClientRunOutcome> + Send + 'static>> {
         let cfg = self.snapshot();
         let timeout = self.timeout;
-        let codex_fast = self.codex_fast;
-        let anthropic_fast = self.anthropic_fast;
+        let codex_fast = self.codex_fast.load(Ordering::Relaxed);
+        let anthropic_fast = self.anthropic_fast.load(Ordering::Relaxed);
 
         Box::pin(async move {
             let (kind, model) = match resolve_subagent_target(&cfg) {
@@ -361,5 +370,12 @@ mod tests {
         let resolved = resolve_subagent_target(&factory.snapshot()).unwrap().unwrap();
         assert_eq!(resolved.0, ProviderKind::ClinePass);
         assert!(!resolved.1.is_empty());
+
+        assert!(!factory.codex_fast.load(Ordering::Relaxed));
+        assert!(!factory.anthropic_fast.load(Ordering::Relaxed));
+        factory.set_codex_fast(true);
+        factory.set_anthropic_fast(true);
+        assert!(factory.codex_fast.load(Ordering::Relaxed));
+        assert!(factory.anthropic_fast.load(Ordering::Relaxed));
     }
 }
