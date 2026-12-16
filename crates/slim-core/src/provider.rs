@@ -69,11 +69,11 @@ pub use open_design::{
     OPEN_DESIGN_BASE_URL, OPEN_DESIGN_DEFAULT_MODEL, OPEN_DESIGN_MODELS_URL,
 };
 pub use qoder::{
-    invalidate_qoder_cli_status_cache, is_qoder_model_id, probe_qoder_cli_status_cached,
-    probe_qoder_cli_status_sync, probe_qoder_models, qoder_model, qoder_models,
-    resolve_qoder_cli_binary, run_qoder_cli_login, shutdown_qoder_cli_pool, QoderCatalogEntry,
-    QoderCliAdapter, QoderCliStatus, QoderModel, QODER_DEFAULT_BASE_URL, QODER_DEFAULT_MODEL,
-    QODER_LOCAL_CLI_SENTINEL,
+    invalidate_qoder_cli_status_cache, is_qoder_model_id, prewarm_qoder_host,
+    prewarm_qoder_host_with_tools, probe_qoder_cli_status_cached, probe_qoder_cli_status_sync,
+    probe_qoder_models, qoder_model, qoder_models, resolve_qoder_cli_binary, run_qoder_cli_login,
+    shutdown_qoder_cli_pool, QoderCatalogEntry, QoderCliAdapter, QoderCliStatus, QoderModel,
+    QODER_DEFAULT_BASE_URL, QODER_DEFAULT_MODEL, QODER_LOCAL_CLI_SENTINEL,
 };
 pub use opencode_go::{
     is_trusted_opencode_base_url, open_code_model, open_code_models, register_open_code_models,

@@ -3646,25 +3646,32 @@ fn apply_mode_change(startup: &mut TuiStartup, sink: &EventSink, mode: slim_core
     startup.mode = mode;
     if let Some(request) = startup.request.as_mut() {
         request.mode = mode;
-        if changed && request.kind == ProviderKind::AntigravityCli {
-            let cwd = startup
-                .options
-                .workspace_root
-                .clone()
-                .or_else(|| std::env::current_dir().ok());
-            let code_intel_enabled = startup.options.code_intelligence.is_some();
-            let mcp_enabled = startup.options.mcp.is_some();
-            prewarm_provider_with_flags(
-                "antigravity-cli",
-                None,
-                cwd.as_deref(),
-                startup.options.provider_session_id.as_deref(),
-                Some(request.model.as_str()),
-                startup.options.reasoning_effort.as_deref(),
-                mode,
-                code_intel_enabled,
-                mcp_enabled,
-            );
+        let prewarm_key = match request.kind {
+            ProviderKind::AntigravityCli => Some("antigravity-cli"),
+            ProviderKind::QoderCli => Some("qoder-cli"),
+            _ => None,
+        };
+        if changed {
+            if let Some(provider_key) = prewarm_key {
+                let cwd = startup
+                    .options
+                    .workspace_root
+                    .clone()
+                    .or_else(|| std::env::current_dir().ok());
+                let code_intel_enabled = startup.options.code_intelligence.is_some();
+                let mcp_enabled = startup.options.mcp.is_some();
+                prewarm_provider_with_flags(
+                    provider_key,
+                    None,
+                    cwd.as_deref(),
+                    startup.options.provider_session_id.as_deref(),
+                    Some(request.model.as_str()),
+                    startup.options.reasoning_effort.as_deref(),
+                    mode,
+                    code_intel_enabled,
+                    mcp_enabled,
+                );
+            }
         }
     }
     let _ = sink.send(UiEvent::ModeChanged { mode });
@@ -3784,6 +3791,23 @@ pub(crate) async fn resolve_antigravity_prewarm_credential(
     slim_core::provider::AntigravityCliAdapter::credential_from_api_key(&raw).ok()
 }
 
+pub(crate) async fn resolve_qoder_prewarm_pat() -> Option<Option<String>> {
+    if let Some(env_cred) = crate::auth::resolve_env_credential(ProviderKind::QoderCli) {
+        return Some(Some(env_cred.access));
+    }
+    if let Ok(snapshot) = crate::auth::load_auth_snapshot() {
+        if let Ok(Some(cred)) = snapshot.provider_credential(ProviderKind::QoderCli) {
+            return Some(Some(cred.access));
+        }
+    }
+    let logged_in = tokio::task::spawn_blocking(slim_core::provider::probe_qoder_cli_status_cached)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|s| s.logged_in);
+    logged_in.then_some(None)
+}
+
 /// Prewarms transport, auth JWTs, or stateful subprocesses for `provider` off
 /// the UI thread while the user opens a session or composes a prompt.
 pub fn prewarm_provider(
@@ -3890,7 +3914,21 @@ pub fn prewarm_provider_with_flags(
                     );
                 }
             }
-            "qoder-cli" | "qoder" | "qoder_cli" => {}
+            "qoder-cli" | "qoder" | "qoder_cli" => {
+                if let Some(pat) = resolve_qoder_prewarm_pat().await {
+                    let key = session_id.filter(|s| !s.trim().is_empty());
+                    let eff = effort
+                        .filter(|e| !e.trim().is_empty())
+                        .or_else(|| Some("high".to_owned()));
+                    slim_core::provider::prewarm_qoder_host_with_tools(
+                        pat,
+                        key,
+                        model,
+                        eff,
+                        antigravity_prewarm_tools_for(mode, code_intel_enabled, mcp_enabled),
+                    );
+                }
+            }
             _ => {
                 if let Some(ep) = endpoint.as_deref() {
                     slim_core::provider::prewarm_connection(ep, connect);
@@ -3977,7 +4015,24 @@ fn run_worker(
                         ),
                     );
                 }
-            } else if request.kind != ProviderKind::QoderCli {
+            } else if request.kind == ProviderKind::QoderCli {
+                let resumed_session_key = startup
+                    .resume_preflight
+                    .as_ref()
+                    .and_then(|p| p.header.as_ref())
+                    .map(|h| h.id.clone());
+                slim_core::provider::prewarm_qoder_host_with_tools(
+                    Some(request.api_key.clone()),
+                    resumed_session_key,
+                    Some(request.model.clone()),
+                    Some(startup.effort.id().to_owned()),
+                    antigravity_prewarm_tools_for(
+                        startup.mode,
+                        startup.options.code_intelligence.is_some(),
+                        startup.options.mcp.is_some(),
+                    ),
+                );
+            } else {
                 slim_core::provider::prewarm_connection(&request.endpoint, connect);
             }
         }
@@ -6022,6 +6077,24 @@ fn run_worker(
                         startup.options.reasoning_effort = Some(eff.id().to_owned());
                     }
                     startup.options.context_window_tokens = None;
+                    if let Some(request) = startup.request.as_ref() {
+                        let session_key = startup
+                            .resume_preflight
+                            .as_ref()
+                            .and_then(|p| p.header.as_ref())
+                            .map(|h| h.id.clone());
+                        slim_core::provider::prewarm_qoder_host_with_tools(
+                            Some(request.api_key.clone()),
+                            session_key,
+                            Some(resolved_model.clone()),
+                            Some(startup.effort.id().to_owned()),
+                            antigravity_prewarm_tools_for(
+                                startup.mode,
+                                startup.options.code_intelligence.is_some(),
+                                startup.options.mcp.is_some(),
+                            ),
+                        );
+                    }
                     let _ = sink.send(UiEvent::Notification {
                         message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
                     });

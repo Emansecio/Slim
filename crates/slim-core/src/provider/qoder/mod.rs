@@ -22,7 +22,10 @@ pub use binary::{
     probe_qoder_cli_status_sync, resolve_qoder_cli_binary, run_qoder_cli_login, QoderCliStatus,
     QODER_LOCAL_CLI_SENTINEL,
 };
-pub use host::{probe_qoder_models, shutdown_qoder_cli_pool};
+pub use host::{
+    prewarm_qoder_host, prewarm_qoder_host_with_tools, probe_qoder_models,
+    shutdown_qoder_cli_pool,
+};
 
 use crate::provider::antigravity::host::tools_fingerprint;
 use crate::provider::antigravity::mcp_bridge::McpToolDefinition;
@@ -920,6 +923,356 @@ for line in sys.stdin:
         assert_eq!(usage, Some((120, 5)));
 
         shutdown_qoder_cli_pool();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn qoder_shared_server_reuses_one_process_across_probe_prewarm_and_multiple_sessions() {
+        let _guard = MOCK_CLI_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "slim-qoder-shared-test-{}-{}",
+            std::process::id(),
+            NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spawn_log = dir.join("spawns.log");
+        let rpc_log = dir.join("rpcs.log");
+
+        let mock_py = r#"#!/usr/bin/env python3
+import json, os, sys
+
+with open(os.environ["QODER_MOCK_SPAWNS"], "a") as f:
+    f.write(f"{os.getpid()}\n")
+
+sess_seq = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {}
+    with open(os.environ["QODER_MOCK_RPCS"], "a") as f:
+        f.write(json.dumps({"pid": os.getpid(), "method": method, "params": params}) + "\n")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sess_seq += 1
+        sid = f"q-shared-{sess_seq}"
+        sys.stdout.write(json.dumps({
+            "jsonrpc":"2.0","id":mid,
+            "result":{
+                "sessionId":sid,
+                "models":{
+                    "currentModelId":"auto",
+                    "availableModels":[
+                        {"modelId":"auto","name":"Auto","description":"Balanced"},
+                        {"modelId":"ultimate","name":"Ultimate","description":"Reasoning"}
+                    ]
+                },
+                "configOptions":[
+                    {"id":"mode","currentValue":"default","options":[{"value":"default"},{"value":"yolo"}]}
+                ]
+            }
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_config_option":
+        if params.get("configId") == "model" and params.get("value") == "ultimate":
+            opts = [
+                {"id":"mode","currentValue":"yolo","options":[{"value":"default"},{"value":"yolo"}]},
+                {"id":"reasoning_effort","currentValue":"medium","options":[{"value":"low"},{"value":"medium"},{"value":"high"}]}
+            ]
+        else:
+            opts = [{"id":"mode","currentValue":"yolo","options":[{"value":"default"},{"value":"yolo"}]}]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":opts}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"text":f"ok:{sid}"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+"#;
+        let script = write_mock_qodercli(&dir, mock_py);
+        let _env = EnvGuard::set("SLIM_QODER_CLI_PATH", script.as_os_str());
+        let _spawns_env = EnvGuard::set("QODER_MOCK_SPAWNS", spawn_log.as_os_str());
+        let _rpcs_env = EnvGuard::set("QODER_MOCK_RPCS", rpc_log.as_os_str());
+        shutdown_qoder_cli_pool();
+
+        // 1) Probe models warms the shared server with NATIVE_SYSTEM_PROMPT.
+        let catalog = probe_qoder_models(None).await.expect("probe");
+        assert_eq!(catalog.len(), 2);
+
+        // 2) Prewarm opens session #2 for "sess-prewarm" with non-reasoning model "auto".
+        prewarm_qoder_host_with_tools(
+            None,
+            Some("sess-prewarm".into()),
+            Some("auto".into()),
+            Some("high".into()),
+            Vec::new(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let rpcs = std::fs::read_to_string(&rpc_log).unwrap_or_default();
+            if rpcs.matches(r#""method": "session/new""#).count() >= 2 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "prewarm timed out: {rpcs}");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 3) Turn 1 on "sess-prewarm" claims the warm session with ZERO new spawn or session/new.
+        let cfg1 = ProviderConfig::openai(QODER_DEFAULT_BASE_URL, "auto", "")
+            .with_reasoning_effort("high");
+        let a1 = QoderCliAdapter::new(cfg1, None).with_session_id("sess-prewarm");
+        let c1 = HttpProviderClient::new(a1, Duration::from_secs(10)).unwrap();
+        let p1 = c1
+            .adapter()
+            .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &[])
+            .unwrap();
+        let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel();
+        assert!(c1.adapter().stream_acp(&c1.client, p1, tx1).await.unwrap());
+        let mut out1 = String::new();
+        while let Ok(ev) = rx1.try_recv() {
+            if let ProviderEvent::TextDelta(t) = ev {
+                out1.push_str(&t);
+            }
+        }
+        assert_eq!(out1, "ok:q-shared-2");
+
+        // 4) Second session reuses the SAME shared server process.
+        let cfg2 = ProviderConfig::openai(QODER_DEFAULT_BASE_URL, "auto", "");
+        let a2 = QoderCliAdapter::new(cfg2, None).with_session_id("sess-second");
+        let c2 = HttpProviderClient::new(a2, Duration::from_secs(10)).unwrap();
+        let p2 = c2
+            .adapter()
+            .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hello")], &[])
+            .unwrap();
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+        assert!(c2.adapter().stream_acp(&c2.client, p2, tx2).await.unwrap());
+        let mut out2 = String::new();
+        while let Ok(ev) = rx2.try_recv() {
+            if let ProviderEvent::TextDelta(t) = ev {
+                out2.push_str(&t);
+            }
+        }
+        assert_eq!(out2, "ok:q-shared-3");
+
+        let spawns = std::fs::read_to_string(&spawn_log).unwrap();
+        assert_eq!(spawns.lines().count(), 1, "expected 1 shared spawn, got:\n{spawns}");
+
+        let rpcs = std::fs::read_to_string(&rpc_log).unwrap();
+        assert!(
+            !rpcs.contains(r#""configId": "reasoning_effort""#),
+            "non-reasoning model 'auto' must not send reasoning_effort RPC: {rpcs}"
+        );
+        assert_eq!(
+            rpcs.matches(r#""method": "session/new""#).count(),
+            3,
+            "Turn 1 on prewarmed session must not open an extra session/new: {rpcs}"
+        );
+
+        shutdown_qoder_cli_pool();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn qoder_multiplexes_concurrent_sessions_without_crosstalk() {
+        let _guard = MOCK_CLI_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "slim-qoder-mux-test-{}-{}",
+            std::process::id(),
+            NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mock_py = r#"#!/usr/bin/env python3
+import json, sys, threading, time
+
+sess_seq = 0
+lock = threading.Lock()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {}
+    def emit(obj):
+        with lock:
+            sys.stdout.write(json.dumps(obj) + "\n")
+            sys.stdout.flush()
+    if method == "initialize":
+        emit({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}})
+    elif method == "session/new":
+        sess_seq += 1
+        emit({"jsonrpc":"2.0","id":mid,"result":{"sessionId":f"mux-{sess_seq}","configOptions":[{"id":"mode","currentValue":"yolo","options":[{"value":"yolo"}]}]}})
+    elif method == "session/set_config_option":
+        emit({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[{"id":"mode","currentValue":"yolo","options":[{"value":"yolo"}]}]}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        prompt_text = params.get("prompt", [{}])[0].get("text", "")
+        tag = "alpha" if "alpha" in prompt_text else "beta"
+        def reply(rid=mid, s=sid, t=tag):
+            time.sleep(0.03 if t == "alpha" else 0.01)
+            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":s,"update":{"sessionUpdate":"agent_message_chunk","content":{"text":f"chunk1-{t}:"}}}})
+            time.sleep(0.02)
+            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":s,"update":{"sessionUpdate":"agent_message_chunk","content":{"text":f"chunk2-{t}"}}}})
+            emit({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+        threading.Thread(target=reply, daemon=True).start()
+"#;
+        let script = write_mock_qodercli(&dir, mock_py);
+        let _env = EnvGuard::set("SLIM_QODER_CLI_PATH", script.as_os_str());
+        shutdown_qoder_cli_pool();
+
+        let cfg_a = ProviderConfig::openai(QODER_DEFAULT_BASE_URL, "auto", "");
+        let cfg_b = ProviderConfig::openai(QODER_DEFAULT_BASE_URL, "auto", "");
+        let a = HttpProviderClient::new(
+            QoderCliAdapter::new(cfg_a, None).with_session_id("mux-a"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let b = HttpProviderClient::new(
+            QoderCliAdapter::new(cfg_b, None).with_session_id("mux-b"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let pa = a
+            .adapter()
+            .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("alpha")], &[])
+            .unwrap();
+        let pb = b
+            .adapter()
+            .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("beta")], &[])
+            .unwrap();
+        let (txa, mut rxa) = tokio::sync::mpsc::unbounded_channel();
+        let (txb, mut rxb) = tokio::sync::mpsc::unbounded_channel();
+
+        let (ra, rb) = tokio::join!(
+            a.adapter().stream_acp(&a.client, pa, txa),
+            b.adapter().stream_acp(&b.client, pb, txb)
+        );
+        assert!(ra.unwrap() && rb.unwrap());
+
+        let mut text_a = String::new();
+        while let Ok(ev) = rxa.try_recv() {
+            if let ProviderEvent::TextDelta(t) = ev {
+                text_a.push_str(&t);
+            }
+        }
+        let mut text_b = String::new();
+        while let Ok(ev) = rxb.try_recv() {
+            if let ProviderEvent::TextDelta(t) = ev {
+                text_b.push_str(&t);
+            }
+        }
+        assert_eq!(text_a, "chunk1-alpha:chunk2-alpha");
+        assert_eq!(text_b, "chunk1-beta:chunk2-beta");
+
+        shutdown_qoder_cli_pool();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn qoder_shutdown_pool_from_non_tokio_thread_reaps_process() {
+        let _guard = MOCK_CLI_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "slim-qoder-shutdown-test-{}-{}",
+            std::process::id(),
+            NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("qoder.pid");
+
+        let mock_py = r#"#!/usr/bin/env python3
+import json, os, sys
+
+with open(os.environ["QODER_MOCK_PID"], "w") as f:
+    f.write(str(os.getpid()))
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}) + "\n")
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"shut-1","configOptions":[{"id":"mode","currentValue":"yolo","options":[{"value":"yolo"}]}]}}) + "\n")
+    elif method == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[{"id":"mode","currentValue":"yolo","options":[{"value":"yolo"}]}]}}) + "\n")
+    elif method == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"shut-1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"alive"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+    sys.stdout.flush()
+"#;
+        let script = write_mock_qodercli(&dir, mock_py);
+        let _env = EnvGuard::set("SLIM_QODER_CLI_PATH", script.as_os_str());
+        let _pid_env = EnvGuard::set("QODER_MOCK_PID", pid_file.as_os_str());
+        shutdown_qoder_cli_pool();
+
+        let cfg = ProviderConfig::openai(QODER_DEFAULT_BASE_URL, "auto", "");
+        let client = HttpProviderClient::new(
+            QoderCliAdapter::new(cfg, None).with_session_id("shut-test"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let prep = client
+            .adapter()
+            .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("ping")], &[])
+            .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(client.adapter().stream_acp(&client.client, prep, tx).await.unwrap());
+
+        let pid_str = std::fs::read_to_string(&pid_file).expect("pid written");
+        let pid_str = pid_str.trim().to_owned();
+        assert!(!pid_str.is_empty());
+
+        // Simulate disconnect from the egui UI thread (outside any Tokio runtime context).
+        std::thread::spawn(|| {
+            shutdown_qoder_cli_pool();
+        })
+        .join()
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let alive = std::process::Command::new("kill")
+                    .args(["-0", &pid_str])
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if !alive {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "mock qodercli pid {pid_str} still alive after UI-thread pool shutdown"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

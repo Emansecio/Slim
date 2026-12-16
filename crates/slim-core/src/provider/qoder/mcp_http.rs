@@ -86,6 +86,7 @@ impl QoderMcpBridge {
                     let Ok((stream, _)) = listener.accept().await else {
                         break;
                     };
+                    let _ = stream.set_nodelay(true);
                     let Some(this) = weak_accept.upgrade() else {
                         break;
                     };
@@ -180,164 +181,252 @@ fn strip_tool_prefix(name: &str) -> &str {
 }
 
 async fn handle_http_connection(bridge: Arc<QoderMcpBridge>, mut stream: TcpStream) {
-    let parsed = match tokio::time::timeout(HTTP_READ_TIMEOUT, read_http_request(&mut stream)).await
-    {
-        Ok(Ok(req)) => req,
-        Ok(Err((status, msg))) => {
-            let _ = write_http_response(&mut stream, status, msg.as_bytes(), "text/plain").await;
-            return;
-        }
-        Err(_) => {
-            let _ = write_http_response(&mut stream, "408 Request Timeout", b"timeout", "text/plain")
-                .await;
-            return;
-        }
-    };
-
-    if parsed.path != "/mcp" {
-        let _ = write_http_response(&mut stream, "404 Not Found", b"not found", "text/plain").await;
-        return;
-    }
-    if parsed.method != "POST" {
-        let _ = write_http_response(
-            &mut stream,
-            "405 Method Not Allowed",
-            b"method not allowed",
-            "text/plain",
+    let mut read_buf = Vec::with_capacity(4096);
+    loop {
+        let parsed = match tokio::time::timeout(
+            HTTP_READ_TIMEOUT,
+            read_http_request(&mut stream, &mut read_buf),
         )
-        .await;
-        return;
-    }
-    let expected = format!("Bearer {}", bridge.auth_token);
-    let Some(auth) = parsed.authorization.as_deref() else {
-        let _ = write_http_response(&mut stream, "401 Unauthorized", b"unauthorized", "text/plain")
-            .await;
-        return;
-    };
-    if !constant_time_eq(auth.trim().as_bytes(), expected.as_bytes()) {
-        let _ = write_http_response(&mut stream, "401 Unauthorized", b"unauthorized", "text/plain")
-            .await;
-        return;
-    }
-
-    let Ok(req) = serde_json::from_slice::<Value>(&parsed.body) else {
-        let body = json!({
-            "jsonrpc": "2.0",
-            "id": Value::Null,
-            "error": { "code": -32700, "message": "Invalid JSON-RPC payload" },
-        })
-        .to_string();
-        let _ =
-            write_http_response(&mut stream, "400 Bad Request", body.as_bytes(), "application/json")
+        .await
+        {
+            Ok(Ok(Some(req))) => req,
+            Ok(Ok(None)) => return,
+            Ok(Err((status, msg))) => {
+                let _ = write_http_response(
+                    &mut stream,
+                    status,
+                    msg.as_bytes(),
+                    "text/plain",
+                    false,
+                )
                 .await;
-        return;
-    };
+                return;
+            }
+            Err(_) => {
+                if !read_buf.is_empty() {
+                    let _ = write_http_response(
+                        &mut stream,
+                        "408 Request Timeout",
+                        b"timeout",
+                        "text/plain",
+                        false,
+                    )
+                    .await;
+                }
+                return;
+            }
+        };
 
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let id = req.get("id").cloned();
-    if id.is_none() || method == "notifications/initialized" {
-        let _ = write_http_response(&mut stream, "202 Accepted", b"", "application/json").await;
-        return;
-    }
-    let id = id.unwrap_or(Value::Null);
+        let keep_alive = !parsed.close_requested;
+        if parsed.path != "/mcp" {
+            if write_http_response(
+                &mut stream,
+                "404 Not Found",
+                b"not found",
+                "text/plain",
+                keep_alive,
+            )
+            .await
+            .is_err()
+                || !keep_alive
+            {
+                return;
+            }
+            continue;
+        }
+        if parsed.method != "POST" {
+            if write_http_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                b"",
+                "text/plain",
+                keep_alive,
+            )
+            .await
+            .is_err()
+                || !keep_alive
+            {
+                return;
+            }
+            continue;
+        }
+        let expected = format!("Bearer {}", bridge.auth_token);
+        let Some(auth) = parsed.authorization.as_deref() else {
+            let _ = write_http_response(
+                &mut stream,
+                "401 Unauthorized",
+                b"unauthorized",
+                "text/plain",
+                false,
+            )
+            .await;
+            return;
+        };
+        if !constant_time_eq(auth.trim().as_bytes(), expected.as_bytes()) {
+            let _ = write_http_response(
+                &mut stream,
+                "401 Unauthorized",
+                b"unauthorized",
+                "text/plain",
+                false,
+            )
+            .await;
+            return;
+        }
 
-    let reply = match method {
-        // Non-standard Qoder MCP client probe sent before `initialize`.
-        "server/discover" | "ping" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {},
-        }),
-        "initialize" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "slim", "version": "1.0.0" },
-            },
-        }),
-        "tools/list" => {
-            let listed = Arc::clone(&bridge.tools.read().await.listed_tools);
-            json!({
+        let Ok(req) = serde_json::from_slice::<Value>(&parsed.body) else {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "Invalid JSON-RPC payload" },
+            })
+            .to_string();
+            if write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                body.as_bytes(),
+                "application/json",
+                keep_alive,
+            )
+            .await
+            .is_err()
+                || !keep_alive
+            {
+                return;
+            }
+            continue;
+        };
+
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = req.get("id").cloned();
+        if id.is_none() || method == "notifications/initialized" {
+            if write_http_response(
+                &mut stream,
+                "202 Accepted",
+                b"",
+                "application/json",
+                keep_alive,
+            )
+            .await
+            .is_err()
+                || !keep_alive
+            {
+                return;
+            }
+            continue;
+        }
+        let id = id.unwrap_or(Value::Null);
+
+        let reply = match method {
+            // Non-standard Qoder MCP client probe sent before `initialize`.
+            "server/discover" | "ping" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "tools": *listed },
-            })
-        }
-        "tools/call" => {
-            let params = req.get("params");
-            let raw_name = params
-                .and_then(|p| p.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let name = strip_tool_prefix(raw_name).to_owned();
-            let arguments = params
-                .and_then(|p| p.get("arguments"))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let known = bridge.tools.read().await.known.contains(&name);
-            if !known {
+                "result": {},
+            }),
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "slim", "version": "1.0.0" },
+                },
+            }),
+            "tools/list" => {
+                let listed = Arc::clone(&bridge.tools.read().await.listed_tools);
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "error": { "code": -32602, "message": format!("Unknown tool: {name}") },
+                    "result": { "tools": *listed },
                 })
-            } else {
-                let seq = bridge.call_seq.fetch_add(1, Ordering::Relaxed);
-                let call_id = format!("qoder_call_{seq}");
-                let (reply_tx, reply_rx) = oneshot::channel();
-                let sent = {
-                    let tx_guard = bridge.calls_tx.lock().await;
-                    if let Some(tx) = tx_guard.as_ref() {
-                        tx.send(QoderParkedToolCall {
-                            call_id,
-                            name,
-                            arguments,
-                            reply: reply_tx,
-                        })
-                        .is_ok()
-                    } else {
-                        false
-                    }
-                };
-                if !sent {
+            }
+            "tools/call" => {
+                let params = req.get("params");
+                let raw_name = params
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let name = strip_tool_prefix(raw_name).to_owned();
+                let arguments = params
+                    .and_then(|p| p.get("arguments"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let known = bridge.tools.read().await.known.contains(&name);
+                if !known {
                     json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": "MCP tool bridge is closed." }],
-                            "isError": true,
-                        },
+                        "error": { "code": -32602, "message": format!("Unknown tool: {name}") },
                     })
                 } else {
-                    match reply_rx.await {
-                        Ok(out) => json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": format_tool_output(&out),
-                        }),
-                        Err(_) => json!({
+                    let seq = bridge.call_seq.fetch_add(1, Ordering::Relaxed);
+                    let call_id = format!("qoder_call_{seq}");
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    let sent = {
+                        let tx_guard = bridge.calls_tx.lock().await;
+                        if let Some(tx) = tx_guard.as_ref() {
+                            tx.send(QoderParkedToolCall {
+                                call_id,
+                                name,
+                                arguments,
+                                reply: reply_tx,
+                            })
+                            .is_ok()
+                        } else {
+                            false
+                        }
+                    };
+                    if !sent {
+                        json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
-                                "content": [{ "type": "text", "text": "Tool call cancelled by host." }],
+                                "content": [{ "type": "text", "text": "MCP tool bridge is closed." }],
                                 "isError": true,
                             },
-                        }),
+                        })
+                    } else {
+                        match reply_rx.await {
+                            Ok(out) => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": format_tool_output(&out),
+                            }),
+                            Err(_) => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": "Tool call cancelled by host." }],
+                                    "isError": true,
+                                },
+                            }),
+                        }
                     }
                 }
             }
-        }
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("Method not found: {method}") },
-        }),
-    };
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {method}") },
+            }),
+        };
 
-    let body = reply.to_string();
-    let _ = write_http_response(&mut stream, "200 OK", body.as_bytes(), "application/json").await;
+        let body = reply.to_string();
+        if write_http_response(
+            &mut stream,
+            "200 OK",
+            body.as_bytes(),
+            "application/json",
+            keep_alive,
+        )
+        .await
+        .is_err()
+            || !keep_alive
+        {
+            return;
+        }
+    }
 }
 
 fn format_tool_output(out: &McpToolOutput) -> Value {
@@ -367,13 +456,25 @@ struct ParsedHttpRequest {
     path: String,
     authorization: Option<String>,
     body: Vec<u8>,
+    close_requested: bool,
+}
+
+fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| (pos, 4))
+        .or_else(|| {
+            buf.windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|pos| (pos, 2))
+        })
 }
 
 async fn read_http_request(
     stream: &mut TcpStream,
-) -> Result<ParsedHttpRequest, (&'static str, &'static str)> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut header_end: Option<(usize, usize)> = None;
+    buf: &mut Vec<u8>,
+) -> Result<Option<ParsedHttpRequest>, (&'static str, &'static str)> {
+    let mut header_end = find_header_end(buf);
     let mut chunk = [0u8; 2048];
     while header_end.is_none() {
         let n = stream
@@ -381,14 +482,14 @@ async fn read_http_request(
             .await
             .map_err(|_| ("400 Bad Request", "read failed"))?;
         if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
             return Err(("400 Bad Request", "unexpected eof"));
         }
         buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = Some((pos, 4));
-        } else if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
-            header_end = Some((pos, 2));
-        } else if buf.len() > MAX_HTTP_HEADER_BYTES {
+        header_end = find_header_end(buf);
+        if header_end.is_none() && buf.len() > MAX_HTTP_HEADER_BYTES {
             return Err(("431 Request Header Fields Too Large", "headers too large"));
         }
     }
@@ -407,10 +508,12 @@ async fn read_http_request(
         .to_ascii_uppercase();
     let target = parts.next().ok_or(("400 Bad Request", "missing path"))?;
     let path = target.split('?').next().unwrap_or(target).to_owned();
+    let version = parts.next().unwrap_or("HTTP/1.1");
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     let mut authorization: Option<String> = None;
+    let mut connection_hdr: Option<String> = None;
     for line in lines {
         let Some((k, v)) = line.split_once(':') else {
             continue;
@@ -431,12 +534,27 @@ async fn read_http_request(
             is_chunked = true;
         } else if key.eq_ignore_ascii_case("authorization") {
             authorization = Some(val.to_owned());
+        } else if key.eq_ignore_ascii_case("connection") {
+            connection_hdr = Some(val.to_owned());
         }
     }
 
-    let mut rest = buf[hdr_end + sep_len..].to_vec();
+    let close_requested = if version.eq_ignore_ascii_case("HTTP/1.0") {
+        !connection_hdr
+            .as_deref()
+            .is_some_and(|v| v.to_ascii_lowercase().contains("keep-alive"))
+    } else {
+        connection_hdr
+            .as_deref()
+            .is_some_and(|v| v.to_ascii_lowercase().contains("close"))
+    };
+
+    let mut rest = buf.split_off(hdr_end + sep_len);
+    buf.clear();
     let body = if is_chunked {
-        read_chunked_body(stream, &mut rest).await?
+        let (body, trailing) = read_chunked_body(stream, &mut rest).await?;
+        *buf = trailing;
+        body
     } else if let Some(len) = content_length {
         while rest.len() < len {
             let mut tmp = [0u8; 4096];
@@ -452,24 +570,26 @@ async fn read_http_request(
                 return Err(("413 Payload Too Large", "body too large"));
             }
         }
-        rest.truncate(len);
+        *buf = rest.split_off(len);
         rest
     } else {
+        *buf = rest;
         Vec::new()
     };
 
-    Ok(ParsedHttpRequest {
+    Ok(Some(ParsedHttpRequest {
         method,
         path,
         authorization,
         body,
-    })
+        close_requested,
+    }))
 }
 
 async fn read_chunked_body(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
-) -> Result<Vec<u8>, (&'static str, &'static str)> {
+) -> Result<(Vec<u8>, Vec<u8>), (&'static str, &'static str)> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     loop {
@@ -498,7 +618,31 @@ async fn read_chunked_body(
             .map_err(|_| ("400 Bad Request", "bad chunk hex"))?;
         cursor += rel_end + 2;
         if chunk_len == 0 {
-            return Ok(out);
+            loop {
+                while buf[cursor..].windows(2).position(|w| w == b"\r\n").is_none() {
+                    let mut tmp = [0u8; 512];
+                    let n = stream
+                        .read(&mut tmp)
+                        .await
+                        .map_err(|_| ("400 Bad Request", "chunk trailer read failed"))?;
+                    if n == 0 {
+                        return Err(("400 Bad Request", "truncated chunk trailer"));
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.len() - cursor > MAX_HTTP_HEADER_BYTES {
+                        return Err(("400 Bad Request", "chunk trailer too large"));
+                    }
+                }
+                let tr_end = buf[cursor..]
+                    .windows(2)
+                    .position(|w| w == b"\r\n")
+                    .expect("checked above");
+                cursor += tr_end + 2;
+                if tr_end == 0 {
+                    break;
+                }
+            }
+            return Ok((out, buf.split_off(cursor)));
         }
         if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
             return Err(("413 Payload Too Large", "chunked body too large"));
@@ -528,9 +672,11 @@ async fn write_http_response(
     status: &str,
     body: &[u8],
     content_type: &str,
+    keep_alive: bool,
 ) -> std::io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
@@ -626,5 +772,81 @@ mod tests {
         let res = call_fut.await.unwrap();
         assert_eq!(res["result"]["content"][0]["text"], "file contents");
         assert_eq!(res["result"]["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn mcp_http_reuses_single_tcp_connection_with_keep_alive() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let bridge = QoderMcpBridge::start(
+            vec![McpToolDefinition {
+                name: "read".into(),
+                description: "Read file".into(),
+                input_schema: json!({ "type": "object", "properties": {} }),
+            }],
+            tx,
+        )
+        .await
+        .expect("start bridge");
+
+        let cfg = bridge.acp_mcp_server_config();
+        let auth = cfg["headers"][0]["value"].as_str().unwrap().to_owned();
+        let mut stream = TcpStream::connect(bridge.addr).await.expect("connect");
+
+        async fn send_raw(stream: &mut TcpStream, method: &str, auth: &str, body: &str) -> (u16, String) {
+            let req = if method == "POST" {
+                format!(
+                    "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                format!("GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth}\r\n\r\n")
+            };
+            stream.write_all(req.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 2048];
+            let hdr_end;
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF waiting for response");
+                raw.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = find_header_end(&raw) {
+                    hdr_end = pos;
+                    break;
+                }
+            }
+            let head = std::str::from_utf8(&raw[..hdr_end.0]).unwrap();
+            let status = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+            assert!(head.to_ascii_lowercase().contains("connection: keep-alive"), "{head}");
+            let len = head
+                .lines()
+                .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok()))
+                .unwrap_or(0);
+            let mut rest = raw.split_off(hdr_end.0 + hdr_end.1);
+            while rest.len() < len {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                rest.extend_from_slice(&tmp[..n]);
+            }
+            rest.truncate(len);
+            (status, String::from_utf8(rest).unwrap())
+        }
+
+        let (s1, b1) = send_raw(&mut stream, "POST", &auth, r#"{"jsonrpc":"2.0","id":1,"method":"server/discover"}"#).await;
+        assert_eq!(s1, 200);
+        assert!(b1.contains("\"result\":{}"));
+
+        let (s2, _) = send_raw(&mut stream, "POST", &auth, r#"{"jsonrpc":"2.0","id":2,"method":"initialize"}"#).await;
+        assert_eq!(s2, 200);
+
+        let (s3, _) = send_raw(&mut stream, "POST", &auth, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
+        assert_eq!(s3, 202);
+
+        let (s4, _) = send_raw(&mut stream, "GET", &auth, "").await;
+        assert_eq!(s4, 405);
+
+        let (s5, b5) = send_raw(&mut stream, "POST", &auth, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).await;
+        assert_eq!(s5, 200);
+        assert!(b5.contains("\"read\""));
     }
 }
