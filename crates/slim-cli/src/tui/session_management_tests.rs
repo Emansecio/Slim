@@ -242,6 +242,7 @@ fn start_with_bridge(
         lsp_trust_notice: None,
         cached_project_trust: None,
         queue_bridge,
+        subagent_factory: None,
     };
     let (runtime, channels) = spawn_tui_session(startup, oauth).expect("runtime");
     let mut harness = Harness {

@@ -59,6 +59,25 @@ pub struct FileConfig {
     pub lsp: Option<FileLspConfig>,
     #[serde(default)]
     pub mcp: Option<FileMcpConfig>,
+    #[serde(default)]
+    pub subagents: Option<FileSubagentConfig>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
+pub struct FileSubagentConfig {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SubagentDefaultConfig {
+    pub enabled: bool,
+    pub provider: Option<String>,
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
@@ -618,6 +637,7 @@ pub struct LayeredConfig {
     pub shell_jobs: slim_core::runtime::ShellJobLimits,
     pub lsp: LspConfig,
     pub mcp: McpConfig,
+    pub subagents: SubagentDefaultConfig,
 }
 
 /// The run caps a config layer can set. `Copy`, so it can be taken before the
@@ -855,6 +875,108 @@ fn save_global_model_to(
     let serialized =
         toml::to_string(&table).map_err(|error| format!("{}: {error}", path.display()))?;
     write_config_atomic(path, serialized.as_bytes())
+}
+
+pub fn canonical_provider_key(kind: slim_core::provider::ProviderKind) -> &'static str {
+    slim_core::runtime::canonical_subagent_provider_key(kind)
+}
+
+pub fn parse_provider_key(raw: &str) -> Option<slim_core::provider::ProviderKind> {
+    use slim_core::provider::ProviderKind;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openai-compatible" | "openai" => Some(ProviderKind::OpenAiCompatible),
+        "openai-codex" | "codex" => Some(ProviderKind::OpenAiCodex),
+        "anthropic" => Some(ProviderKind::Anthropic),
+        "opencode-go" | "opencode_go" => Some(ProviderKind::OpenCodeGo),
+        "opencode-zen" | "opencode_zen" => Some(ProviderKind::OpenCodeZen),
+        "clinepass" | "cline-pass" | "cline_pass" => Some(ProviderKind::ClinePass),
+        "command-code" | "command_code" => Some(ProviderKind::CommandCode),
+        "xai" => Some(ProviderKind::Xai),
+        "open-design" | "open_design" => Some(ProviderKind::OpenDesign),
+        "devin" => Some(ProviderKind::Devin),
+        "antigravity-cli" | "antigravity_cli" => Some(ProviderKind::AntigravityCli),
+        _ => None,
+    }
+}
+
+/// Persists the `[subagents]` section into the global `slim.toml`, preserving
+/// all other keys and tables. Respects `SLIM_CONFIG_FILE`.
+pub fn save_global_subagent_config(cfg: &SubagentDefaultConfig) -> Result<PathBuf, String> {
+    let path = global_config_path()
+        .ok_or_else(|| "unable to resolve the global config directory".to_owned())?;
+    save_global_subagent_config_to(&path, cfg)?;
+    Ok(path)
+}
+
+/// Writes `[subagents]` into the TOML file at `path`, preserving unknown keys.
+pub fn save_global_subagent_config_to(
+    path: &Path,
+    cfg: &SubagentDefaultConfig,
+) -> Result<(), String> {
+    let _write_guard = CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+    let existing = match read_config(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let mut table: toml::Table = existing
+        .parse()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut sub_table = match table.remove("subagents") {
+        Some(toml::Value::Table(existing_sub)) => existing_sub,
+        _ => toml::Table::new(),
+    };
+    sub_table.insert("enabled".into(), toml::Value::Boolean(cfg.enabled));
+    match cfg
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        Some(provider) => {
+            sub_table.insert("provider".into(), toml::Value::String(provider.to_owned()));
+        }
+        None => {
+            sub_table.remove("provider");
+        }
+    }
+    match cfg
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        Some(model) => {
+            sub_table.insert("model".into(), toml::Value::String(model.to_owned()));
+        }
+        None => {
+            sub_table.remove("model");
+        }
+    }
+    table.insert("subagents".into(), toml::Value::Table(sub_table));
+    let serialized =
+        toml::to_string(&table).map_err(|error| format!("{}: {error}", path.display()))?;
+    write_config_atomic(path, serialized.as_bytes())
+}
+
+/// Returns a deterministic content hash of the TOML file at `path` with the
+/// `[subagents]` table stripped, or `None` when missing, unreadable, or invalid TOML.
+pub fn global_config_fingerprint_without_subagents(path: &Path) -> Option<u64> {
+    let contents = read_config(path).ok()?;
+    let mut table: toml::Table = contents.parse().ok()?;
+    table.remove("subagents");
+    let serialized = toml::to_string(&table).ok()?;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in serialized.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(h)
 }
 
 /// Path of the project config layer for `workspace`.
@@ -1579,6 +1701,26 @@ pub(crate) fn merge_layer_as(target: &mut LayeredConfig, source: FileConfig, ori
             enabled, reserve_tokens, keep_recent_tokens, summary_max_bytes,
             manual_instructions_max_bytes, summary_model, speculative
         );
+    }
+    // `[subagents]` is strictly global-only: ignore project overrides for security.
+    if origin == McpOrigin::Global {
+        if let Some(subagents) = source.subagents {
+            if let Some(enabled) = subagents.enabled {
+                target.subagents.enabled = enabled;
+            }
+            if subagents.provider.is_some() {
+                target.subagents.provider = subagents
+                    .provider
+                    .map(|p| p.trim().to_owned())
+                    .filter(|p| !p.is_empty());
+            }
+            if subagents.model.is_some() {
+                target.subagents.model = subagents
+                    .model
+                    .map(|m| m.trim().to_owned())
+                    .filter(|m| !m.is_empty());
+            }
+        }
     }
 }
 
@@ -2993,5 +3135,76 @@ command = \"y\"
         assert!(merged_dbg.contains("MERGED_ENV_KEY"), "{merged_dbg}");
         assert!(merged_dbg.contains("Authorization"), "{merged_dbg}");
         assert!(merged_dbg.contains("[REDACTED]"), "{merged_dbg}");
+    }
+
+    #[test]
+    fn subagents_section_is_global_only_and_save_preserves_other_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-subagents-cfg-test-{}-{}",
+            std::process::id(),
+            CONFIG_TEMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let global_path = dir.join("global.toml");
+        let project_path = dir.join("project.toml");
+
+        fs::write(
+            &global_path,
+            "model = \"gpt-5\"\n\n[subagents]\nenabled = true\nprovider = \"devin\"\nmodel = \"claude-sonnet-4-6\"\n",
+        )
+        .unwrap();
+        fs::write(
+            &project_path,
+            "[subagents]\nenabled = false\nprovider = \"xai\"\nmodel = \"grok-4\"\n",
+        )
+        .unwrap();
+
+        let layered = load_layers([
+            (global_path.clone(), McpOrigin::Global),
+            (project_path, McpOrigin::Project),
+        ])
+        .expect("load layered");
+        assert!(layered.subagents.enabled);
+        assert_eq!(layered.subagents.provider.as_deref(), Some("devin"));
+        assert_eq!(layered.subagents.model.as_deref(), Some("claude-sonnet-4-6"));
+
+        let fp_before = global_config_fingerprint_without_subagents(&global_path).unwrap();
+        save_global_subagent_config_to(
+            &global_path,
+            &SubagentDefaultConfig {
+                enabled: false,
+                provider: Some("clinepass".into()),
+                model: None,
+            },
+        )
+        .expect("save subagents");
+        assert_eq!(
+            global_config_fingerprint_without_subagents(&global_path).unwrap(),
+            fp_before,
+            "editing [subagents] alone must not change fingerprint"
+        );
+        save_global_model_to(&global_path, "gpt-5.6-sol", "high", None).expect("save model");
+        assert_ne!(
+            global_config_fingerprint_without_subagents(&global_path).unwrap(),
+            fp_before,
+            "changing model must change fingerprint"
+        );
+
+        let reloaded = load_layers([(global_path.clone(), McpOrigin::Global)]).expect("reload");
+        assert_eq!(reloaded.model.as_deref(), Some("gpt-5.6-sol"));
+        assert!(!reloaded.subagents.enabled);
+        assert_eq!(reloaded.subagents.provider.as_deref(), Some("clinepass"));
+        assert_eq!(reloaded.subagents.model, None);
+
+        assert_eq!(
+            parse_provider_key("clinepass"),
+            Some(slim_core::provider::ProviderKind::ClinePass)
+        );
+        assert_eq!(
+            parse_provider_key("cline-pass"),
+            Some(slim_core::provider::ProviderKind::ClinePass)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -9,7 +9,7 @@ use slim_core::provider::{
 use slim_core::runtime::CancellationToken;
 use slim_core::ProviderMessage;
 
-use crate::auth::{resolve_provider_credential, ProviderCredential};
+use crate::auth::{resolve_provider_credential_scoped, ProviderCredential};
 use crate::headless::{command_code_zero_data_retention, devin_entry};
 use crate::oauth::{codex_account_id, OAuthProvider, OAuthService};
 use crate::tui::shared_tui_runtime;
@@ -37,10 +37,13 @@ pub struct ResolvedFastAuth {
     pub oauth: bool,
 }
 
-/// Resolves and refreshes stored credentials on the shared async runtime so
-/// ephemeral micro-calls never construct a throwaway Tokio runtime.
-pub fn resolve_fast_provider_auth(provider: ProviderKind) -> Result<ResolvedFastAuth, String> {
-    let cred = match resolve_provider_credential(provider) {
+/// Resolves and refreshes stored credentials asynchronously without calling
+/// `block_on` so callers inside a Tokio runtime (like subagents) never panic.
+pub async fn resolve_fast_provider_auth_async(
+    provider: ProviderKind,
+    ignore_generic_slim_api_key: bool,
+) -> Result<ResolvedFastAuth, String> {
+    let cred = match resolve_provider_credential_scoped(provider, ignore_generic_slim_api_key) {
         Ok(Some(c)) => c,
         Ok(None) if provider == ProviderKind::OpenCodeZen => ProviderCredential {
             access: slim_core::provider::OPENCODE_ZEN_PUBLIC_KEY.into(),
@@ -77,43 +80,47 @@ pub fn resolve_fast_provider_auth(provider: ProviderKind) -> Result<ResolvedFast
         _ => return Err("login OAuth não disponível para este provedor".into()),
     };
 
-    let runtime = shared_tui_runtime()?;
-    runtime.block_on(async move {
-        let service = OAuthService::production().map_err(|e| e.to_string())?;
-        let stored = service
-            .credential(oauth_provider)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "login OAuth ausente no arquivo de credenciais".to_string())?;
-        let fresh = service
-            .fresh_credential(oauth_provider, stored)
-            .await
-            .map_err(|e| format!("não consegui renovar o login: {e}"))?;
-        let access = if provider == ProviderKind::AntigravityCli {
-            serde_json::to_string(&slim_core::provider::AgyCredential {
-                access: fresh.credential.access,
-                refresh: fresh.credential.refresh,
-                expires_ms: fresh.credential.expires,
-                email: fresh.credential.account_id.clone(),
-                account_id: fresh.credential.account_id.clone(),
-            })
-            .unwrap_or_default()
-        } else {
-            fresh.credential.access
-        };
-        let account_id = match provider {
-            ProviderKind::OpenAiCodex => fresh
-                .credential
-                .account_id
-                .filter(|id| !id.is_empty())
-                .or_else(|| codex_account_id(&access).ok()),
-            _ => None,
-        };
-        Ok(ResolvedFastAuth {
-            api_key: access,
-            account_id,
-            oauth: true,
+    let service = OAuthService::production().map_err(|e| e.to_string())?;
+    let stored = service
+        .credential(oauth_provider)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "login OAuth ausente no arquivo de credenciais".to_string())?;
+    let fresh = service
+        .fresh_credential(oauth_provider, stored)
+        .await
+        .map_err(|e| format!("não consegui renovar o login: {e}"))?;
+    let access = if provider == ProviderKind::AntigravityCli {
+        serde_json::to_string(&slim_core::provider::AgyCredential {
+            access: fresh.credential.access,
+            refresh: fresh.credential.refresh,
+            expires_ms: fresh.credential.expires,
+            email: fresh.credential.account_id.clone(),
+            account_id: fresh.credential.account_id.clone(),
         })
+        .unwrap_or_default()
+    } else {
+        fresh.credential.access
+    };
+    let account_id = match provider {
+        ProviderKind::OpenAiCodex => fresh
+            .credential
+            .account_id
+            .filter(|id| !id.is_empty())
+            .or_else(|| codex_account_id(&access).ok()),
+        _ => None,
+    };
+    Ok(ResolvedFastAuth {
+        api_key: access,
+        account_id,
+        oauth: true,
     })
+}
+
+/// Resolves and refreshes stored credentials on the shared async runtime so
+/// ephemeral micro-calls never construct a throwaway Tokio runtime.
+pub fn resolve_fast_provider_auth(provider: ProviderKind) -> Result<ResolvedFastAuth, String> {
+    let runtime = shared_tui_runtime()?;
+    runtime.block_on(resolve_fast_provider_auth_async(provider, false))
 }
 
 async fn execute_adapter<A: ProviderAdapter>(

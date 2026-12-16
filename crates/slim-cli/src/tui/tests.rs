@@ -838,6 +838,7 @@ fn text_only_model_restores_prompt_when_attachment_is_pending() {
         lsp_trust_notice: None,
         cached_project_trust: None,
         queue_bridge: None,
+        subagent_factory: None,
     };
     let (runtime, channels) = spawn_tui_session(startup, oauth).expect("runtime");
     channels
@@ -1545,6 +1546,7 @@ fn selecting_codex_model_activates_saved_login_from_opencode() {
         lsp_trust_notice: None,
         cached_project_trust: None,
         queue_bridge: None,
+        subagent_factory: None,
     };
     let (runtime, channels) = spawn_tui_session(startup, oauth).expect("runtime");
     channels
@@ -1660,6 +1662,7 @@ fn model_overlay_switches_across_all_saved_provider_groups() {
         lsp_trust_notice: None,
         cached_project_trust: None,
         queue_bridge: None,
+        subagent_factory: None,
     };
     let (runtime, channels) = spawn_tui_session(startup, oauth).expect("runtime");
 
@@ -1812,6 +1815,7 @@ fn provider_command_startup(request: Option<crate::ProviderRequest>) -> TuiStart
         lsp_trust_notice: None,
         cached_project_trust: None,
         queue_bridge: None,
+        subagent_factory: None,
     }
 }
 

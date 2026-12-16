@@ -21,7 +21,10 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use super::*;
 use crate::events::EventKind;
 use crate::model::SessionEventSender;
-use crate::provider::{HttpProviderClient, ProviderAdapter, ProviderMessage};
+use crate::provider::{
+    provider_kind_name, HttpProviderClient, ProviderAdapter, ProviderContentBlock, ProviderError,
+    ProviderKind, ProviderMessage,
+};
 use crate::tools::ToolResult;
 
 /// Maximum concurrent active subagents per conversation.
@@ -116,13 +119,17 @@ pub struct SubagentStep {
     pub started_elapsed_ms: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SubagentUsageDelta {
     pub uncached_input_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -152,6 +159,8 @@ pub struct SubagentInfo {
     pub cache_write_tokens: u64,
     #[serde(default)]
     pub reasoning_tokens: u64,
+    #[serde(default)]
+    pub provider: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -364,29 +373,125 @@ pub(super) struct WorktreeHandle {
     pub base_head: String,
 }
 
-pub(super) struct SubagentRunArgs {
-    pub id: String,
-    pub role: String,
-    pub prompt: String,
-    pub readonly: bool,
-    pub max_turns: usize,
-    pub model_tier: SubagentModelTier,
-    pub isolation: SubagentIsolation,
-    pub output_format: SubagentOutputFormat,
-    pub max_result_chars: usize,
-    pub fork_messages: Option<Vec<ProviderMessage>>,
-    pub fork_channel_anchors: Vec<(usize, crate::OperatingMode, String)>,
-    pub max_tokens: Option<u64>,
-    pub timeout_ms: Option<u64>,
-    pub resume_messages: Option<Vec<ProviderMessage>>,
-    pub resume_channel_anchors: Vec<(usize, crate::OperatingMode, String)>,
-    pub resume_warm_caches: Vec<crate::context::WarmCacheEntry>,
-    pub was_forked: bool,
-    pub existing_worktree: Option<WorktreeHandle>,
-    pub cancel: CancellationToken,
-    pub pause: PauseGate,
-    pub steer: SteerInbox,
-    pub registry: SubagentRegistry,
+/// Canonical provider key aligned with `auth.json` and Slim Desktop `accounts.rs`.
+pub fn canonical_subagent_provider_key(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::ClinePass => "clinepass",
+        other => provider_kind_name(other),
+    }
+}
+
+/// Non-generic runtime context inherited from the parent agent loop so a
+/// configured cross-provider [`SubagentClientFactory`] can execute a child
+/// subagent on an independent [`HttpProviderClient`].
+#[derive(Clone)]
+pub struct SubagentRuntimeContext {
+    pub(super) mode: crate::OperatingMode,
+    pub(super) cwd: PathBuf,
+    pub(super) base_config: AgentLoopConfig,
+    pub(super) artifact_store: Option<ArtifactStore>,
+    pub(super) sensitive_values: SensitiveValues,
+    pub(super) code_intel: Option<Arc<dyn CodeIntelligence>>,
+    pub(super) mcp: Option<Arc<McpManager>>,
+    pub(super) compaction_policy: crate::context::CompactionPolicy,
+    pub(super) initial_workspace_snapshot: Option<String>,
+    pub(super) skill_discovery: Option<(PathBuf, Option<crate::skills::DiscoveryResult>)>,
+    pub(super) parent_tools: Option<Arc<[Value]>>,
+    pub(super) parent_tool_registry: crate::tools::ToolRegistry,
+    pub(super) parent_warm_caches: Vec<crate::context::WarmCacheEntry>,
+    pub(super) parent_compaction_handle: Option<crate::context::CompactionHandle>,
+    pub(super) parent_provider_kind: ProviderKind,
+    pub(super) parent_model: String,
+}
+
+impl SubagentRuntimeContext {
+    pub fn parent_provider_kind(&self) -> ProviderKind {
+        self.parent_provider_kind
+    }
+
+    pub fn parent_model(&self) -> &str {
+        &self.parent_model
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub fn set_context_window_tokens(&mut self, tokens: u64) {
+        if tokens > 0 {
+            self.base_config.context_window_tokens = tokens;
+        }
+    }
+}
+
+pub enum SubagentClientRunOutcome {
+    Done(Result<String, String>),
+    Disabled(SubagentRunArgs),
+    FallbackToParent {
+        reason: String,
+        args: SubagentRunArgs,
+    },
+}
+
+pub trait SubagentClientFactory: Send + Sync {
+    fn try_run(
+        &self,
+        ctx: SubagentRuntimeContext,
+        args: SubagentRunArgs,
+    ) -> Pin<Box<dyn Future<Output = SubagentClientRunOutcome> + Send + 'static>>;
+}
+
+pub struct SubagentRunArgs {
+    pub(super) id: String,
+    pub(super) role: String,
+    pub(super) prompt: String,
+    pub(super) readonly: bool,
+    pub(super) max_turns: usize,
+    pub(super) model_tier: SubagentModelTier,
+    pub(super) isolation: SubagentIsolation,
+    pub(super) output_format: SubagentOutputFormat,
+    pub(super) max_result_chars: usize,
+    pub(super) fork_messages: Option<Vec<ProviderMessage>>,
+    pub(super) fork_channel_anchors: Vec<(usize, crate::OperatingMode, String)>,
+    pub(super) max_tokens: Option<u64>,
+    pub(super) timeout_ms: Option<u64>,
+    pub(super) resume_messages: Option<Vec<ProviderMessage>>,
+    pub(super) resume_channel_anchors: Vec<(usize, crate::OperatingMode, String)>,
+    pub(super) resume_warm_caches: Vec<crate::context::WarmCacheEntry>,
+    pub(super) previous_provider: Option<String>,
+    pub(super) previous_model: Option<String>,
+    pub(super) was_forked: bool,
+    pub(super) existing_worktree: Option<WorktreeHandle>,
+    pub(super) cancel: CancellationToken,
+    pub(super) pause: PauseGate,
+    pub(super) steer: SteerInbox,
+    pub(super) registry: SubagentRegistry,
+}
+
+impl SubagentRunArgs {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+
+    pub fn readonly(&self) -> bool {
+        self.readonly
+    }
+
+    pub fn isolation(&self) -> SubagentIsolation {
+        self.isolation
+    }
+
+    pub fn registry(&self) -> &SubagentRegistry {
+        &self.registry
+    }
+
+    pub fn worktree_cwd(&self) -> Option<&Path> {
+        self.existing_worktree.as_ref().map(|wt| wt.wt_cwd.as_path())
+    }
 }
 
 /// A batch needs a copy of the parent's history only when a call actually asks
@@ -653,460 +758,775 @@ pub(super) struct ConcreteSubagentSpawner<A: ProviderAdapter + Send + Sync + 'st
     pub parent_compaction_handle: Option<crate::context::CompactionHandle>,
 }
 
+/// Ensures an isolated git worktree exists when `isolation == Worktree && !readonly`
+/// before building a provider client that binds to the child working directory.
+pub async fn prepare_subagent_worktree(
+    ctx: &SubagentRuntimeContext,
+    args: &mut SubagentRunArgs,
+) -> Result<PathBuf, String> {
+    if let Some(wt) = args.existing_worktree.as_ref() {
+        if !wt.wt_cwd.exists() {
+            return Err(format!(
+                "Worktree preservado do subagente não existe mais em: {}",
+                wt.wt_root.display()
+            ));
+        }
+        return Ok(wt.wt_cwd.clone());
+    }
+    if args.isolation == SubagentIsolation::Worktree && !args.readonly {
+        let wt = create_subagent_worktree(&ctx.cwd, &args.id).await?;
+        args.registry.set_worktree(&args.id, wt.clone());
+        let wt_cwd = wt.wt_cwd.clone();
+        args.existing_worktree = Some(wt);
+        return Ok(wt_cwd);
+    }
+    Ok(ctx.cwd.clone())
+}
+
+fn sanitize_cross_provider_messages(
+    messages: &mut Vec<ProviderMessage>,
+    target_kind: ProviderKind,
+    target_wire_kind: ProviderKind,
+    accepts_images: bool,
+) {
+    let fold_developer =
+        target_kind == ProviderKind::Anthropic || target_wire_kind == ProviderKind::Anthropic;
+    for msg in messages.iter_mut() {
+        msg.responses_reasoning.clear();
+        msg.chat_reasoning = None;
+        if !accepts_images {
+            for block in &mut msg.content_blocks {
+                if matches!(block, ProviderContentBlock::Image { .. }) {
+                    *block = ProviderContentBlock::Text("[image omitted]".to_owned());
+                }
+            }
+        }
+        if fold_developer && msg.role == "developer" {
+            msg.role = "user".to_owned();
+            if !msg.content.trim().is_empty() && !msg.content.starts_with("[developer]") {
+                msg.content = format!("[developer] {}", msg.content);
+            }
+        }
+    }
+    // Drop any orphaned tool results whose matching assistant tool call is missing.
+    let mut active_tool_ids = std::collections::HashSet::<String>::new();
+    let mut filtered = Vec::with_capacity(messages.len());
+    for msg in messages.drain(..) {
+        if msg.role == "assistant" {
+            active_tool_ids.clear();
+            for tc in &msg.tool_calls {
+                active_tool_ids.insert(tc.id.clone());
+            }
+            filtered.push(msg);
+        } else if msg.role == "tool" {
+            if msg
+                .tool_call_id
+                .as_deref()
+                .is_some_and(|id| active_tool_ids.contains(id))
+            {
+                filtered.push(msg);
+            }
+        } else {
+            active_tool_ids.clear();
+            filtered.push(msg);
+        }
+    }
+    *messages = filtered;
+}
+
+fn is_subagent_custom_turn0_fallback_error(error: &ProviderError) -> bool {
+    if matches!(error, ProviderError::Cancelled)
+        || super::recovery::is_context_overflow_error(error)
+    {
+        return false;
+    }
+    if super::compaction_foreground::is_fast_model_rejection(error) {
+        return true;
+    }
+    match error {
+        ProviderError::Http { status, .. } => matches!(status, 400 | 401 | 403 | 404 | 422),
+        ProviderError::Api { metadata, .. } => {
+            if metadata
+                .status
+                .is_some_and(|status| matches!(status, 400 | 401 | 403 | 404 | 422))
+            {
+                return true;
+            }
+            [
+                metadata.code.as_deref(),
+                metadata.error_type.as_deref(),
+                metadata.detail_code.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|code| {
+                matches!(
+                    code.trim().to_ascii_lowercase().as_str(),
+                    "authentication_error"
+                        | "unauthorized"
+                        | "unauthorized_error"
+                        | "forbidden"
+                        | "permission_denied"
+                        | "invalid_api_key"
+                        | "invalid_token"
+                        | "expired_token"
+                        | "invalid_request"
+                        | "invalid_request_error"
+                        | "bad_request"
+                        | "invalid_argument"
+                        | "invalid_parameter"
+                        | "invalid_model"
+                        | "model_not_found"
+                        | "insufficient_quota"
+                        | "quota_exceeded"
+                        | "organization_spend_limit_exceeded"
+                        | "project_spend_limit_exceeded"
+                        | "credit_balance_exhausted"
+                        | "enforced_spend_limit_reached"
+                )
+            })
+        }
+        ProviderError::InvalidResponse { .. } => true,
+        _ => false,
+    }
+}
+
+struct FallbackArgsTemplate {
+    id: String,
+    role: String,
+    prompt: String,
+    readonly: bool,
+    max_turns: usize,
+    model_tier: SubagentModelTier,
+    isolation: SubagentIsolation,
+    output_format: SubagentOutputFormat,
+    max_result_chars: usize,
+    fork_messages: Option<Vec<ProviderMessage>>,
+    fork_channel_anchors: Vec<(usize, crate::OperatingMode, String)>,
+    max_tokens: Option<u64>,
+    timeout_ms: Option<u64>,
+    resume_messages: Option<Vec<ProviderMessage>>,
+    resume_channel_anchors: Vec<(usize, crate::OperatingMode, String)>,
+    resume_warm_caches: Vec<crate::context::WarmCacheEntry>,
+    previous_provider: Option<String>,
+    previous_model: Option<String>,
+    was_forked: bool,
+    cancel: CancellationToken,
+    pause: PauseGate,
+    steer: SteerInbox,
+    registry: SubagentRegistry,
+}
+
+impl FallbackArgsTemplate {
+    fn capture(args: &SubagentRunArgs) -> Self {
+        Self {
+            id: args.id.clone(),
+            role: args.role.clone(),
+            prompt: args.prompt.clone(),
+            readonly: args.readonly,
+            max_turns: args.max_turns,
+            model_tier: args.model_tier,
+            isolation: args.isolation,
+            output_format: args.output_format,
+            max_result_chars: args.max_result_chars,
+            fork_messages: args.fork_messages.clone(),
+            fork_channel_anchors: args.fork_channel_anchors.clone(),
+            max_tokens: args.max_tokens,
+            timeout_ms: args.timeout_ms,
+            resume_messages: args.resume_messages.clone(),
+            resume_channel_anchors: args.resume_channel_anchors.clone(),
+            resume_warm_caches: args.resume_warm_caches.clone(),
+            previous_provider: args.previous_provider.clone(),
+            previous_model: args.previous_model.clone(),
+            was_forked: args.was_forked,
+            cancel: args.cancel.clone(),
+            pause: args.pause.clone(),
+            steer: args.steer.clone(),
+            registry: args.registry.clone(),
+        }
+    }
+
+    fn into_run_args(self, existing_worktree: Option<WorktreeHandle>) -> SubagentRunArgs {
+        SubagentRunArgs {
+            id: self.id,
+            role: self.role,
+            prompt: self.prompt,
+            readonly: self.readonly,
+            max_turns: self.max_turns,
+            model_tier: self.model_tier,
+            isolation: self.isolation,
+            output_format: self.output_format,
+            max_result_chars: self.max_result_chars,
+            fork_messages: self.fork_messages,
+            fork_channel_anchors: self.fork_channel_anchors,
+            max_tokens: self.max_tokens,
+            timeout_ms: self.timeout_ms,
+            resume_messages: self.resume_messages,
+            resume_channel_anchors: self.resume_channel_anchors,
+            resume_warm_caches: self.resume_warm_caches,
+            previous_provider: self.previous_provider,
+            previous_model: self.previous_model,
+            was_forked: self.was_forked,
+            existing_worktree,
+            cancel: self.cancel,
+            pause: self.pause,
+            steer: self.steer,
+            registry: self.registry,
+        }
+    }
+}
+
+pub async fn run_subagent_with_client<A: ProviderAdapter + Send + Sync + 'static>(
+    client: HttpProviderClient<A>,
+    ctx: SubagentRuntimeContext,
+    mut args: SubagentRunArgs,
+    respect_exact_model: bool,
+) -> SubagentClientRunOutcome {
+    let fallback_tpl = respect_exact_model.then(|| FallbackArgsTemplate::capture(&args));
+    let mode = if args.readonly {
+        crate::OperatingMode::ReadOnly
+    } else {
+        ctx.mode
+    };
+    let parent_cwd = ctx.cwd.clone();
+    let cwd = match prepare_subagent_worktree(&ctx, &mut args).await {
+        Ok(cwd) => cwd,
+        Err(err) => return SubagentClientRunOutcome::Done(Err(err)),
+    };
+    let active_worktree = args.existing_worktree;
+    let base_window = ctx.base_config.context_window_tokens;
+    let mut config = ctx.base_config.clone();
+    config.max_turns = if args.max_turns == 0 {
+        DEFAULT_SUBAGENT_MAX_TURNS
+    } else {
+        args.max_turns
+    };
+    let total_time_budget = args
+        .timeout_ms
+        .map(|ms| Duration::from_millis(ms.clamp(5_000, 1_800_000)))
+        .or_else(|| config.time_budget)
+        .or(Some(Duration::from_millis(DEFAULT_SUBAGENT_TIMEOUT_MS)));
+    config.time_budget = total_time_budget;
+    if let Some(toks) = args.max_tokens {
+        config.max_total_tokens = Some(toks.max(1_000));
+    }
+
+    let target_kind = client.adapter().kind();
+    let target_wire_kind = client.adapter().wire_kind();
+    let target_provider_key = canonical_subagent_provider_key(target_kind);
+    let target_model = client.adapter().model().to_owned();
+    let accepts_images = client.adapter().accepts_tool_result_images();
+    let same_provider_and_model =
+        target_kind == ctx.parent_provider_kind && target_model == ctx.parent_model;
+    let resume_same_provider_and_model = args
+        .previous_provider
+        .as_deref()
+        .is_none_or(|prev| prev == target_provider_key)
+        && args
+            .previous_model
+            .as_deref()
+            .is_none_or(|prev| prev == target_model);
+
+    let mut runtime = Runtime::new();
+    if active_worktree.is_none() {
+        runtime.tools = ctx.parent_tool_registry;
+    } else {
+        runtime.index_workspace_root = Some(parent_cwd);
+    }
+    runtime.subagent_depth = 1;
+    runtime.artifact_store = ctx.artifact_store.clone();
+    runtime.sensitive_values = ctx.sensitive_values;
+    runtime.code_intel = ctx.code_intel;
+    runtime.mcp = ctx.mcp;
+    runtime.preseeded_workspace_snapshot = ctx.initial_workspace_snapshot.clone();
+    runtime.preseeded_skill_discovery = ctx.skill_discovery;
+
+    let allow_frozen_envelope = if args.resume_messages.is_some() {
+        args.was_forked && resume_same_provider_and_model
+    } else {
+        (args.fork_messages.is_some() || args.was_forked) && same_provider_and_model
+    };
+    if allow_frozen_envelope {
+        runtime.frozen_tools_override = ctx.parent_tools.map(|tools| {
+            if runtime.session_history_archive.is_some() {
+                tools
+            } else {
+                Arc::from(
+                    tools
+                        .iter()
+                        .filter(|tool| {
+                            tool.get("name").and_then(Value::as_str) != Some("history_recall")
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            }
+        });
+        config.stable_tool_envelope = true;
+    }
+
+    if respect_exact_model {
+        if args.model_tier == SubagentModelTier::Deep {
+            runtime.deep_reasoning = true;
+        }
+        args.registry
+            .set_provider_and_model(&args.id, target_provider_key, &target_model);
+    } else {
+        // Default is strictly `SubagentModelTier::Same`, even when `readonly: true`.
+        match args.model_tier {
+            SubagentModelTier::Fast => {
+                if let Some((fast_id, fast_window)) = client.adapter().fast_compaction_model() {
+                    runtime.model_override = Some(fast_id.to_owned());
+                    config.context_window_tokens = config.context_window_tokens.min(fast_window);
+                    args.registry
+                        .set_provider_and_model(&args.id, target_provider_key, fast_id);
+                } else {
+                    args.registry.set_provider_and_model(
+                        &args.id,
+                        target_provider_key,
+                        &target_model,
+                    );
+                }
+            }
+            SubagentModelTier::Deep => {
+                runtime.deep_reasoning = true;
+                args.registry
+                    .set_provider_and_model(&args.id, target_provider_key, &target_model);
+            }
+            SubagentModelTier::Same => {
+                args.registry
+                    .set_provider_and_model(&args.id, target_provider_key, &target_model);
+            }
+        }
+    }
+
+    let compaction_handle = crate::context::CompactionHandle::new(ctx.compaction_policy);
+    if let Some(snapshot) = ctx.initial_workspace_snapshot {
+        compaction_handle.set_initial_workspace_snapshot(snapshot);
+    }
+    if same_provider_and_model {
+        if let Some(parent_handle) = &ctx.parent_compaction_handle {
+            compaction_handle.seed_failed_fast_models(parent_handle.export_failed_fast_models());
+        }
+        if args.fork_messages.is_some() || args.was_forked {
+            compaction_handle.seed_warm_caches(ctx.parent_warm_caches);
+        }
+    }
+    if resume_same_provider_and_model && !args.resume_warm_caches.is_empty() {
+        compaction_handle.seed_warm_caches(args.resume_warm_caches);
+    }
+    runtime.set_compaction_handle(compaction_handle);
+    runtime.set_cancellation_token(args.cancel.clone());
+    runtime.set_steer_inbox(args.steer.clone());
+    runtime.set_pause_gate(args.pause.clone());
+
+    let (ev_tx, ev_rx) = SessionEventSender::bounded(256, args.cancel.clone());
+    runtime.app.set_event_sender(ev_tx);
+
+    // Spawn async live event consumer forwarding child events into SubagentRegistry
+    // without pinning a dedicated blocking OS thread per active subagent.
+    let reg_ev = args.registry.clone();
+    let id_ev = args.id.clone();
+    let ev_task = tokio::spawn(async move {
+        const STREAM_EMIT_INTERVAL: Duration = Duration::from_millis(80);
+        let mut last_text_flush = Instant::now();
+        let mut dirty_text = false;
+        loop {
+            let next_event = if dirty_text {
+                let wait = STREAM_EMIT_INTERVAL.saturating_sub(last_text_flush.elapsed());
+                if wait.is_zero() {
+                    dirty_text = false;
+                    last_text_flush = Instant::now();
+                    let _ = reg_ev.emit_change_throttled(STREAM_EMIT_INTERVAL);
+                    continue;
+                }
+                tokio::select! {
+                    ev = ev_rx.recv_async() => Some(ev),
+                    _ = tokio::time::sleep(wait) => None,
+                }
+            } else {
+                Some(ev_rx.recv_async().await)
+            };
+            match next_event {
+                Some(Some(event)) => {
+                    let urgent = reg_ev.apply_child_event(&id_ev, &event.kind);
+                    if urgent {
+                        dirty_text = false;
+                        last_text_flush = Instant::now();
+                        reg_ev.emit_change();
+                    } else {
+                        dirty_text = true;
+                        if last_text_flush.elapsed() >= STREAM_EMIT_INTERVAL {
+                            dirty_text = false;
+                            last_text_flush = Instant::now();
+                            let _ = reg_ev.emit_change_throttled(STREAM_EMIT_INTERVAL);
+                        }
+                    }
+                }
+                None => {
+                    if dirty_text {
+                        dirty_text = false;
+                        last_text_flush = Instant::now();
+                        let _ = reg_ev.emit_change_throttled(STREAM_EMIT_INTERVAL);
+                    }
+                }
+                Some(None) => break,
+            }
+        }
+        if dirty_text {
+            reg_ev.emit_change();
+        }
+    });
+
+    let mut messages = if let Some(mut resumed) = args.resume_messages {
+        if resume_same_provider_and_model {
+            if let Some(handle) = runtime.compaction_handle.as_ref() {
+                if !args.resume_channel_anchors.is_empty() {
+                    handle.seed_channel_anchors(&resumed, args.resume_channel_anchors);
+                }
+            }
+        } else {
+            sanitize_cross_provider_messages(
+                &mut resumed,
+                target_kind,
+                target_wire_kind,
+                accepts_images,
+            );
+        }
+        resumed.push(ProviderMessage::user(args.prompt));
+        resumed
+    } else {
+        let format_hint = match args.output_format {
+            SubagentOutputFormat::Markdown => "",
+            SubagentOutputFormat::Json => "\n\nOutput contract: return ONLY valid JSON in your final response (no prose outside JSON).",
+            SubagentOutputFormat::DiffOnly => "\n\nOutput contract: return ONLY unified diffs (`git diff` style) or, if no files changed, a concise `path:line-range` findings list.",
+        };
+        let tree_hint = if active_worktree.is_some() {
+            "You work in your own git worktree."
+        } else {
+            "You share this working tree with the main agent and other subagents: stay within your subtask and never run destructive git (reset, stash, checkout of files you did not change)."
+        };
+        let budget_hint = super::agent_loop::format_initial_budget_limits(&config)
+            .map(|line| format!("\n{line}"))
+            .unwrap_or_default();
+        let system_hint = format!(
+            "[Subagent role: \"{}\"]\n\
+             You are an ad-hoc subagent working on a delegated subtask. {tree_hint}\n\
+             Only your final response returns to the main agent, cut to {} characters: put every finding in it, concise and high-signal, citing exact file paths and line numbers instead of pasting large raw excerpts. Return only verified facts, `file:line` references, and concise conclusions without step-by-step narration.{budget_hint}{format_hint}",
+            args.role, args.max_result_chars
+        );
+        let user_msg = ProviderMessage::user(format!("{system_hint}\n\n---\n\n{}", args.prompt));
+        if let Some(mut forked) = args.fork_messages.filter(|m| !m.is_empty()) {
+            if same_provider_and_model {
+                if let Some(handle) = runtime.compaction_handle.as_ref() {
+                    handle.seed_channel_anchors(&forked, args.fork_channel_anchors);
+                }
+            } else {
+                sanitize_cross_provider_messages(
+                    &mut forked,
+                    target_kind,
+                    target_wire_kind,
+                    accepts_images,
+                );
+            }
+            forked.push(user_msg);
+            forked
+        } else {
+            vec![user_msg]
+        }
+    };
+
+    let mut next_seq = 1u64;
+    let mut final_text = String::new();
+    let mut retried_fast_fallback = false;
+    let mut fallback_reason: Option<String> = None;
+    let mut loop_outcome: Result<String, String>;
+    let overall_started = Instant::now();
+    let mut remaining_turns = config.max_turns;
+    let initial_tokens_budget = config.max_total_tokens;
+    let initial_spent_tokens = args
+        .registry
+        .get(&args.id)
+        .map_or(0, |s| s.input_tokens.saturating_add(s.output_tokens));
+
+    loop {
+        let was_paused = args.pause.is_paused();
+        if !args.pause.wait_if_paused(&args.cancel).await {
+            loop_outcome = Err("Subagente cancelado.".to_owned());
+            break;
+        }
+        if was_paused {
+            args.registry.mark_running(&args.id);
+        }
+        let mut iter_config = config.clone();
+        iter_config.max_turns = remaining_turns;
+        if let Some(total_budget) = total_time_budget {
+            let rem = total_budget.saturating_sub(overall_started.elapsed());
+            if rem.is_zero() {
+                let dropped = args.registry.force_close(&args.id);
+                loop_outcome = Err(format_budget_stop_error(
+                    "Limite de tempo do subagente atingido.",
+                    &final_text,
+                    dropped,
+                    args.max_result_chars,
+                ));
+                break;
+            }
+            iter_config.time_budget = Some(rem);
+        }
+        if let Some(tok_budget) = initial_tokens_budget {
+            let now_spent = args
+                .registry
+                .get(&args.id)
+                .map_or(0, |s| s.input_tokens.saturating_add(s.output_tokens));
+            let used_here = now_spent.saturating_sub(initial_spent_tokens);
+            let rem = tok_budget.saturating_sub(used_here);
+            if rem == 0 {
+                let dropped = args.registry.force_close(&args.id);
+                loop_outcome = Err(format_budget_stop_error(
+                    "Limite de tokens do subagente atingido.",
+                    &final_text,
+                    dropped,
+                    args.max_result_chars,
+                ));
+                break;
+            }
+            iter_config.max_total_tokens = Some(rem);
+        }
+        let res = runtime
+            .run_agent_loop_with_messages(&client, &messages, mode, &cwd, next_seq, iter_config)
+            .await;
+
+        match res {
+            Ok(done) => {
+                next_seq = done.next_seq;
+                remaining_turns = remaining_turns.saturating_sub(done.turns);
+                if done.stop == AgentLoopStop::Cancelled || args.cancel.is_cancelled() {
+                    loop_outcome = Err("Subagente cancelado.".to_owned());
+                    break;
+                }
+                if let Some(reply) = last_assistant_text(runtime.conversation()) {
+                    final_text = reply;
+                }
+                if let Some(stop_reason) = budget_stop_reason(done.stop) {
+                    let dropped = args.registry.force_close(&args.id);
+                    loop_outcome = Err(format_budget_stop_error(
+                        stop_reason,
+                        &final_text,
+                        dropped,
+                        args.max_result_chars,
+                    ));
+                    break;
+                }
+                if remaining_turns == 0 {
+                    if args.registry.close_if_idle(&args.id) {
+                        loop_outcome = Ok(final_text);
+                    } else {
+                        let dropped = args.registry.force_close(&args.id);
+                        loop_outcome = Err(format_budget_stop_error(
+                            "Limite de turnos do subagente atingido antes de processar instruções pendentes.",
+                            &final_text,
+                            dropped,
+                            args.max_result_chars,
+                        ));
+                    }
+                    break;
+                }
+                let next = loop {
+                    let late_steers = args.steer.drain();
+                    if !late_steers.is_empty() {
+                        break Some((late_steers, "Processando orientação recebida…"));
+                    }
+                    if let Some(queued) = args.registry.pop_queued_message(&args.id) {
+                        break Some((vec![queued], "Processando próxima instrução da fila…"));
+                    }
+                    // Nothing waiting: close under the registry lock, so a message
+                    // accepted after the drains above is never silently dropped.
+                    if args.registry.close_if_idle(&args.id) {
+                        break None;
+                    }
+                };
+                let Some((pending, activity)) = next else {
+                    loop_outcome = Ok(final_text);
+                    break;
+                };
+                messages = runtime.conversation().to_vec();
+                messages.extend(pending.into_iter().map(ProviderMessage::user));
+                args.registry.append_live_separator(&args.id);
+                args.registry.set_activity(&args.id, activity);
+                continue;
+            }
+            Err(ProviderError::Cancelled) => {
+                loop_outcome = Err("Subagente cancelado.".to_owned());
+                break;
+            }
+            Err(err)
+                if respect_exact_model
+                    && !args.cancel.is_cancelled()
+                    && runtime.conversation().len() <= messages.len()
+                    && is_subagent_custom_turn0_fallback_error(&err) =>
+            {
+                let reason = provider_retry_reason(&err);
+                fallback_reason = Some(reason.clone());
+                loop_outcome = Err(reason);
+                break;
+            }
+            Err(err)
+                if !respect_exact_model
+                    && runtime.model_override.is_some()
+                    && !retried_fast_fallback
+                    && !args.cancel.is_cancelled()
+                    && runtime.conversation().len() <= messages.len()
+                    && super::compaction_foreground::is_fast_model_rejection(&err) =>
+            {
+                retried_fast_fallback = true;
+                if let Some(failed_model) = runtime.model_override.as_deref() {
+                    let prov = canonical_subagent_provider_key(client.adapter().kind());
+                    if let Some(parent_handle) = &ctx.parent_compaction_handle {
+                        parent_handle.mark_fast_model_failed(prov, failed_model);
+                    }
+                    if let Some(handle) = &runtime.compaction_handle {
+                        handle.mark_fast_model_failed(prov, failed_model);
+                    }
+                }
+                next_seq = runtime.observed_next_seq(next_seq);
+                runtime.model_override = None;
+                config.context_window_tokens = base_window;
+                args.registry
+                    .set_provider_and_model(&args.id, target_provider_key, &target_model);
+                args.registry.set_activity(
+                    &args.id,
+                    "Modelo rápido indisponível; usando modelo ativo…",
+                );
+                continue;
+            }
+            Err(err) => {
+                loop_outcome = Err(provider_retry_reason(&err));
+                break;
+            }
+        }
+    }
+
+    if let (Some(reason), Some(tpl)) = (fallback_reason, fallback_tpl) {
+        drop(runtime);
+        let _ = ev_task.await;
+        return SubagentClientRunOutcome::FallbackToParent {
+            reason,
+            args: tpl.into_run_args(active_worktree),
+        };
+    }
+
+    let conv = runtime.conversation().to_vec();
+    if !conv.is_empty() {
+        let now_unix = super::compaction_foreground::current_unix_secs();
+        let (anchors, warm_caches) = runtime
+            .compaction_handle
+            .as_ref()
+            .map(|h| (h.export_channel_anchors(&conv), h.warm_caches(now_unix)))
+            .unwrap_or_default();
+        args.registry
+            .save_conversation_with_anchors(&args.id, conv, anchors, warm_caches);
+    }
+    drop(runtime);
+    let _ = ev_task.await;
+
+    if let Some(wt) = active_worktree.as_ref() {
+        let (kept, summary) = finalize_subagent_worktree(wt, true).await;
+        if !kept {
+            args.registry.clear_worktree(&args.id);
+        } else {
+            let note = match summary {
+                Some(summary) if !summary.trim().is_empty() => format!(
+                    "[Worktree isolado preservado em: {}]\n{summary}",
+                    wt.wt_root.display()
+                ),
+                _ => format!("[Worktree isolado preservado em: {}]", wt.wt_root.display()),
+            };
+            match &mut loop_outcome {
+                Ok(text) => {
+                    if !text.trim().is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&note);
+                }
+                Err(err) => {
+                    if !err.trim().is_empty() {
+                        err.push_str("\n\n");
+                    }
+                    err.push_str(&note);
+                }
+            }
+        }
+    }
+
+    if let Ok(ref mut text) = loop_outcome {
+        let (limited, artifact) = apply_result_limit_and_spill(
+            text,
+            args.max_result_chars,
+            &args.id,
+            ctx.artifact_store.as_ref(),
+        );
+        *text = limited;
+        if let Some(handle) = artifact {
+            args.registry.record_spilled_artifact(handle);
+        }
+    }
+
+    SubagentClientRunOutcome::Done(loop_outcome)
+}
+
 impl<A: ProviderAdapter + Send + Sync + 'static> SubagentSpawner for ConcreteSubagentSpawner<A> {
     fn run(
         &self,
         args: SubagentRunArgs,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>> {
         let client = self.client.fork_conversation();
-        let mode = if args.readonly {
-            crate::OperatingMode::ReadOnly
-        } else {
-            self.mode
+        let ctx = SubagentRuntimeContext {
+            mode: self.mode,
+            cwd: self.cwd.clone(),
+            base_config: self.base_config.clone(),
+            artifact_store: self.artifact_store.clone(),
+            sensitive_values: self.sensitive_values.clone(),
+            code_intel: self.code_intel.clone(),
+            mcp: self.mcp.clone(),
+            compaction_policy: self.compaction_policy.clone(),
+            initial_workspace_snapshot: self.initial_workspace_snapshot.clone(),
+            skill_discovery: self.skill_discovery.clone(),
+            parent_tools: self.parent_tools.clone(),
+            parent_tool_registry: self.parent_tool_registry.clone(),
+            parent_warm_caches: self.parent_warm_caches.clone(),
+            parent_compaction_handle: self.parent_compaction_handle.clone(),
+            parent_provider_kind: client.adapter().kind(),
+            parent_model: client.adapter().model().to_owned(),
         };
-        let mut cwd = self.cwd.clone();
-        let base_window = self.base_config.context_window_tokens;
-        let mut config = self.base_config.clone();
-        config.max_turns = if args.max_turns == 0 {
-            DEFAULT_SUBAGENT_MAX_TURNS
-        } else {
-            args.max_turns
-        };
-        let total_time_budget = args
-            .timeout_ms
-            .map(|ms| Duration::from_millis(ms.clamp(5_000, 1_800_000)))
-            .or_else(|| config.time_budget)
-            .or(Some(Duration::from_millis(DEFAULT_SUBAGENT_TIMEOUT_MS)));
-        config.time_budget = total_time_budget;
-        if let Some(toks) = args.max_tokens {
-            config.max_total_tokens = Some(toks.max(1_000));
-        }
-        let artifact_store = self.artifact_store.clone();
-        let sensitive_values = self.sensitive_values.clone();
-        let code_intel = self.code_intel.clone();
-        let mcp = self.mcp.clone();
-        let compaction_policy = self.compaction_policy.clone();
-        let initial_workspace_snapshot = self.initial_workspace_snapshot.clone();
-        let skill_discovery = self.skill_discovery.clone();
-        let parent_tools = self.parent_tools.clone();
-        let parent_tool_registry = self.parent_tool_registry.clone();
-        let parent_warm_caches = self.parent_warm_caches.clone();
-        let parent_compaction_handle = self.parent_compaction_handle.clone();
-
+        let factory = args.registry.client_factory();
         Box::pin(async move {
-            let parent_cwd = cwd.clone();
-            let mut active_worktree = args.existing_worktree;
-            if let Some(wt) = active_worktree.as_ref() {
-                if !wt.wt_cwd.exists() {
-                    return Err(format!(
-                        "Worktree preservado do subagente não existe mais em: {}",
-                        wt.wt_root.display()
-                    ));
-                }
-                cwd = wt.wt_cwd.clone();
-            } else if args.isolation == SubagentIsolation::Worktree && !args.readonly {
-                let wt = create_subagent_worktree(&cwd, &args.id).await?;
-                args.registry.set_worktree(&args.id, wt.clone());
-                cwd = wt.wt_cwd.clone();
-                active_worktree = Some(wt);
-            }
-
-            let mut runtime = Runtime::new();
-            if active_worktree.is_none() {
-                runtime.tools = parent_tool_registry;
-            } else {
-                runtime.index_workspace_root = Some(parent_cwd);
-            }
-            runtime.subagent_depth = 1;
-            runtime.artifact_store = artifact_store.clone();
-            runtime.sensitive_values = sensitive_values;
-            runtime.code_intel = code_intel;
-            runtime.mcp = mcp;
-            runtime.preseeded_workspace_snapshot = initial_workspace_snapshot.clone();
-            runtime.preseeded_skill_discovery = skill_discovery;
-            if args.fork_messages.is_some() || args.was_forked {
-                runtime.frozen_tools_override = parent_tools.map(|tools| {
-                    if runtime.session_history_archive.is_some() {
-                        tools
-                    } else {
-                        Arc::from(
-                            tools
-                                .iter()
-                                .filter(|tool| {
-                                    tool.get("name").and_then(Value::as_str)
-                                        != Some("history_recall")
-                                })
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                        )
-                    }
-                });
-                config.stable_tool_envelope = true;
-            }
-
-            // Default is strictly `SubagentModelTier::Same`, even when `readonly: true`.
-            match args.model_tier {
-                SubagentModelTier::Fast => {
-                    if let Some((fast_id, fast_window)) = client.adapter().fast_compaction_model() {
-                        runtime.model_override = Some(fast_id.to_owned());
-                        config.context_window_tokens = config.context_window_tokens.min(fast_window);
-                        args.registry.set_model(&args.id, fast_id);
-                    } else {
-                        args.registry.set_model(&args.id, client.adapter().model());
-                    }
-                }
-                SubagentModelTier::Deep => {
-                    runtime.deep_reasoning = true;
-                    args.registry.set_model(&args.id, client.adapter().model());
-                }
-                SubagentModelTier::Same => {
-                    args.registry.set_model(&args.id, client.adapter().model());
-                }
-            }
-
-            let compaction_handle = crate::context::CompactionHandle::new(compaction_policy);
-            if let Some(snapshot) = initial_workspace_snapshot {
-                compaction_handle.set_initial_workspace_snapshot(snapshot);
-            }
-            if let Some(parent_handle) = &parent_compaction_handle {
-                compaction_handle.seed_failed_fast_models(parent_handle.export_failed_fast_models());
-            }
-            if args.fork_messages.is_some() || args.was_forked {
-                compaction_handle.seed_warm_caches(parent_warm_caches);
-            }
-            if !args.resume_warm_caches.is_empty() {
-                compaction_handle.seed_warm_caches(args.resume_warm_caches);
-            }
-            runtime.set_compaction_handle(compaction_handle);
-            runtime.set_cancellation_token(args.cancel.clone());
-            runtime.set_steer_inbox(args.steer.clone());
-            runtime.set_pause_gate(args.pause.clone());
-
-            let (ev_tx, ev_rx) = SessionEventSender::bounded(256, args.cancel.clone());
-            runtime.app.set_event_sender(ev_tx);
-
-            // Spawn async live event consumer forwarding child events into SubagentRegistry
-            // without pinning a dedicated blocking OS thread per active subagent.
-            let reg_ev = args.registry.clone();
-            let id_ev = args.id.clone();
-            let ev_task = tokio::spawn(async move {
-                const STREAM_EMIT_INTERVAL: Duration = Duration::from_millis(80);
-                let mut last_text_flush = Instant::now();
-                let mut dirty_text = false;
-                loop {
-                    let next_event = if dirty_text {
-                        let wait = STREAM_EMIT_INTERVAL
-                            .saturating_sub(last_text_flush.elapsed());
-                        if wait.is_zero() {
-                            dirty_text = false;
-                            last_text_flush = Instant::now();
-                            let _ = reg_ev.emit_change_throttled(STREAM_EMIT_INTERVAL);
-                            continue;
-                        }
-                        tokio::select! {
-                            ev = ev_rx.recv_async() => Some(ev),
-                            _ = tokio::time::sleep(wait) => None,
-                        }
-                    } else {
-                        Some(ev_rx.recv_async().await)
-                    };
-                    match next_event {
-                        Some(Some(event)) => {
-                            let urgent = reg_ev.apply_child_event(&id_ev, &event.kind);
-                            if urgent {
-                                dirty_text = false;
-                                last_text_flush = Instant::now();
-                                reg_ev.emit_change();
-                            } else {
-                                dirty_text = true;
-                                if last_text_flush.elapsed() >= STREAM_EMIT_INTERVAL {
-                                    dirty_text = false;
-                                    last_text_flush = Instant::now();
-                                    let _ = reg_ev.emit_change_throttled(STREAM_EMIT_INTERVAL);
-                                }
-                            }
-                        }
-                        None => {
-                            if dirty_text {
-                                dirty_text = false;
-                                last_text_flush = Instant::now();
-                                let _ = reg_ev.emit_change_throttled(STREAM_EMIT_INTERVAL);
-                            }
-                        }
-                        Some(None) => break,
-                    }
-                }
-                if dirty_text {
-                    reg_ev.emit_change();
-                }
-            });
-
-            let mut messages = if let Some(mut resumed) = args.resume_messages {
-                if let Some(handle) = runtime.compaction_handle.as_ref() {
-                    if !args.resume_channel_anchors.is_empty() {
-                        handle.seed_channel_anchors(&resumed, args.resume_channel_anchors);
-                    }
-                }
-                resumed.push(ProviderMessage::user(args.prompt));
-                resumed
-            } else {
-                let format_hint = match args.output_format {
-                    SubagentOutputFormat::Markdown => "",
-                    SubagentOutputFormat::Json => "\n\nOutput contract: return ONLY valid JSON in your final response (no prose outside JSON).",
-                    SubagentOutputFormat::DiffOnly => "\n\nOutput contract: return ONLY unified diffs (`git diff` style) or, if no files changed, a concise `path:line-range` findings list.",
-                };
-                let tree_hint = if active_worktree.is_some() {
-                    "You work in your own git worktree."
-                } else {
-                    "You share this working tree with the main agent and other subagents: stay within your subtask and never run destructive git (reset, stash, checkout of files you did not change)."
-                };
-                let budget_hint = super::agent_loop::format_initial_budget_limits(&config)
-                    .map(|line| format!("\n{line}"))
-                    .unwrap_or_default();
-                let system_hint = format!(
-                    "[Subagent role: \"{}\"]\n\
-                     You are an ad-hoc subagent working on a delegated subtask. {tree_hint}\n\
-                     Only your final response returns to the main agent, cut to {} characters: put every finding in it, concise and high-signal, citing exact file paths and line numbers instead of pasting large raw excerpts. Return only verified facts, `file:line` references, and concise conclusions without step-by-step narration.{budget_hint}{format_hint}",
-                    args.role, args.max_result_chars
-                );
-                let user_msg =
-                    ProviderMessage::user(format!("{system_hint}\n\n---\n\n{}", args.prompt));
-                if let Some(mut forked) = args.fork_messages.filter(|m| !m.is_empty()) {
-                    if let Some(handle) = runtime.compaction_handle.as_ref() {
-                        handle.seed_channel_anchors(&forked, args.fork_channel_anchors);
-                    }
-                    forked.push(user_msg);
-                    forked
-                } else {
-                    vec![user_msg]
-                }
-            };
-
-            let mut next_seq = 1u64;
-            let mut final_text = String::new();
-            let mut retried_fast_fallback = false;
-            let mut loop_outcome: Result<String, String>;
-            let overall_started = Instant::now();
-            let mut remaining_turns = config.max_turns;
-            let initial_tokens_budget = config.max_total_tokens;
-            let initial_spent_tokens = args
-                .registry
-                .get(&args.id)
-                .map_or(0, |s| s.input_tokens.saturating_add(s.output_tokens));
-
-            loop {
-                let was_paused = args.pause.is_paused();
-                if !args.pause.wait_if_paused(&args.cancel).await {
-                    loop_outcome = Err("Subagente cancelado.".to_owned());
-                    break;
-                }
-                if was_paused {
-                    args.registry.mark_running(&args.id);
-                }
-                let mut iter_config = config.clone();
-                iter_config.max_turns = remaining_turns;
-                if let Some(total_budget) = total_time_budget {
-                    let rem = total_budget.saturating_sub(overall_started.elapsed());
-                    if rem.is_zero() {
-                        let dropped = args.registry.force_close(&args.id);
-                        loop_outcome = Err(format_budget_stop_error(
-                            "Limite de tempo do subagente atingido.",
-                            &final_text,
-                            dropped,
-                            args.max_result_chars,
+            let args = if let Some(factory) = factory {
+                match factory.try_run(ctx.clone(), args).await {
+                    SubagentClientRunOutcome::Done(res) => return res,
+                    SubagentClientRunOutcome::Disabled(args) => args,
+                    SubagentClientRunOutcome::FallbackToParent { reason, args } => {
+                        args.registry.emit_notice(format!(
+                            "Subagente {} ({}): provedor padrão indisponível ({reason}); usando modelo titular.",
+                            args.id, args.role
                         ));
-                        break;
-                    }
-                    iter_config.time_budget = Some(rem);
-                }
-                if let Some(tok_budget) = initial_tokens_budget {
-                    let now_spent = args
-                        .registry
-                        .get(&args.id)
-                        .map_or(0, |s| s.input_tokens.saturating_add(s.output_tokens));
-                    let used_here = now_spent.saturating_sub(initial_spent_tokens);
-                    let rem = tok_budget.saturating_sub(used_here);
-                    if rem == 0 {
-                        let dropped = args.registry.force_close(&args.id);
-                        loop_outcome = Err(format_budget_stop_error(
-                            "Limite de tokens do subagente atingido.",
-                            &final_text,
-                            dropped,
-                            args.max_result_chars,
-                        ));
-                        break;
-                    }
-                    iter_config.max_total_tokens = Some(rem);
-                }
-                let res = runtime
-                    .run_agent_loop_with_messages(
-                        &client,
-                        &messages,
-                        mode,
-                        &cwd,
-                        next_seq,
-                        iter_config,
-                    )
-                    .await;
-
-                match res {
-                    Ok(done) => {
-                        next_seq = done.next_seq;
-                        remaining_turns = remaining_turns.saturating_sub(done.turns);
-                        if done.stop == AgentLoopStop::Cancelled || args.cancel.is_cancelled() {
-                            loop_outcome = Err("Subagente cancelado.".to_owned());
-                            break;
-                        }
-                        if let Some(reply) = last_assistant_text(runtime.conversation()) {
-                            final_text = reply;
-                        }
-                        if let Some(stop_reason) = budget_stop_reason(done.stop) {
-                            let dropped = args.registry.force_close(&args.id);
-                            loop_outcome = Err(format_budget_stop_error(
-                                stop_reason,
-                                &final_text,
-                                dropped,
-                                args.max_result_chars,
-                            ));
-                            break;
-                        }
-                        if remaining_turns == 0 {
-                            if args.registry.close_if_idle(&args.id) {
-                                loop_outcome = Ok(final_text);
-                            } else {
-                                let dropped = args.registry.force_close(&args.id);
-                                loop_outcome = Err(format_budget_stop_error(
-                                    "Limite de turnos do subagente atingido antes de processar instruções pendentes.",
-                                    &final_text,
-                                    dropped,
-                                    args.max_result_chars,
-                                ));
-                            }
-                            break;
-                        }
-                        let next = loop {
-                            let late_steers = args.steer.drain();
-                            if !late_steers.is_empty() {
-                                break Some((late_steers, "Processando orientação recebida…"));
-                            }
-                            if let Some(queued) = args.registry.pop_queued_message(&args.id) {
-                                break Some((vec![queued], "Processando próxima instrução da fila…"));
-                            }
-                            // Nothing waiting: close under the registry lock, so a message
-                            // accepted after the drains above is never silently dropped.
-                            if args.registry.close_if_idle(&args.id) {
-                                break None;
-                            }
-                        };
-                        let Some((pending, activity)) = next else {
-                            loop_outcome = Ok(final_text);
-                            break;
-                        };
-                        messages = runtime.conversation().to_vec();
-                        messages.extend(pending.into_iter().map(ProviderMessage::user));
-                        args.registry.append_live_separator(&args.id);
-                        args.registry.set_activity(&args.id, activity);
-                        continue;
-                    }
-                    Err(ProviderError::Cancelled) => {
-                        loop_outcome = Err("Subagente cancelado.".to_owned());
-                        break;
-                    }
-                    Err(err)
-                        if runtime.model_override.is_some()
-                            && !retried_fast_fallback
-                            && !args.cancel.is_cancelled()
-                            && runtime.conversation().len() <= messages.len()
-                            && super::compaction_foreground::is_fast_model_rejection(&err) =>
-                    {
-                        retried_fast_fallback = true;
-                        if let Some(failed_model) = runtime.model_override.as_deref() {
-                            let prov = crate::provider::provider_kind_name(client.adapter().kind());
-                            if let Some(parent_handle) = &parent_compaction_handle {
-                                parent_handle.mark_fast_model_failed(prov, failed_model);
-                            }
-                            if let Some(handle) = &runtime.compaction_handle {
-                                handle.mark_fast_model_failed(prov, failed_model);
-                            }
-                        }
-                        next_seq = runtime.observed_next_seq(next_seq);
-                        runtime.model_override = None;
-                        config.context_window_tokens = base_window;
-                        args.registry.set_model(&args.id, client.adapter().model());
                         args.registry.set_activity(
                             &args.id,
-                            "Modelo rápido indisponível; usando modelo ativo…",
+                            &format!("Provedor padrão indisponível ({reason}); usando modelo titular…"),
                         );
-                        continue;
-                    }
-                    Err(err) => {
-                        loop_outcome = Err(provider_retry_reason(&err));
-                        break;
+                        args
                     }
                 }
-            }
-
-            let conv = runtime.conversation().to_vec();
-            if !conv.is_empty() {
-                let now_unix = super::compaction_foreground::current_unix_secs();
-                let (anchors, warm_caches) = runtime
-                    .compaction_handle
-                    .as_ref()
-                    .map(|h| (h.export_channel_anchors(&conv), h.warm_caches(now_unix)))
-                    .unwrap_or_default();
-                args.registry.save_conversation_with_anchors(
-                    &args.id,
-                    conv,
-                    anchors,
-                    warm_caches,
-                );
-            }
-            drop(runtime);
-            let _ = ev_task.await;
-
-            if let Some(wt) = active_worktree.as_ref() {
-                let (kept, summary) = finalize_subagent_worktree(wt, true).await;
-                if !kept {
-                    args.registry.clear_worktree(&args.id);
-                } else {
-                    let note = match summary {
-                        Some(summary) if !summary.trim().is_empty() => format!(
-                            "[Worktree isolado preservado em: {}]\n{summary}",
-                            wt.wt_root.display()
-                        ),
-                        _ => format!("[Worktree isolado preservado em: {}]", wt.wt_root.display()),
-                    };
-                    match &mut loop_outcome {
-                        Ok(text) => {
-                            if !text.trim().is_empty() {
-                                text.push_str("\n\n");
-                            }
-                            text.push_str(&note);
-                        }
-                        Err(err) => {
-                            if !err.trim().is_empty() {
-                                err.push_str("\n\n");
-                            }
-                            err.push_str(&note);
-                        }
-                    }
+            } else {
+                args
+            };
+            match run_subagent_with_client(client, ctx, args, false).await {
+                SubagentClientRunOutcome::Done(res) => res,
+                SubagentClientRunOutcome::Disabled(_)
+                | SubagentClientRunOutcome::FallbackToParent { .. } => {
+                    Err("Falha inesperada ao executar subagente no cliente titular.".to_owned())
                 }
             }
-
-            if let Ok(ref mut text) = loop_outcome {
-                let (limited, artifact) = apply_result_limit_and_spill(
-                    text,
-                    args.max_result_chars,
-                    &args.id,
-                    artifact_store.as_ref(),
-                );
-                *text = limited;
-                if let Some(handle) = artifact {
-                    args.registry.record_spilled_artifact(handle);
-                }
-            }
-
-            loop_outcome
         })
     }
 }
@@ -1229,12 +1649,15 @@ fn append_capped_utf8(dst: &mut String, chunk: &str, max_bytes: usize) {
 
 type ChangeCallback = Arc<dyn Fn(Vec<SubagentInfo>) + Send + Sync>;
 type UsageCallback = Arc<dyn Fn(SubagentUsageDelta) + Send + Sync>;
+type NoticeCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 struct RegistryInner {
     entries: Vec<SubagentEntry>,
     spawner: Option<Arc<dyn SubagentSpawner>>,
+    client_factory: Option<Arc<dyn SubagentClientFactory>>,
     on_change: Option<ChangeCallback>,
     on_usage: Option<UsageCallback>,
+    on_notice: Option<NoticeCallback>,
     default_mode: crate::OperatingMode,
     spilled_artifacts: Vec<crate::context::ArtifactHandle>,
     spilled_artifact_ids: std::collections::HashSet<String>,
@@ -1328,8 +1751,10 @@ impl SubagentRegistry {
             inner: Arc::new(Mutex::new(RegistryInner {
                 entries: Vec::new(),
                 spawner: None,
+                client_factory: None,
                 on_change: None,
                 on_usage: None,
+                on_notice: None,
                 default_mode: crate::OperatingMode::Auto,
                 spilled_artifacts: Vec::new(),
                 spilled_artifact_ids: std::collections::HashSet::new(),
@@ -1347,6 +1772,25 @@ impl SubagentRegistry {
 
     pub fn set_on_usage(&self, cb: UsageCallback) {
         lock_mutex(&self.inner).on_usage = Some(cb);
+    }
+
+    pub fn set_on_notice(&self, cb: NoticeCallback) {
+        lock_mutex(&self.inner).on_notice = Some(cb);
+    }
+
+    pub fn emit_notice(&self, message: String) {
+        let cb = lock_mutex(&self.inner).on_notice.clone();
+        if let Some(cb) = cb {
+            cb(message);
+        }
+    }
+
+    pub fn set_client_factory(&self, factory: Arc<dyn SubagentClientFactory>) {
+        lock_mutex(&self.inner).client_factory = Some(factory);
+    }
+
+    pub fn client_factory(&self) -> Option<Arc<dyn SubagentClientFactory>> {
+        lock_mutex(&self.inner).client_factory.clone()
     }
 
     pub fn total_tokens_spent(&self) -> u64 {
@@ -1530,6 +1974,7 @@ impl SubagentRegistry {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 reasoning_tokens: 0,
+                provider: None,
                 model: None,
                 model_tier: req.model_tier,
                 worktree_path: None,
@@ -1588,6 +2033,8 @@ impl SubagentRegistry {
             resume_messages: None,
             resume_channel_anchors: Vec::new(),
             resume_warm_caches: Vec::new(),
+            previous_provider: None,
+            previous_model: None,
             was_forked,
             existing_worktree: None,
             cancel: cancel.clone(),
@@ -1711,15 +2158,18 @@ impl SubagentRegistry {
         });
     }
 
-    fn set_model(&self, id: &str, model: &str) {
+    pub fn set_provider_and_model(&self, id: &str, provider: &str, model: &str) {
         {
             let mut guard = lock_mutex(&self.inner);
             if let Some(e) = guard.entries.iter_mut().find(|e| e.info.id == id) {
+                e.info.provider = Some(provider.to_owned());
                 e.info.model = Some(model.to_owned());
             }
         }
         self.emit_change();
     }
+
+
 
     fn set_worktree(&self, id: &str, wt: WorktreeHandle) {
         {
@@ -1858,7 +2308,7 @@ impl SubagentRegistry {
         }
     }
 
-    fn set_activity(&self, id: &str, activity: &str) {
+    pub fn set_activity(&self, id: &str, activity: &str) {
         {
             let mut guard = lock_mutex(&self.inner);
             if let Some(e) = guard.entries.iter_mut().find(|e| e.info.id == id) {
@@ -2122,6 +2572,8 @@ impl SubagentRegistry {
                                 cache_write_tokens: usage.cache_write_tokens,
                                 output_tokens: total_out,
                                 reasoning_tokens: usage.reasoning_tokens,
+                                provider: e.info.provider.clone(),
+                                model: e.info.model.clone(),
                             },
                         ));
                     }
@@ -2150,6 +2602,8 @@ impl SubagentRegistry {
                                     cache_write_tokens: 0,
                                     output_tokens: *output_tokens,
                                     reasoning_tokens: 0,
+                                    provider: e.info.provider.clone(),
+                                    model: e.info.model.clone(),
                                 },
                             ));
                         }
@@ -2300,6 +2754,8 @@ impl SubagentRegistry {
                 } else {
                     Vec::new()
                 },
+                previous_provider: e.info.provider.clone(),
+                previous_model: e.info.model.clone(),
                 was_forked: saved.was_forked,
                 existing_worktree: e.worktree.clone(),
                 cancel: cancel.clone(),
@@ -2998,12 +3454,21 @@ fn format_subagent_outcome(info: &SubagentInfo) -> (bool, String) {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("(subagente concluiu sem texto de saída)");
+            let model_tag = match (
+                info.provider.as_deref().filter(|p| !p.trim().is_empty()),
+                info.model.as_deref().filter(|m| !m.trim().is_empty()),
+            ) {
+                (Some(prov), Some(model)) => format!(" · {prov}/{model}"),
+                (None, Some(model)) => format!(" · {model}"),
+                _ => String::new(),
+            };
             (
                 true,
                 format!(
-                    "[subagent {} · {} · {} passos · {} ms]\n{}",
+                    "[subagent {} · {}{} · {} passos · {} ms]\n{}",
                     info.id,
                     info.role,
+                    model_tag,
                     info.steps.len(),
                     info.elapsed_ms,
                     body
@@ -4651,5 +5116,367 @@ mod tests {
                 "claude-sonnet-4-6".to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn subagent_info_deserializes_without_provider_field() {
+        let legacy = json!({
+            "id": "sub-1",
+            "role": "Worker",
+            "prompt_summary": "test",
+            "mode": "auto",
+            "status": "completed",
+            "activity": "Concluído",
+            "steps": [],
+            "live_text": "",
+            "result": "ok",
+            "error": null,
+            "elapsed_ms": 10,
+            "input_tokens": 1,
+            "output_tokens": 2,
+            "pending_steers": 0,
+            "queued_messages": 0
+        });
+        let info: SubagentInfo = serde_json::from_value(legacy).expect("deserialize legacy");
+        assert_eq!(info.provider, None);
+        assert_eq!(info.model, None);
+    }
+
+    #[test]
+    fn sanitize_cross_provider_messages_handles_developer_images_and_orphans() {
+        let mut dev = ProviderMessage::user("Stay concise.");
+        dev.role = "developer".into();
+        let mut tool_ok = ProviderMessage::tool("read", "call-1", "ok");
+        tool_ok.content_blocks = vec![ProviderContentBlock::image("image/png", "AAAA")];
+        let mut msgs = vec![
+            dev,
+            ProviderMessage::assistant(
+                "Checking",
+                vec![ProviderToolCall {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            tool_ok,
+            ProviderMessage::tool("read", "missing-call", "orphan"),
+        ];
+        sanitize_cross_provider_messages(
+            &mut msgs,
+            ProviderKind::Anthropic,
+            ProviderKind::Anthropic,
+            false,
+        );
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].role, "user");
+        assert!(msgs[0].content.starts_with("[developer] "));
+        assert!(matches!(
+            msgs[2].content_blocks.as_slice(),
+            [ProviderContentBlock::Text(t)] if t == "[image omitted]"
+        ));
+    }
+
+    #[tokio::test]
+    async fn client_factory_routes_cross_provider_even_on_fast_tier_and_survives_reset() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_models = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_models_srv = Arc::clone(&seen_models);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            let mut len = 0usize;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).expect("read body");
+            let parsed: Value = serde_json::from_slice(&body).expect("json body");
+            if let Some(model) = parsed.get("model").and_then(Value::as_str) {
+                seen_models_srv.lock().unwrap().push(model.to_owned());
+            }
+            let sse = concat!(
+                "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"custom ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            )
+            .unwrap();
+        });
+
+        struct CustomFactory {
+            endpoint: String,
+            model: String,
+        }
+        impl SubagentClientFactory for CustomFactory {
+            fn try_run(
+                &self,
+                ctx: SubagentRuntimeContext,
+                args: SubagentRunArgs,
+            ) -> Pin<Box<dyn Future<Output = SubagentClientRunOutcome> + Send + 'static>> {
+                let endpoint = self.endpoint.clone();
+                let model = self.model.clone();
+                Box::pin(async move {
+                    let cfg = crate::provider::ProviderConfig::openai(endpoint, model, "k");
+                    let adapter = crate::provider::OpenAiCompatibleAdapter::new(cfg).unwrap();
+                    let client = HttpProviderClient::new(adapter, Duration::from_secs(5)).unwrap();
+                    run_subagent_with_client(client, ctx, args, true).await
+                })
+            }
+        }
+
+        let root = crate::runtime::temp_root::TempRoot::new("subagent-custom-factory");
+        let parent_adapter = crate::provider::AnthropicAdapter::new(
+            crate::provider::ProviderConfig::anthropic(
+                "http://127.0.0.1:1",
+                "claude-sonnet-4-6",
+                "parent-key",
+            ),
+        )
+        .expect("parent adapter");
+        let parent_client =
+            HttpProviderClient::new(parent_adapter, Duration::from_secs(5)).expect("client");
+
+        let reg = SubagentRegistry::new();
+        let deltas = Arc::new(Mutex::new(Vec::<SubagentUsageDelta>::new()));
+        let deltas_cb = Arc::clone(&deltas);
+        reg.set_on_usage(Arc::new(move |d| deltas_cb.lock().unwrap().push(d)));
+        let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+        let notices_cb = Arc::clone(&notices);
+        reg.set_on_notice(Arc::new(move |n| notices_cb.lock().unwrap().push(n)));
+        reg.set_client_factory(Arc::new(CustomFactory {
+            endpoint: format!("http://{addr}"),
+            model: "custom-fast-override".into(),
+        }));
+        reg.set_spawner(
+            Arc::new(ConcreteSubagentSpawner {
+                client: parent_client,
+                mode: crate::OperatingMode::Auto,
+                cwd: root.to_path_buf(),
+                base_config: AgentLoopConfig {
+                    max_turns: 4,
+                    ..AgentLoopConfig::default()
+                },
+                artifact_store: None,
+                sensitive_values: SensitiveValues::default(),
+                code_intel: None,
+                mcp: None,
+                compaction_policy: crate::context::CompactionPolicy::default(),
+                initial_workspace_snapshot: None,
+                skill_discovery: None,
+                parent_tools: None,
+                parent_tool_registry: Runtime::new().tools.clone(),
+                parent_warm_caches: Vec::new(),
+                parent_compaction_handle: None,
+            }),
+            crate::OperatingMode::Auto,
+        );
+
+        let id = reg
+            .spawn(
+                SubagentSpawnRequest {
+                    role: "Worker".into(),
+                    prompt: "hello".into(),
+                    model_tier: SubagentModelTier::Fast,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let done = reg.wait_one(&id, None).await.unwrap();
+        server.join().expect("server");
+
+        assert_eq!(done.status, SubagentStatus::Completed);
+        assert_eq!(done.provider.as_deref(), Some("openai-compatible"));
+        assert_eq!(done.model.as_deref(), Some("custom-fast-override"));
+        assert_eq!(
+            seen_models.lock().unwrap().as_slice(),
+            &["custom-fast-override"]
+        );
+        assert!(notices.lock().unwrap().is_empty());
+        let recorded_deltas = deltas.lock().unwrap();
+        assert!(!recorded_deltas.is_empty());
+        assert_eq!(
+            recorded_deltas[0].provider.as_deref(),
+            Some("openai-compatible")
+        );
+        assert_eq!(
+            recorded_deltas[0].model.as_deref(),
+            Some("custom-fast-override")
+        );
+
+        reg.reset();
+        assert!(reg.client_factory().is_some());
+        reg.emit_notice("preserved".into());
+        assert_eq!(notices.lock().unwrap().as_slice(), &["preserved"]);
+    }
+
+    #[tokio::test]
+    async fn turn0_custom_failure_falls_back_to_parent_with_notice() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let custom_listener = TcpListener::bind("127.0.0.1:0").expect("bind custom");
+        let custom_addr = custom_listener.local_addr().expect("custom addr");
+        let parent_listener = TcpListener::bind("127.0.0.1:0").expect("bind parent");
+        let parent_addr = parent_listener.local_addr().expect("parent addr");
+
+        let custom_srv = std::thread::spawn(move || {
+            let (mut stream, _) = custom_listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            let mut len = 0usize;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = reader.read_exact(&mut body);
+            let err_body = r#"{"error":{"message":"invalid api key"}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                err_body.len()
+            )
+            .unwrap();
+        });
+
+        let parent_srv = std::thread::spawn(move || {
+            let (mut stream, _) = parent_listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            let mut len = 0usize;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = reader.read_exact(&mut body);
+            let sse = concat!(
+                "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"parent rescued\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            )
+            .unwrap();
+        });
+
+        struct FailingFactory {
+            endpoint: String,
+        }
+        impl SubagentClientFactory for FailingFactory {
+            fn try_run(
+                &self,
+                ctx: SubagentRuntimeContext,
+                args: SubagentRunArgs,
+            ) -> Pin<Box<dyn Future<Output = SubagentClientRunOutcome> + Send + 'static>> {
+                let endpoint = self.endpoint.clone();
+                Box::pin(async move {
+                    let cfg = crate::provider::ProviderConfig::openai(
+                        endpoint,
+                        "custom-model",
+                        "bad-key",
+                    );
+                    let adapter = crate::provider::OpenAiCompatibleAdapter::new(cfg).unwrap();
+                    let client = HttpProviderClient::new(adapter, Duration::from_secs(5)).unwrap();
+                    run_subagent_with_client(client, ctx, args, true).await
+                })
+            }
+        }
+
+        let root = crate::runtime::temp_root::TempRoot::new("subagent-turn0-fallback");
+        let parent_adapter = crate::provider::OpenAiCompatibleAdapter::new(
+            crate::provider::ProviderConfig::openai(
+                format!("http://{parent_addr}"),
+                "parent-model",
+                "ok-key",
+            ),
+        )
+        .unwrap();
+        let parent_client =
+            HttpProviderClient::new(parent_adapter, Duration::from_secs(5)).unwrap();
+
+        let reg = SubagentRegistry::new();
+        let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+        let notices_cb = Arc::clone(&notices);
+        reg.set_on_notice(Arc::new(move |n| notices_cb.lock().unwrap().push(n)));
+        reg.set_client_factory(Arc::new(FailingFactory {
+            endpoint: format!("http://{custom_addr}"),
+        }));
+        reg.set_spawner(
+            Arc::new(ConcreteSubagentSpawner {
+                client: parent_client,
+                mode: crate::OperatingMode::Auto,
+                cwd: root.to_path_buf(),
+                base_config: AgentLoopConfig {
+                    max_turns: 4,
+                    provider_recovery_backoff: Duration::from_millis(2),
+                    ..AgentLoopConfig::default()
+                },
+                artifact_store: None,
+                sensitive_values: SensitiveValues::default(),
+                code_intel: None,
+                mcp: None,
+                compaction_policy: crate::context::CompactionPolicy::default(),
+                initial_workspace_snapshot: None,
+                skill_discovery: None,
+                parent_tools: None,
+                parent_tool_registry: Runtime::new().tools.clone(),
+                parent_warm_caches: Vec::new(),
+                parent_compaction_handle: None,
+            }),
+            crate::OperatingMode::Auto,
+        );
+
+        let id = reg
+            .spawn(
+                SubagentSpawnRequest {
+                    role: "Reviewer".into(),
+                    prompt: "check".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let done = reg.wait_one(&id, None).await.unwrap();
+        custom_srv.join().expect("custom");
+        parent_srv.join().expect("parent");
+
+        assert_eq!(done.status, SubagentStatus::Completed);
+        assert_eq!(done.model.as_deref(), Some("parent-model"));
+        assert!(done.result.as_deref().is_some_and(|r| r.contains("parent rescued")));
+        assert_eq!(notices.lock().unwrap().len(), 1);
     }
 }

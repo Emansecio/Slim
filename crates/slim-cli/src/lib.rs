@@ -17,6 +17,7 @@ pub mod oauth;
 pub mod open_design_catalog;
 pub mod opencode_go_catalog;
 pub mod opencode_zen_catalog;
+mod subagent_client;
 mod tui;
 
 pub use auth::{
@@ -26,7 +27,11 @@ pub use auth::{
 };
 pub use cli::{run_cli, CliOutput};
 pub use code_intel::install_code_intel;
-pub use config::{Config, LayeredConfig, global_config_path, load_layered_for, project_config_path};
+pub use config::{
+    canonical_provider_key, global_config_fingerprint_without_subagents, global_config_path,
+    load_layered_for, parse_provider_key, project_config_path, save_global_subagent_config,
+    save_global_subagent_config_to, Config, LayeredConfig, SubagentDefaultConfig,
+};
 pub use exit_codes::ExitCode;
 pub use fast_client::{
     resolve_fast_provider_auth, run_fast_micro_completion, FastMicroRequest, ResolvedFastAuth,

@@ -152,6 +152,7 @@ struct TuiStartup {
         Result<Option<crate::mcp::trust::TrustDecision>, String>,
     )>,
     queue_bridge: Option<slim_tui::QueueJournalBridge>,
+    subagent_factory: Option<Arc<crate::subagent_client::CliSubagentClientFactory>>,
 }
 
 fn reset_turn_routing(startup: &mut TuiStartup) {
@@ -1511,6 +1512,7 @@ fn prepare_tui_in_with(
         .or(layered_config.codex_fast)
         .unwrap_or(false);
     options.anthropic_fast = parsed.anthropic_fast;
+    options.subagent_default = Some(layered_config.subagents.clone());
     if configured_effort.is_some() {
         options = options.with_reasoning_effort(effort.id());
     }
@@ -1539,6 +1541,7 @@ fn prepare_tui_in_with(
         lsp_trust_notice: trust_notice,
         cached_project_trust: cached_trust.map(|decision| (trust_workspace, decision)),
         queue_bridge: None,
+        subagent_factory: None,
     })
 }
 
@@ -2337,6 +2340,7 @@ pub fn spawn_tui_runtime(
             lsp_trust_notice: None,
             cached_project_trust: None,
             queue_bridge: None,
+            subagent_factory: None,
         },
         oauth,
     )
@@ -2382,6 +2386,7 @@ pub fn spawn_tui_runtime_with_resume(
             lsp_trust_notice: None,
             cached_project_trust: None,
             queue_bridge: None,
+            subagent_factory: None,
         },
         oauth,
     )
@@ -2437,6 +2442,7 @@ pub struct EmbeddedRuntimeExtras {
     pub skip_restored_transcript: bool,
     pub disable_subagents: bool,
     pub disable_mcp: bool,
+    pub subagent_default: Option<crate::config::SubagentDefaultConfig>,
 }
 
 /// Builds a shared project-scoped [`McpHandle`] (one per canonical checkout)
@@ -2627,6 +2633,9 @@ pub fn spawn_embedded_runtime_deferred_with_extras(
     }
     startup.options.skip_restored_transcript = extras.skip_restored_transcript;
     startup.options.disable_subagents = extras.disable_subagents;
+    if extras.subagent_default.is_some() {
+        startup.options.subagent_default = extras.subagent_default;
+    }
     if let Some(shared_mcp) = extras.shared_mcp {
         startup.options.mcp = Some(shared_mcp);
         startup.options.shared_mcp_external = true;
@@ -3199,35 +3208,8 @@ async fn receive_tui_command(
             }
         }
         // Controle em tempo real de subagentes: funciona em qualquer fase (rodando ou parado).
-        if let Some(subagents) = startup.options.subagents.as_ref() {
-            let handled = match &command {
-                UiCommand::SubagentPause { id } => Some(subagents.pause(id)),
-                UiCommand::SubagentResume { id } => Some(subagents.resume(id)),
-                UiCommand::SubagentMessage { id, message, steer } => {
-                    if subagents.get(id).is_some_and(|s| s.status.is_terminal()) {
-                        Some(
-                            subagents
-                                .resume_with_message(id, Some(message.clone()), None)
-                                .map(|_| ()),
-                        )
-                    } else {
-                        let delivery = if *steer {
-                            slim_core::runtime::SubagentDelivery::Steer
-                        } else {
-                            slim_core::runtime::SubagentDelivery::Queue
-                        };
-                        Some(subagents.send_message(id, message.clone(), delivery))
-                    }
-                }
-                UiCommand::SubagentCancel { id } => Some(subagents.cancel(id)),
-                _ => None,
-            };
-            if let Some(res) = handled {
-                if let Err(message) = res {
-                    sink.send(UiEvent::Notification { message });
-                }
-                continue;
-            }
+        if handle_subagent_command(startup, &command, sink) {
+            continue;
         }
         if let Some(command) = handle_job_command_from_startup(startup, command, sink) {
             return Some(command);
@@ -4004,6 +3986,19 @@ fn run_worker(
         };
         if let Some(preflight) = &startup.resume_preflight { jobs.restore_lost(&session_job_metadata(preflight)); }
         startup.options.shell_jobs = Some(jobs.clone());
+        let initial_subagent_cfg = startup
+            .options
+            .subagent_default
+            .clone()
+            .or_else(|| startup.layered_config.as_ref().map(|c| c.subagents.clone()))
+            .unwrap_or_default();
+        let subagent_factory = Arc::new(crate::subagent_client::CliSubagentClientFactory::new(
+            initial_subagent_cfg,
+            startup.timeout,
+            startup.options.codex_fast,
+            startup.options.anthropic_fast,
+        ));
+        startup.subagent_factory = Some(Arc::clone(&subagent_factory));
         let subagents = if startup.options.disable_subagents {
             None
         } else {
@@ -4020,8 +4015,15 @@ fn run_worker(
                     cache_write_tokens: delta.cache_write_tokens,
                     output_tokens: delta.output_tokens,
                     reasoning_tokens: delta.reasoning_tokens,
+                    provider: delta.provider,
+                    model: delta.model,
                 });
             }));
+            let sink_notice = sink.clone();
+            reg.set_on_notice(Arc::new(move |message| {
+                sink_notice.send(UiEvent::Notification { message });
+            }));
+            reg.set_client_factory(subagent_factory);
             Some(reg)
         };
         startup.options.subagents = subagents.clone();
@@ -6880,6 +6882,7 @@ fn run_worker(
                 UiCommand::SubagentPause { .. } | UiCommand::SubagentResume { .. } | UiCommand::SubagentMessage { .. } | UiCommand::SubagentCancel { .. } => {
                     sink.send(UiEvent::Notification { message: "Subagentes indisponíveis nesta sessão".into() });
                 }
+                UiCommand::SetSubagentDefault { .. } => {}
                 UiCommand::RequestContentPage {
                     handle,
                     request_id,
@@ -7209,6 +7212,9 @@ fn dispatch_pending_command(
 ) -> bool {
     let command = match (command, startup) {
         (Some(command), Some(startup)) => {
+            if handle_subagent_command(startup, &command, sink) {
+                return false;
+            }
             match handle_job_command_from_startup(startup, command, sink) {
                 Some(command) => Some(command),
                 None => return false,
@@ -7284,6 +7290,56 @@ fn dispatch_pending_command(
         Some(ref command)
             if handle_memory_command(run.workspace_root.as_deref(), sink, command) => {}
         Some(_) => {}
+    }
+    false
+}
+
+fn handle_subagent_command(startup: &TuiStartup, command: &UiCommand, sink: &EventSink) -> bool {
+    if let UiCommand::SetSubagentDefault {
+        enabled,
+        provider,
+        model,
+    } = command
+    {
+        if let Some(factory) = &startup.subagent_factory {
+            factory.update(crate::config::SubagentDefaultConfig {
+                enabled: *enabled,
+                provider: provider.clone(),
+                model: model.clone(),
+            });
+        }
+        return true;
+    }
+    let Some(subagents) = startup.options.subagents.as_ref() else {
+        return false;
+    };
+    let handled = match command {
+        UiCommand::SubagentPause { id } => Some(subagents.pause(id)),
+        UiCommand::SubagentResume { id } => Some(subagents.resume(id)),
+        UiCommand::SubagentMessage { id, message, steer } => {
+            if subagents.get(id).is_some_and(|s| s.status.is_terminal()) {
+                Some(
+                    subagents
+                        .resume_with_message(id, Some(message.clone()), None)
+                        .map(|_| ()),
+                )
+            } else {
+                let delivery = if *steer {
+                    slim_core::runtime::SubagentDelivery::Steer
+                } else {
+                    slim_core::runtime::SubagentDelivery::Queue
+                };
+                Some(subagents.send_message(id, message.clone(), delivery))
+            }
+        }
+        UiCommand::SubagentCancel { id } => Some(subagents.cancel(id)),
+        _ => None,
+    };
+    if let Some(res) = handled {
+        if let Err(message) = res {
+            sink.send(UiEvent::Notification { message });
+        }
+        return true;
     }
     false
 }
@@ -9522,6 +9578,8 @@ mod context_telemetry_tests {
             cache_write_tokens: 100,
             output_tokens: 150,
             reasoning_tokens: 50,
+            provider: Some("devin".into()),
+            model: Some("claude-sonnet-4-6".into()),
         };
         assert!(delta.is_accounting_telemetry());
         assert!(!delta.is_control());
@@ -9573,6 +9631,7 @@ mod idle_compaction_tests {
             lsp_trust_notice: None,
             cached_project_trust: None,
             queue_bridge: None,
+            subagent_factory: None,
         }
     }
 
@@ -9673,6 +9732,65 @@ mod idle_compaction_tests {
                 .any(|ev| matches!(ev, UiEvent::Notification { .. })),
             "unexpected Notification for fresh_credential error: {control_events:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_subagent_default_updates_factory_silently_and_is_noop_when_subagents_disabled() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-tui-subagent-cmd-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::oauth::OAuthStore::at(dir.join("auth.json"));
+        let oauth = OAuthService::new(
+            crate::oauth::OAuthEndpoints::default(),
+            Arc::new(crate::oauth::SystemBrowser),
+            store,
+        )
+        .unwrap();
+        let expire = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+        let cred = OAuthCredential {
+            access: "tok".into(),
+            refresh: "ref".into(),
+            expires: expire,
+            account_id: Some("acct".into()),
+        };
+        oauth.activate(OAuthProvider::OpenAiCodex, &cred).unwrap();
+
+        let (sink, control_rx, data_rx) = test_sink();
+        let mut startup = test_startup(OAuthProvider::OpenAiCodex, cred);
+        let factory = Arc::new(crate::subagent_client::CliSubagentClientFactory::new(
+            crate::config::SubagentDefaultConfig::default(),
+            Duration::from_secs(30),
+            false,
+            false,
+        ));
+        startup.subagent_factory = Some(Arc::clone(&factory));
+        startup.options.disable_subagents = true;
+        startup.options.subagents = None;
+
+        let handled = handle_subagent_command(
+            &startup,
+            &UiCommand::SetSubagentDefault {
+                enabled: true,
+                provider: Some("anthropic".into()),
+                model: Some("claude-sonnet-4-6".into()),
+            },
+            &sink,
+        );
+        assert!(handled);
+        assert!(control_rx.try_recv().is_err());
+        assert!(data_rx.try_recv().is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

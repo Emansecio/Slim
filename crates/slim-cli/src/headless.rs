@@ -630,6 +630,7 @@ pub struct ProviderRunOptions {
     pub shell_jobs: Option<slim_core::runtime::ShellJobs>,
     pub shell_job_limits: slim_core::runtime::ShellJobLimits,
     pub subagents: Option<slim_core::runtime::SubagentRegistry>,
+    pub subagent_default: Option<crate::config::SubagentDefaultConfig>,
     /// Explicitly disables native ad-hoc subagent registration for embedded hosts
     /// (e.g. Swarm member runtimes) to prevent nested multi-agent fan-out.
     pub disable_subagents: bool,
@@ -2986,6 +2987,21 @@ pub(crate) async fn execute_provider_turn_async(
             .map_err(|message| ProviderError::InvalidResponse { message })?;
     }
     if let Some(subagents) = options.subagents.clone() {
+        if subagents.client_factory().is_none() {
+            let sub_cfg = options.subagent_default.clone().unwrap_or_else(|| {
+                crate::config::load_layered()
+                    .map(|c| c.subagents)
+                    .unwrap_or_default()
+            });
+            subagents.set_client_factory(std::sync::Arc::new(
+                crate::subagent_client::CliSubagentClientFactory::new(
+                    sub_cfg,
+                    request.timeout,
+                    options.codex_fast,
+                    options.anthropic_fast,
+                ),
+            ));
+        }
         runtime.set_subagents(subagents);
     }
     if let Some(bytes) = parse_positive_env_usize("SLIM_READ_PRESENTATION_BYTES")
@@ -4605,7 +4621,7 @@ fn devin_max_output_tokens(model: &str) -> Option<u32> {
         .or_else(|| devin_model(model).map(|model| model.max_output_tokens))
 }
 
-fn known_model_context_window(
+pub(crate) fn known_model_context_window(
     kind: ProviderKind,
     model: &str,
     live_codex: Option<&[slim_core::provider::CodexCatalogEntry]>,

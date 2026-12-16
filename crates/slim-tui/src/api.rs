@@ -852,6 +852,8 @@ pub enum UiEvent {
         cache_write_tokens: u64,
         output_tokens: u64,
         reasoning_tokens: u64,
+        provider: Option<String>,
+        model: Option<String>,
     },
     JobOutput {
         id: String,
@@ -1616,6 +1618,11 @@ pub enum UiCommand {
     },
     SubagentCancel {
         id: String,
+    },
+    SetSubagentDefault {
+        enabled: bool,
+        provider: Option<String>,
+        model: Option<String>,
     },
     RunBackgroundShell {
         command: String,

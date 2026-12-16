@@ -86,6 +86,7 @@ fn harness(label: &str, slim_toml: &str, trust_project: bool) -> Harness {
         lsp_trust_notice: None,
         cached_project_trust: None,
         queue_bridge: None,
+        subagent_factory: None,
     };
     let (runtime, channels) = spawn_tui_session(startup, oauth).expect("runtime");
     Harness {

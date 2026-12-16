@@ -261,7 +261,14 @@ pub fn resolve_api_key(kind: ProviderKind) -> Result<Option<String>, AuthError> 
 pub fn resolve_provider_credential(
     kind: ProviderKind,
 ) -> Result<Option<ProviderCredential>, AuthError> {
-    if let Some(credential) = resolve_env_credential(kind) {
+    resolve_provider_credential_scoped(kind, false)
+}
+
+pub(crate) fn resolve_provider_credential_scoped(
+    kind: ProviderKind,
+    ignore_generic_slim_api_key: bool,
+) -> Result<Option<ProviderCredential>, AuthError> {
+    if let Some(credential) = resolve_env_credential_scoped(kind, ignore_generic_slim_api_key) {
         return Ok(Some(credential));
     }
 
@@ -272,6 +279,13 @@ pub fn resolve_provider_credential(
 }
 
 pub(crate) fn resolve_env_credential(kind: ProviderKind) -> Option<ProviderCredential> {
+    resolve_env_credential_scoped(kind, false)
+}
+
+pub(crate) fn resolve_env_credential_scoped(
+    kind: ProviderKind,
+    ignore_generic_slim_api_key: bool,
+) -> Option<ProviderCredential> {
     let provider_variable = match kind {
         ProviderKind::OpenAiCompatible => "OPENAI_API_KEY",
         ProviderKind::OpenAiCodex => "CODEX_ACCESS_TOKEN",
@@ -286,8 +300,10 @@ pub(crate) fn resolve_env_credential(kind: ProviderKind) -> Option<ProviderCrede
         ProviderKind::Devin => "DEVIN_API_KEY",
         ProviderKind::AntigravityCli => "ANTIGRAVITY_CLI_TOKEN",
     };
-    if let Some(value) = non_empty_environment_value("SLIM_API_KEY") {
-        return Some(env_credential(value));
+    if !ignore_generic_slim_api_key {
+        if let Some(value) = non_empty_environment_value("SLIM_API_KEY") {
+            return Some(env_credential(value));
+        }
     }
     if let Some(value) = non_empty_environment_value(provider_variable) {
         return Some(env_credential(value));

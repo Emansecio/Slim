@@ -73,6 +73,7 @@ fn harness(mode: slim_core::OperatingMode, label: &str) -> Harness {
         lsp_trust_notice: None,
         cached_project_trust: None,
         queue_bridge: None,
+        subagent_factory: None,
     };
     let (runtime, channels) = spawn_tui_session(startup, oauth).expect("runtime");
     Harness {
@@ -368,6 +369,7 @@ async fn background_jobs_persist_start_and_idle_end_without_a_model_turn() {
         lsp_trust_notice: None,
         cached_project_trust: None,
         queue_bridge: None,
+        subagent_factory: None,
     };
     startup.options.shell_jobs = Some(jobs.clone());
     startup.resume_path = Some(path.clone());

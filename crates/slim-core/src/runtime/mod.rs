@@ -207,8 +207,10 @@ pub use manual_retry::ManualRetryHandle;
 pub use mode::mode_name;
 pub use shell_jobs::{ShellJobInfo, ShellJobLimits, ShellJobOutput, ShellJobScope, ShellJobs};
 pub use native_subagent::{
-    PauseGate, SubagentDelivery, SubagentInfo, SubagentIsolation, SubagentModelTier,
-    SubagentOutputFormat, SubagentRegistry, SubagentResumeOutcome, SubagentSpawnRequest,
+    canonical_subagent_provider_key, prepare_subagent_worktree, run_subagent_with_client,
+    PauseGate, SubagentClientFactory, SubagentClientRunOutcome, SubagentDelivery, SubagentInfo,
+    SubagentIsolation, SubagentModelTier, SubagentOutputFormat, SubagentRegistry,
+    SubagentResumeOutcome, SubagentRunArgs, SubagentRuntimeContext, SubagentSpawnRequest,
     SubagentStatus, SubagentStep, SubagentUsageDelta, MAX_CONCURRENT_SUBAGENTS,
 };
 pub use steer::SteerInbox;
