@@ -1,8 +1,8 @@
 [build]
-# Limit concurrent compiler/linker processes on this host: available commit,
-# rather than logical core count, has constrained builds. This does not cap
-# test-runner threads or guarantee that an individual compiler fits in memory.
-jobs = 1
+# Cap concurrent Cargo jobs to 4: saturates workspace pipelining and dep builds
+# while keeping peak RSS within 16 GB (avoids swap thrashing on large crates).
+# Override per-invocation with `CARGO_BUILD_JOBS=N`.
+jobs = 4
 
 [env]
 # Bound the standard test harness without changing the user's global environment.

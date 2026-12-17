@@ -1,5 +1,6 @@
 pub mod antigravity_catalog;
 mod auth;
+mod bound_adapter;
 mod cli;
 mod code_intel;
 pub mod codex_catalog;

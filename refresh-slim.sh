@@ -5,13 +5,14 @@
 # uma COPIA ESTATICA do binario, que NAO acompanha o codigo automaticamente.
 # Equivalente Unix de refresh-slim.ps1:
 #
-#   ./refresh-slim.sh            build release + instalacao + smoke test
+#   ./refresh-slim.sh            build release rapido + instalacao + smoke test
 #   ./refresh-slim.sh --test     idem, rodando cargo test --workspace antes
-#   ./refresh-slim.sh --fast     build local mais rapido (sem LTO, 8 codegen units)
+#   ./refresh-slim.sh --fast     alias compativel do build release rapido (padrao)
+#   ./refresh-slim.sh --dist     build release com ThinLTO + opt-level=3 (perfil dist)
 #   ./refresh-slim.sh --keep     mantem target/ apos instalar (rebuild incremental)
 #
-# Por padrao o script economiza disco: sem cache incremental, sem debuginfo nos
-# testes e, ao final, `cargo clean` remove target/ (o binario instalado fica).
+# Por padrao o script economiza disco: ao final, `cargo clean` remove target/
+# (o binario instalado fica). Com --keep, o cache incremental e preservado.
 set -eu
 
 root=$(cd "$(dirname "$0")" && pwd)
@@ -19,12 +20,13 @@ install_dir=${SLIM_INSTALL_DIR:-"$HOME/.local/bin"}
 deploy="$install_dir/slim"
 built="$root/target/release/slim"
 run_tests=0
-fast=0
+dist=0
 keep=0
 for argument in "$@"; do
     case "$argument" in
         --test) run_tests=1 ;;
-        --fast) fast=1 ;;
+        --fast) ;;
+        --dist) dist=1 ;;
         --keep) keep=1 ;;
         *) echo "opcao desconhecida: $argument" >&2; exit 2 ;;
     esac
@@ -41,25 +43,23 @@ if [ -n "$(git -C "$root" status --porcelain --untracked-files=all)" ]; then
     commit="$commit-dirty"
 fi
 
-# .cargo/config.toml fixa jobs=1 para o host Windows; aqui metade dos nucleos
-# basta e limita a memoria de pico. Um CARGO_BUILD_JOBS explicito prevalece.
+# Metade dos nucleos (max 4) evita pressao de RAM/swap em hosts de 16 GB.
 cores=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 2)
-export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(( cores > 1 ? cores / 2 : 1 ))}
-export CARGO_INCREMENTAL=0
-
-if [ "$run_tests" = 1 ]; then
-    (cd "$root" && cargo --config profile.test.debug=0 \
-        --config 'profile.dev.package."*".debug=0' \
-        --config profile.test.package.slim-core.debug=0 \
-        --config profile.test.package.slim-cli.debug=0 \
-        --config profile.test.package.slim-lsp.debug=0 \
-        --config profile.test.package.slim-tui.debug=0 \
-        test --workspace)
+default_jobs=$(( cores > 1 ? cores / 2 : 1 ))
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$default_jobs}
+if [ "$keep" = 0 ] && [ "$dist" = 1 ]; then
+    export CARGO_INCREMENTAL=0
 fi
 
-set -- build --release -p slim-cli --bin slim
-if [ "$fast" = 1 ]; then
-    set -- "$@" --config 'profile.release.lto="off"' --config profile.release.codegen-units=8
+if [ "$run_tests" = 1 ]; then
+    (cd "$root" && cargo test --workspace)
+fi
+
+if [ "$dist" = 1 ]; then
+    built="$root/target/dist/slim"
+    set -- build --profile dist -p slim-cli --bin slim
+else
+    set -- build --release -p slim-cli --bin slim
 fi
 echo "Build revision: $commit"
 # option_env! acompanha esta variavel: fica restrita ao build release.

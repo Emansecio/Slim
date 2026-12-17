@@ -288,7 +288,9 @@ pub fn run_fast_micro_completion(
         let timeout = req.timeout;
         let effort = fast_micro_reasoning_effort(req.provider, &model);
 
-        match req.provider {
+        use crate::bound_adapter::BoundProviderAdapter;
+
+        let adapter = match req.provider {
             ProviderKind::OpenAiCompatible => {
                 let mut config = ProviderConfig::openai(endpoint, model, api_key)
                     .with_max_output_tokens(max_output_tokens)
@@ -296,8 +298,9 @@ pub fn run_fast_micro_completion(
                 if let Some(effort) = effort {
                     config = config.with_reasoning_effort(effort);
                 }
-                let adapter = OpenAiCompatibleAdapter::new(config)?;
-                execute_adapter(adapter, &prompt, timeout, cancel).await
+                BoundProviderAdapter::OpenAiCompatible(Box::new(OpenAiCompatibleAdapter::new(
+                    config,
+                )?))
             }
             ProviderKind::OpenAiCodex => {
                 let account_id = req.account_id.ok_or_else(|| ProviderError::InvalidResponse {
@@ -309,8 +312,7 @@ pub fn run_fast_micro_completion(
                 if let Some(effort) = effort {
                     config = config.with_reasoning_effort(effort);
                 }
-                let adapter = OpenAiCodexAdapter::new(config)?;
-                execute_adapter(adapter, &prompt, timeout, cancel).await
+                BoundProviderAdapter::OpenAiCodex(Box::new(OpenAiCodexAdapter::new(config)?))
             }
             ProviderKind::Anthropic => {
                 let mut config = if req.oauth {
@@ -325,46 +327,39 @@ pub fn run_fast_micro_completion(
                 if let Some(effort) = effort {
                     config = config.with_reasoning_effort(effort);
                 }
-                let adapter = AnthropicAdapter::new(config)?;
-                execute_adapter(adapter, &prompt, timeout, cancel).await
+                BoundProviderAdapter::Anthropic(Box::new(AnthropicAdapter::new(config)?))
             }
-            ProviderKind::OpenCodeGo => {
-                let adapter = OpenCodeGoAdapter::new(&endpoint, &model, &api_key, effort)?
+            ProviderKind::OpenCodeGo => BoundProviderAdapter::OpenCodeGo(Box::new(
+                OpenCodeGoAdapter::new(&endpoint, &model, &api_key, effort)?
                     .with_max_output_tokens(max_output_tokens)
-                    .with_system_prompt(system_prompt);
-                execute_adapter(adapter, &prompt, timeout, cancel).await
-            }
-            ProviderKind::OpenCodeZen => {
-                let adapter = OpenCodeZenAdapter::new(&endpoint, &model, &api_key, effort)?
+                    .with_system_prompt(system_prompt),
+            )),
+            ProviderKind::OpenCodeZen => BoundProviderAdapter::OpenCodeZen(Box::new(
+                OpenCodeZenAdapter::new(&endpoint, &model, &api_key, effort)?
                     .with_max_output_tokens(max_output_tokens)
-                    .with_system_prompt(system_prompt);
-                execute_adapter(adapter, &prompt, timeout, cancel).await
-            }
-            ProviderKind::ClinePass => {
-                let adapter = ClinePassAdapter::new(&endpoint, &model, &api_key, effort)?
+                    .with_system_prompt(system_prompt),
+            )),
+            ProviderKind::ClinePass => BoundProviderAdapter::ClinePass(Box::new(
+                ClinePassAdapter::new(&endpoint, &model, &api_key, effort)?
                     .with_max_output_tokens(max_output_tokens)
-                    .with_system_prompt(system_prompt);
-                execute_adapter(adapter, &prompt, timeout, cancel).await
-            }
-            ProviderKind::CommandCode => {
-                let adapter = CommandCodeAdapter::new(&endpoint, &model, &api_key, effort)?
+                    .with_system_prompt(system_prompt),
+            )),
+            ProviderKind::CommandCode => BoundProviderAdapter::CommandCode(Box::new(
+                CommandCodeAdapter::new(&endpoint, &model, &api_key, effort)?
                     .with_max_output_tokens(max_output_tokens)
                     .with_zero_data_retention(command_code_zero_data_retention())
-                    .with_system_prompt(system_prompt);
-                execute_adapter(adapter, &prompt, timeout, cancel).await
-            }
-            ProviderKind::Xai => {
-                let adapter = XaiAdapter::new(&endpoint, &model, &api_key, effort)?
+                    .with_system_prompt(system_prompt),
+            )),
+            ProviderKind::Xai => BoundProviderAdapter::Xai(Box::new(
+                XaiAdapter::new(&endpoint, &model, &api_key, effort)?
                     .with_max_output_tokens(max_output_tokens)
-                    .with_system_prompt(system_prompt);
-                execute_adapter(adapter, &prompt, timeout, cancel).await
-            }
-            ProviderKind::OpenDesign => {
-                let adapter = OpenDesignAdapter::new(&endpoint, &model, &api_key, effort)?
+                    .with_system_prompt(system_prompt),
+            )),
+            ProviderKind::OpenDesign => BoundProviderAdapter::OpenDesign(Box::new(
+                OpenDesignAdapter::new(&endpoint, &model, &api_key, effort)?
                     .with_max_output_tokens(max_output_tokens)
-                    .with_system_prompt(system_prompt);
-                execute_adapter(adapter, &prompt, timeout, cancel).await
-            }
+                    .with_system_prompt(system_prompt),
+            )),
             ProviderKind::Devin => {
                 let mut adapter = DevinAdapter::new(&endpoint, &model, &api_key, effort)?
                     .with_max_output_tokens(max_output_tokens)
@@ -372,7 +367,7 @@ pub fn run_fast_micro_completion(
                 if let Some(entry) = devin_entry(&model) {
                     adapter = adapter.with_catalog_entry(&entry)?;
                 }
-                execute_adapter(adapter, &prompt, timeout, cancel).await
+                BoundProviderAdapter::Devin(Box::new(adapter))
             }
             ProviderKind::AntigravityCli => {
                 let cred = slim_core::provider::AntigravityCliAdapter::credential_from_api_key(
@@ -386,9 +381,10 @@ pub fn run_fast_micro_completion(
                     config = config.with_reasoning_effort(effort);
                 }
                 let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
-                let adapter = slim_core::provider::AntigravityCliAdapter::new(config, cred, cwd)
-                    .with_ephemeral(true);
-                execute_adapter(adapter, &prompt, timeout, cancel).await
+                BoundProviderAdapter::AntigravityCli(Box::new(
+                    slim_core::provider::AntigravityCliAdapter::new(config, cred, cwd)
+                        .with_ephemeral(true),
+                ))
             }
             ProviderKind::QoderCli => {
                 let mut config = ProviderConfig::openai(endpoint, model, "")
@@ -397,11 +393,13 @@ pub fn run_fast_micro_completion(
                 if let Some(effort) = effort {
                     config = config.with_reasoning_effort(effort);
                 }
-                let adapter = slim_core::provider::QoderCliAdapter::new(config, Some(api_key))
-                    .with_ephemeral(true);
-                execute_adapter(adapter, &prompt, timeout, cancel).await
+                BoundProviderAdapter::QoderCli(Box::new(
+                    slim_core::provider::QoderCliAdapter::new(config, Some(api_key))
+                        .with_ephemeral(true),
+                ))
             }
-        }
+        };
+        execute_adapter(adapter, &prompt, timeout, cancel).await
     })
 }
 

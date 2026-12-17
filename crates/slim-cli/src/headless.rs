@@ -3310,23 +3310,7 @@ async fn dispatch_bound_adapter(
     speculative_out: &mut Option<slim_core::context::SpeculativeCompaction>,
 ) -> Result<AgentLoopResult, ProviderError> {
     validate_reasoning_effort_boundary(provider, reasoning_effort)?;
-    macro_rules! run_loop {
-        ($adapter:expr, $adapter_type:ident) => {
-            run_bound_agent_loop(
-                runtime,
-                $adapter,
-                $adapter_type::with_response_cache_scope_id,
-                initial_messages,
-                mode,
-                cwd,
-                loop_config,
-                provider_timeouts,
-                exec_mode,
-                speculative_out,
-            )
-            .await?
-        };
-    }
+    use crate::bound_adapter::BoundProviderAdapter;
     macro_rules! session_bound {
         ($adapter:expr) => {{
             let adapter = $adapter;
@@ -3338,7 +3322,7 @@ async fn dispatch_bound_adapter(
             adapter
         }};
     }
-    match provider {
+    let bound: BoundProviderAdapter = match provider {
         ProviderKind::OpenAiCompatible => {
             let mut config = ProviderConfig::openai(endpoint, model, api_key)
                 .with_max_output_tokens(max_output_tokens);
@@ -3349,7 +3333,7 @@ async fn dispatch_bound_adapter(
             if let Some(id) = provider_session_id {
                 adapter = adapter.with_session_id(id);
             }
-            run_loop!(adapter, OpenAiCompatibleAdapter)
+            BoundProviderAdapter::OpenAiCompatible(Box::new(adapter))
         }
         ProviderKind::OpenAiCodex => {
             let account_id = account_id.ok_or_else(|| ProviderError::InvalidResponse {
@@ -3364,7 +3348,7 @@ async fn dispatch_bound_adapter(
             if let Some(id) = provider_session_id {
                 adapter = adapter.with_session_id(id);
             }
-            run_loop!(adapter, OpenAiCodexAdapter)
+            BoundProviderAdapter::OpenAiCodex(Box::new(adapter))
         }
         ProviderKind::Anthropic => {
             let mut config = if account_id.is_some() {
@@ -3380,19 +3364,17 @@ async fn dispatch_bound_adapter(
             }
             let adapter = AnthropicAdapter::new(config.with_max_output_tokens(max_output_tokens))?
                 .with_fast_mode(anthropic_fast);
-            run_loop!(adapter, AnthropicAdapter)
+            BoundProviderAdapter::Anthropic(Box::new(adapter))
         }
         ProviderKind::OpenCodeGo => {
             let adapter = OpenCodeGoAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
                 .with_max_output_tokens(max_output_tokens);
-            let adapter = session_bound!(adapter);
-            run_loop!(adapter, OpenCodeGoAdapter)
+            BoundProviderAdapter::OpenCodeGo(Box::new(session_bound!(adapter)))
         }
         ProviderKind::OpenCodeZen => {
             let adapter = OpenCodeZenAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
                 .with_max_output_tokens(max_output_tokens);
-            let adapter = session_bound!(adapter);
-            run_loop!(adapter, OpenCodeZenAdapter)
+            BoundProviderAdapter::OpenCodeZen(Box::new(session_bound!(adapter)))
         }
         ProviderKind::ClinePass => {
             let adapter = ClinePassAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
@@ -3401,7 +3383,7 @@ async fn dispatch_bound_adapter(
                 Some(id) => adapter.with_session_id(id),
                 None => adapter,
             };
-            run_loop!(adapter, ClinePassAdapter)
+            BoundProviderAdapter::ClinePass(Box::new(adapter))
         }
         ProviderKind::CommandCode => {
             let adapter = CommandCodeAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
@@ -3411,7 +3393,7 @@ async fn dispatch_bound_adapter(
                 Some(id) => adapter.with_session_id(id),
                 None => adapter,
             };
-            run_loop!(adapter, CommandCodeAdapter)
+            BoundProviderAdapter::CommandCode(Box::new(adapter))
         }
         ProviderKind::Xai => {
             let adapter = XaiAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
@@ -3420,7 +3402,7 @@ async fn dispatch_bound_adapter(
                 Some(id) => adapter.with_session_id(id),
                 None => adapter,
             };
-            run_loop!(adapter, XaiAdapter)
+            BoundProviderAdapter::Xai(Box::new(adapter))
         }
         ProviderKind::OpenDesign => {
             let adapter = OpenDesignAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
@@ -3429,7 +3411,7 @@ async fn dispatch_bound_adapter(
                 Some(id) => adapter.with_session_id(id),
                 None => adapter,
             };
-            run_loop!(adapter, OpenDesignAdapter)
+            BoundProviderAdapter::OpenDesign(Box::new(adapter))
         }
         ProviderKind::Devin => {
             let adapter = DevinAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
@@ -3442,7 +3424,7 @@ async fn dispatch_bound_adapter(
                 Some(id) => adapter.with_session_id(id),
                 None => adapter,
             };
-            run_loop!(adapter, DevinAdapter)
+            BoundProviderAdapter::Devin(Box::new(adapter))
         }
         ProviderKind::AntigravityCli => {
             use slim_core::provider::AntigravityCliAdapter;
@@ -3458,7 +3440,7 @@ async fn dispatch_bound_adapter(
                 Some(id) => adapter.with_session_id(id),
                 None => adapter,
             };
-            run_loop!(adapter, AntigravityCliAdapter)
+            BoundProviderAdapter::AntigravityCli(Box::new(adapter))
         }
         ProviderKind::QoderCli => {
             use slim_core::provider::QoderCliAdapter;
@@ -3472,9 +3454,22 @@ async fn dispatch_bound_adapter(
                 Some(id) => adapter.with_session_id(id),
                 None => adapter,
             };
-            run_loop!(adapter, QoderCliAdapter)
+            BoundProviderAdapter::QoderCli(Box::new(adapter))
         }
-    }
+    };
+    run_bound_agent_loop(
+        runtime,
+        bound,
+        BoundProviderAdapter::with_response_cache_scope_id,
+        initial_messages,
+        mode,
+        cwd,
+        loop_config,
+        provider_timeouts,
+        exec_mode,
+        speculative_out,
+    )
+    .await?
 }
 
 /// Resolves the known context window of a TUI/Desktop request without doing
