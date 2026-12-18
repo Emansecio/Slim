@@ -31,7 +31,7 @@ fn unknown_tool_is_distinct_from_mode_denial_and_correct_name_preserves_executio
     fs::write(&path, "intact\n").unwrap();
     let registry = ToolRegistry::default();
     let unknown = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         root,
         "read_file",
         r#"{"path":"source.txt"}"#,
@@ -41,7 +41,7 @@ fn unknown_tool_is_distinct_from_mode_denial_and_correct_name_preserves_executio
     assert!(unknown.output.contains("registered native tools allowed"));
     assert!(!unknown.output.contains("tool unavailable"));
     let denied = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         root,
         "write",
         r#"{"path":"source.txt","content":"changed"}"#,
@@ -50,7 +50,7 @@ fn unknown_tool_is_distinct_from_mode_denial_and_correct_name_preserves_executio
     assert!(denied.output.contains("tool unavailable"));
     assert!(!denied.output.contains("unknown tool"));
     let valid = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         root,
         "read",
         r#"{"path":"source.txt"}"#,
@@ -147,7 +147,7 @@ fn patch_single_edit_validates_before_writing_and_preserves_bytes() {
     }
     let arguments = serde_json::json!({"path":"single.txt", "edits":{"expected":"    old();", "replacement":"    new();"}});
     let denied = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         root,
         "patch",
         &arguments.to_string(),
@@ -398,7 +398,7 @@ fn list_tool_paginates_directory_entries() {
     }
     let registry = ToolRegistry::default();
     let result = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "list",
         r#"{"path":".","max_entries":5,"offset":1}"#,
@@ -419,7 +419,7 @@ fn list_tool_paginates_directory_entries() {
     let cursor_tail = &result.output[cursor_start..];
     let cursor = &cursor_tail[..cursor_tail.find('"').expect("cursor end")];
     let second = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "list",
         &serde_json::json!({"path": ".", "max_entries": 5, "cursor": cursor}).to_string(),
@@ -440,7 +440,7 @@ fn list_tool_paginates_directory_entries() {
     let next_cursor = &next_tail[..next_tail.find('"').expect("second cursor end")];
     fs::write(root.join("added.txt"), "").expect("mutate directory");
     let third = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "list",
         &serde_json::json!({"path": ".", "max_entries": 5, "cursor": next_cursor}).to_string(),
@@ -460,7 +460,7 @@ fn list_tool_paginates_directory_entries() {
 
     fs::create_dir(root.join("other")).expect("other directory");
     let mismatched = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "list",
         &serde_json::json!({"path": "other", "max_entries": 5, "cursor": cursor}).to_string(),
@@ -469,7 +469,7 @@ fn list_tool_paginates_directory_entries() {
     assert!(mismatched.output.contains("does not match this path"));
 
     let refreshed = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "list",
         r#"{"path":".","max_entries":500}"#,
@@ -478,7 +478,7 @@ fn list_tool_paginates_directory_entries() {
     assert!(refreshed.output.contains("added.txt"));
     fs::write(root.join("other/ação.txt"), "nested evidence\n").expect("nested file");
     let nested = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "list",
         r#"{"path":"other"}"#,
@@ -486,7 +486,7 @@ fn list_tool_paginates_directory_entries() {
     let relative = std::path::Path::new("other").join("ação.txt");
     assert_eq!(nested.output, relative.display().to_string());
     let read = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "read",
         &serde_json::json!({"path": nested.output}).to_string(),
@@ -504,7 +504,7 @@ fn search_coerces_empty_or_duplicate_query_fields() {
     let registry = ToolRegistry::default();
 
     let both = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"path":".","query":"needle","patterns":["needle"]}"#,
@@ -513,7 +513,7 @@ fn search_coerces_empty_or_duplicate_query_fields() {
     assert!(both.output.contains("needle"), "{}", both.output);
 
     let empty_query = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"path":".","query":"","patterns":["needle"]}"#,
@@ -525,7 +525,7 @@ fn search_coerces_empty_or_duplicate_query_fields() {
         empty_query.output
     );
 
-    let neither = registry.execute(OperatingMode::ReadOnly, &root, "search", r#"{"path":"."}"#);
+    let neither = registry.execute(OperatingMode::Auto, &root, "search", r#"{"path":"."}"#);
     assert!(!neither.success, "{}", neither.output);
     assert!(
         neither
@@ -538,7 +538,7 @@ fn search_coerces_empty_or_duplicate_query_fields() {
     // Different terms across query and patterns are ambiguous: reject instead
     // of silently discarding one side.
     let ambiguous = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"path":".","query":"alpha","patterns":["beta","gamma"]}"#,
@@ -554,7 +554,7 @@ fn search_coerces_empty_or_duplicate_query_fields() {
 
     // A path of the wrong type must not widen the search to the workspace.
     let bad_path = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"path":["src"],"query":"needle"}"#,
@@ -575,7 +575,7 @@ fn list_blank_path_and_blank_cursor_list_workspace() {
     fs::write(root.join("visible.txt"), "").expect("entry");
     let registry = ToolRegistry::default();
 
-    let empty_path = registry.execute(OperatingMode::ReadOnly, &root, "list", r#"{"path":""}"#);
+    let empty_path = registry.execute(OperatingMode::Auto, &root, "list", r#"{"path":""}"#);
     assert!(empty_path.success, "{}", empty_path.output);
     assert!(
         empty_path.output.contains("visible.txt"),
@@ -584,7 +584,7 @@ fn list_blank_path_and_blank_cursor_list_workspace() {
     );
 
     let empty_cursor = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "list",
         r#"{"path":".","cursor":""}"#,
@@ -597,7 +597,7 @@ fn list_blank_path_and_blank_cursor_list_workspace() {
     );
 
     let invalid = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "list",
         r#"{"path":".","cursor":"not-a-cursor"}"#,
@@ -720,7 +720,7 @@ fn cancellation_gate_blocks_list_write_and_patch_before_work() {
     let registry = ToolRegistry::default();
 
     let list_result = registry.execute_with_cancellation(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "list",
         r#"{"path":"empty"}"#,
@@ -1256,7 +1256,7 @@ fn admission_notes_are_bounded_per_call_and_do_not_enter_evidence_cache() {
     let registry = ToolRegistry::default();
 
     let alias = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "read",
         r#"{"path":"text.txt","lines":1}"#,
@@ -1268,7 +1268,7 @@ fn admission_notes_are_bounded_per_call_and_do_not_enter_evidence_cache() {
     assert_eq!(alias.output.matches("[admission:").count(), 1);
 
     let alias_replay = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "read",
         r#"{"path":"text.txt","lines":1}"#,
@@ -1280,7 +1280,7 @@ fn admission_notes_are_bounded_per_call_and_do_not_enter_evidence_cache() {
     assert_eq!(alias_replay.output.matches("[admission:").count(), 1);
 
     let canonical = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "read",
         r#"{"path":"text.txt","max_lines":1}"#,
@@ -1293,7 +1293,7 @@ fn admission_notes_are_bounded_per_call_and_do_not_enter_evidence_cache() {
     );
 
     let capped = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"path":"text.txt","query":"needle","context_lines":10}"#,
@@ -1305,7 +1305,7 @@ fn admission_notes_are_bounded_per_call_and_do_not_enter_evidence_cache() {
     assert_eq!(capped.output.matches("[admission:").count(), 1);
 
     let capped_replay = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"path":"text.txt","query":"needle","context_lines":3}"#,
@@ -1328,7 +1328,7 @@ fn registry_executes_json_tools_and_blocks_mutations_outside_auto() {
     let registry = ToolRegistry::default();
 
     let read = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "read",
         r#"{"path":"file.txt","max_lines":10}"#,
@@ -1337,7 +1337,7 @@ fn registry_executes_json_tools_and_blocks_mutations_outside_auto() {
     assert_eq!(read.output, "before\n");
 
     let blocked = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "write",
         r#"{"path":"file.txt","content":"after\n","expected":"before\n"}"#,
@@ -1379,7 +1379,7 @@ fn registry_write_invalidates_read_checkpoints_when_metadata_version_repeats() {
     let registry = ToolRegistry::default();
 
     let first = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "read",
         r#"{"path":"fixture.txt","offset":300,"max_lines":1}"#,
@@ -1405,7 +1405,7 @@ fn registry_write_invalidates_read_checkpoints_when_metadata_version_repeats() {
         .expect("restore timestamp");
 
     let second = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "read",
         r#"{"path":"fixture.txt","offset":300,"max_lines":1}"#,
@@ -1429,7 +1429,7 @@ fn registry_rejects_paths_outside_workspace_for_every_file_tool() {
     let registry = ToolRegistry::default();
 
     let absolute_read = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "read",
         &serde_json::json!({"path": outside}).to_string(),

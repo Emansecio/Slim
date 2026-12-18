@@ -217,6 +217,7 @@ struct PreparedTurn {
     tools: Arc<[Value]>,
     current_output_limit: Option<u64>,
     promoted_1h_cache_ttl: bool,
+    anchored_context_tokens: Option<u64>,
 }
 
 /// A turn whose provider attempt completed.
@@ -489,6 +490,12 @@ impl Runtime {
                     adapter.model(),
                     request.thinking_binding(),
                 );
+        if client.pre_redacts_stream() && self.sensitive_values.0.is_empty() {
+            let fp = ProviderStreamNormalizer::sensitive_values_fingerprint(
+                request.sensitive_values(),
+            );
+            normalizer = normalizer.with_pre_redacted_secrets_fp(fp);
+        }
         let output_start = self.app.events().len();
         let request_started = Instant::now();
         let run_cancellation = self.cancellation.clone();
@@ -501,12 +508,6 @@ impl Runtime {
         let mut speculator = early_dispatch.filter(|_| speculative_v2_enabled()).map(
             |(mode, cwd, max_read_calls)| {
                 let canonical_workspace = crate::tools::canonical_workspace(&cwd).ok();
-                let known_artifact_ids = self.collect_known_artifact_ids();
-                let codemode_ctx = codemode::SpeculativeCodeModeContext {
-                    artifact_store: self.artifact_store.clone(),
-                    known_artifact_ids,
-                    store_snapshot: self.codemode.small_store_snapshot(),
-                };
                 StreamSpeculator::new(StreamSpeculatorConfig {
                     mode,
                     cwd,
@@ -514,12 +515,10 @@ impl Runtime {
                     max_read_calls,
                     tools: self.tools.clone(),
                     mcp: self.mcp.clone(),
-                    subagents_enabled: self.subagent_depth == 0 && self.subagents.is_some(),
                     spec_cancel: spec_cancel.clone(),
                     run_cancel: run_cancellation.clone(),
                     sensitive_values: stream_secrets,
                 })
-                .with_codemode_context(codemode_ctx)
             },
         );
         let stream_result = client
@@ -740,17 +739,6 @@ impl Runtime {
         }
         let batch_id = format!("slim-batch-direct-{}", provider_turn.next_seq);
         assign_missing_call_ids(&mut calls, &batch_id);
-        self.codemode.remaining_calls = usize::MAX;
-        self.codemode.remaining_mutating_calls = Some(
-            AgentLoopConfig::DEFAULT_MAX_MUTATING_TOOL_CALLS.saturating_sub(
-                calls
-                    .iter()
-                    .filter(|call| !tool_call_is_read_only(&call.name))
-                    .map(tool_call_slots)
-                    .sum::<usize>(),
-            ),
-        );
-        self.codemode.used_calls = 0;
         let mut governor = CausalGovernor::default();
         let (results, next_seq) = self
             .execute_provider_tool_batch(
@@ -1034,6 +1022,26 @@ impl Runtime {
         cwd: impl AsRef<Path>,
         config: AgentLoopConfig,
     ) -> Result<Option<crate::context::SpeculativeCompaction>, ProviderError> {
+        self.run_speculative_compaction_with_mutation(
+            client,
+            initial_messages,
+            mode,
+            cwd,
+            config,
+            false,
+        )
+        .await
+    }
+
+    async fn run_speculative_compaction_with_mutation<A: ProviderAdapter + Send + Sync + 'static>(
+        &mut self,
+        client: &HttpProviderClient<A>,
+        initial_messages: &[ProviderMessage],
+        mode: crate::OperatingMode,
+        cwd: impl AsRef<Path>,
+        config: AgentLoopConfig,
+        had_mutation: bool,
+    ) -> Result<Option<crate::context::SpeculativeCompaction>, ProviderError> {
         let cwd = cwd.as_ref();
         if self.is_cancelled() || !config.context_compaction_enabled {
             return Ok(None);
@@ -1047,8 +1055,15 @@ impl Runtime {
         let anchor = self.seed_usage_anchor(&ctx, &messages, 0);
         let preserve = config.stable_tool_envelope || self.frozen_tools_override.is_some();
         let channel = self.readonly_channel_frame_for(mode, &messages, preserve);
-        self.run_speculative_compaction_inner(&ctx, &mut messages, config, anchor, channel)
-            .await
+        self.run_speculative_compaction_inner(
+            &ctx,
+            &mut messages,
+            config,
+            anchor,
+            channel,
+            had_mutation,
+        )
+        .await
     }
 
     pub(super) async fn run_agent_loop_inner<A: ProviderAdapter + Send + Sync + 'static>(
@@ -1145,6 +1160,7 @@ impl Runtime {
         self.prompt_cache_active = caps.supports_explicit_cache_breakpoints
             || caps.supports_prompt_cache_key
             || caps.supports_prompt_cache_options
+            || caps.reports_cache_read_tokens
             || warm_cache;
         self.cache_write_penalty = ctx
             .client
@@ -1307,11 +1323,8 @@ impl Runtime {
         if ended.is_empty() {
             return Ok(());
         }
-        let collect_hint = if mode == crate::OperatingMode::Code {
-            r#"slim.subagent_control({ action: "wait", id })"#
-        } else {
-            r#"subagent_control (action: "wait", id)"#
-        };
+        let _ = mode;
+        let collect_hint = r#"subagent_control (action: "wait", id)"#;
         self.append_conversation_message(
             st.messages,
             ProviderMessage::user(format!(
@@ -1329,14 +1342,6 @@ impl Runtime {
         ctx: &LoopCtx<'_, A>,
         st: &mut LoopState<'_>,
     ) -> Result<PreparedTurn, TurnExit> {
-        if ctx.mode == crate::OperatingMode::Code
-            || (ctx.mode == crate::OperatingMode::Auto && codemode::batch_code_enabled())
-        {
-            let sub = ctx.mode == crate::OperatingMode::Code
-                && self.subagent_depth == 0
-                && self.subagents.is_some();
-            codemode::prewarm_worker_cell_with_flags(sub);
-        }
         let tools =
             self.workspace_tool_definitions_for(ctx.mode, ctx.cwd, st.config.stable_tool_envelope);
         if !self.prompt_cache_active {
@@ -1360,18 +1365,20 @@ impl Runtime {
         let allow_proactive_masking = st.config.context_compaction_enabled
             && !(caps.supports_previous_response_id && st.routing.has_active_delta_chain())
             && (st.cache_expired || !turn0_warm_cache);
-        let (preflight_chars, mut request, trigger) =
-            self.preflight_request_and_trigger(ctx, st, &tools)?;
+        let (preflight_chars, mut request, trigger, mut anchored_context_tokens) =
+            self.preflight_request_and_trigger(ctx, st, &tools, allow_proactive_masking)?;
         if let Some(trigger) = trigger {
             if self.try_pre_threshold_micro_prune(ctx, st, trigger)? {
                 st.routing.reset_delta_chain();
                 st.compacted_this_turn = true;
                 request = None;
+                anchored_context_tokens = None;
             } else {
                 match self.compact_for_turn(ctx, st, &tools, trigger).await {
                     Ok(CompactionOutcome::Applied(applied)) => {
                         st.routing.reset_delta_chain();
                         request = applied.map(|boxed| *boxed);
+                        anchored_context_tokens = None;
                         st.compaction_applied = true;
                         st.compacted_this_turn = true;
                         st.guard = LoopGuard::default();
@@ -1439,6 +1446,7 @@ impl Runtime {
             }
         } else if allow_proactive_masking && self.try_proactive_observation_masking(ctx.mode, st)? {
             request = None;
+            anchored_context_tokens = None;
         }
         let mut request = match request {
             Some(request) => request,
@@ -1492,6 +1500,7 @@ impl Runtime {
             st.routing.reset_delta_chain();
             st.compacted_this_turn = true;
             st.usage_anchor = None;
+            anchored_context_tokens = None;
             if let Some(handle) = &self.compaction_handle {
                 handle.clear_usage_anchor();
             }
@@ -1512,11 +1521,7 @@ impl Runtime {
             request =
                 self.prepare_loop_request(ctx.client, st.messages, &tools, ctx.mode, &st.channel)?;
         };
-        if st.config.adaptive_reasoning
-            && (st.clean_check_passed
-                || (ctx.mode == crate::OperatingMode::ReadOnly && !st.all_results.is_empty())
-                || (ctx.mode == crate::OperatingMode::Plan && st.pure_read_batches >= 2))
-        {
+        if st.config.adaptive_reasoning && st.clean_check_passed {
             request = ctx
                 .client
                 .adapter()
@@ -1546,6 +1551,7 @@ impl Runtime {
             tools,
             current_output_limit,
             promoted_1h_cache_ttl,
+            anchored_context_tokens,
         })
     }
 
@@ -1557,11 +1563,13 @@ impl Runtime {
         ctx: &LoopCtx<'_, A>,
         st: &mut LoopState<'_>,
         tools: &[Value],
+        defer_request_for_masking: bool,
     ) -> Result<
         (
             u64,
             Option<PreparedProviderRequest>,
             Option<CompactionTrigger>,
+            Option<u64>,
         ),
         ProviderError,
     > {
@@ -1585,17 +1593,19 @@ impl Runtime {
                 .and_then(CompactionHandle::manual_instructions)
                 .is_some();
             let usage = self.context_usage(ctx.client.adapter(), st, tools);
+            let anchored = estimate_context_tokens(st.messages, usage).tokens;
             let policy_triggered = policy.enabled
                 && !awaiting_response
                 && should_compact(
-                    estimate_context_tokens(st.messages, usage).tokens,
+                    anchored,
                     soft_window,
                     &policy.effective_settings_for_window(soft_window),
                 );
-            Some((manual, usage, policy_triggered))
+            Some((manual, usage, anchored, policy_triggered))
         } else {
             None
         };
+        let anchored_context_tokens = precheck.map(|(_, _, anchored, _)| anchored);
 
         let overlay = self.overlay_channel(st.messages, ctx.mode, &st.channel);
         let structural_chars =
@@ -1621,7 +1631,7 @@ impl Runtime {
             }
         };
 
-        let trigger = precheck.and_then(|(manual, usage, policy_triggered)| {
+        let trigger = precheck.and_then(|(manual, usage, _, policy_triggered)| {
             let over_gate =
                 tokens.saturating_add(output_reserve_for(&config, has_recovery_limit, tokens))
                     > config.context_window_tokens;
@@ -1642,10 +1652,10 @@ impl Runtime {
             })
         });
 
-        if trigger.is_none() && request.is_none() {
+        if trigger.is_none() && request.is_none() && !defer_request_for_masking {
             request = Some(self.prepare_overlay_request(ctx.client, overlay.view(), tools)?);
         }
-        Ok((chars, request, trigger))
+        Ok((chars, request, trigger, anchored_context_tokens))
     }
 
     /// Deterministically collapses large (>4 KiB) read/search tool results strictly
@@ -1670,7 +1680,7 @@ impl Runtime {
             });
         let policy = self.compaction_policy();
         let settings = policy.effective_settings_for_window(soft_window);
-        let Some(preparation) = prepare_compaction(st.messages, &settings, trigger.usage) else {
+        let Some(cut) = crate::context::plan_compaction_cut(st.messages, &settings) else {
             return Ok(false);
         };
         // Pruning rewrites the prefix a ready or in-flight speculative checkpoint summarizes.
@@ -1688,11 +1698,11 @@ impl Runtime {
         let window = soft_window;
         let min_savings = (window.saturating_mul(10) / 100).min(12_000).max(1);
         let penalty = u64::try_from(self.cache_write_penalty.max(1)).unwrap_or(1);
-        let (start_idx, saved_tokens) = if st.had_warm_cache_hit {
+        let (start_idx, saved_tokens) = if self.prompt_cache_active || st.had_warm_cache_hit {
             let Some((start_idx, saved_tokens, _)) =
                 super::history_elision::select_optimal_micro_prune_plan(
                     st.messages,
-                    preparation.first_kept_index,
+                    cut.first_kept_index,
                     penalty,
                     6,
                 )
@@ -1702,7 +1712,7 @@ impl Runtime {
             (start_idx, saved_tokens)
         } else {
             let (savings_chars, earliest_pruned) =
-                estimate_micro_prune_plan(st.messages, preparation.first_kept_index);
+                estimate_micro_prune_plan(st.messages, cut.first_kept_index);
             (earliest_pruned.unwrap_or(0), savings_chars / 4)
         };
         if window == 0 || saved_tokens < min_savings {
@@ -1717,7 +1727,7 @@ impl Runtime {
         let stats = super::history_elision::micro_prune_range_with_recall(
             st.messages,
             start_idx,
-            preparation.first_kept_index,
+            cut.first_kept_index,
             self.session_history_archive.is_some(),
         );
         if stats.elided == 0 {
@@ -1726,6 +1736,7 @@ impl Runtime {
         st.usage_anchor = None;
         if let Some(handle) = &self.compaction_handle {
             handle.clear_usage_anchor();
+            handle.invalidate_speculative();
         }
         st.governor.forget_compacted_evidence();
         let detail = format!(
@@ -1750,12 +1761,8 @@ impl Runtime {
         mode: crate::OperatingMode,
         st: &mut LoopState<'_>,
     ) -> Result<bool, TurnExit> {
-        let (keep_recent_turns, keep_recent_tokens, min_saved_tokens) =
-            if mode == crate::OperatingMode::Code {
-                (2usize, 1_200u64, 350u64)
-            } else {
-                (3usize, 6_000u64, 1_500u64)
-            };
+        let _ = mode;
+        let (keep_recent_turns, keep_recent_tokens, min_saved_tokens) = (3usize, 6_000u64, 1_500u64);
         if st
             .mid_run_speculative
             .as_ref()
@@ -1781,17 +1788,12 @@ impl Runtime {
         } else {
             u64::try_from(self.cache_write_penalty.max(1)).unwrap_or(1)
         };
-        let expected_remaining_turns = if mode == crate::OperatingMode::Code {
-            5
-        } else {
-            6
-        };
+        let expected_remaining_turns = 6;
         let window = st.config.context_window_tokens;
         let effective_fallback_window = window.min(100_000);
         let current_tokens =
             super::presentation::estimate_base_tokens_fast(st.messages, st.usage_anchor);
-        let prune_start =
-            if free_prune || !self.prompt_cache_active || !st.had_warm_cache_hit || penalty <= 1 {
+        let prune_start = if free_prune || !self.prompt_cache_active || penalty <= 1 {
                 let (savings_chars, earliest_pruned) =
                     estimate_micro_prune_plan(st.messages, cut_index);
             if savings_chars / 4 < min_saved_tokens {
@@ -1864,10 +1866,11 @@ impl Runtime {
             tools,
             current_output_limit,
             promoted_1h_cache_ttl,
+            anchored_context_tokens,
         } = prepared;
         let event_start = self.app.events().len();
         self.uncommitted_event_start = Some(event_start);
-        self.push_request_snapshot(ctx, st, &request, &tools)?;
+        self.push_request_snapshot(ctx, st, &request, &tools, anchored_context_tokens)?;
         if self.is_cancelled() {
             push_runtime_event(
                 &mut self.app,
@@ -2027,6 +2030,7 @@ impl Runtime {
         st: &mut LoopState<'_>,
         request: &PreparedProviderRequest,
         tools: &[Value],
+        precomputed_anchored: Option<u64>,
     ) -> Result<(), ProviderError> {
         let request_next_seq = checked_next_seq(st.next_seq)?;
         checked_next_seq(request_next_seq)?;
@@ -2036,8 +2040,10 @@ impl Runtime {
             history_bytes,
             tool_result_bytes,
         } = request.components;
-        let usage = self.context_usage(ctx.client.adapter(), st, tools);
-        let anchored = estimate_context_tokens(st.messages, usage).tokens;
+        let anchored = precomputed_anchored.unwrap_or_else(|| {
+            let usage = self.context_usage(ctx.client.adapter(), st, tools);
+            estimate_context_tokens(st.messages, usage).tokens
+        });
         let context_tokens = anchored.max(request.estimated_tokens);
         let snapshot = crate::SessionEvent::new(
             st.next_seq,
@@ -2286,23 +2292,6 @@ impl Runtime {
         st.reserved_tool_slots = st
             .reserved_tool_slots
             .saturating_add(calls.iter().map(tool_call_slots).sum::<usize>());
-        let mutating_slots = calls
-            .iter()
-            .filter(|call| !tool_call_is_read_only(&call.name))
-            .map(tool_call_slots)
-            .sum::<usize>();
-        self.codemode.remaining_calls = st
-            .config
-            .max_total_tool_calls
-            .saturating_sub(st.reserved_tool_slots);
-        self.codemode.remaining_mutating_calls = Some(
-            st.config
-                .max_mutating_tool_calls
-                .saturating_sub(mutating_slots),
-        );
-        self.codemode.used_calls = 0;
-        self.codemode.pending_final_answer = None;
-        self.codemode.cell_effects.clear();
         if budget_cut.suppressed > 0 {
             st.routing.reset_delta_chain();
             push_runtime_event(
@@ -2348,22 +2337,8 @@ impl Runtime {
         self.active_fork_context = None;
         self.active_fork_channel_anchors.clear();
         let batch = batch_result?;
-        st.reserved_tool_slots = st
-            .reserved_tool_slots
-            .saturating_add(self.codemode.used_calls);
-        let codemode_final = self.codemode.pending_final_answer.take();
         let concluded = then_run_final_answer(&batch.calls, &batch.results)
-            .map(|answer| (answer, "then_run_passed"))
-            .or_else(|| {
-                (ctx.mode == crate::OperatingMode::Code
-                    && !batch.calls.is_empty()
-                    && batch.calls.len() == batch.results.len()
-                    && batch.results.iter().all(|result| result.success)
-                    && batch.calls.iter().any(|call| call.name == "codemode"))
-                .then_some(codemode_final)
-                .flatten()
-                .map(|answer| (answer, "codemode_finish"))
-            });
+            .map(|answer| (answer, "then_run_passed"));
         let repeated_failure = self.record_batch(ctx, st, active, batch).await?;
         Ok(BatchReport {
             budget_cut,
@@ -2529,6 +2504,7 @@ impl Runtime {
             st.usage_anchor = None;
             if let Some(handle) = &self.compaction_handle {
                 handle.clear_usage_anchor();
+                handle.invalidate_speculative();
             }
             if let Some((spec_cancel, join)) = st.mid_run_speculative.take() {
                 spec_cancel.cancel();
@@ -2561,11 +2537,7 @@ impl Runtime {
                     })
             });
         let verified_this_batch = inspected_image_this_batch
-            || calls.iter().any(|call| {
-                is_verification_check_call(call)
-                    || (matches!(call.name.as_str(), "codemode" | "batch_code")
-                        && self.codemode.effects_for(&call.id).had_validation_green)
-            });
+            || calls.iter().any(is_verification_check_call);
         if mutated_this_batch {
             st.mutation_epoch = st.mutation_epoch.saturating_add(1);
         }
@@ -2894,7 +2866,6 @@ impl Runtime {
             st.stop = AgentLoopStop::Cancelled;
         }
         if st.stop == AgentLoopStop::ProviderCompleted {
-            crate::memory::persist_scratchpad_learnings(ctx.cwd, &self.scratchpad);
             let verified = st.governor.validations_satisfied()
                 && runtime_goal_assurance(&self.app.events()[ctx.loop_event_start..]);
             push_runtime_event(
@@ -2984,7 +2955,7 @@ impl Runtime {
             return;
         }
         // One checkpoint per cycle: an older one is still taken at its own cut.
-        if crate::context::prepare_compaction(st.messages, &effective_settings, usage).is_none()
+        if crate::context::plan_compaction_cut(st.messages, &effective_settings).is_none()
             || handle.has_valid_speculative(st.messages)
         {
             return;
@@ -3001,7 +2972,23 @@ impl Runtime {
         let mcp = self.mcp.clone();
         let skill_discovery = self.skill_discovery_cache.clone();
         let workspace_snapshot = handle.initial_workspace_snapshot();
-        let scratchpad = self.scratchpad.clone();
+        let mut scratchpad = self.scratchpad.clone();
+        for item in self.todo_items() {
+            if !matches!(item.status.as_str(), "completed" | "cancelled") {
+                let title = item.title.trim();
+                if !title.is_empty() && !scratchpad.open_todos.iter().any(|t| t.trim() == title) {
+                    scratchpad.open_todos.push(title.to_owned());
+                }
+            }
+        }
+        let token_estimator = self.token_estimator.clone();
+        let had_mutation = st.had_mutation;
+        let frozen_tools = tools;
+        let advertise_ask = self.can_ask(mode);
+        let subagent_depth = self.subagent_depth;
+        let prompt_cache_active = self.prompt_cache_active;
+        let frozen_direct_mcp_tools = self.frozen_direct_mcp_tools.clone();
+        let frozen_promoted_direct_mcp_tools = self.frozen_promoted_direct_mcp_tools.clone();
         let join = tokio::spawn(async move {
             let mut spec_runtime = Runtime::new();
             spec_runtime.sensitive_values = sensitive_values;
@@ -3009,14 +2996,22 @@ impl Runtime {
             spec_runtime.preseeded_skill_discovery = skill_discovery;
             spec_runtime.preseeded_workspace_snapshot = workspace_snapshot;
             spec_runtime.scratchpad = scratchpad;
+            spec_runtime.token_estimator = token_estimator;
+            spec_runtime.frozen_tools_override = Some(frozen_tools);
+            spec_runtime.advertise_ask_question = advertise_ask;
+            spec_runtime.subagent_depth = subagent_depth;
+            spec_runtime.prompt_cache_active = prompt_cache_active;
+            spec_runtime.frozen_direct_mcp_tools = frozen_direct_mcp_tools;
+            spec_runtime.frozen_promoted_direct_mcp_tools = frozen_promoted_direct_mcp_tools;
             spec_runtime.set_cancellation_token(job_cancel.clone());
             spec_runtime.set_compaction_handle(handle.clone());
-            let fut = spec_runtime.run_speculative_compaction(
+            let fut = spec_runtime.run_speculative_compaction_with_mutation(
                 &client,
                 &snapshot_messages,
                 mode,
                 &cwd,
                 config,
+                had_mutation,
             );
             tokio::pin!(fut);
             let outcome = tokio::select! {
@@ -3281,24 +3276,42 @@ impl Runtime {
         {
             return;
         }
-        let snapshot = if let Some(preseeded) = self.preseeded_workspace_snapshot.clone() {
-            Some(preseeded)
+        let raw_user_prompt = messages[0].content.clone();
+        let (snapshot, prefetched_hint) = if let Some(preseeded) =
+            self.preseeded_workspace_snapshot.clone()
+        {
+            (Some(preseeded), None)
         } else {
             let cwd_buf = cwd.to_path_buf();
             let cancel = self.cancellation.clone();
-            tokio::task::spawn_blocking(move || {
+            let snap_fut = tokio::task::spawn_blocking(move || {
                 let _work = cancel.as_ref().map(CancellationToken::track_native_work);
                 workspace::initial_workspace_context(&cwd_buf, cancel.as_ref())
                     .map(|snap| snap.to_string())
-            })
-            .await
-            .ok()
-            .flatten()
+            });
+            let parent_root = self.index_workspace_root.clone();
+            let hint_cwd = cwd.to_path_buf();
+            let prompt_clone = raw_user_prompt.clone();
+            let hint_cancel = self.cancellation.clone();
+            let hint_fut = tokio::task::spawn_blocking(move || {
+                let _work = hint_cancel
+                    .as_ref()
+                    .map(CancellationToken::track_native_work);
+                if let Some(parent) = parent_root.as_deref() {
+                    workspace::query_context_hint_existing_only(parent, &prompt_clone)
+                } else {
+                    workspace::query_context_hint(&hint_cwd, &prompt_clone)
+                }
+            });
+            let (snap_res, hint_res) = tokio::join!(snap_fut, hint_fut);
+            (
+                snap_res.ok().flatten(),
+                Some(hint_res.ok().flatten()),
+            )
         };
         let Some(snapshot) = snapshot else {
             return;
         };
-        let raw_user_prompt = messages[0].content.clone();
         let snapshot_fitted = match self
             .apply_initial_workspace_snapshot(adapter, messages, mode, cwd, config, &snapshot)
         {
@@ -3320,21 +3333,26 @@ impl Runtime {
             }
         };
         if snapshot_fitted && !self.is_cancelled() {
-            let parent_root = self.index_workspace_root.clone();
-            let cwd_buf = cwd.to_path_buf();
-            let prompt_clone = raw_user_prompt.clone();
-            let cancel = self.cancellation.clone();
-            let hint = tokio::task::spawn_blocking(move || {
-                let _work = cancel.as_ref().map(CancellationToken::track_native_work);
-                if let Some(parent) = parent_root.as_deref() {
-                    workspace::query_context_hint_existing_only(parent, &prompt_clone)
-                } else {
-                    workspace::query_context_hint(&cwd_buf, &prompt_clone)
+            let hint = match prefetched_hint {
+                Some(hint) => hint,
+                None => {
+                    let parent_root = self.index_workspace_root.clone();
+                    let cwd_buf = cwd.to_path_buf();
+                    let prompt_clone = raw_user_prompt.clone();
+                    let cancel = self.cancellation.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _work = cancel.as_ref().map(CancellationToken::track_native_work);
+                        if let Some(parent) = parent_root.as_deref() {
+                            workspace::query_context_hint_existing_only(parent, &prompt_clone)
+                        } else {
+                            workspace::query_context_hint(&cwd_buf, &prompt_clone)
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten()
                 }
-            })
-            .await
-            .ok()
-            .flatten();
+            };
             self.apply_initial_workspace_hint(adapter, messages, mode, cwd, config, hint);
         }
     }
@@ -3545,25 +3563,20 @@ impl Runtime {
     }
 
     /// The MCP server block of the overlay as it is now (Auto only).
-    pub(super) fn mcp_awareness(&self, mode: crate::OperatingMode) -> Option<String> {
-        if !mode.allows_mutation() {
-            return None;
-        }
+    pub(super) fn mcp_awareness(&self, _mode: crate::OperatingMode) -> Option<String> {
         let mut block = self
             .mcp
             .as_ref()
-            .and_then(|manager| manager.awareness_block_for(mode == crate::OperatingMode::Code));
-        if mode != crate::OperatingMode::Code {
-            let (_, deferred) = self.split_direct_mcp_definitions();
-            if !deferred.is_empty() {
-                let compact = crate::mcp::compact_deferred_direct_list(&deferred);
-                match &mut block {
-                    Some(existing) => {
-                        existing.push_str("\n\n");
-                        existing.push_str(&compact);
-                    }
-                    None => block = Some(compact),
+            .and_then(|manager| manager.awareness_block_for(false));
+        let (_, deferred) = self.split_direct_mcp_definitions();
+        if !deferred.is_empty() {
+            let compact = crate::mcp::compact_deferred_direct_list(&deferred);
+            match &mut block {
+                Some(existing) => {
+                    existing.push_str("\n\n");
+                    existing.push_str(&compact);
                 }
+                None => block = Some(compact),
             }
         }
         block.map(|text| self.redact_sensitive(&text))

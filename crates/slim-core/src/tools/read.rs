@@ -13,11 +13,11 @@ use super::{
 };
 use crate::runtime::CancellationToken;
 
-pub const DEFAULT_MAX_READ_LINES: usize = 200;
+pub const DEFAULT_MAX_READ_LINES: usize = 150;
 pub const MAX_READ_LINES_CAP: usize = 4096;
-const SMART_READ_OUTLINE_BYTES: u64 = 10 * 1024;
-const SMART_READ_OUTLINE_LINES: usize = 200;
-const SMART_READ_PREVIEW_LINES: usize = 60;
+const SMART_READ_OUTLINE_BYTES: u64 = 6 * 1024;
+const SMART_READ_OUTLINE_LINES: usize = 120;
+const SMART_READ_PREVIEW_LINES: usize = 35;
 const DELTA_READ_MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_DELIVERED_SNAPSHOTS: usize = 128;
 const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -92,14 +92,6 @@ struct FileVersion {
 }
 
 impl FileVersion {
-    fn from_cached_version(version: &crate::project_index::CachedFileVersion) -> Self {
-        Self {
-            len: version.len,
-            modified: version.modified,
-            file_id: version.fast_stamp_file_id(),
-        }
-    }
-
     fn from_fast_stamp(stamp: &FastStamp) -> Self {
         let modified = stamp.modified_nanos.and_then(|nanos| {
             let secs = u64::try_from(nanos / 1_000_000_000).ok()?;
@@ -958,60 +950,6 @@ impl ReadService {
         evict_old_indexes(&mut cache);
     }
 
-    /// Zero-syscall variant of [`Self::remember_complete_digest`] for a path
-    /// that is already canonical and backed by a RAM-slab [`CachedFileVersion`].
-    pub(crate) fn remember_complete_digest_from_cached(
-        &self,
-        canonical: &Path,
-        version: &crate::project_index::CachedFileVersion,
-        digest: [u8; 32],
-    ) {
-        let version = FileVersion::from_cached_version(version);
-        let mut cache = lock_mutex(&self.cache);
-        cache.clock = cache.clock.wrapping_add(1);
-        let last_used = cache.clock;
-        cache.entries.insert(
-            canonical.to_path_buf(),
-            ReadIndex {
-                version,
-                checkpoints: vec![Checkpoint { line: 1, offset: 0 }],
-                last_used,
-                complete_digest: Some(digest),
-                read_progress: None,
-                cached_digest_progress: None,
-            },
-        );
-        evict_old_indexes(&mut cache);
-    }
-
-    /// Batched zero-syscall variant acquiring the read-cache mutex once for all
-    /// already-canonical entries (used by `readMany`).
-    pub(crate) fn remember_complete_digests_from_cached(
-        &self,
-        entries: &[(&Path, &crate::project_index::CachedFileVersion, [u8; 32])],
-    ) {
-        if entries.is_empty() {
-            return;
-        }
-        let mut cache = lock_mutex(&self.cache);
-        for &(canonical, version, digest) in entries {
-            cache.clock = cache.clock.wrapping_add(1);
-            let last_used = cache.clock;
-            cache.entries.insert(
-                canonical.to_path_buf(),
-                ReadIndex {
-                    version: FileVersion::from_cached_version(version),
-                    checkpoints: vec![Checkpoint { line: 1, offset: 0 }],
-                    last_used,
-                    complete_digest: Some(digest),
-                    read_progress: None,
-                    cached_digest_progress: None,
-                },
-            );
-        }
-        evict_old_indexes(&mut cache);
-    }
-
     /// Zero-syscall variant reusing the post-write [`FastStamp`] already
     /// captured by `write` or `patch`.
     pub(crate) fn remember_complete_digest_with_stamp(
@@ -1851,19 +1789,10 @@ mod tests {
     }
 
     #[test]
-    fn remember_complete_digest_from_cached_and_batched_work_without_disk_io() {
+    fn remember_complete_digest_with_stamp_works_without_disk_io() {
         let service = ReadService::default();
-        // Synthetic non-existent canonical paths prove zero syscalls are needed.
+        // Synthetic non-existent canonical path proves zero syscalls are needed.
         let p1 = PathBuf::from("/nonexistent/slim-zero-syscall-a.rs");
-        let p2 = PathBuf::from("/nonexistent/slim-zero-syscall-b.rs");
-        let p3 = PathBuf::from("/nonexistent/slim-zero-syscall-c.rs");
-        let v1 = crate::project_index::CachedFileVersion {
-            len: 12,
-            modified: Some(SystemTime::UNIX_EPOCH),
-            ctime: None,
-            dev_id: Some(1),
-            file_id: Some(101),
-        };
         let v2 = crate::project_index::CachedFileVersion {
             len: 24,
             modified: Some(SystemTime::UNIX_EPOCH),
@@ -1871,21 +1800,6 @@ mod tests {
             dev_id: Some(1),
             file_id: Some(102),
         };
-        let d1 = [0x11u8; 32];
-        let d2 = [0x22u8; 32];
-        let d3 = [0x33u8; 32];
-
-        service.remember_complete_digest_from_cached(&p1, &v1, d1);
-        assert_eq!(service.complete_digest(&p1), Some(d1));
-
-        service.remember_complete_digests_from_cached(&[
-            (p2.as_path(), &v2, d2),
-            (p3.as_path(), &v1, d3),
-        ]);
-        assert_eq!(service.complete_digest(&p2), Some(d2));
-        assert_eq!(service.complete_digest(&p3), Some(d3));
-
-        // Stamp-based variant (used right after write/patch) also needs zero syscalls.
         let stamp = FastStamp::from_cached_version(&v2);
         let d4 = [0x44u8; 32];
         service.remember_complete_digest_with_stamp(&p1, &stamp, d4);

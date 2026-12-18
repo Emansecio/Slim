@@ -135,13 +135,6 @@ impl RunGuards {
         self.admit_inner(call_id, prepared, true);
     }
 
-    /// Like [`admit`](Self::admit) for internal `codemode` calls: reads are not
-    /// shown directly to the model (`shown == false`), so bounded reads skip
-    /// synchronous disk line-counting on the async host thread.
-    pub(super) fn admit_codemode(&mut self, call_id: &str, prepared: &mut PreparedToolInvocation) {
-        self.admit_inner(call_id, prepared, false);
-    }
-
     fn admit_inner(
         &mut self,
         call_id: &str,

@@ -32,7 +32,7 @@ fn catalog_namespaces_tools_and_requires_explicit_resource_selection() {
     assert!(catalog
         .tools_for_mode(OperatingMode::Auto)
         .contains(&"mcp.server.read".to_owned()));
-    assert!(catalog.tools_for_mode(OperatingMode::Plan).is_empty());
+    assert!(catalog.tools_for_mode(OperatingMode::Auto).is_empty());
     assert!(catalog.selected_resources().is_empty());
     catalog.select_resource("file://one").expect("select");
     assert_eq!(catalog.selected_resources(), &["file://one".to_owned()]);
@@ -45,6 +45,6 @@ fn catalog_namespaces_tools_and_requires_explicit_resource_selection() {
         "mcp.server.read({})"
     );
     assert!(catalog
-        .call_tool(OperatingMode::Plan, "read", "{}")
+        .call_tool(OperatingMode::Auto, "read", "{}")
         .is_err());
 }

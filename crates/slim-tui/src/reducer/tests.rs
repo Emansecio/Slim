@@ -2,12 +2,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::{open_model_overlay, reduce, Action, Effect};
 use crate::api::{
-    LoginProvider, ModelAlias, OpenCodeCatalogSource, OpenCodeModelView, ReasoningEffort,
-    UiCommand, UiEvent,
+    LoginProvider, ModelAlias, OpenCodeModelView, ReasoningEffort, UiCommand, UiEvent,
 };
 use crate::app::{
-    ActivityPhase, AppState, CancellationPhase, ConfirmedSetting, FrameClock, LoginStage,
-    NotificationPriority, RunOutcomeKind,
+    ActivityPhase, AppState, CancellationPhase, FrameClock, LoginStage, NotificationPriority,
+    RunOutcomeKind,
 };
 use crate::app::{EffortTarget, ModelOverlay, ModelRow};
 
@@ -352,102 +351,6 @@ fn clipboard_image_failures_are_visible_notifications() {
     );
 }
 
-#[test]
-fn opencode_models_refresh_and_select_dynamic_catalog() {
-    let mut state = AppState::new();
-    state.auth_provider = Some(LoginProvider::OpenCodeGo);
-    state.authenticated = true;
-    state.composer.insert_text("/models");
-
-    let effects = reduce(&mut state, Action::Key(enter()));
-
-    assert!(effects.contains(&Effect::Send(UiCommand::RefreshOpenCodeModels)));
-    assert!(effects.contains(&Effect::Send(UiCommand::RefreshClinePassModels)));
-    assert!(effects.contains(&Effect::Send(UiCommand::RefreshCommandCodeModels)));
-    assert!(state.model_overlay.is_some());
-    reduce(
-        &mut state,
-        Action::UiEventReceived(UiEvent::OpenCodeCatalogLoaded {
-            models: vec![
-                OpenCodeModelView {
-                    id: "deepseek-v4-flash".into(),
-                    name: "DeepSeek V4 Flash".into(),
-                    context_window_tokens: 1_000_000,
-                    max_output_tokens: 384_000,
-                    reasoning_levels: vec![ReasoningEffort::Low, ReasoningEffort::High],
-                    accepts_images: false,
-                },
-                OpenCodeModelView {
-                    id: "glm-5.3".into(),
-                    name: "GLM 5.3".into(),
-                    context_window_tokens: 202_752,
-                    max_output_tokens: 131_072,
-                    reasoning_levels: vec![ReasoningEffort::Low, ReasoningEffort::High],
-                    accepts_images: false,
-                },
-            ],
-            source: OpenCodeCatalogSource::Live,
-        }),
-    );
-    // Filter down to the OpenCode group and select GLM.
-    for character in "glm".chars() {
-        reduce(
-            &mut state,
-            Action::Key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE)),
-        );
-    }
-
-    // Group headers are rows, so counting Downs is not stable once other
-    // groups also match the filter (ClinePass ships its own `glm-5.3`).
-    // Position on the Go catalog row explicitly.
-    let rows = state
-        .model_overlay
-        .clone()
-        .expect("overlay")
-        .rows(&state.model_catalogs());
-    let target = rows
-        .iter()
-        .position(|row| {
-            matches!(row, ModelRow::Catalog(index)
-                if state.open_code_models[*index].id == "glm-5.3")
-        })
-        .expect("glm-5.3 in the OpenCode Go group");
-    for _ in 0..target {
-        reduce(
-            &mut state,
-            Action::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
-        );
-    }
-    assert_eq!(
-        state.model_overlay.as_ref().expect("overlay").selected,
-        target
-    );
-
-    // The catalog levels are visible and adjustable in the model picker.
-    let choice = rows[target]
-        .choice(&state.model_catalogs())
-        .expect("catalog choice");
-    assert_eq!(
-        choice.levels,
-        &[ReasoningEffort::Low, ReasoningEffort::High]
-    );
-    assert_eq!(
-        state
-            .model_overlay
-            .as_ref()
-            .expect("overlay")
-            .pending_effort(&choice, state.effort),
-        ReasoningEffort::High,
-        "the session effort is the initial selection"
-    );
-    // One confirmation sends model + effort together.
-    let effects = reduce(&mut state, Action::Key(enter()));
-    assert!(effects.contains(&Effect::Send(UiCommand::SetOpenCodeModel {
-        model: "glm-5.3".into(),
-        effort: ReasoningEffort::High,
-    })));
-    assert!(state.effort_overlay.is_none());
-}
 
 /// Positions the model overlay on the row matched by `predicate`, because
 /// group headers are rows and counting Downs is brittle.
@@ -711,36 +614,6 @@ fn model_overlay_lists_open_design_as_its_own_group() {
     );
 }
 
-#[test]
-fn textual_model_command_selects_command_code_model() {
-    let mut state = AppState::new();
-    state.auth_provider = Some(LoginProvider::CommandCode);
-    state.authenticated = true;
-    state
-        .composer
-        .insert_text("/model deepseek/deepseek-v4.1-flash");
-    let effects = reduce(&mut state, Action::Key(enter()));
-    assert!(!effects.iter().any(|e| matches!(e, Effect::Send(_))));
-    assert_eq!(
-        state.effort_overlay.as_ref().unwrap().levels(),
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::High,
-            ReasoningEffort::Max
-        ]
-    );
-    reduce(
-        &mut state,
-        Action::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
-    );
-    let effects = reduce(&mut state, Action::Key(enter()));
-    assert!(
-        effects.contains(&Effect::Send(UiCommand::SetCommandCodeModel {
-            model: "deepseek/deepseek-v4.1-flash".into(),
-            effort: ReasoningEffort::Max,
-        }))
-    );
-}
 
 #[test]
 fn gateway_picker_preserves_effort_and_escape_discards_inline_choice() {
@@ -1228,50 +1101,7 @@ fn ctrl_c_idle_with_draft_clears_before_exit() {
     assert!(second.contains(&Effect::Send(UiCommand::Shutdown)));
 }
 
-#[test]
-fn backtab_cycles_mode_through_boundary() {
-    let mut state = AppState::new();
-    let effects = reduce(
-        &mut state,
-        Action::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE)),
-    );
-    assert!(effects.contains(&Effect::Send(UiCommand::SetMode(
-        slim_core::OperatingMode::ReadOnly
-    ))));
-}
 
-#[test]
-fn alt_tab_cycles_mode_like_shift_tab() {
-    for (from, expected) in [
-        (
-            slim_core::OperatingMode::Auto,
-            slim_core::OperatingMode::ReadOnly,
-        ),
-        (
-            slim_core::OperatingMode::ReadOnly,
-            slim_core::OperatingMode::Plan,
-        ),
-        (
-            slim_core::OperatingMode::Plan,
-            slim_core::OperatingMode::Code,
-        ),
-        (
-            slim_core::OperatingMode::Code,
-            slim_core::OperatingMode::Auto,
-        ),
-    ] {
-        let mut state = AppState::new();
-        state.mode = from;
-        let effects = reduce(
-            &mut state,
-            Action::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::ALT)),
-        );
-        assert!(
-            effects.contains(&Effect::Send(UiCommand::SetMode(expected))),
-            "{from:?} via Alt+Tab"
-        );
-    }
-}
 
 #[test]
 fn mode_switch_is_refused_while_a_run_is_active() {
@@ -1288,40 +1118,7 @@ fn mode_switch_is_refused_while_a_run_is_active() {
     }
 }
 
-#[test]
-fn mode_slash_command_accepts_explicit_modes() {
-    let mut state = AppState::new();
-    state.composer.insert_text("/mode plan");
-    let effects = reduce(&mut state, Action::Key(enter()));
-    assert!(effects.contains(&Effect::Send(UiCommand::SetMode(
-        slim_core::OperatingMode::Plan
-    ))));
 
-    let mut state = AppState::new();
-    state.composer.insert_text("/mode code");
-    let effects = reduce(&mut state, Action::Key(enter()));
-    assert!(effects.contains(&Effect::Send(UiCommand::SetMode(
-        slim_core::OperatingMode::Code
-    ))));
-
-    let mut state = AppState::new();
-    state.composer.insert_text("/mode bogus");
-    let effects = reduce(&mut state, Action::Key(enter()));
-    assert!(!effects
-        .iter()
-        .any(|effect| matches!(effect, Effect::Send(UiCommand::SetMode(_)))));
-}
-
-#[test]
-fn mode_slash_command_cycles_like_shift_tab() {
-    let mut state = AppState::new();
-    state.composer.insert_text("/mode");
-    let effects = reduce(&mut state, Action::Key(enter()));
-    assert!(effects.contains(&Effect::Send(UiCommand::SetMode(
-        slim_core::OperatingMode::ReadOnly
-    ))));
-    assert!(state.composer.payload().is_empty());
-}
 
 #[test]
 fn model_picker_survives_an_empty_result() {
@@ -2222,32 +2019,6 @@ fn todo_dock_preference_survives_todo_updates() {
     assert_eq!(state.todo_dock_user_preference, Some(false));
 }
 
-#[test]
-fn confirmed_setting_records_effective_changes_only() {
-    let mut state = AppState::new();
-    state.clock.elapsed_ms = 10;
-    state.apply_event(UiEvent::ModeChanged {
-        mode: slim_core::OperatingMode::Auto,
-    });
-    assert!(state.confirmed_setting.is_none());
-    state.apply_event(UiEvent::ModeChanged {
-        mode: slim_core::OperatingMode::ReadOnly,
-    });
-    assert_eq!(state.confirmed_setting, Some((ConfirmedSetting::Mode, 10)));
-    state.clock.elapsed_ms = 20;
-    state.apply_event(UiEvent::EffortChanged {
-        effort: ReasoningEffort::Low,
-    });
-    assert_eq!(
-        state.confirmed_setting,
-        Some((ConfirmedSetting::Effort, 20))
-    );
-    state.clock.elapsed_ms = 30;
-    state.apply_event(UiEvent::ModelChanged {
-        model: "gpt-5.6-terra".into(),
-    });
-    assert_eq!(state.confirmed_setting, Some((ConfirmedSetting::Model, 30)));
-}
 
 #[test]
 fn notification_coalescing_preserves_priority_and_history() {

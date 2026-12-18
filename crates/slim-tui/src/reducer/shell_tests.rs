@@ -50,15 +50,6 @@ fn bang_command_runs_in_auto_mode_and_clears_the_draft() {
     assert!(!sends_prompt(&effects), "a ! command is never a model turn");
 }
 
-#[test]
-fn code_mode_runs_user_commands_like_auto() {
-    let mut state = ready(OperatingMode::Code);
-    let effects = submit(&mut state, "!echo code");
-    assert_eq!(shell_commands(&effects), [(1, "echo code")]);
-    let mut state = ready(OperatingMode::Code);
-    let effects = submit(&mut state, "!& echo background");
-    assert!(effects.iter().any(|e| matches!(e, Effect::Send(UiCommand::RunBackgroundShell { command }) if command == "echo background")));
-}
 
 #[test]
 fn bang_command_does_not_need_a_connected_provider() {
@@ -69,16 +60,6 @@ fn bang_command_does_not_need_a_connected_provider() {
     assert!(state.composer.is_empty());
 }
 
-#[test]
-fn other_modes_refuse_locally_and_keep_the_draft() {
-    for mode in [OperatingMode::ReadOnly, OperatingMode::Plan] {
-        let mut state = ready(mode);
-        let effects = submit(&mut state, "!rm -rf build");
-        assert!(shell_commands(&effects).is_empty(), "{mode:?}");
-        assert_eq!(state.composer.payload(), "!rm -rf build");
-        assert!(state.user_shell.is_none());
-    }
-}
 
 #[test]
 fn double_bang_is_a_literal_prompt_and_bare_bang_shows_usage() {

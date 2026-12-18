@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crossterm::cursor::{Hide, SetCursorStyle};
-use crossterm::event::{EnableBracketedPaste, EnableFocusChange, EnableMouseCapture};
+use crossterm::event::{EnableBracketedPaste, EnableFocusChange};
 use crossterm::queue;
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen};
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -82,7 +82,10 @@ fn queue_entry_sequence<W: Write>(
         EnableFocusChange
     )?;
     if mouse {
-        queue!(writer, EnableMouseCapture)?;
+        // Button-event + drag + SGR extended coordinates only (omits ?1003h
+        // any-motion hover tracking, which wakes the UI loop at 60-120 Hz on
+        // mouse movement even though hover events are ignored).
+        writer.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
         on_mouse_queued();
     }
     queue!(writer, SetCursorStyle::BlinkingBar, Hide)?;

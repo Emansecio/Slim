@@ -6,7 +6,6 @@ pub mod context;
 pub mod events;
 pub mod interaction;
 pub mod mcp;
-pub mod memory;
 pub mod model;
 pub mod process;
 pub mod project_index;

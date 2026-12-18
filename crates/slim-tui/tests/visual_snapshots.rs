@@ -275,9 +275,9 @@ fn scenes() -> Vec<(&'static str, AppState, u16, u16)> {
         false,
     ));
     let mut read_only = session(false);
-    read_only.mode = OperatingMode::ReadOnly;
+    read_only.mode = OperatingMode::Auto;
     let mut plan = session(false);
-    plan.mode = OperatingMode::Plan;
+    plan.mode = OperatingMode::Auto;
     // The turn marker follows how the turn ended.
     let ended = |lifecycle| {
         let mut state = connected();

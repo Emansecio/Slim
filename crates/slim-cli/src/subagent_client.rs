@@ -4,24 +4,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use slim_core::provider::{
-    AnthropicAdapter, ClinePassAdapter, CommandCodeAdapter, DevinAdapter, HttpProviderClient,
-    OpenAiCodexAdapter, OpenAiCompatibleAdapter, OpenCodeGoAdapter, OpenCodeZenAdapter,
-    OpenDesignAdapter, ProviderConfig, ProviderKind, ProviderTimeouts, XaiAdapter,
-};
+use slim_core::provider::{HttpProviderClient, ProviderKind, ProviderTimeouts};
 use slim_core::runtime::{
     prepare_subagent_worktree, run_subagent_with_client, SubagentClientFactory,
     SubagentClientRunOutcome, SubagentRunArgs, SubagentRuntimeContext,
 };
 
+use crate::bound_adapter::{AdapterBuildSpec, BoundProviderAdapter};
 use crate::cli::{default_provider_endpoint, default_provider_model};
 use crate::codex_catalog::{should_fetch_live_codex_catalog, CodexCatalog};
 use crate::config::{canonical_provider_key, parse_provider_key, SubagentDefaultConfig};
 use crate::fast_client::resolve_fast_provider_auth_async;
-use crate::headless::{
-    command_code_zero_data_retention, devin_entry, known_model_context_window,
-    resolve_max_output_tokens,
-};
+use crate::headless::{known_model_context_window, resolve_max_output_tokens};
 
 pub(crate) struct CliSubagentClientFactory {
     config: Arc<RwLock<SubagentDefaultConfig>>,
@@ -147,119 +141,31 @@ impl SubagentClientFactory for CliSubagentClientFactory {
             }
 
             let timeouts = ProviderTimeouts::production(timeout);
-            use crate::bound_adapter::BoundProviderAdapter;
-
-            let adapter_res: Result<BoundProviderAdapter, slim_core::ProviderError> = match kind {
-                ProviderKind::OpenAiCompatible => {
-                    let config = ProviderConfig::openai(endpoint, model, auth.api_key)
-                        .with_max_output_tokens(max_output_tokens);
-                    OpenAiCompatibleAdapter::new(config)
-                        .map(|a| BoundProviderAdapter::OpenAiCompatible(Box::new(a)))
+            let cwd = if kind == ProviderKind::AntigravityCli {
+                match prepare_subagent_worktree(&ctx, &mut args).await {
+                    Ok(cwd) => Some(cwd),
+                    Err(err) => return SubagentClientRunOutcome::Done(Err(err)),
                 }
-                ProviderKind::OpenAiCodex => {
-                    let Some(account_id) = auth.account_id.filter(|id| !id.is_empty()) else {
-                        return SubagentClientRunOutcome::FallbackToParent {
-                            reason: "conta OAuth do Codex sem account_id".to_owned(),
-                            args,
-                        };
-                    };
-                    let config =
-                        ProviderConfig::openai_codex(endpoint, model, auth.api_key, account_id)
-                            .with_max_output_tokens(max_output_tokens);
-                    OpenAiCodexAdapter::new(config)
-                        .map(|a| BoundProviderAdapter::OpenAiCodex(Box::new(a.with_fast_mode(codex_fast))))
-                }
-                ProviderKind::Anthropic => {
-                    let config = if auth.oauth {
-                        ProviderConfig::anthropic_oauth(endpoint, model, auth.api_key)
-                    } else {
-                        ProviderConfig::anthropic(endpoint, model, auth.api_key)
-                    }
-                    .with_max_output_tokens(max_output_tokens);
-                    AnthropicAdapter::new(config)
-                        .map(|a| BoundProviderAdapter::Anthropic(Box::new(a.with_fast_mode(anthropic_fast))))
-                }
-                ProviderKind::OpenCodeGo => {
-                    OpenCodeGoAdapter::new(&endpoint, &model, &auth.api_key, None).map(|a| {
-                        BoundProviderAdapter::OpenCodeGo(Box::new(
-                            a.with_max_output_tokens(max_output_tokens),
-                        ))
-                    })
-                }
-                ProviderKind::OpenCodeZen => {
-                    OpenCodeZenAdapter::new(&endpoint, &model, &auth.api_key, None).map(|a| {
-                        BoundProviderAdapter::OpenCodeZen(Box::new(
-                            a.with_max_output_tokens(max_output_tokens),
-                        ))
-                    })
-                }
-                ProviderKind::ClinePass => {
-                    ClinePassAdapter::new(&endpoint, &model, &auth.api_key, None).map(|a| {
-                        BoundProviderAdapter::ClinePass(Box::new(
-                            a.with_max_output_tokens(max_output_tokens),
-                        ))
-                    })
-                }
-                ProviderKind::CommandCode => {
-                    CommandCodeAdapter::new(&endpoint, &model, &auth.api_key, None).map(|a| {
-                        BoundProviderAdapter::CommandCode(Box::new(
-                            a.with_max_output_tokens(max_output_tokens)
-                                .with_zero_data_retention(command_code_zero_data_retention()),
-                        ))
-                    })
-                }
-                ProviderKind::Xai => XaiAdapter::new(&endpoint, &model, &auth.api_key, None).map(
-                    |a| {
-                        BoundProviderAdapter::Xai(Box::new(
-                            a.with_max_output_tokens(max_output_tokens),
-                        ))
-                    },
-                ),
-                ProviderKind::OpenDesign => {
-                    OpenDesignAdapter::new(&endpoint, &model, &auth.api_key, None).map(|a| {
-                        BoundProviderAdapter::OpenDesign(Box::new(
-                            a.with_max_output_tokens(max_output_tokens),
-                        ))
-                    })
-                }
-                ProviderKind::Devin => DevinAdapter::new(&endpoint, &model, &auth.api_key, None)
-                    .and_then(|a| {
-                        let a = a.with_max_output_tokens(max_output_tokens);
-                        if let Some(entry) = devin_entry(&model) {
-                            a.with_catalog_entry(&entry)
-                        } else {
-                            Ok(a)
-                        }
-                    })
-                    .map(|a| BoundProviderAdapter::Devin(Box::new(a))),
-                ProviderKind::AntigravityCli => {
-                    let child_cwd = match prepare_subagent_worktree(&ctx, &mut args).await {
-                        Ok(cwd) => cwd,
-                        Err(err) => return SubagentClientRunOutcome::Done(Err(err)),
-                    };
-                    let cred = match slim_core::provider::AntigravityCliAdapter::credential_from_api_key(
-                        &auth.api_key,
-                    ) {
-                        Ok(cred) => cred,
-                        Err(reason) => {
-                            return SubagentClientRunOutcome::FallbackToParent { reason, args };
-                        }
-                    };
-                    let config = ProviderConfig::openai(endpoint, model, "")
-                        .with_max_output_tokens(max_output_tokens);
-                    let adapter =
-                        slim_core::provider::AntigravityCliAdapter::new(config, cred, child_cwd);
-                    Ok(BoundProviderAdapter::AntigravityCli(Box::new(adapter)))
-                }
-                ProviderKind::QoderCli => {
-                    let config = ProviderConfig::openai(endpoint, model, "")
-                        .with_max_output_tokens(max_output_tokens);
-                    let adapter =
-                        slim_core::provider::QoderCliAdapter::new(config, Some(auth.api_key));
-                    Ok(BoundProviderAdapter::QoderCli(Box::new(adapter)))
-                }
+            } else {
+                None
             };
-            let adapter = match adapter_res {
+            let adapter = match BoundProviderAdapter::build(AdapterBuildSpec {
+                kind,
+                endpoint,
+                model,
+                api_key: auth.api_key,
+                account_id: auth.account_id,
+                oauth: auth.oauth,
+                max_output_tokens,
+                effort: None,
+                system_prompt: None,
+                thinking_display: None,
+                codex_fast,
+                anthropic_fast,
+                ephemeral: false,
+                cwd,
+                provider_session_id: None,
+            }) {
                 Ok(adapter) => adapter,
                 Err(err) => {
                     return SubagentClientRunOutcome::FallbackToParent {

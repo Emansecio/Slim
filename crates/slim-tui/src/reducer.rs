@@ -566,7 +566,6 @@ pub const COMMAND_GROUPS: &[(&str, &[&str])] = &[
             "/session",
             "/diagnostics",
             "/jobs",
-            "/memory",
         ],
     ),
 ];
@@ -616,7 +615,6 @@ pub fn palette_description(command: &str) -> &'static str {
         "/session" => "árvore da sessão",
         "/diagnostics" => "tempos do provedor",
         "/retry" => "retomar conexão pausada",
-        "/memory" => "memória durável do projeto",
         _ => "",
     }
 }
@@ -1842,61 +1840,6 @@ fn split_command_words(input: &str) -> Result<Vec<String>, &'static str> {
 }
 
 /// `/mcp <args>` forms: `add <name> <command> [args…] [--global]`,
-fn parse_memory_args(
-    state: &mut AppState,
-    args: &str,
-    effects: &mut Vec<Effect>,
-    keep_draft: &mut bool,
-) {
-    const USAGE: &str =
-        "Uso: /memory [list] · /memory add [command|convention|architecture|gotcha] TEXTO · /memory rm ID · /memory clear";
-    let trimmed = args.trim();
-    if trimmed.is_empty() || trimmed == "list" {
-        effects.push(Effect::Send(UiCommand::MemoryList));
-        return;
-    }
-    if trimmed == "clear" {
-        effects.push(Effect::Send(UiCommand::MemoryClear));
-        return;
-    }
-    if let Some(rest) = trimmed.strip_prefix("add ") {
-        let rest = rest.trim();
-        if rest.is_empty() {
-            state.push_notification(USAGE.into());
-            *keep_draft = true;
-            return;
-        }
-        let mut split = rest.splitn(2, char::is_whitespace);
-        let first = split.next().unwrap_or_default();
-        let tail = split.next().unwrap_or_default().trim();
-        let (kind, text) = if slim_core::memory::MemoryKind::parse_str(first).is_some() {
-            if tail.is_empty() {
-                state.push_notification(USAGE.into());
-                *keep_draft = true;
-                return;
-            }
-            (first.to_ascii_lowercase(), tail.to_owned())
-        } else {
-            ("convention".to_owned(), rest.to_owned())
-        };
-        effects.push(Effect::Send(UiCommand::MemoryAdd { kind, text }));
-        return;
-    }
-    for prefix in ["rm ", "remove ", "del "] {
-        if let Some(id) = trimmed.strip_prefix(prefix) {
-            let id = id.trim();
-            if id.is_empty() {
-                state.push_notification(USAGE.into());
-                *keep_draft = true;
-            } else {
-                effects.push(Effect::Send(UiCommand::MemoryRemove { id: id.to_owned() }));
-            }
-            return;
-        }
-    }
-    state.push_notification(USAGE.into());
-    *keep_draft = true;
-}
 
 /// `add <name> --url <url> [--global]`, `remove|rm <name>`,
 /// `reconnect|disconnect <name>`, `enable|disable <name>`,
@@ -2346,25 +2289,7 @@ fn submit_composer(state: &mut AppState) -> Vec<Effect> {
             }
         }
         _ if command == "/mode" || command.starts_with("/mode ") => {
-            let mode = match command.strip_prefix("/mode").unwrap_or_default().trim() {
-                "" => Some(cycle_mode(state.mode)),
-                "auto" => Some(slim_core::OperatingMode::Auto),
-                "read-only" | "readonly" => Some(slim_core::OperatingMode::ReadOnly),
-                "plan" => Some(slim_core::OperatingMode::Plan),
-                "code" => Some(slim_core::OperatingMode::Code),
-                _ => None,
-            };
-            if state.working {
-                state.push_notification(
-                    "Aguarde ou cancele a execução antes de trocar o modo".into(),
-                );
-                keep_draft = true;
-            } else if let Some(mode) = mode {
-                effects.push(Effect::Send(UiCommand::SetMode(mode)));
-            } else {
-                state.push_notification("Uso: /mode auto|read-only|plan|code".into());
-                keep_draft = true;
-            }
+            state.push_notification("Slim opera exclusivamente em modo autônomo (Auto).".into());
             state.revisions.status += 1;
         }
         _ if command == "/image" || command.starts_with("/image ") => {
@@ -2418,15 +2343,6 @@ fn submit_composer(state: &mut AppState) -> Vec<Effect> {
             parse_mcp_args(
                 state,
                 command.trim_start_matches("/mcp "),
-                &mut effects,
-                &mut keep_draft,
-            );
-            state.revisions.status += 1;
-        }
-        _ if command == "/memory" || command.starts_with("/memory ") => {
-            parse_memory_args(
-                state,
-                command.strip_prefix("/memory").unwrap_or_default().trim(),
                 &mut effects,
                 &mut keep_draft,
             );

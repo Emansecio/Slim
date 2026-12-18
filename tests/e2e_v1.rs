@@ -37,7 +37,7 @@ fn fake_v1_flow_covers_headless_core_and_tui_contracts() {
 
     let plan_result = run_fake_headless(HeadlessRequest {
         prompt: "plan workspace".into(),
-        mode: OperatingMode::Plan,
+        mode: OperatingMode::Auto,
     });
     assert_eq!(plan_result.code, ExitCode::ApprovalRequired);
 

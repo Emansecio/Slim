@@ -27,15 +27,6 @@ pub(super) fn tool_call_slots(call: &ProviderToolCall) -> usize {
     }
 }
 
-pub(super) fn tool_call_slots_value(name: &str, arguments: &Value) -> usize {
-    if matches!(name, "write" | "patch") && arguments.get("then_run").is_some_and(Value::is_object)
-    {
-        2
-    } else {
-        1
-    }
-}
-
 pub(super) fn mark_cancelled_tool_outcome(outcome: &mut ToolExecutionOutcome) {
     outcome.result.success = false;
     if let Some(fused_shell) = outcome.receipt.fused_shell.as_mut() {
@@ -149,16 +140,14 @@ pub(super) fn is_serial_barrier_in_context(
         return !is_readonly_mcp_call(&prepared.name, parsed_args, mcp);
     }
     if prepared.name == "subagent" {
+        // Subagents always spawn in the background without blocking the parent batch.
+        return false;
+    }
+    if prepared.name == "subagent_control" {
         if let Some(args) = parsed_args {
-            let readonly = args
-                .get("readonly")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let background = args
-                .get("background")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            return !(readonly || background);
+            if args.get("action").and_then(Value::as_str) == Some("status") {
+                return false;
+            }
         }
     }
     is_serial_barrier(prepared)
@@ -194,17 +183,6 @@ fn schedule_path(path: &Path) -> Cow<'_, Path> {
     {
         Cow::Borrowed(path)
     }
-}
-
-pub(super) fn mutation_path_key(prepared: &PreparedToolInvocation) -> Option<String> {
-    prepared
-        .target_paths
-        .first()
-        .map(|path| schedule_key(&crate::tools::path_identity(path)))
-}
-
-pub(super) fn schedule_key_for_path(path: &Path) -> String {
-    schedule_key(&crate::tools::path_identity(path))
 }
 
 pub(super) fn mutation_path_keys(prepared: &PreparedToolInvocation) -> Vec<String> {
@@ -851,10 +829,6 @@ mod tests {
         for (barrier_name, barrier_args) in [
             ("shell_job", json!({"action": "wait", "job_id": "shell-1"})),
             ("subagent_control", json!({"action": "wait", "id": "sub-1"})),
-            (
-                "subagent",
-                json!({"role": "coder", "prompt": "edit out.txt"}),
-            ),
         ] {
             let calls = vec![
                 ProviderToolCall {

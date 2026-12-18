@@ -1247,11 +1247,13 @@ fn prepare_tui_in(
         None => crate::config::load_layered(),
     }
     .map_err(|error| TuiError::new(ExitCode::Internal, format!("config error: {error}")))?;
-    // The project slim.toml comes from the workspace (the process directory
-    // when none is given); its endpoint override follows the project MCP trust
-    // decision.
+    let workspace_trusted = parsed.trust_project
+        || workspace
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .is_some_and(|dir| crate::is_workspace_trusted(&dir));
     let trust_notice = layered_config
-        .has_untrusted_project_endpoint(parsed.trust_project)
+        .has_untrusted_project_endpoint(workspace_trusted)
         .then_some("project endpoint override ignored (workspace not trusted)")
         .map(str::to_owned);
     let timeout = resolve_timeout_secs(layered_config.timeout_secs).map_err(|error| {
@@ -1272,7 +1274,7 @@ fn prepare_tui_in(
         .or_else(|| std::env::var("SLIM_ENDPOINT").ok())
         .or_else(|| {
             layered_config
-                .effective_endpoint(parsed.trust_project)
+                .effective_endpoint(workspace_trusted)
                 .map(str::to_owned)
         });
     let explicit_model = parsed.model.or_else(|| std::env::var("SLIM_MODEL").ok());
@@ -2473,11 +2475,6 @@ pub fn spawn_embedded_runtime_deferred_with_extras(
     {
         startup.options.adaptive_reasoning = Some(true);
     }
-    if startup.options.stable_tool_envelope.is_none()
-        && std::env::var_os("SLIM_STABLE_TOOL_ENVELOPE").is_none()
-    {
-        startup.options.stable_tool_envelope = Some(true);
-    }
     if extras.stable_tool_envelope.is_some() {
         startup.options.stable_tool_envelope = extras.stable_tool_envelope;
     } else if startup.options.stable_tool_envelope.is_none()
@@ -3590,15 +3587,6 @@ pub(crate) fn antigravity_prewarm_tools_for(
     slim_core::provider::parse_antigravity_tool_definitions(&defs)
 }
 
-#[cfg(test)]
-pub(crate) fn default_antigravity_prewarm_tools() -> Vec<slim_core::provider::McpToolDefinition> {
-    static DEFAULT_TOOLS: std::sync::OnceLock<Vec<slim_core::provider::McpToolDefinition>> =
-        std::sync::OnceLock::new();
-    DEFAULT_TOOLS
-        .get_or_init(|| antigravity_prewarm_tools_for(slim_core::OperatingMode::Auto, false))
-        .clone()
-}
-
 pub(crate) fn agy_credential_from_oauth(
     cred: &OAuthCredential,
 ) -> slim_core::provider::AgyCredential {
@@ -3726,13 +3714,7 @@ pub fn prewarm_provider_with_flags(
             slim_core::runtime::prewarm_workspace_context(&ws_cwd);
         });
     }
-    if matches!(
-        mode,
-        slim_core::OperatingMode::Code | slim_core::OperatingMode::Auto
-    ) {
-        let subagents_enabled = mode == slim_core::OperatingMode::Code;
-        slim_core::runtime::prewarm_codemode_with_flags(subagents_enabled);
-    }
+    let _ = mode;
     rt.spawn(async move {
         let connect = slim_core::provider::PRODUCTION_CONNECT_TIMEOUT;
         match provider.as_str() {
@@ -5743,7 +5725,7 @@ fn run_worker(
                                         model: resolved_model.clone(),
                                         api_key,
                                         account_id: None,
-                                        timeout: Duration::from_secs(120),
+                                        timeout: startup.timeout,
                                     },
                                     None,
                                 )),
@@ -5762,7 +5744,7 @@ fn run_worker(
                                             model: resolved_model.clone(),
                                             api_key: credential.access,
                                             account_id: credential.account_id,
-                                            timeout: Duration::from_secs(120),
+                                            timeout: startup.timeout,
                                         },
                                         None,
                                     )),
@@ -5896,7 +5878,7 @@ fn run_worker(
                                     model: resolved_model.clone(),
                                     api_key,
                                     account_id: None,
-                                    timeout: Duration::from_secs(120),
+                                    timeout: startup.timeout,
                                 });
                                 startup.oauth_session = None;
                                 let _ = sink.send(UiEvent::AuthStateChanged {
@@ -6954,16 +6936,6 @@ fn run_worker(
                     &sink,
                     request_id,
                 ),
-                UiCommand::MemoryList
-                | UiCommand::MemoryAdd { .. }
-                | UiCommand::MemoryRemove { .. }
-                | UiCommand::MemoryClear => {
-                    let _ = handle_memory_command(
-                        startup.options.workspace_root.as_deref(),
-                        &sink,
-                        &command,
-                    );
-                }
             }
         }
         if let Some(subagents) = subagents.as_ref() {
@@ -7297,8 +7269,6 @@ fn dispatch_pending_command(
             sink.send_control(UiEvent::Shutdown);
             return true;
         }
-        Some(ref command)
-            if handle_memory_command(run.workspace_root.as_deref(), sink, command) => {}
         Some(_) => {}
     }
     false
@@ -7352,90 +7322,6 @@ fn handle_subagent_command(startup: &TuiStartup, command: &UiCommand, sink: &Eve
         return true;
     }
     false
-}
-
-fn handle_memory_command(
-    workspace_root: Option<&Path>,
-    sink: &EventSink,
-    command: &UiCommand,
-) -> bool {
-    let Some(cwd) = workspace_root else {
-        if matches!(
-            command,
-            UiCommand::MemoryList
-                | UiCommand::MemoryAdd { .. }
-                | UiCommand::MemoryRemove { .. }
-                | UiCommand::MemoryClear
-        ) {
-            let _ = sink.send(UiEvent::Notification {
-                message: "Workspace indisponível para memória do projeto.".into(),
-            });
-            return true;
-        }
-        return false;
-    };
-    let message = match command {
-        UiCommand::MemoryList => {
-            let mem = slim_core::memory::load_project_memory(cwd);
-            if mem.entries.is_empty() {
-                "Nenhuma memória salva para este projeto. Use /memory add TEXTO.".to_owned()
-            } else {
-                let mut lines = vec![format!(
-                    "Memória do projeto ({}/{}):",
-                    mem.entries.len(),
-                    slim_core::memory::MAX_MEMORY_ENTRIES
-                )];
-                for entry in mem.entries {
-                    let src = match entry.source {
-                        slim_core::memory::MemorySource::User => "manual",
-                        slim_core::memory::MemorySource::Auto => "auto",
-                    };
-                    lines.push(format!(
-                        "- [{}] {} ({}, {}x): {}",
-                        entry.id,
-                        entry.kind.as_str(),
-                        src,
-                        entry.hits,
-                        entry.text
-                    ));
-                }
-                lines.join("\n")
-            }
-        }
-        UiCommand::MemoryAdd { kind, text } => {
-            match slim_core::memory::MemoryKind::parse_str(kind) {
-                Some(parsed) => match slim_core::memory::add_memory_entry(
-                    cwd,
-                    parsed,
-                    text,
-                    slim_core::memory::MemorySource::User,
-                ) {
-                    Ok(entry) => format!(
-                        "Memória salva [{}] ({}): {}",
-                        entry.id,
-                        entry.kind.as_str(),
-                        entry.text
-                    ),
-                    Err(error) => format!("Não foi possível salvar memória: {error}"),
-                },
-                None => format!(
-                    "Tipo de memória desconhecido \"{kind}\". Use command, convention, architecture ou gotcha."
-                ),
-            }
-        }
-        UiCommand::MemoryRemove { id } => match slim_core::memory::remove_memory_entry(cwd, id) {
-            Ok(removed) => format!("Memória removida [{}]: {}", removed.id, removed.text),
-            Err(error) => error,
-        },
-        UiCommand::MemoryClear => match slim_core::memory::clear_project_memory(cwd) {
-            Ok(0) => "Nenhuma memória para limpar neste projeto.".to_owned(),
-            Ok(n) => format!("{n} memória(s) do projeto removida(s)."),
-            Err(error) => format!("Não foi possível limpar memória: {error}"),
-        },
-        _ => return false,
-    };
-    let _ = sink.send(UiEvent::Notification { message });
-    true
 }
 
 fn service_pending_command(
@@ -7765,165 +7651,29 @@ fn associate_projected_run_with_scope(event: UiEvent, run_id: u64, scope: &str) 
     }
 }
 
-fn namespace_projected_ids(event: UiEvent, scope: &str) -> UiEvent {
-    let identity = |batch_id: ToolBatchId, call_id: ToolCallId| {
-        (
-            ToolBatchId(format!("{scope}:{}", batch_id.0).into()),
-            ToolCallId(format!("{scope}:{}", call_id.0).into()),
-        )
+fn namespace_projected_ids(mut event: UiEvent, scope: &str) -> UiEvent {
+    let prefix_tool = |batch_id: &mut ToolBatchId, call_id: &mut ToolCallId| {
+        *batch_id = ToolBatchId(format!("{scope}:{}", batch_id.0).into());
+        *call_id = ToolCallId(format!("{scope}:{}", call_id.0).into());
     };
-    let interaction_identity = |request_id: InteractionRequestId| {
-        InteractionRequestId(format!("{scope}:{}", request_id.0).into())
+    let prefix_req = |request_id: &mut InteractionRequestId| {
+        *request_id = InteractionRequestId(format!("{scope}:{}", request_id.0).into());
     };
-    match event {
-        UiEvent::ToolStarted {
-            batch_id,
-            call_id,
-            name,
-            arguments_summary,
-        } => {
-            let (batch_id, call_id) = identity(batch_id, call_id);
-            UiEvent::ToolStarted {
-                batch_id,
-                call_id,
-                name,
-                arguments_summary,
-            }
-        }
-        UiEvent::ToolProgress {
-            batch_id,
-            call_id,
-            name,
-            preview,
-            content_handle,
-        } => {
-            let (batch_id, call_id) = identity(batch_id, call_id);
-            UiEvent::ToolProgress {
-                batch_id,
-                call_id,
-                name,
-                preview,
-                content_handle,
-            }
-        }
-        UiEvent::ToolOutput {
-            batch_id,
-            call_id,
-            name,
-            output,
-            content_handle,
-        } => {
-            let (batch_id, call_id) = identity(batch_id, call_id);
-            UiEvent::ToolOutput {
-                batch_id,
-                call_id,
-                name,
-                output,
-                content_handle,
-            }
-        }
-        UiEvent::ToolDiff {
-            batch_id,
-            call_id,
-            diff,
-        } => {
-            let (batch_id, call_id) = identity(batch_id, call_id);
-            UiEvent::ToolDiff {
-                batch_id,
-                call_id,
-                diff,
-            }
-        }
-        UiEvent::ToolSource {
-            batch_id,
-            call_id,
-            source,
-        } => {
-            let (batch_id, call_id) = identity(batch_id, call_id);
-            UiEvent::ToolSource {
-                batch_id,
-                call_id,
-                source,
-            }
-        }
-        UiEvent::ToolEnded {
-            batch_id,
-            call_id,
-            name,
-            success,
-            duration_ms,
-        } => {
-            let (batch_id, call_id) = identity(batch_id, call_id);
-            UiEvent::ToolEnded {
-                batch_id,
-                call_id,
-                name,
-                success,
-                duration_ms,
-            }
-        }
-        UiEvent::ToolStepEnded {
-            batch_id,
-            call_id,
-            name,
-            success,
-            duration_ms,
-            output,
-            diff,
-        } => {
-            let (batch_id, call_id) = identity(batch_id, call_id);
-            UiEvent::ToolStepEnded {
-                batch_id,
-                call_id,
-                name,
-                success,
-                duration_ms,
-                output,
-                diff,
-            }
-        }
-        UiEvent::ApprovalRequired {
-            request_id,
-            summary,
-            persisted,
-        } => UiEvent::ApprovalRequired {
-            request_id: interaction_identity(request_id),
-            summary,
-            persisted,
-        },
-        UiEvent::InputRequired {
-            request_id,
-            prompt,
-            options,
-            persisted,
-        } => UiEvent::InputRequired {
-            request_id: interaction_identity(request_id),
-            prompt,
-            options,
-            persisted,
-        },
-        UiEvent::QuestionRequired {
-            request_id,
-            question,
-            options,
-            persisted,
-        } => UiEvent::QuestionRequired {
-            request_id: interaction_identity(request_id),
-            question,
-            options,
-            persisted,
-        },
-        UiEvent::InteractionAcknowledged {
-            request_id,
-            accepted,
-            message,
-        } => UiEvent::InteractionAcknowledged {
-            request_id: interaction_identity(request_id),
-            accepted,
-            message,
-        },
-        event => event,
+    match &mut event {
+        UiEvent::ToolStarted { batch_id, call_id, .. }
+        | UiEvent::ToolProgress { batch_id, call_id, .. }
+        | UiEvent::ToolOutput { batch_id, call_id, .. }
+        | UiEvent::ToolDiff { batch_id, call_id, .. }
+        | UiEvent::ToolSource { batch_id, call_id, .. }
+        | UiEvent::ToolEnded { batch_id, call_id, .. }
+        | UiEvent::ToolStepEnded { batch_id, call_id, .. } => prefix_tool(batch_id, call_id),
+        UiEvent::ApprovalRequired { request_id, .. }
+        | UiEvent::InputRequired { request_id, .. }
+        | UiEvent::QuestionRequired { request_id, .. }
+        | UiEvent::InteractionAcknowledged { request_id, .. } => prefix_req(request_id),
+        _ => {}
     }
+    event
 }
 
 fn attach_workspace_to_snapshot(mut event: UiEvent, cwd_display: &str) -> UiEvent {
@@ -8566,6 +8316,8 @@ fn cancels_speculative_job(command: &UiCommand) -> bool {
     matches!(
         command,
         UiCommand::PreparePrompt { .. }
+            | UiCommand::SendPrompt { .. }
+            | UiCommand::Logout
             | UiCommand::SetMode(_)
             | UiCommand::SetModel { .. }
             | UiCommand::SetAnthropicModel { .. }

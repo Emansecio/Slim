@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -7,16 +7,16 @@ use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-use super::browser::BrowserLauncher;
+use super::browser::{open_async, BrowserLauncher};
 use super::callback::await_callback;
 use super::pkce::generate_pkce;
 use super::{
-    parse_json_response_bounded, OAuthCredential, OAuthEndpoints, OAuthError, OAuthProgress,
+    now_ms, parse_json_response_bounded, OAuthCredential, OAuthEndpoints, OAuthError,
+    OAuthProgress,
 };
 
 const CALLBACK_PORT: u16 = 59653;
 const CALLBACK_PATH: &str = "/callback";
-/// A token without a JWT `exp` claim is treated as valid for one year.
 const FALLBACK_LIFETIME_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 const EXPIRY_SKEW_MS: u64 = 5 * 60 * 1000;
 
@@ -25,9 +25,6 @@ struct TokenResponse {
     token: String,
 }
 
-/// Devin's CLI browser login: PKCE without a client id, redirected to loopback.
-/// The session token never refreshes, so `refresh` repeats it and an expired
-/// session signs in again.
 pub async fn login(
     client: &reqwest::Client,
     endpoints: &OAuthEndpoints,
@@ -38,7 +35,7 @@ pub async fn login(
     let pkce = generate_pkce()?;
     let state = generate_uuid()?;
     let listener = match TcpListener::bind(("127.0.0.1", CALLBACK_PORT)).await {
-        Ok(listener) => listener,
+        Ok(l) => l,
         Err(_) => TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|_| OAuthError::Callback("OAuth callback port is unavailable".into()))?,
@@ -62,7 +59,7 @@ pub async fn login(
         url: url.clone(),
         user_code: None,
     });
-    let _ = browser.open(&url);
+    let _ = open_async(browser, url).await;
     let code = await_callback(
         listener,
         CALLBACK_PATH,
@@ -111,10 +108,7 @@ fn generate_uuid() -> Result<String, OAuthError> {
         .map_err(|_| OAuthError::InvalidResponse("secure random generation failed".into()))?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex = bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     Ok(format!(
         "{}-{}-{}-{}-{}",
         &hex[..8],
@@ -137,11 +131,3 @@ fn jwt_exp_ms(token: &str) -> Option<u64> {
     let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     claims.get("exp")?.as_u64()?.checked_mul(1000)
 }
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-

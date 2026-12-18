@@ -60,7 +60,7 @@ impl AgentLoopConfig {
     /// window squeeze: the results share it in proportion to their own caps.
     /// A cap above this (`max_result_bytes`, the read presentation size) keeps
     /// a lone result whole.
-    pub const DEFAULT_MAX_BATCH_RESULT_BYTES: usize = 24 * 1024;
+    pub const DEFAULT_MAX_BATCH_RESULT_BYTES: usize = 14 * 1024;
     pub const DEFAULT_PROVIDER_RECOVERY_BACKOFF: std::time::Duration =
         std::time::Duration::from_millis(500);
 }
@@ -72,7 +72,7 @@ impl Default for AgentLoopConfig {
             max_mutating_tool_calls: Self::DEFAULT_MAX_MUTATING_TOOL_CALLS,
             max_read_tool_calls: Self::DEFAULT_MAX_READ_TOOL_CALLS,
             max_total_tool_calls: Self::DEFAULT_MAX_TOTAL_TOOL_CALLS,
-            max_result_bytes: 12 * 1024,
+            max_result_bytes: 6 * 1024,
             context_window_tokens: 32_000,
             context_reserve_tokens: 4_096,
             context_reserve_floor_tokens: 0,
@@ -80,7 +80,7 @@ impl Default for AgentLoopConfig {
             provider_recovery_backoff: Self::DEFAULT_PROVIDER_RECOVERY_BACKOFF,
             time_budget: None,
             adaptive_reasoning: true,
-            stable_tool_envelope: false,
+            stable_tool_envelope: true,
             cache_keep_alive: false,
             cache_keep_alive_max_secs: 900,
             max_total_tokens: None,

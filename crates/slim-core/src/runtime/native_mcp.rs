@@ -10,7 +10,7 @@ use render::{limit_text, render_call_tool_result_offloaded, RenderEnv, Rendered}
 pub(super) fn mcp_tool_definition() -> Value {
     let mut definition = json!({
         "name": "mcp",
-        "description": "MCP gateway: {list:true} servers; {server,list:true,offset?} tools; {query,server?,offset?} search; {server,tool,describe:true} schema; {server,tool,arguments?} call. Prefer codemode for multi-call/filtered MCP.",
+        "description": "MCP gateway: {list:true} servers; {server,list:true,offset?} tools; {query,server?,offset?} search; {server,tool,describe:true} schema; {server,tool,arguments?} call.",
         "input_schema": {
             "type": "object",
             "properties": {

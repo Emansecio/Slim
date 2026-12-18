@@ -7,4 +7,4 @@ jobs = 4
 [env]
 # Bound the standard test harness without changing the user's global environment.
 # An explicit RUST_TEST_THREADS or --test-threads still takes precedence.
-RUST_TEST_THREADS = { value = "2", force = false }
+RUST_TEST_THREADS = { value = "4", force = false }

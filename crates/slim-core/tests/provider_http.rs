@@ -886,7 +886,7 @@ fn http_stream_preserves_whitespace_deltas_in_output_and_chat_history() {
         .block_on(runtime.run_agent_loop(
             &client,
             "hello",
-            OperatingMode::ReadOnly,
+            OperatingMode::Auto,
             std::env::temp_dir(),
             1,
             AgentLoopConfig {

@@ -10,11 +10,9 @@ use slim_core::context::{CompactionHandle, CompactionPolicy};
 use slim_core::provider::{
     claude_context_window, claude_max_output_tokens, clinepass_model, codex_model,
     command_code_model, devin_model, history_response_cache_scope_for_adapter, open_design_model,
-    xai_model, zen_model, AnthropicAdapter, ClinePassAdapter, CommandCodeAdapter, DevinAdapter,
-    DevinCatalogEntry, HttpProviderClient, OpenAiCodexAdapter, OpenAiCompatibleAdapter,
-    OpenCodeGoAdapter, OpenCodeZenAdapter, OpenDesignAdapter, ProviderAdapter, ProviderConfig,
+    xai_model, zen_model, DevinCatalogEntry, HttpProviderClient, ProviderAdapter,
     ProviderContentBlock, ProviderError, ProviderKind, ProviderPricing, ProviderTimeouts,
-    XaiAdapter, DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
 };
 use slim_core::runtime::{
     tool_call_is_read_only, AgentLoopConfig, AgentLoopResult, AgentLoopStop, CancellationToken,
@@ -842,12 +840,6 @@ pub fn run_fake_headless(request: HeadlessRequest) -> HeadlessResult {
             message: "input_required".into(),
         };
     }
-    if request.mode == OperatingMode::Plan {
-        return HeadlessResult {
-            code: ExitCode::ApprovalRequired,
-            message: "approval_required".into(),
-        };
-    }
     HeadlessResult {
         code: ExitCode::Success,
         message: "success".into(),
@@ -981,17 +973,6 @@ async fn run_provider_resume_with_preflight_events_inner(
     ensure_resume_preflight(&preflight).map_err(resume_error)?;
     if request.prompt.trim().is_empty() && !options.compact_only {
         return Ok(empty_provider_execution(input_required_result(&request)));
-    }
-    if request.mode == OperatingMode::Plan && !options.allow_plan_loop {
-        return execute_provider_turn_with_local_lsp(
-            request,
-            false,
-            options,
-            skill_instructions,
-            None,
-            None,
-        )
-        .await;
     }
 
     // Replay and validation can scan a large JSONL. Keep that work off the
@@ -2597,28 +2578,6 @@ pub(crate) async fn execute_provider_turn_async(
         .as_ref()
         .map(validated_skill_user_prefix)
         .transpose()?;
-    if request.mode == OperatingMode::Plan && !options.allow_plan_loop {
-        return Ok(empty_provider_execution(ProviderHeadlessResult {
-            code: ExitCode::ApprovalRequired,
-            provider: request.kind,
-            model: request.model,
-            text: "approval_required".into(),
-            input_tokens: None,
-            output_tokens: None,
-            stop_reason: None,
-            stop: "approval_required".into(),
-            cost_micros: None,
-            usage_complete: false,
-            usage_overflowed: false,
-            usage: UsageTotals::default(),
-            costs: UsageCostSummary::default(),
-            validation_source: None,
-            tool_summary_lines: Vec::new(),
-            tool_process_facts: Vec::new(),
-            tool_job_outputs: Vec::new(),
-            stop_message: None,
-        }));
-    }
 
     // TCP and TLS overlap catalog, MCP and workspace setup below. For Devin,
     // `prewarm_devin_auth` warms the resolved chat host directly (from disk/mem
@@ -3111,153 +3070,25 @@ async fn dispatch_bound_adapter(
     speculative_out: &mut Option<slim_core::context::SpeculativeCompaction>,
 ) -> Result<AgentLoopResult, ProviderError> {
     validate_reasoning_effort_boundary(provider, reasoning_effort)?;
-    use crate::bound_adapter::BoundProviderAdapter;
-    macro_rules! session_bound {
-        ($adapter:expr) => {{
-            let adapter = $adapter;
-            let adapter = match provider_session_id {
-                Some(id) => adapter.with_session_id(id),
-                None => adapter,
-            };
-            adapter.validate_messages(initial_messages)?;
-            adapter
-        }};
-    }
-    let bound: BoundProviderAdapter = match provider {
-        ProviderKind::OpenAiCompatible => {
-            let mut config = ProviderConfig::openai(endpoint, model, api_key)
-                .with_max_output_tokens(max_output_tokens);
-            if let Some(effort) = reasoning_effort {
-                config = config.with_reasoning_effort(effort);
-            }
-            let mut adapter = OpenAiCompatibleAdapter::new(config)?;
-            if let Some(id) = provider_session_id {
-                adapter = adapter.with_session_id(id);
-            }
-            BoundProviderAdapter::OpenAiCompatible(Box::new(adapter))
-        }
-        ProviderKind::OpenAiCodex => {
-            let account_id = account_id.ok_or_else(|| ProviderError::InvalidResponse {
-                message: "Codex OAuth account id is required".into(),
-            })?;
-            let mut config = ProviderConfig::openai_codex(endpoint, model, api_key, account_id)
-                .with_max_output_tokens(max_output_tokens);
-            if let Some(effort) = reasoning_effort {
-                config = config.with_reasoning_effort(effort);
-            }
-            let mut adapter = OpenAiCodexAdapter::new(config)?.with_fast_mode(codex_fast);
-            if let Some(id) = provider_session_id {
-                adapter = adapter.with_session_id(id);
-            }
-            BoundProviderAdapter::OpenAiCodex(Box::new(adapter))
-        }
-        ProviderKind::Anthropic => {
-            let mut config = if account_id.is_some() {
-                ProviderConfig::anthropic_oauth(endpoint, model, api_key)
-            } else {
-                ProviderConfig::anthropic(endpoint, model, api_key)
-            };
-            if let Some(effort) = reasoning_effort {
-                config = config.with_reasoning_effort(effort);
-            }
-            if let Some(display) = thinking_display {
-                config = config.with_thinking_display(display);
-            }
-            let adapter = AnthropicAdapter::new(config.with_max_output_tokens(max_output_tokens))?
-                .with_fast_mode(anthropic_fast);
-            BoundProviderAdapter::Anthropic(Box::new(adapter))
-        }
-        ProviderKind::OpenCodeGo => {
-            let adapter = OpenCodeGoAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
-                .with_max_output_tokens(max_output_tokens);
-            BoundProviderAdapter::OpenCodeGo(Box::new(session_bound!(adapter)))
-        }
-        ProviderKind::OpenCodeZen => {
-            let adapter = OpenCodeZenAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
-                .with_max_output_tokens(max_output_tokens);
-            BoundProviderAdapter::OpenCodeZen(Box::new(session_bound!(adapter)))
-        }
-        ProviderKind::ClinePass => {
-            let adapter = ClinePassAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
-                .with_max_output_tokens(max_output_tokens);
-            let adapter = match provider_session_id {
-                Some(id) => adapter.with_session_id(id),
-                None => adapter,
-            };
-            BoundProviderAdapter::ClinePass(Box::new(adapter))
-        }
-        ProviderKind::CommandCode => {
-            let adapter = CommandCodeAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
-                .with_max_output_tokens(max_output_tokens)
-                .with_zero_data_retention(command_code_zero_data_retention());
-            let adapter = match provider_session_id {
-                Some(id) => adapter.with_session_id(id),
-                None => adapter,
-            };
-            BoundProviderAdapter::CommandCode(Box::new(adapter))
-        }
-        ProviderKind::Xai => {
-            let adapter = XaiAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
-                .with_max_output_tokens(max_output_tokens);
-            let adapter = match provider_session_id {
-                Some(id) => adapter.with_session_id(id),
-                None => adapter,
-            };
-            BoundProviderAdapter::Xai(Box::new(adapter))
-        }
-        ProviderKind::OpenDesign => {
-            let adapter = OpenDesignAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
-                .with_max_output_tokens(max_output_tokens);
-            let adapter = match provider_session_id {
-                Some(id) => adapter.with_session_id(id),
-                None => adapter,
-            };
-            BoundProviderAdapter::OpenDesign(Box::new(adapter))
-        }
-        ProviderKind::Devin => {
-            let adapter = DevinAdapter::new(&endpoint, &model, &api_key, reasoning_effort)?
-                .with_max_output_tokens(max_output_tokens);
-            let adapter = match devin_entry(&model) {
-                Some(entry) => adapter.with_catalog_entry(&entry)?,
-                None => adapter,
-            };
-            let adapter = match provider_session_id {
-                Some(id) => adapter.with_session_id(id),
-                None => adapter,
-            };
-            BoundProviderAdapter::Devin(Box::new(adapter))
-        }
-        ProviderKind::AntigravityCli => {
-            use slim_core::provider::AntigravityCliAdapter;
-            let cred = AntigravityCliAdapter::credential_from_api_key(&api_key)
-                .map_err(|message| ProviderError::InvalidResponse { message })?;
-            let mut config = ProviderConfig::openai(endpoint, model, "")
-                .with_max_output_tokens(max_output_tokens);
-            if let Some(effort) = reasoning_effort {
-                config = config.with_reasoning_effort(effort);
-            }
-            let adapter = AntigravityCliAdapter::new(config, cred, cwd.to_path_buf());
-            let adapter = match provider_session_id {
-                Some(id) => adapter.with_session_id(id),
-                None => adapter,
-            };
-            BoundProviderAdapter::AntigravityCli(Box::new(adapter))
-        }
-        ProviderKind::QoderCli => {
-            use slim_core::provider::QoderCliAdapter;
-            let mut config = ProviderConfig::openai(endpoint, model, "")
-                .with_max_output_tokens(max_output_tokens);
-            if let Some(effort) = reasoning_effort {
-                config = config.with_reasoning_effort(effort);
-            }
-            let adapter = QoderCliAdapter::new(config, Some(api_key));
-            let adapter = match provider_session_id {
-                Some(id) => adapter.with_session_id(id),
-                None => adapter,
-            };
-            BoundProviderAdapter::QoderCli(Box::new(adapter))
-        }
-    };
+    use crate::bound_adapter::{AdapterBuildSpec, BoundProviderAdapter};
+    let bound = BoundProviderAdapter::build(AdapterBuildSpec {
+        kind: provider,
+        endpoint,
+        model,
+        api_key,
+        oauth: provider == ProviderKind::Anthropic && account_id.is_some(),
+        account_id,
+        max_output_tokens,
+        effort: reasoning_effort.map(str::to_owned),
+        system_prompt: None,
+        thinking_display,
+        codex_fast,
+        anthropic_fast,
+        ephemeral: false,
+        cwd: Some(cwd.to_path_buf()),
+        provider_session_id: provider_session_id.map(str::to_owned),
+    })?;
+    bound.validate_initial_messages(initial_messages)?;
     run_bound_agent_loop(
         runtime,
         bound,
@@ -3306,26 +3137,15 @@ pub(crate) fn context_window_for_request(
     }
 }
 
-/// Runs a non-mutating, event-free background compaction using `request`'s
-/// exact tools/MCP/skill context so a subsequent threshold or `/compact` hits <5 ms.
-pub(crate) async fn execute_speculative_compaction(
-    request: ProviderRequest,
-    options: ProviderRunOptions,
-    cancellation: CancellationToken,
-) -> Result<Option<slim_core::context::SpeculativeCompaction>, ProviderError> {
-    let context_window_tokens =
-        match context_window_for_request(&request, options.context_window_tokens) {
-            Some(window) => window,
-            None => return Ok(None),
-        };
-    let max_output_tokens =
-        resolve_max_output_tokens(options.max_output_tokens, request.kind, &request.model)?;
-    let cwd = match options.workspace_root.clone() {
-        Some(root) => root,
-        None => std::env::current_dir().map_err(|error| ProviderError::InvalidResponse {
-            message: format!("current directory: {error}"),
-        })?,
-    };
+fn build_aux_runtime_and_loop(
+    request: &ProviderRequest,
+    options: &ProviderRunOptions,
+    cwd: &Path,
+    cancellation: Option<CancellationToken>,
+    context_window_tokens: u64,
+    max_output_tokens: u32,
+    cache_keep_alive: bool,
+) -> Result<(Runtime, AgentLoopConfig), ProviderError> {
     let artifact_root = options
         .artifact_root
         .clone()
@@ -3341,7 +3161,9 @@ pub(crate) async fn execute_speculative_compaction(
     if let Some(subagents) = options.subagents.clone() {
         runtime.set_subagents(subagents);
     }
-    runtime.set_cancellation_token(cancellation);
+    if let Some(token) = cancellation {
+        runtime.set_cancellation_token(token);
+    }
     if let Some(tools) = options.tool_registry.as_ref() {
         runtime.set_tool_registry(tools.registry());
     }
@@ -3352,7 +3174,7 @@ pub(crate) async fn execute_speculative_compaction(
         runtime.set_compaction_handle(handle);
     }
     runtime.register_sensitive_value(&request.api_key);
-    runtime.restore_task_facts(&options.task_facts, &cwd)?;
+    runtime.restore_task_facts(&options.task_facts, cwd)?;
     runtime.restore_artifact_ids(&options.artifact_ids);
     if let Some(mcp) = options.mcp.as_ref() {
         for value in mcp.manager().sensitive_values() {
@@ -3366,8 +3188,8 @@ pub(crate) async fn execute_speculative_compaction(
     let compaction_reserve_tokens = options
         .compaction
         .as_ref()
-        .map_or(CompactionPolicy::default().reserve_tokens, |handle| {
-            handle.policy().reserve_tokens
+        .map_or(CompactionPolicy::default().reserve_tokens, |h| {
+            h.policy().reserve_tokens
         });
     let output_limit_is_explicit = max_output_tokens_is_explicit(options.max_output_tokens);
     let mut loop_config = AgentLoopConfig {
@@ -3383,15 +3205,40 @@ pub(crate) async fn execute_speculative_compaction(
             output_limit_is_explicit,
             compaction_reserve_tokens,
         ),
+        max_result_bytes: resolve_max_result_bytes(options.max_result_bytes)?,
+        adaptive_reasoning: resolve_adaptive_reasoning(options.adaptive_reasoning),
+        stable_tool_envelope: resolve_stable_tool_envelope(options.stable_tool_envelope),
+        cache_keep_alive,
         ..AgentLoopConfig::default()
     };
-    loop_config.max_result_bytes = resolve_max_result_bytes(options.max_result_bytes)?;
-    loop_config.adaptive_reasoning = resolve_adaptive_reasoning(options.adaptive_reasoning);
-    loop_config.stable_tool_envelope = resolve_stable_tool_envelope(options.stable_tool_envelope);
-    loop_config.cache_keep_alive = options.cache_keep_alive.unwrap_or(false);
     if let Some(secs) = options.cache_keep_alive_max_secs {
         loop_config.cache_keep_alive_max_secs = secs.min(900);
     }
+    Ok((runtime, loop_config))
+}
+
+pub(crate) async fn execute_speculative_compaction(
+    request: ProviderRequest,
+    options: ProviderRunOptions,
+    cancellation: CancellationToken,
+) -> Result<Option<slim_core::context::SpeculativeCompaction>, ProviderError> {
+    let Some(context_window_tokens) =
+        context_window_for_request(&request, options.context_window_tokens)
+    else {
+        return Ok(None);
+    };
+    let max_output_tokens =
+        resolve_max_output_tokens(options.max_output_tokens, request.kind, &request.model)?;
+    let cwd = resolve_workspace_cwd(options.workspace_root.clone())?;
+    let (mut runtime, loop_config) = build_aux_runtime_and_loop(
+        &request,
+        &options,
+        &cwd,
+        Some(cancellation),
+        context_window_tokens,
+        max_output_tokens,
+        options.cache_keep_alive.unwrap_or(false),
+    )?;
     let timeouts = ProviderTimeouts::production(request.timeout);
     let mut speculative_out = None;
     dispatch_bound_adapter(
@@ -3426,86 +3273,25 @@ pub(crate) async fn run_keep_alive_ping_with_options(
     if options.history.is_empty() {
         return Ok((0, 0));
     }
-    let cwd = match options.workspace_root.clone() {
-        Some(root) => root,
-        None => std::env::current_dir().map_err(|error| ProviderError::InvalidResponse {
-            message: format!("current directory: {error}"),
-        })?,
-    };
+    let cwd = resolve_workspace_cwd(options.workspace_root.clone())?;
     options.workspace_root = Some(cwd.clone());
-    attach_local_mcp(&mut options);
+    let (local_mcp, _warnings) = attach_local_mcp(&mut options);
     let max_output_tokens =
         resolve_max_output_tokens(options.max_output_tokens, request.kind, &request.model)?;
     let context_window_tokens = context_window_for_request(&request, options.context_window_tokens)
         .unwrap_or_else(|| AgentLoopConfig::default().context_window_tokens);
-    let artifact_root = options
-        .artifact_root
-        .clone()
-        .unwrap_or_else(|| cwd.join(".slim").join("artifacts"));
-    let mut runtime =
-        Runtime::with_artifact_store(&artifact_root).unwrap_or_else(|_| Runtime::new());
-    runtime.set_advertise_ask_question(true);
-    if let Some(jobs) = options.shell_jobs.clone() {
-        runtime.set_session_shell_jobs(jobs);
-    } else {
-        let _ = runtime.set_shell_job_limits(options.shell_job_limits.clone());
-    }
-    if let Some(subagents) = options.subagents.clone() {
-        runtime.set_subagents(subagents);
-    }
-    if let Some(tools) = options.tool_registry.as_ref() {
-        runtime.set_tool_registry(tools.registry());
-    }
-    if let Some(archive) = options.session_history_archive.clone() {
-        runtime.set_session_history_archive(Some(archive));
-    }
-    if let Some(handle) = options.compaction.clone() {
-        runtime.set_compaction_handle(handle);
-    }
-    runtime.register_sensitive_value(&request.api_key);
-    runtime.restore_task_facts(&options.task_facts, &cwd)?;
-    runtime.restore_artifact_ids(&options.artifact_ids);
-    if let Some(mcp) = options.mcp.as_ref() {
-        for value in mcp.manager().sensitive_values() {
-            runtime.register_sensitive_value(value);
-        }
-        runtime.set_mcp_manager(Some(mcp.manager().clone()));
-    }
-    for server in &options.mcp_readonly_allowlist {
-        runtime.allow_readonly_mcp_server(server.clone());
-    }
-    let compaction_reserve_tokens = options
-        .compaction
-        .as_ref()
-        .map_or(CompactionPolicy::default().reserve_tokens, |handle| {
-            handle.policy().reserve_tokens
-        });
-    let output_limit_is_explicit = max_output_tokens_is_explicit(options.max_output_tokens);
-    let mut loop_config = AgentLoopConfig {
+    let (mut runtime, loop_config) = build_aux_runtime_and_loop(
+        &request,
+        &options,
+        &cwd,
+        None,
         context_window_tokens,
-        context_reserve_tokens: context_reserve_tokens(
-            request.kind,
-            max_output_tokens,
-            output_limit_is_explicit,
-            compaction_reserve_tokens,
-        ),
-        context_reserve_floor_tokens: context_reserve_floor_tokens(
-            request.kind,
-            output_limit_is_explicit,
-            compaction_reserve_tokens,
-        ),
-        ..AgentLoopConfig::default()
-    };
-    loop_config.max_result_bytes = resolve_max_result_bytes(options.max_result_bytes)?;
-    loop_config.adaptive_reasoning = resolve_adaptive_reasoning(options.adaptive_reasoning);
-    loop_config.stable_tool_envelope = resolve_stable_tool_envelope(options.stable_tool_envelope);
-    loop_config.cache_keep_alive = true;
-    if let Some(secs) = options.cache_keep_alive_max_secs {
-        loop_config.cache_keep_alive_max_secs = secs.min(900);
-    }
+        max_output_tokens,
+        true,
+    )?;
     let timeouts = ProviderTimeouts::production(request.timeout);
     let mut speculative_out = None;
-    let result = dispatch_bound_adapter(
+    let res = dispatch_bound_adapter(
         &mut runtime,
         request.kind,
         request.endpoint,
@@ -3526,11 +3312,24 @@ pub(crate) async fn run_keep_alive_ping_with_options(
         BoundExecMode::KeepAlive,
         &mut speculative_out,
     )
-    .await?;
+    .await;
+    if let Some(mcp) = local_mcp {
+        mcp.disconnect_all().await;
+    }
+    let result = res?;
     Ok((
         result.usage.cache_read_tokens,
         result.usage.cache_write_tokens,
     ))
+}
+
+fn resolve_workspace_cwd(workspace_root: Option<PathBuf>) -> Result<PathBuf, ProviderError> {
+    match workspace_root {
+        Some(root) => Ok(root),
+        None => std::env::current_dir().map_err(|error| ProviderError::InvalidResponse {
+            message: format!("current directory: {error}"),
+        }),
+    }
 }
 
 fn skill_user_message_prefix(skill: &SkillInstructions) -> String {
@@ -4665,46 +4464,55 @@ fn parse_positive_env_usize(name: &str) -> Result<Option<usize>, String> {
     parse_positive_env_u64(name).map(|value| value.map(|value| value as usize))
 }
 
+fn resolve_positive_limit(
+    explicit: Option<usize>,
+    env: &str,
+    default: usize,
+) -> Result<usize, ProviderError> {
+    if let Some(value) = explicit {
+        return Ok(value);
+    }
+    parse_positive_env_usize(env)
+        .map_err(|message| ProviderError::InvalidResponse { message })
+        .map(|value| value.unwrap_or(default))
+}
+
 pub(crate) fn resolve_max_mutating_tool_calls(
     options: &ProviderRunOptions,
 ) -> Result<usize, ProviderError> {
-    if let Some(value) = options.max_tool_calls {
-        return Ok(value);
-    }
-    parse_positive_env_usize("SLIM_MAX_MUTATING_TOOL_CALLS")
-        .map_err(|message| ProviderError::InvalidResponse { message })
-        .map(|value| value.unwrap_or(AgentLoopConfig::DEFAULT_MAX_MUTATING_TOOL_CALLS))
+    resolve_positive_limit(
+        options.max_tool_calls,
+        "SLIM_MAX_MUTATING_TOOL_CALLS",
+        AgentLoopConfig::DEFAULT_MAX_MUTATING_TOOL_CALLS,
+    )
 }
 
 pub(crate) fn resolve_max_read_tool_calls(
     options: &ProviderRunOptions,
 ) -> Result<usize, ProviderError> {
-    if let Some(value) = options.max_read_tool_calls {
-        return Ok(value);
-    }
-    parse_positive_env_usize("SLIM_MAX_READ_TOOL_CALLS")
-        .map_err(|message| ProviderError::InvalidResponse { message })
-        .map(|value| value.unwrap_or(AgentLoopConfig::DEFAULT_MAX_READ_TOOL_CALLS))
+    resolve_positive_limit(
+        options.max_read_tool_calls,
+        "SLIM_MAX_READ_TOOL_CALLS",
+        AgentLoopConfig::DEFAULT_MAX_READ_TOOL_CALLS,
+    )
 }
 
 pub(crate) fn resolve_max_total_tool_calls(
     options: &ProviderRunOptions,
 ) -> Result<usize, ProviderError> {
-    if let Some(value) = options.max_total_tool_calls {
-        return Ok(value);
-    }
-    parse_positive_env_usize("SLIM_MAX_TOTAL_TOOL_CALLS")
-        .map_err(|message| ProviderError::InvalidResponse { message })
-        .map(|value| value.unwrap_or(AgentLoopConfig::DEFAULT_MAX_TOTAL_TOOL_CALLS))
+    resolve_positive_limit(
+        options.max_total_tool_calls,
+        "SLIM_MAX_TOTAL_TOOL_CALLS",
+        AgentLoopConfig::DEFAULT_MAX_TOTAL_TOOL_CALLS,
+    )
 }
 
 pub(crate) fn resolve_max_turns(options: &ProviderRunOptions) -> Result<usize, ProviderError> {
-    if let Some(value) = options.max_turns {
-        return Ok(value);
-    }
-    parse_positive_env_usize("SLIM_MAX_TURNS")
-        .map_err(|message| ProviderError::InvalidResponse { message })
-        .map(|value| value.unwrap_or(AgentLoopConfig::DEFAULT_MAX_TURNS))
+    resolve_positive_limit(
+        options.max_turns,
+        "SLIM_MAX_TURNS",
+        AgentLoopConfig::DEFAULT_MAX_TURNS,
+    )
 }
 
 /// Off unless set; zero from the options or the environment is refused.
@@ -4737,47 +4545,29 @@ fn parse_positive_env_u64(name: &str) -> Result<Option<u64>, String> {
     Ok(Some(parsed))
 }
 
-/// `SLIM_CMD_ZDR`/`CMD_ZDR` opt into Command Code zero-data retention
-/// (`x-cmd-zdr: 1`). Accepts 1/true/yes/on; anything else counts as unset so
-/// a typo cannot silently widen retention — the header is only sent when the
-/// value is explicitly affirmative.
+fn is_affirmative(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    std::env::var(name)
+        .map(|v| is_affirmative(&v))
+        .unwrap_or(default)
+}
+
 pub(crate) fn resolve_adaptive_reasoning(explicit: Option<bool>) -> bool {
-    if let Some(enabled) = explicit {
-        return enabled;
-    }
-    std::env::var("SLIM_ADAPTIVE_REASONING")
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(true)
+    explicit.unwrap_or_else(|| env_bool("SLIM_ADAPTIVE_REASONING", true))
 }
 
 pub(crate) fn resolve_stable_tool_envelope(explicit: Option<bool>) -> bool {
-    if let Some(enabled) = explicit {
-        return enabled;
-    }
-    std::env::var("SLIM_STABLE_TOOL_ENVELOPE")
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    explicit.unwrap_or_else(|| env_bool("SLIM_STABLE_TOOL_ENVELOPE", false))
 }
 
 pub(crate) fn resolve_verify_before_finish() -> bool {
-    std::env::var("SLIM_VERIFY_BEFORE_FINISH")
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    env_bool("SLIM_VERIFY_BEFORE_FINISH", false)
 }
 
 pub(crate) fn resolve_verify_command(explicit: Option<&str>) -> Option<String> {
@@ -4794,12 +4584,7 @@ pub(crate) fn command_code_zero_data_retention() -> bool {
     ["SLIM_CMD_ZDR", "CMD_ZDR"]
         .iter()
         .filter_map(std::env::var_os)
-        .any(|value| {
-            matches!(
-                value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
+        .any(|v| is_affirmative(&v.to_string_lossy()))
 }
 
 fn empty_provider_execution(result: ProviderHeadlessResult) -> ProviderExecution {

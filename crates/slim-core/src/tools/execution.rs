@@ -974,22 +974,37 @@ fn materialize_defaults_and_paths(
         .ok_or_else(|| "tool arguments must be a JSON object".to_owned())?;
     normalize_argument_aliases(tool_name, object, admission_notes)?;
     decode_json_string_fields(tool_name, object, admission_notes);
+    strip_null_optional_fields(tool_name, object);
     coerce_integer_fields(tool_name, object, admission_notes);
+    coerce_bool_fields(tool_name, object, admission_notes);
     if tool_name == "patch" {
         if let Some(edits) = object.get_mut("edits").filter(|edits| edits.is_object()) {
             let edit = edits.take();
             *edits = Value::Array(vec![edit]);
             admission_notes.push("patch single edit normalized to edits array".into());
         }
+        if let Some(edits) = object.get_mut("edits").and_then(Value::as_array_mut) {
+            normalize_patch_edit_list(edits, admission_notes)?;
+        }
         if let Some(files) = object.get_mut("files").and_then(Value::as_array_mut) {
             for entry in files {
-                if let Some(edits) = entry
-                    .as_object_mut()
-                    .and_then(|map| map.get_mut("edits"))
-                    .filter(|edits| edits.is_object())
-                {
-                    let edit = edits.take();
-                    *edits = Value::Array(vec![edit]);
+                if let Some(map) = entry.as_object_mut() {
+                    if let Some(Value::String(encoded)) = map.get("edits") {
+                        if let Ok(decoded) = serde_json::from_str::<Value>(encoded) {
+                            if decoded.is_array() || decoded.is_object() {
+                                map.insert("edits".into(), decoded);
+                                admission_notes
+                                    .push("files[].edits JSON string decoded once".into());
+                            }
+                        }
+                    }
+                    if let Some(edits) = map.get_mut("edits").filter(|edits| edits.is_object()) {
+                        let edit = edits.take();
+                        *edits = Value::Array(vec![edit]);
+                    }
+                    if let Some(edits) = map.get_mut("edits").and_then(Value::as_array_mut) {
+                        normalize_patch_edit_list(edits, admission_notes)?;
+                    }
                 }
             }
         }
@@ -1379,22 +1394,153 @@ fn normalize_argument_aliases(
         }
     }
     match tool_name {
-        "read" => rename_argument(object, "limit", "max_lines", admission_notes)?,
+        "read" => {
+            rename_argument(object, "limit", "max_lines", admission_notes)?;
+            if object.contains_key("start_line")
+                && object.contains_key("end_line")
+                && !object.contains_key("ranges")
+            {
+                let start = object.remove("start_line").filter(|v| !v.is_null());
+                let end = object.remove("end_line").filter(|v| !v.is_null());
+                if let (Some(s), Some(e)) = (start, end) {
+                    object.insert("ranges".into(), Value::Array(vec![Value::Array(vec![s, e])]));
+                    admission_notes.push("start_line+end_line -> ranges".into());
+                }
+            } else {
+                rename_argument(object, "start_line", "offset", admission_notes)?;
+            }
+        }
+        "list" => {
+            for alias in ["dir", "directory"] {
+                rename_argument(object, alias, "path", admission_notes)?;
+            }
+            rename_argument(object, "limit", "max_entries", admission_notes)?;
+        }
         "search" => {
+            for alias in ["dir", "directory"] {
+                rename_argument(object, alias, "path", admission_notes)?;
+            }
             for alias in ["pattern", "regex"] {
                 rename_argument(object, alias, "query", admission_notes)?;
+            }
+            for alias in ["include", "file_glob", "file_pattern"] {
+                rename_argument(object, alias, "glob", admission_notes)?;
+            }
+            rename_argument(object, "limit", "max_hits", admission_notes)?;
+            rename_argument(object, "context", "context_lines", admission_notes)?;
+        }
+        "write" => {
+            for alias in ["text", "contents", "body"] {
+                rename_argument(object, alias, "content", admission_notes)?;
+            }
+        }
+        "patch" => {
+            for alias in ["old_string", "old_text", "old", "search", "find", "target"] {
+                rename_argument(object, alias, "expected", admission_notes)?;
+            }
+            for alias in ["new_string", "new_text", "new", "replace"] {
+                rename_argument(object, alias, "replacement", admission_notes)?;
             }
         }
         "shell" => {
             // A free-text label that never changes what runs.
             object.remove("description");
-            // Codex `exec_command` spellings of the same fields.
+            // Codex `exec_command` and common harness spellings of the same fields.
             rename_argument(object, "cmd", "command", admission_notes)?;
             rename_argument(object, "yield_time_ms", "yield_ms", admission_notes)?;
+            rename_argument(object, "timeout", "timeout_ms", admission_notes)?;
         }
         _ => {}
     }
     Ok(())
+}
+
+fn normalize_patch_edit_list(
+    edits: &mut [Value],
+    admission_notes: &mut Vec<String>,
+) -> Result<(), String> {
+    for edit in edits {
+        let Some(map) = edit.as_object_mut() else {
+            continue;
+        };
+        for alias in ["old_string", "old_text", "old", "search", "find", "target"] {
+            rename_argument(map, alias, "expected", admission_notes)?;
+        }
+        for alias in ["new_string", "new_text", "new", "replace"] {
+            rename_argument(map, alias, "replacement", admission_notes)?;
+        }
+        if map.get("replace_all").is_some_and(Value::is_null) {
+            map.remove("replace_all");
+        } else if let Some(val) = map.get_mut("replace_all") {
+            if let Some(coerced) = coerce_bool_value(val) {
+                *val = Value::Bool(coerced);
+                admission_notes.push(format!("replace_all coerced to boolean {coerced}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Removes explicit JSON `null` values on optional native fields so models
+/// that emit `"field": null` for omitted parameters are not rejected.
+fn strip_null_optional_fields(tool_name: &str, object: &mut serde_json::Map<String, Value>) {
+    let optional_fields: &[&str] = match tool_name {
+        "read" => &["offset", "max_lines", "lines", "outline", "raw", "ranges", "symbols"],
+        "list" => &["path", "offset", "max_entries", "cursor"],
+        "search" => &[
+            "path",
+            "glob",
+            "offset",
+            "max_hits",
+            "max_entries",
+            "context_lines",
+            "cursor",
+            "query",
+            "patterns",
+        ],
+        "write" => &["expected", "then_run"],
+        "patch" => &["files", "then_run", "rollback_on_check_fail", "replace_all"],
+        "shell" => &["args", "timeout_ms", "yield_ms", "background", "stdin", "no_cache"],
+        _ => return,
+    };
+    for field in optional_fields {
+        if object.get(*field).is_some_and(Value::is_null) {
+            object.remove(*field);
+        }
+    }
+}
+
+fn coerce_bool_value(value: &Value) -> Option<bool> {
+    let Value::String(text) = value else {
+        return None;
+    };
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn coerce_bool_fields(
+    tool_name: &str,
+    object: &mut serde_json::Map<String, Value>,
+    admission_notes: &mut Vec<String>,
+) {
+    let fields: &[&str] = match tool_name {
+        "read" => &["outline", "raw"],
+        "patch" => &["rollback_on_check_fail", "replace_all"],
+        "shell" => &["background", "stdin", "no_cache"],
+        _ => return,
+    };
+    for field in fields {
+        let Some(value) = object.get_mut(*field) else {
+            continue;
+        };
+        if let Some(coerced) = coerce_bool_value(value) {
+            *value = Value::Bool(coerced);
+            admission_notes.push(format!("{field} coerced to boolean {coerced}"));
+        }
+    }
 }
 
 fn rename_argument(
@@ -1430,20 +1576,35 @@ fn decode_json_string_fields(
     object: &mut serde_json::Map<String, Value>,
     admission_notes: &mut Vec<String>,
 ) {
-    let field = match tool_name {
-        "patch" => "edits",
-        "search" => "patterns",
+    let fields: &[&str] = match tool_name {
+        "patch" => &["edits", "files", "then_run"],
+        "write" => &["then_run"],
+        "read" => &["ranges", "symbols"],
+        "search" => &["patterns"],
         _ => return,
     };
-    let Some(Value::String(encoded)) = object.get(field) else {
-        return;
-    };
-    let Ok(decoded) = serde_json::from_str::<Value>(encoded) else {
-        return;
-    };
-    if decoded.is_array() || (field == "edits" && decoded.is_object()) {
-        object.insert(field.into(), decoded);
-        admission_notes.push(format!("{field} JSON string decoded once"));
+    for &field in fields {
+        let Some(Value::String(encoded)) = object.get(field) else {
+            continue;
+        };
+        if let Ok(decoded) = serde_json::from_str::<Value>(encoded) {
+            let accept = match field {
+                "edits" => decoded.is_array() || decoded.is_object(),
+                "then_run" => decoded.is_object(),
+                _ => decoded.is_array(),
+            };
+            if accept {
+                object.insert(field.into(), decoded);
+                admission_notes.push(format!("{field} JSON string decoded once"));
+                continue;
+            }
+        }
+        // Single-string shorthand for array-of-strings fields (`symbols: "foo"`).
+        if matches!(field, "symbols" | "patterns") && !encoded.trim().is_empty() {
+            let wrapped = Value::Array(vec![Value::String(encoded.clone())]);
+            object.insert(field.into(), wrapped);
+            admission_notes.push(format!("{field} single string wrapped in array"));
+        }
     }
 }
 
@@ -1455,7 +1616,7 @@ fn coerce_integer_fields(
     admission_notes: &mut Vec<String>,
 ) {
     let fields: &[&str] = match tool_name {
-        "read" => &["offset", "max_lines"],
+        "read" => &["offset", "max_lines", "lines"],
         "list" => &["offset", "max_entries"],
         "search" => &["offset", "max_hits", "max_entries", "context_lines"],
         "shell" => &["timeout_ms", "yield_ms"],
@@ -2216,6 +2377,19 @@ fn optional_bool_argument(arguments: &Value, name: &str) -> Result<Option<bool>,
         .transpose()
 }
 
+fn coerce_range_bound(value: &Value) -> Option<usize> {
+    if let Some(v) = value.as_u64() {
+        return usize::try_from(v).ok();
+    }
+    if let Some(s) = value.as_str() {
+        return s.trim().parse::<usize>().ok();
+    }
+    value
+        .as_f64()
+        .filter(|f| f.fract() == 0.0 && (0.0..=9.0e15).contains(f))
+        .and_then(|f| usize::try_from(f as u64).ok())
+}
+
 fn parse_read_ranges(arguments: &Value) -> Result<Vec<(usize, usize)>, String> {
     let Some(value) = arguments.get("ranges") else {
         return Ok(Vec::new());
@@ -2223,6 +2397,16 @@ fn parse_read_ranges(arguments: &Value) -> Result<Vec<(usize, usize)>, String> {
     let array = value
         .as_array()
         .ok_or_else(|| "argument `ranges` must be an array of [start, end] pairs".to_owned())?;
+    // Accept single-pair shorthand `[10, 20]` as `[[10, 20]]`.
+    if array.len() == 2 && !array[0].is_array() && !array[1].is_array() {
+        if let (Some(start), Some(end)) =
+            (coerce_range_bound(&array[0]), coerce_range_bound(&array[1]))
+        {
+            if start >= 1 && end >= start {
+                return Ok(vec![(start, end)]);
+            }
+        }
+    }
     if array.len() > 8 {
         return Err("read `ranges` accepts at most 8 ranges per call".into());
     }
@@ -2232,14 +2416,10 @@ fn parse_read_ranges(arguments: &Value) -> Result<Vec<(usize, usize)>, String> {
             .as_array()
             .filter(|pair| pair.len() == 2)
             .ok_or_else(|| format!("read ranges[{idx}] must be a [start, end] pair"))?;
-        let start = pair[0]
-            .as_u64()
-            .and_then(|v| usize::try_from(v).ok())
+        let start = coerce_range_bound(&pair[0])
             .filter(|&v| v >= 1)
             .ok_or_else(|| format!("read ranges[{idx}][0] must be an integer >= 1"))?;
-        let end = pair[1]
-            .as_u64()
-            .and_then(|v| usize::try_from(v).ok())
+        let end = coerce_range_bound(&pair[1])
             .filter(|&v| v >= start)
             .ok_or_else(|| format!("read ranges[{idx}][1] must be an integer >= start"))?;
         parsed.push((start, end));
@@ -2282,7 +2462,7 @@ fn optional_nonempty_string_argument(
 }
 
 fn insert_default(object: &mut serde_json::Map<String, Value>, key: &str, value: Value) {
-    if !object.contains_key(key) {
+    if object.get(key).is_none_or(Value::is_null) {
         object.insert(key.into(), value);
     }
 }
@@ -3812,5 +3992,44 @@ mod tests {
             r#"{"patterns":["\t"]}"#,
         );
         assert!(p_ws_p.error.is_none(), "{:?}", p_ws_p.error);
+    }
+
+    #[test]
+    fn normalizer_admits_common_llm_tool_call_error_patterns() {
+        let canon = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let registry = crate::tools::ToolRegistry::default();
+        let cases: &[(&str, &str)] = &[
+            // Explicit null on optional fields
+            ("read", r#"{"path":"a.rs","offset":null,"max_lines":null,"outline":null,"raw":null,"ranges":null,"symbols":null}"#),
+            ("list", r#"{"path":null,"offset":null,"max_entries":null,"cursor":null}"#),
+            ("search", r#"{"query":"foo","path":null,"glob":null,"offset":null,"max_hits":null,"context_lines":null,"cursor":null}"#),
+            ("shell", r#"{"command":"echo hi","args":null,"timeout_ms":null,"yield_ms":null,"background":null,"stdin":null,"no_cache":null}"#),
+            ("write", r#"{"path":"a.txt","content":"hi","expected":null,"then_run":null}"#),
+            ("patch", r#"{"path":"a.txt","edits":[{"expected":"a","replacement":"b","replace_all":null}],"files":null,"then_run":null,"rollback_on_check_fail":null}"#),
+            // Stringified booleans
+            ("read", r#"{"path":"a.rs","outline":"true","raw":"false"}"#),
+            ("shell", r#"{"command":"echo hi","background":"false","stdin":"false","no_cache":"true"}"#),
+            ("patch", r#"{"path":"a.txt","edits":[{"expected":"a","replacement":"b","replace_all":"true"}],"rollback_on_check_fail":"false"}"#),
+            // Stringified integers, single-pair ranges, single-string symbols, JSON-encoded strings
+            ("read", r#"{"path":"a.rs","lines":"50"}"#),
+            ("read", r#"{"path":"a.rs","ranges":[10,20]}"#),
+            ("read", r#"{"path":"a.rs","ranges":"[[\"10\",\"20\"]]"}"#),
+            ("read", r#"{"path":"a.rs","symbols":"my_fn"}"#),
+            // Cross-harness aliases
+            ("read", r#"{"path":"a.rs","start_line":5,"end_line":25}"#),
+            ("write", r#"{"path":"a.txt","text":"hello"}"#),
+            ("patch", r#"{"path":"a.txt","edits":[{"old_string":"a","new_string":"b"}]}"#),
+            ("search", r#"{"query":"foo","include":"*.rs","limit":15,"context":2,"dir":"src"}"#),
+            ("list", r#"{"directory":".","limit":25}"#),
+            ("shell", r#"{"command":"echo hi","timeout":5000}"#),
+        ];
+        for (idx, (tool, args)) in cases.iter().enumerate() {
+            let prepared = registry.prepare_invocation(OperatingMode::Auto, &canon, tool, args);
+            assert!(
+                prepared.error.is_none(),
+                "case {idx} ({tool} {args}) failed: {:?}",
+                prepared.error
+            );
+        }
     }
 }

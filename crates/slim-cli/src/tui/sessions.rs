@@ -88,10 +88,8 @@ pub(super) fn scan_tui_sessions(workspace_root: &Path) -> Result<Vec<SessionCand
         if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
             continue;
         }
-        let canonical_path = match fs::canonicalize(&path) {
-            Ok(path) if path.starts_with(&sessions) => path,
-            _ => continue,
-        };
+        // `sessions` is already canonical and symlinks were filtered above.
+        let canonical_path = path;
         let Some((header, metadata)) = read_session_header_and_metadata(&canonical_path) else {
             continue;
         };

@@ -10,6 +10,7 @@ resolver = "2"
 # each one compiles its own variant of slim-core and everything above it. These
 # carry the workspace-wide union; members opt in with `workspace = true`.
 [workspace.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "http2", "gzip", "zstd"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
@@ -31,9 +32,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-# Dev-only: slim-tui/slim-cli tests use them; the other members list them so their
+# Dev-only: slim-tui/slim-cli tests use proptest; the other members list it so their
 # test builds see the same regex-syntax/libc/getrandom/windows-sys features.
-portable-pty = "0.9"
 proptest = "1"
 
 [workspace.package]
@@ -54,11 +54,13 @@ single_char_pattern = "deny"
 [profile.release]
 # Fast local release profile: `-O2` without ThinLTO/ThinLocal LTO (`lto = "off"`
 # instead of `lto = false`), `codegen-units = 16` (avoids 256-CGU generic bloat
-# and swap pressure), and `incremental = true` for fast local rebuilds.
+# and swap pressure), `panic = "abort"` (drops unwind tables across all crates),
+# and `incremental = true` for fast local rebuilds.
 opt-level = 2
 lto = "off"
 codegen-units = 16
 incremental = true
+panic = "abort"
 strip = true
 
 # Optional shipping profile with full ThinLTO (`cargo build --profile dist` or

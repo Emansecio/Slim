@@ -1,5 +1,4 @@
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::{json, Value};
 
 use super::{OAuthCredential, OAuthError, OAuthProvider};
-use crate::auth::{auth_file_path, create_secure_auth_file, secure_auth_file, PreferredAuthMethod};
+use crate::auth::{atomic_write_secure, auth_file_path, secure_auth_file, PreferredAuthMethod};
 
 static STORE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -60,14 +59,6 @@ impl AuthEntrySnapshot {
     }
 }
 
-struct TemporaryFile(PathBuf);
-
-impl Drop for TemporaryFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct OAuthStore {
     path: PathBuf,
@@ -75,10 +66,78 @@ pub struct OAuthStore {
     refresh_write_failure: Arc<AtomicBool>,
 }
 
+fn store_mutex() -> Result<std::sync::MutexGuard<'static, ()>, OAuthError> {
+    STORE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| OAuthError::Store("auth store lock poisoned".into()))
+}
+
+fn parse_oauth_value(value: Value) -> Result<OAuthCredential, OAuthError> {
+    let cred: OAuthCredential = serde_json::from_value(value)
+        .map_err(|_| OAuthError::Store("OAuth credential schema is invalid".into()))?;
+    if cred.access.trim().is_empty() {
+        return Err(OAuthError::Store("OAuth credential schema is invalid".into()));
+    }
+    Ok(cred)
+}
+
+fn entry_snapshot(document: &Value, provider: OAuthProvider) -> Result<AuthEntrySnapshot, OAuthError> {
+    let entry = document.pointer(&format!("/providers/{}", provider.key()));
+    Ok(AuthEntrySnapshot {
+        oauth: entry.and_then(|e| e.get("oauth")).cloned(),
+        api_key: entry.and_then(|e| e.get("api_key")).cloned(),
+        preferred_method: preferred_method(document, provider)?,
+    })
+}
+
+fn clear_inactive_active_provider(document: &mut Value, provider_key: &str) {
+    if document.get("active_provider").and_then(Value::as_str) != Some(provider_key) {
+        return;
+    }
+    let entry = document.pointer(&format!("/providers/{provider_key}"));
+    let has_selected = match entry
+        .and_then(|e| e.get("preferred_method"))
+        .and_then(Value::as_str)
+    {
+        Some("oauth") => entry.and_then(|e| e.get("oauth")).is_some(),
+        Some("api_key") => entry.and_then(|e| e.get("api_key")).is_some(),
+        None => {
+            entry.and_then(|e| e.get("oauth")).is_some()
+                || entry.and_then(|e| e.get("api_key")).is_some()
+        }
+        Some(_) => false,
+    };
+    if !has_selected {
+        if let Some(obj) = document.as_object_mut() {
+            obj.remove("active_provider");
+        }
+    }
+}
+
+fn remove_provider_field(document: &mut Value, provider_key: &str, field: &str) {
+    if let Some(providers) = document.get_mut("providers").and_then(Value::as_object_mut) {
+        let remove_entry = providers
+            .get_mut(provider_key)
+            .and_then(Value::as_object_mut)
+            .is_some_and(|entry| {
+                entry.remove(field);
+                if entry.get("oauth").is_none() && entry.get("api_key").is_none() {
+                    entry.remove("preferred_method");
+                }
+                entry.is_empty()
+            });
+        if remove_entry {
+            providers.remove(provider_key);
+        }
+    }
+    clear_inactive_active_provider(document, provider_key);
+}
+
 impl OAuthStore {
     pub fn default_path() -> Result<Self, OAuthError> {
         let path = auth_file_path()
-            .map_err(|error| OAuthError::Store(error.to_string()))?
+            .map_err(|e| OAuthError::Store(e.to_string()))?
             .ok_or_else(|| OAuthError::Store("home directory is unavailable".into()))?;
         Ok(Self::at(path))
     }
@@ -109,7 +168,7 @@ impl OAuthStore {
         }
         self.credential_from(&document, provider)
             .transpose()
-            .map(|credential| credential.map(|credential| (provider, credential)))
+            .map(|c| c.map(|cred| (provider, cred)))
     }
 
     pub fn credential(
@@ -128,19 +187,13 @@ impl OAuthStore {
         provider: OAuthProvider,
     ) -> Result<(Option<OAuthCredential>, AuthEntrySnapshot), OAuthError> {
         let document = self.read_document()?;
-        let entry = document.pointer(&format!("/providers/{}", provider.key()));
-        let snapshot = AuthEntrySnapshot {
-            oauth: entry.and_then(|entry| entry.get("oauth")).cloned(),
-            api_key: entry.and_then(|entry| entry.get("api_key")).cloned(),
-            preferred_method: preferred_method(&document, provider)?,
-        };
+        let snapshot = entry_snapshot(&document, provider)?;
         let credential = snapshot
             .oauth
             .clone()
             .filter(|_| !snapshot.prefers_api_key())
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|_| OAuthError::Store("OAuth credential schema is invalid".into()))?;
+            .map(parse_oauth_value)
+            .transpose()?;
         Ok((credential, snapshot))
     }
 
@@ -148,10 +201,9 @@ impl OAuthStore {
         validate_api_key_provider(provider)?;
         self.read_document()?
             .pointer(&format!("/providers/{provider}/api_key"))
-            .map(|value| {
-                value
-                    .as_str()
-                    .filter(|key| !key.trim().is_empty())
+            .map(|v| {
+                v.as_str()
+                    .filter(|k| !k.trim().is_empty())
                     .map(str::to_owned)
                     .ok_or_else(|| OAuthError::Store("API key schema is invalid".into()))
             })
@@ -164,41 +216,27 @@ impl OAuthStore {
             return Err(OAuthError::Store("API key cannot be empty".into()));
         }
         let _store_guard = self.lock_exclusive()?;
-        let _guard = STORE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| OAuthError::Store("auth store lock poisoned".into()))?;
-        let mut document = self.read_document()?;
-        crate::auth::canonicalize_provider_entry(&mut document, provider);
-        document["active_provider"] = Value::String(provider.into());
-        let providers = document
-            .get_mut("providers")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| OAuthError::Store("auth file providers must be an object".into()))?;
-        let entry = providers.entry(provider).or_insert_with(|| json!({}));
-        let entry = entry
-            .as_object_mut()
-            .ok_or_else(|| OAuthError::Store("provider auth entry must be an object".into()))?;
-        entry.insert("api_key".into(), Value::String(key.into()));
-        entry.insert("preferred_method".into(), Value::String("api_key".into()));
-        self.write_document(&document)
+        self.mutate_locked(|document| {
+            crate::auth::canonicalize_provider_entry(document, provider);
+            document["active_provider"] = Value::String(provider.into());
+            let entry = ensure_provider_object(document, provider)?;
+            entry.insert("api_key".into(), Value::String(key.into()));
+            entry.insert("preferred_method".into(), Value::String("api_key".into()));
+            Ok(())
+        })
     }
 
     pub fn activate_api_key(&self, provider: &str) -> Result<Option<String>, OAuthError> {
         validate_api_key_provider(provider)?;
         let _store_guard = self.lock_exclusive()?;
-        let _guard = STORE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| OAuthError::Store("auth store lock poisoned".into()))?;
+        let _guard = store_mutex()?;
         let mut document = self.read_document()?;
         crate::auth::canonicalize_provider_entry(&mut document, provider);
         let Some(key) = document
             .pointer(&format!("/providers/{provider}/api_key"))
-            .map(|value| {
-                value
-                    .as_str()
-                    .filter(|key| !key.trim().is_empty())
+            .map(|v| {
+                v.as_str()
+                    .filter(|k| !k.trim().is_empty())
                     .map(str::to_owned)
                     .ok_or_else(|| OAuthError::Store("API key schema is invalid".into()))
             })
@@ -207,10 +245,7 @@ impl OAuthStore {
             return Ok(None);
         };
         document["active_provider"] = Value::String(provider.into());
-        document
-            .pointer_mut(&format!("/providers/{provider}"))
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| OAuthError::Store("provider auth entry must be an object".into()))?
+        ensure_provider_object(&mut document, provider)?
             .insert("preferred_method".into(), Value::String("api_key".into()));
         self.write_document(&document)?;
         Ok(Some(key))
@@ -219,48 +254,11 @@ impl OAuthStore {
     pub fn remove_api_key(&self, provider: &str) -> Result<(), OAuthError> {
         validate_api_key_provider(provider)?;
         let _store_guard = self.lock_exclusive()?;
-        let _guard = STORE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| OAuthError::Store("auth store lock poisoned".into()))?;
-        let mut document = self.read_document()?;
-        crate::auth::canonicalize_provider_entry(&mut document, provider);
-        if let Some(providers) = document.get_mut("providers").and_then(Value::as_object_mut) {
-            let remove_entry = providers
-                .get_mut(provider)
-                .and_then(Value::as_object_mut)
-                .is_some_and(|entry| {
-                    entry.remove("api_key");
-                    if entry.get("oauth").is_none() && entry.get("api_key").is_none() {
-                        entry.remove("preferred_method");
-                    }
-                    entry.is_empty()
-                });
-            if remove_entry {
-                providers.remove(provider);
-            }
-        }
-        if document.get("active_provider").and_then(Value::as_str) == Some(provider) {
-            let entry = document.pointer(&format!("/providers/{provider}"));
-            let has_selected_credential = match entry
-                .and_then(|entry| entry.get("preferred_method"))
-                .and_then(Value::as_str)
-            {
-                Some("oauth") => entry.and_then(|entry| entry.get("oauth")).is_some(),
-                Some("api_key") => entry.and_then(|entry| entry.get("api_key")).is_some(),
-                None => {
-                    entry.and_then(|entry| entry.get("oauth")).is_some()
-                        || entry.and_then(|entry| entry.get("api_key")).is_some()
-                }
-                Some(_) => false,
-            };
-            if !has_selected_credential {
-                document
-                    .as_object_mut()
-                    .map(|object| object.remove("active_provider"));
-            }
-        }
-        self.write_document(&document)
+        self.mutate_locked(|document| {
+            crate::auth::canonicalize_provider_entry(document, provider);
+            remove_provider_field(document, provider, "api_key");
+            Ok(())
+        })
     }
 
     pub fn active_provider_key(&self) -> Result<Option<String>, OAuthError> {
@@ -285,28 +283,19 @@ impl OAuthStore {
         provider: OAuthProvider,
         credential: &OAuthCredential,
     ) -> Result<(), OAuthError> {
-        let _guard = STORE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| OAuthError::Store("auth store lock poisoned".into()))?;
-        let mut document = self.read_document()?;
-        crate::auth::canonicalize_provider_entry(&mut document, provider.key());
-        document["active_provider"] = Value::String(provider.key().into());
-        let providers = document
-            .get_mut("providers")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| OAuthError::Store("auth file providers must be an object".into()))?;
-        let entry = providers.entry(provider.key()).or_insert_with(|| json!({}));
-        let entry = entry
-            .as_object_mut()
-            .ok_or_else(|| OAuthError::Store("provider auth entry must be an object".into()))?;
-        entry.insert(
-            "oauth".into(),
-            serde_json::to_value(credential)
-                .map_err(|_| OAuthError::Store("OAuth credential serialization failed".into()))?,
-        );
-        entry.insert("preferred_method".into(), Value::String("oauth".into()));
-        self.write_document(&document)
+        self.mutate_locked(|document| {
+            crate::auth::canonicalize_provider_entry(document, provider.key());
+            document["active_provider"] = Value::String(provider.key().into());
+            let entry = ensure_provider_object(document, provider.key())?;
+            entry.insert(
+                "oauth".into(),
+                serde_json::to_value(credential).map_err(|_| {
+                    OAuthError::Store("OAuth credential serialization failed".into())
+                })?,
+            );
+            entry.insert("preferred_method".into(), Value::String("oauth".into()));
+            Ok(())
+        })
     }
 
     pub(crate) fn persist_refresh_locked_if_unchanged(
@@ -315,21 +304,12 @@ impl OAuthStore {
         expected: &AuthEntrySnapshot,
         refreshed: &OAuthCredential,
     ) -> Result<bool, OAuthError> {
-        let _guard = STORE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| OAuthError::Store("auth store lock poisoned".into()))?;
+        let _guard = store_mutex()?;
         if !expected.has_oauth() || expected.prefers_api_key() {
             return Ok(false);
         }
         let mut document = self.read_document()?;
-        let entry = document.pointer(&format!("/providers/{}", provider.key()));
-        let current = AuthEntrySnapshot {
-            oauth: entry.and_then(|entry| entry.get("oauth")).cloned(),
-            api_key: entry.and_then(|entry| entry.get("api_key")).cloned(),
-            preferred_method: preferred_method(&document, provider)?,
-        };
-        if current != *expected {
+        if entry_snapshot(&document, provider)? != *expected {
             return Ok(false);
         }
         #[cfg(test)]
@@ -364,69 +344,24 @@ impl OAuthStore {
     }
 
     pub(crate) fn remove_locked(&self, provider: OAuthProvider) -> Result<(), OAuthError> {
-        let _guard = STORE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| OAuthError::Store("auth store lock poisoned".into()))?;
-        let mut document = self.read_document()?;
-        crate::auth::canonicalize_provider_entry(&mut document, provider.key());
-        let had_oauth = document
-            .pointer(&format!("/providers/{}/oauth", provider.key()))
-            .is_some();
-        if had_oauth && preferred_method(&document, provider)?.is_none() {
-            document
-                .pointer_mut(&format!("/providers/{}", provider.key()))
-                .and_then(Value::as_object_mut)
-                .ok_or_else(|| OAuthError::Store("provider auth entry must be an object".into()))?
-                .insert("preferred_method".into(), Value::String("oauth".into()));
-        }
-        if let Some(providers) = document.get_mut("providers").and_then(Value::as_object_mut) {
-            let remove_entry = providers
-                .get_mut(provider.key())
-                .and_then(Value::as_object_mut)
-                .is_some_and(|entry| {
-                    entry.remove("oauth");
-                    if entry.get("oauth").is_none() && entry.get("api_key").is_none() {
-                        entry.remove("preferred_method");
-                    }
-                    entry.is_empty()
-                });
-            if remove_entry {
-                providers.remove(provider.key());
+        self.mutate_locked(|document| {
+            crate::auth::canonicalize_provider_entry(document, provider.key());
+            let had_oauth = document
+                .pointer(&format!("/providers/{}/oauth", provider.key()))
+                .is_some();
+            if had_oauth && preferred_method(document, provider)?.is_none() {
+                ensure_provider_object(document, provider.key())?
+                    .insert("preferred_method".into(), Value::String("oauth".into()));
             }
-        }
-        if document.get("active_provider").and_then(Value::as_str) == Some(provider.key()) {
-            let entry = document.pointer(&format!("/providers/{}", provider.key()));
-            let has_selected_credential = match entry
-                .and_then(|entry| entry.get("preferred_method"))
-                .and_then(Value::as_str)
-            {
-                Some("oauth") => entry.and_then(|entry| entry.get("oauth")).is_some(),
-                Some("api_key") => entry.and_then(|entry| entry.get("api_key")).is_some(),
-                None => {
-                    entry.and_then(|entry| entry.get("oauth")).is_some()
-                        || entry.and_then(|entry| entry.get("api_key")).is_some()
-                }
-                Some(_) => false,
-            };
-            if !has_selected_credential {
-                document
-                    .as_object_mut()
-                    .map(|object| object.remove("active_provider"));
-            }
-        }
-        self.write_document(&document)
+            remove_provider_field(document, provider.key(), "oauth");
+            Ok(())
+        })
     }
 
     pub(crate) fn lock_exclusive(&self) -> Result<StoreGuard, OAuthError> {
         crate::auth::lock_auth_store(&self.path)
             .map(|lock| StoreGuard { _lock: lock })
-            .map_err(|error| match error {
-                crate::auth::AuthError::Locked => {
-                    OAuthError::Store("auth store lock timed out".into())
-                }
-                other => OAuthError::Store(other.to_string()),
-            })
+            .map_err(map_lock_error)
     }
 
     pub(crate) fn lock_exclusive_until(
@@ -436,12 +371,7 @@ impl OAuthStore {
     ) -> Result<StoreGuard, OAuthError> {
         crate::auth::lock_auth_store_until(&self.path, deadline, cancelled)
             .map(|lock| StoreGuard { _lock: lock })
-            .map_err(|error| match error {
-                crate::auth::AuthError::Locked => {
-                    OAuthError::Store("auth store lock timed out".into())
-                }
-                other => OAuthError::Store(other.to_string()),
-            })
+            .map_err(map_lock_error)
     }
 
     pub(crate) fn lock_refresh(
@@ -462,6 +392,16 @@ impl OAuthStore {
             })
     }
 
+    fn mutate_locked(
+        &self,
+        update: impl FnOnce(&mut Value) -> Result<(), OAuthError>,
+    ) -> Result<(), OAuthError> {
+        let _guard = store_mutex()?;
+        let mut document = self.read_document()?;
+        update(&mut document)?;
+        self.write_document(&document)
+    }
+
     fn credential_from(
         &self,
         document: &Value,
@@ -470,16 +410,13 @@ impl OAuthStore {
         document
             .pointer(&format!("/providers/{}/oauth", provider.key()))
             .cloned()
-            .map(|value| {
-                serde_json::from_value(value)
-                    .map_err(|_| OAuthError::Store("OAuth credential schema is invalid".into()))
-            })
+            .map(parse_oauth_value)
     }
 
     fn read_document(&self) -> Result<Value, OAuthError> {
         match fs::symlink_metadata(&self.path) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_file() {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
                     return Err(OAuthError::Store("auth file path is unsafe".into()));
                 }
             }
@@ -488,8 +425,7 @@ impl OAuthStore {
             }
             Err(_) => return Err(OAuthError::Store("auth file read failed".into())),
         }
-        let bytes =
-            secure_auth_file(&self.path).map_err(|error| OAuthError::Store(error.to_string()))?;
+        let bytes = secure_auth_file(&self.path).map_err(|e| OAuthError::Store(e.to_string()))?;
         let document: Value = serde_json::from_slice(&bytes)
             .map_err(|_| OAuthError::Store("auth file contains malformed JSON".into()))?;
         if document.get("version").and_then(Value::as_u64) != Some(1)
@@ -503,36 +439,31 @@ impl OAuthStore {
     }
 
     fn write_document(&self, document: &Value) -> Result<(), OAuthError> {
-        let parent = self
-            .path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)
-            .map_err(|_| OAuthError::Store("auth directory creation failed".into()))?;
-        if fs::symlink_metadata(parent)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink() || !metadata.is_dir())
-        {
-            return Err(OAuthError::Store("auth directory path is unsafe".into()));
-        }
-        if fs::symlink_metadata(&self.path)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink() || metadata.is_dir())
-        {
-            return Err(OAuthError::Store("auth file path is unsafe".into()));
-        }
-        let suffix = super::pkce::generate_state()?;
-        let temporary = parent.join(format!(".auth-{suffix}.tmp"));
         let bytes = serde_json::to_vec_pretty(document)
             .map_err(|_| OAuthError::Store("auth serialization failed".into()))?;
-        let _cleanup = TemporaryFile(temporary.clone());
-        let mut file = create_secure_auth_file(&temporary)
-            .map_err(|error| OAuthError::Store(error.to_string()))?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|_| OAuthError::Store("auth write failed".into()))?;
-        drop(file);
-        replace_file(&temporary, &self.path)?;
-        Ok(())
+        atomic_write_secure(&self.path, ".auth-", &bytes)
+            .map_err(|e| OAuthError::Store(e.to_string()))
+    }
+}
+
+fn ensure_provider_object<'a>(
+    document: &'a mut Value,
+    provider: &str,
+) -> Result<&'a mut serde_json::Map<String, Value>, OAuthError> {
+    document
+        .get_mut("providers")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| OAuthError::Store("auth file providers must be an object".into()))?
+        .entry(provider)
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| OAuthError::Store("provider auth entry must be an object".into()))
+}
+
+fn map_lock_error(error: crate::auth::AuthError) -> OAuthError {
+    match error {
+        crate::auth::AuthError::Locked => OAuthError::Store("auth store lock timed out".into()),
+        other => OAuthError::Store(other.to_string()),
     }
 }
 
@@ -567,49 +498,12 @@ fn validate_api_key_provider(provider: &str) -> Result<(), OAuthError> {
     }
 }
 
-fn parse_provider(value: &str) -> Option<OAuthProvider> {
+pub(super) fn parse_provider(value: &str) -> Option<OAuthProvider> {
     match value {
         "anthropic" => Some(OAuthProvider::Anthropic),
         "openai-codex" => Some(OAuthProvider::OpenAiCodex),
         "xai" => Some(OAuthProvider::Xai),
-        "antigravity-cli" => Some(OAuthProvider::AntigravityCli),
+        "antigravity-cli" | "antigravity" => Some(OAuthProvider::AntigravityCli),
         _ => None,
     }
 }
-
-#[cfg(windows)]
-fn replace_file(source: &Path, destination: &Path) -> Result<(), OAuthError> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
-    let source = source
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect::<Vec<_>>();
-    let destination = destination
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect::<Vec<_>>();
-    let success = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if success == 0 {
-        Err(OAuthError::Store("atomic auth replacement failed".into()))
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn replace_file(source: &Path, destination: &Path) -> Result<(), OAuthError> {
-    fs::rename(source, destination)
-        .map_err(|_| OAuthError::Store("atomic auth replacement failed".into()))
-}
-

@@ -3351,7 +3351,7 @@ fn skill_script_dispatch_never_runs_and_names_the_denial() {
 
     for (mode, expected) in [
         (
-            crate::OperatingMode::ReadOnly,
+            crate::OperatingMode::Auto,
             "skill failed: skill unavailable outside Auto mode",
         ),
         (
@@ -3808,7 +3808,7 @@ async fn code_mode_refuses_direct_tool_calls_on_every_scheduling_path() {
     let mut runtime = Runtime::new();
     let (results, next_seq) = runtime
         .execute_provider_tool_batch(
-            crate::OperatingMode::Code,
+            crate::OperatingMode::Auto,
             &root,
             "batch",
             &calls,

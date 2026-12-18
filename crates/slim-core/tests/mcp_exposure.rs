@@ -622,48 +622,6 @@ async fn search_pages_with_offset_and_names_servers_it_could_not_search() {
     assert!(error.to_string().contains("query"));
 }
 
-#[tokio::test]
-async fn codemode_search_respects_limit_server_filter_and_description_length() {
-    let manager = manager();
-    manager.insert_connection(
-        spec("a", McpExposure::Gateway, &[]),
-        Fake::new(),
-        (0..12)
-            .map(|i| {
-                tool(
-                    &format!("item_{i}"),
-                    &"é".repeat(400),
-                    json!({"type": "object"}),
-                )
-            })
-            .collect(),
-    );
-    manager.insert_connection(
-        spec("b", McpExposure::Gateway, &[]),
-        Fake::new(),
-        vec![plain_tool("item_b")],
-    );
-    let hits = manager
-        .search_tools_value(None, "item", 5, McpCancellation::new())
-        .await
-        .into_result()
-        .unwrap();
-    assert_eq!(hits.as_array().unwrap().len(), 5);
-    assert!(hits[0]["description"].as_str().unwrap().chars().count() <= 240);
-    let only_b = manager
-        .search_tools_value(Some("b"), "item", 5, McpCancellation::new())
-        .await
-        .into_result()
-        .unwrap();
-    assert_eq!(only_b.as_array().unwrap().len(), 1);
-    assert_eq!(only_b[0]["server"], "b");
-    assert_eq!(only_b[0]["tool"], "item_b");
-    assert!(manager
-        .search_tools_value(Some("nope"), "item", 5, McpCancellation::new())
-        .await
-        .into_result()
-        .is_err());
-}
 
 #[tokio::test]
 async fn describe_tool_returns_schemas_or_null() {
@@ -1020,51 +978,6 @@ fn a_direct_tool_is_declared_called_and_answered_through_the_agent_loop() {
     assert!(second.contains("pong:ping"));
 }
 
-#[test]
-fn plan_and_read_only_never_declare_direct_tools_or_the_awareness_block() {
-    let (manager, _fake) = e2e_manager();
-    let mut runtime = Runtime::new();
-    runtime.set_mcp_manager(Some(manager));
-    let auto = runtime.advertised_tool_definitions(OperatingMode::Auto);
-    assert!(auto.iter().any(|d| d["name"] == "mcp__fixture__ping"));
-    for mode in [OperatingMode::Plan, OperatingMode::ReadOnly] {
-        let definitions = runtime.advertised_tool_definitions(mode);
-        assert!(
-            definitions
-                .iter()
-                .all(|d| !d["name"].as_str().unwrap().starts_with("mcp")),
-            "{mode:?}"
-        );
-    }
-    // The gateway definition is the same with and without direct tools.
-    let gateway = |definitions: &[Value]| {
-        definitions
-            .iter()
-            .find(|definition| definition["name"] == "mcp")
-            .cloned()
-            .unwrap()
-    };
-    let mut gateway_only = Runtime::new();
-    let manager = Arc::new(McpManager::new(
-        BTreeMap::new(),
-        PathBuf::from("."),
-        ExecutableResolver::default(),
-    ));
-    manager.insert_connection(
-        spec("docs", McpExposure::Gateway, &[]),
-        Fake::new(),
-        vec![plain_tool("search")],
-    );
-    gateway_only.set_mcp_manager(Some(manager));
-    assert_eq!(
-        gateway(&auto),
-        gateway(&gateway_only.advertised_tool_definitions(OperatingMode::Auto))
-    );
-    assert!(gateway_only
-        .advertised_tool_definitions(OperatingMode::Auto)
-        .iter()
-        .all(|d| !d["name"].as_str().unwrap().starts_with("mcp__")));
-}
 
 #[test]
 fn a_run_without_mcp_has_no_awareness_block() {

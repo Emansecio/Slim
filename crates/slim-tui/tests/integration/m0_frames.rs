@@ -35,7 +35,7 @@ fn fake_session_materializes_deterministic_frame_without_io() {
     reduce(
         &mut state,
         Action::UiEventReceived(UiEvent::ModeChanged {
-            mode: OperatingMode::ReadOnly,
+            mode: OperatingMode::Auto,
         }),
     );
 

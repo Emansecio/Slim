@@ -388,7 +388,12 @@ impl AuthSnapshot {
             .oauth
             .as_ref()
             .map(|value| {
-                serde_json::from_value(value.clone()).map_err(|_| AuthError::InvalidSchema)
+                let cred: crate::oauth::OAuthCredential =
+                    serde_json::from_value(value.clone()).map_err(|_| AuthError::InvalidSchema)?;
+                if cred.access.trim().is_empty() {
+                    return Err(AuthError::InvalidSchema);
+                }
+                Ok(cred)
             })
             .transpose()
     }
@@ -401,7 +406,9 @@ impl AuthSnapshot {
             Some("anthropic") => crate::oauth::OAuthProvider::Anthropic,
             Some("openai-codex") => crate::oauth::OAuthProvider::OpenAiCodex,
             Some("xai") => crate::oauth::OAuthProvider::Xai,
-            Some("antigravity-cli") => crate::oauth::OAuthProvider::AntigravityCli,
+            Some("antigravity-cli" | "antigravity") => {
+                crate::oauth::OAuthProvider::AntigravityCli
+            }
             _ => return Ok(None),
         };
         Ok(self
@@ -556,6 +563,16 @@ pub fn delete_api_key(kind: ProviderKind) -> Result<(), AuthError> {
 
 /// Reads and validates the auth document without choosing a provider slot.
 /// Returns `Ok(None)` when the file does not exist yet.
+fn classify_json_error(error: serde_json::Error) -> AuthError {
+    match error.classify() {
+        serde_json::error::Category::Data | serde_json::error::Category::Eof => {
+            AuthError::InvalidSchema
+        }
+        serde_json::error::Category::Syntax => AuthError::MalformedJson,
+        serde_json::error::Category::Io => AuthError::Read,
+    }
+}
+
 fn read_auth_document(path: &Path) -> Result<Option<AuthDocument>, AuthError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -567,13 +584,7 @@ fn read_auth_document(path: &Path) -> Result<Option<AuthDocument>, AuthError> {
     }
     let contents = secure_auth_file(path)?;
     let document: AuthDocument =
-        serde_json::from_slice(&contents).map_err(|error| match error.classify() {
-            serde_json::error::Category::Data | serde_json::error::Category::Eof => {
-                AuthError::InvalidSchema
-            }
-            serde_json::error::Category::Syntax => AuthError::MalformedJson,
-            serde_json::error::Category::Io => AuthError::Read,
-        })?;
+        serde_json::from_slice(&contents).map_err(classify_json_error)?;
     if document.version != 1 {
         return Err(AuthError::UnsupportedVersion);
     }
@@ -582,13 +593,7 @@ fn read_auth_document(path: &Path) -> Result<Option<AuthDocument>, AuthError> {
 
 pub(crate) fn validate_auth_document_value(value: &serde_json::Value) -> Result<(), AuthError> {
     use serde::Deserialize;
-    let document = AuthDocument::deserialize(value).map_err(|error| match error.classify() {
-        serde_json::error::Category::Data | serde_json::error::Category::Eof => {
-            AuthError::InvalidSchema
-        }
-        serde_json::error::Category::Syntax => AuthError::MalformedJson,
-        serde_json::error::Category::Io => AuthError::Read,
-    })?;
+    let document = AuthDocument::deserialize(value).map_err(classify_json_error)?;
     if document.version != 1 {
         return Err(AuthError::UnsupportedVersion);
     }
@@ -712,7 +717,7 @@ fn provider_has_selected_credential(provider: &AuthProvider) -> bool {
     }
 }
 
-fn update_auth_file(path: &Path, update: impl FnOnce(&mut AuthDocument)) -> Result<(), AuthError> {
+fn ensure_secure_parent(path: &Path) -> Result<&Path, AuthError> {
     if fs::symlink_metadata(path)
         .is_ok_and(|metadata| metadata.file_type().is_symlink() || metadata.is_dir())
     {
@@ -728,40 +733,30 @@ fn update_auth_file(path: &Path, update: impl FnOnce(&mut AuthDocument)) -> Resu
     {
         return Err(AuthError::InvalidPath);
     }
+    Ok(parent)
+}
 
-    let _guard = lock_auth_store(path)?;
-
-    let mut document = match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(AuthError::InvalidPath);
-            }
-            parse_auth_document(&secure_auth_file(path)?)?
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => AuthDocument {
-            version: 1,
-            active_provider: None,
-            providers: AuthProviders::default(),
-        },
-        Err(_) => return Err(AuthError::Read),
-    };
-    if document.version != 1 {
-        return Err(AuthError::UnsupportedVersion);
+pub(crate) fn atomic_write_secure(
+    path: &Path,
+    temp_prefix: &str,
+    bytes: &[u8],
+) -> Result<(), AuthError> {
+    if bytes.len() > MAX_AUTH_FILE_BYTES {
+        return Err(AuthError::InvalidSchema);
     }
-    update(&mut document);
-    let bytes = serde_json::to_vec_pretty(&document).map_err(|_| AuthError::InvalidSchema)?;
+    let parent = ensure_secure_parent(path)?;
     let temporary = parent.join(format!(
-        ".auth-{}-{}.tmp",
+        "{temp_prefix}{}-{}.tmp",
         std::process::id(),
         AUTH_TEMP_NONCE.fetch_add(1, Ordering::Relaxed)
     ));
     let result = (|| {
         let mut file = create_secure_auth_file(&temporary)?;
-        file.write_all(&bytes)
+        file.write_all(bytes)
             .and_then(|_| file.sync_all())
             .map_err(|_| AuthError::Write)?;
         drop(file);
-        replace_auth_file(&temporary, path)
+        crate::catalog::replace_file(&temporary, path).map_err(|_| AuthError::Write)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -769,14 +764,17 @@ fn update_auth_file(path: &Path, update: impl FnOnce(&mut AuthDocument)) -> Resu
     result
 }
 
-fn parse_auth_document(contents: &[u8]) -> Result<AuthDocument, AuthError> {
-    serde_json::from_slice(contents).map_err(|error| match error.classify() {
-        serde_json::error::Category::Data | serde_json::error::Category::Eof => {
-            AuthError::InvalidSchema
-        }
-        serde_json::error::Category::Syntax => AuthError::MalformedJson,
-        serde_json::error::Category::Io => AuthError::Read,
-    })
+fn update_auth_file(path: &Path, update: impl FnOnce(&mut AuthDocument)) -> Result<(), AuthError> {
+    let _ = ensure_secure_parent(path)?;
+    let _guard = lock_auth_store(path)?;
+    let mut document = read_auth_document(path)?.unwrap_or(AuthDocument {
+        version: 1,
+        active_provider: None,
+        providers: AuthProviders::default(),
+    });
+    update(&mut document);
+    let bytes = serde_json::to_vec_pretty(&document).map_err(|_| AuthError::InvalidSchema)?;
+    atomic_write_secure(path, ".auth-", &bytes)
 }
 
 pub(crate) struct AuthStoreLock {
@@ -822,72 +820,77 @@ pub(crate) fn lock_auth_store_until(
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|_| AuthError::Write)?;
+    let lock_path = auth_lock_path(auth_file)?;
+    lock_file_until(&lock_path, deadline, &cancelled)
+        .map(|file| AuthStoreLock { _file: file })
+        .map_err(|e| match e {
+            OAuthRefreshLockError::Cancelled => AuthError::Locked,
+            OAuthRefreshLockError::Auth(err) => err,
+        })
+}
+
+fn try_lock_file_platform(lock_path: &Path) -> Result<Option<File>, AuthError> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        let lock_path = auth_lock_path(auth_file)?;
-        loop {
-            if cancelled() || Instant::now() >= deadline {
-                return Err(AuthError::Locked);
-            }
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .share_mode(0)
-                .open(&lock_path)
-            {
-                Ok(file) => {
-                    if cancelled() || Instant::now() >= deadline {
-                        drop(file);
-                        return Err(AuthError::Locked);
-                    }
-                    return Ok(AuthStoreLock { _file: file });
-                }
-                Err(_) => thread::sleep(Duration::from_millis(50)),
-            }
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(lock_path)
+        {
+            Ok(file) => Ok(Some(file)),
+            Err(_) => Ok(None),
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = parent;
-        let lock_path = auth_lock_path(auth_file)?;
-        loop {
-            if cancelled() || Instant::now() >= deadline {
-                return Err(AuthError::Locked);
-            }
-            if let Some(file) = try_lock_file(&lock_path)? {
-                if cancelled() || Instant::now() >= deadline {
-                    drop(file);
-                    return Err(AuthError::Locked);
-                }
-                return Ok(AuthStoreLock { _file: file });
-            }
-            thread::sleep(Duration::from_millis(50));
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(lock_path)
+            .map_err(|_| AuthError::Locked)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(_)) => Err(AuthError::Locked),
         }
     }
 }
 
-/// Opens (creating, `0600`) the lock file and takes an exclusive `flock` on
-/// it without blocking: `None` while another process holds it. The lock goes
-/// with the returned handle.
-#[cfg(not(windows))]
-fn try_lock_file(lock_path: &Path) -> Result<Option<File>, AuthError> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(lock_path)
-        .map_err(|_| AuthError::Locked)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(_)) => Err(AuthError::Locked),
+fn lock_file_until(
+    lock_path: &Path,
+    deadline: Instant,
+    cancelled: &impl Fn() -> bool,
+) -> Result<File, OAuthRefreshLockError> {
+    let mut backoff_ms = 2u64;
+    loop {
+        if cancelled() {
+            return Err(OAuthRefreshLockError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(OAuthRefreshLockError::Auth(AuthError::Locked));
+        }
+        if let Some(file) = try_lock_file_platform(lock_path)? {
+            if cancelled() {
+                drop(file);
+                return Err(OAuthRefreshLockError::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                drop(file);
+                return Err(OAuthRefreshLockError::Auth(AuthError::Locked));
+            }
+            return Ok(file);
+        }
+        thread::sleep(Duration::from_millis(backoff_ms));
+        backoff_ms = (backoff_ms * 2).min(50);
     }
 }
 
@@ -900,58 +903,8 @@ pub(crate) fn lock_oauth_refresh(
         return Err(OAuthRefreshLockError::Cancelled);
     }
     let lock_path = oauth_refresh_lock_path(auth_file, provider)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if cancelled() {
-                return Err(OAuthRefreshLockError::Cancelled);
-            }
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .share_mode(0)
-                .open(&lock_path)
-            {
-                Ok(file) => {
-                    if cancelled() {
-                        drop(file);
-                        return Err(OAuthRefreshLockError::Cancelled);
-                    }
-                    return Ok(OAuthRefreshLock { _file: file });
-                }
-                Err(_) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(50));
-                }
-                Err(_) => return Err(OAuthRefreshLockError::Auth(AuthError::Locked)),
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if cancelled() {
-                return Err(OAuthRefreshLockError::Cancelled);
-            }
-            match try_lock_file(&lock_path)? {
-                Some(file) => {
-                    if cancelled() {
-                        drop(file);
-                        return Err(OAuthRefreshLockError::Cancelled);
-                    }
-                    return Ok(OAuthRefreshLock { _file: file });
-                }
-                None if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(50));
-                }
-                None => return Err(OAuthRefreshLockError::Auth(AuthError::Locked)),
-            }
-        }
-    }
+    let file = lock_file_until(&lock_path, Instant::now() + Duration::from_secs(30), &cancelled)?;
+    Ok(OAuthRefreshLock { _file: file })
 }
 
 fn oauth_refresh_lock_path(auth_file: &Path, provider: &str) -> Result<PathBuf, AuthError> {
@@ -979,41 +932,6 @@ fn oauth_refresh_lock_path(auth_file: &Path, provider: &str) -> Result<PathBuf, 
     identity.push_str(provider);
     let digest = Sha256::digest(identity.as_bytes());
     Ok(canonical_parent.join(format!(".oauth-refresh-{digest:x}.lock")))
-}
-
-#[cfg(windows)]
-fn replace_auth_file(source: &Path, destination: &Path) -> Result<(), AuthError> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
-    let source = source
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect::<Vec<_>>();
-    let destination = destination
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect::<Vec<_>>();
-    let success = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if success == 0 {
-        Err(AuthError::Write)
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn replace_auth_file(source: &Path, destination: &Path) -> Result<(), AuthError> {
-    fs::rename(source, destination).map_err(|_| AuthError::Write)
 }
 
 fn non_empty_environment_value(name: &str) -> Option<String> {
@@ -1169,63 +1087,19 @@ pub(crate) fn read_secure_json(path: &Path) -> Result<Option<serde_json::Value>,
     let contents = secure_auth_file(path)?;
     serde_json::from_slice(&contents)
         .map(Some)
-        .map_err(|error| match error.classify() {
-            serde_json::error::Category::Data | serde_json::error::Category::Eof => {
-                AuthError::InvalidSchema
-            }
-            serde_json::error::Category::Syntax => AuthError::MalformedJson,
-            serde_json::error::Category::Io => AuthError::Read,
-        })
+        .map_err(classify_json_error)
 }
 
-/// Read-modify-write of a secure JSON document under the auth store lock,
-/// replacing it atomically through an owner-only temporary file.
 pub(crate) fn update_secure_json(
     path: &Path,
     update: impl FnOnce(Option<serde_json::Value>) -> Result<serde_json::Value, AuthError>,
 ) -> Result<(), AuthError> {
-    if fs::symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.file_type().is_symlink() || metadata.is_dir())
-    {
-        return Err(AuthError::InvalidPath);
-    }
-    let parent = path.parent().ok_or(AuthError::InvalidPath)?;
-    fs::create_dir_all(parent).map_err(|_| AuthError::Write)?;
-    if fs::symlink_metadata(parent)
-        .is_ok_and(|metadata| metadata.file_type().is_symlink() || !metadata.is_dir())
-    {
-        return Err(AuthError::InvalidPath);
-    }
+    let _ = ensure_secure_parent(path)?;
     let _guard = lock_auth_store(path)?;
     let current = read_secure_json(path)?;
     let document = update(current)?;
     let bytes = serde_json::to_vec_pretty(&document).map_err(|_| AuthError::InvalidSchema)?;
-    if bytes.len() > MAX_AUTH_FILE_BYTES {
-        return Err(AuthError::InvalidSchema);
-    }
-    let temporary = parent.join(format!(
-        ".secure-json-{}-{}.tmp",
-        std::process::id(),
-        AUTH_TEMP_NONCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| {
-        let mut file = create_secure_auth_file(&temporary)?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|_| AuthError::Write)?;
-        drop(file);
-        replace_auth_file(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
-
-#[cfg(all(test, windows))]
-mod secure_creation_tests {
-    use super::*;
-
+    atomic_write_secure(path, ".secure-json-", &bytes)
 }
 
 #[cfg(windows)]

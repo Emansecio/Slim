@@ -38,7 +38,7 @@ pub use patch::apply_exact_patch;
 pub(crate) use read::page_lines as read_page_lines;
 pub use read::{read_file, read_file_range, DEFAULT_MAX_READ_LINES, MAX_READ_LINES_CAP};
 pub(crate) use schema::compact_provider_definitions;
-pub(crate) use search::{display_path, is_macos_metadata_file, SKIP_DIR_NAMES};
+pub(crate) use search::{is_macos_metadata_file, SKIP_DIR_NAMES};
 pub use search::{
     format_search_page, search_bounded, search_literal, SearchHit, SearchOptions, SearchPage,
     DEFAULT_MAX_HITS, MAX_HITS_CAP,
@@ -1049,10 +1049,6 @@ impl Default for ToolRegistry {
 
 static MODE_DEFINITIONS_AUTO: LazyLock<Arc<[Value]>> =
     LazyLock::new(|| mode_definitions_base(OperatingMode::Auto));
-static MODE_DEFINITIONS_READ_ONLY: LazyLock<Arc<[Value]>> =
-    LazyLock::new(|| mode_definitions_base(OperatingMode::ReadOnly));
-static MODE_DEFINITIONS_PLAN: LazyLock<Arc<[Value]>> =
-    LazyLock::new(|| mode_definitions_base(OperatingMode::Plan));
 
 fn mode_definitions_base(mode: OperatingMode) -> Arc<[Value]> {
     ToolRegistry::default()
@@ -1131,47 +1127,6 @@ impl ToolRegistry {
         self.services.read.remember_complete_digest(path, sha256);
     }
 
-    /// Zero-syscall variant for an already-canonical RAM-slab file.
-    pub(crate) fn remember_complete_digest_from_cached(
-        &self,
-        canonical: &Path,
-        version: &crate::project_index::CachedFileVersion,
-        sha256: [u8; 32],
-    ) {
-        self.services
-            .read
-            .remember_complete_digest_from_cached(canonical, version, sha256);
-    }
-
-    /// Batched zero-syscall variant acquiring the read-cache mutex once.
-    pub(crate) fn remember_complete_digests_from_cached(
-        &self,
-        entries: &[(&Path, &crate::project_index::CachedFileVersion, [u8; 32])],
-    ) {
-        self.services
-            .read
-            .remember_complete_digests_from_cached(entries);
-    }
-
-    pub(crate) fn prepare_invocation_value(
-        &self,
-        mode: OperatingMode,
-        cwd: &Path,
-        workspace: &Result<PathBuf, String>,
-        name: &str,
-        arguments: Value,
-    ) -> PreparedToolInvocation {
-        PreparedToolInvocation::from_workspace_value_with_mcp_images(
-            mode,
-            cwd,
-            workspace,
-            name,
-            Ok(arguments),
-            self.operational_spec(name),
-            Some(&self.services.mcp_image_allowlist),
-        )
-    }
-
     pub(crate) fn prepare_invocations(
         &self,
         mode: OperatingMode,
@@ -1221,13 +1176,8 @@ impl ToolRegistry {
             .map(ToolOperationalSpec::mutates_workspace)
     }
 
-    pub(crate) fn definitions_for_mode_shared(&self, mode: OperatingMode) -> Arc<[Value]> {
-        match mode {
-            // Code mode reaches the same native tools, from inside `codemode`.
-            OperatingMode::Auto | OperatingMode::Code => Arc::clone(&MODE_DEFINITIONS_AUTO),
-            OperatingMode::ReadOnly => Arc::clone(&MODE_DEFINITIONS_READ_ONLY),
-            OperatingMode::Plan => Arc::clone(&MODE_DEFINITIONS_PLAN),
-        }
+    pub(crate) fn definitions_for_mode_shared(&self, _mode: OperatingMode) -> Arc<[Value]> {
+        Arc::clone(&MODE_DEFINITIONS_AUTO)
     }
 
     pub fn definitions_for_mode(&self, mode: OperatingMode) -> Vec<Value> {
@@ -1990,53 +1940,6 @@ impl ToolRegistry {
         cache.invalidate_for_identities(&identities, also_observed);
     }
 
-    pub(crate) fn notify_external_paths_changed(
-        &self,
-        workspace: &Path,
-        paths: &[(PathBuf, Option<&[u8]>)],
-    ) {
-        if paths.is_empty() {
-            return;
-        }
-        let canonical_ws =
-            canonical_workspace(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-        let daemon = crate::project_index::existing_for_workspace(&canonical_ws)
-            .or_else(|| crate::project_index::for_workspace(&canonical_ws).ok());
-        let mut identities = Vec::with_capacity(paths.len());
-        let mut written = Vec::with_capacity(paths.len() * 2);
-        for (path, bytes) in paths {
-            self.services.read.invalidate(path);
-            let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| {
-                path.parent()
-                    .and_then(|parent| std::fs::canonicalize(parent).ok())
-                    .zip(path.file_name())
-                    .map_or_else(|| path.clone(), |(parent, name)| parent.join(name))
-            });
-            if let Some(d) = daemon
-                .as_ref()
-                .cloned()
-                .or_else(|| crate::project_index::existing_for_path(&canonical_path))
-            {
-                if let Some(data) = bytes {
-                    d.notify_local_write(&canonical_path, Some(data));
-                } else {
-                    d.notify_local_delete(&canonical_path);
-                }
-            }
-            identities.push(path_identity(&canonical_path));
-            written.push(path.clone());
-            if canonical_path != *path {
-                written.push(canonical_path);
-            }
-        }
-        self.services
-            .workspace_revision
-            .fetch_add(1, Ordering::AcqRel);
-        self.invalidate_observed_workspace_evidence_for_known_paths(&canonical_ws, &written);
-        let mut cache = lock_mutex(&self.services.evidence_cache);
-        cache.invalidate_for_identities(&identities, false);
-    }
-
     fn execute_read(
         &self,
         prepared: &PreparedToolInvocation,
@@ -2067,21 +1970,24 @@ impl ToolRegistry {
                 message: "path escapes the workspace".into(),
             }));
         }
-        let skip_image_probe = in_workspace
-            && std::fs::symlink_metadata(&path)
+        let cached_probe = if in_workspace {
+            std::fs::symlink_metadata(&path)
                 .ok()
                 .filter(|m| !m.file_type().is_symlink() && m.is_file())
                 .and_then(|meta| {
                     crate::project_index::existing_for_workspace(&prepared.canonical_workspace)
                         .and_then(|daemon| daemon.read_file_cached_with_meta(&path, &meta).ok()?)
                 })
-                .is_some_and(|cached| {
-                    !cached.has_nul
-                        && crate::provider::image_limits::detect_image_media_type(
-                            &cached.text.as_bytes()[..cached.text.len().min(16)],
-                        )
-                        .is_none()
-                });
+        } else {
+            None
+        };
+        let skip_image_probe = cached_probe.as_ref().is_some_and(|cached| {
+            !cached.has_nul
+                && crate::provider::image_limits::detect_image_media_type(
+                    &cached.text.as_bytes()[..cached.text.len().min(16)],
+                )
+                .is_none()
+        });
         if !skip_image_probe {
             if let Some(image_result) = self.try_read_image(
                 &path,
@@ -2112,30 +2018,19 @@ impl ToolRegistry {
             bytes_read: u64,
         }
         let load_outline_file = || -> Result<LoadedOutlineFile, ToolExecutionError> {
-            if in_workspace {
-                if let (Some(daemon), Ok(meta)) = (
-                    crate::project_index::existing_for_workspace(&prepared.canonical_workspace),
-                    std::fs::symlink_metadata(&path),
-                ) {
-                    if !meta.file_type().is_symlink() {
-                        if let Ok(Some(cached)) = daemon.read_file_cached_with_meta(&path, &meta) {
-                            if !cached.has_nul {
-                                let bytes_read = cached.version.len;
-                                let dependency = DependencyObservation {
-                                    path: path.clone(),
-                                    stamp: FastStamp::from_cached_version(&cached.version),
-                                };
-                                return Ok(LoadedOutlineFile {
-                                    content: Arc::clone(&cached.text),
-                                    symbols: cached.outline(),
-                                    line_count: cached.line_count(),
-                                    dependency,
-                                    bytes_read,
-                                });
-                            }
-                        }
-                    }
-                }
+            if let Some(cached) = cached_probe.as_ref().filter(|c| !c.has_nul) {
+                let bytes_read = cached.version.len;
+                let dependency = DependencyObservation {
+                    path: path.clone(),
+                    stamp: FastStamp::from_cached_version(&cached.version),
+                };
+                return Ok(LoadedOutlineFile {
+                    content: Arc::clone(&cached.text),
+                    symbols: cached.outline(),
+                    line_count: cached.line_count(),
+                    dependency,
+                    bytes_read,
+                });
             }
             let (content, dependency, bytes_read) = self
                 .services
@@ -2251,9 +2146,7 @@ impl ToolRegistry {
                 ..ExecutedTool::output(out, true)
             });
         }
-        let in_code_mode = prepared.mode == OperatingMode::Code;
-        if !in_code_mode
-            && !*raw
+        if !*raw
             && *offset <= 1
             && max_lines.is_none()
             && ranges.is_empty()
@@ -2273,7 +2166,7 @@ impl ToolRegistry {
                 });
             }
         }
-        let effective_max_lines = if (in_code_mode || *raw) && max_lines.is_none() && *offset <= 1 {
+        let effective_max_lines = if *raw && max_lines.is_none() && *offset <= 1 {
             Some(MAX_READ_LINES_CAP)
         } else {
             *max_lines
@@ -2291,7 +2184,7 @@ impl ToolRegistry {
             page.next_offset,
             &page.records,
             page.output.len(),
-            *raw || in_code_mode,
+            *raw,
         );
         let (model_output, presentation) = match delta {
             Some(delta) => (delta, None),
@@ -2881,18 +2774,18 @@ impl ToolRegistry {
         let mut pre_run_validation = None;
         let pre_run_revision = self.workspace_revision();
         if can_use_validation_cache {
-            if let Some(hit) = validation_cache::try_lookup(
+            match validation_cache::lookup_or_capture_pre_run(
                 &prepared.canonical_workspace,
                 command,
                 args.as_deref(),
             ) {
-                return Ok(ExecutedTool::output(hit.output, true));
+                validation_cache::ValidationPreCheck::Hit(hit) => {
+                    return Ok(ExecutedTool::output(hit.output, true));
+                }
+                validation_cache::ValidationPreCheck::Miss(pre) => {
+                    pre_run_validation = pre;
+                }
             }
-            pre_run_validation = validation_cache::capture_pre_run(
-                &prepared.canonical_workspace,
-                command,
-                args.as_deref(),
-            );
         }
         let started_at = Instant::now();
         let result = shell::run_shell_timeout_cancellable_with_progress_and_runner_with_budget(
@@ -2911,8 +2804,6 @@ impl ToolRegistry {
                 observer.capture_bytes
             } else if self.artifact_store.is_some() {
                 SHELL_LOG_CAPTURE_CAP_BYTES
-            } else if prepared.mode == OperatingMode::Code {
-                CODE_SHELL_STREAM_CAP_BYTES
             } else {
                 SHELL_STREAM_CAP_BYTES
             }),
@@ -2950,11 +2841,7 @@ impl ToolRegistry {
             Some(a) if !a.is_empty() => format!("{command} {}", a.join(" ")),
             _ => command.clone(),
         };
-        let stream_cap = if prepared.mode == OperatingMode::Code {
-            CODE_SHELL_STREAM_CAP_BYTES
-        } else {
-            SHELL_STREAM_CAP_BYTES
-        };
+        let stream_cap = SHELL_STREAM_CAP_BYTES;
         let mut output = if safe_output.is_none()
             && (result.output.stdout.len() > stream_cap || result.output.stderr.len() > stream_cap)
         {
@@ -3249,9 +3136,7 @@ fn format_shell_status_header(code: Option<i32>, timed_out: bool, cancelled: boo
 /// bytes discarded by the bounded raw shell capture. Two capped streams plus
 /// header, markers, an admission note and an artifact reference stay under the
 /// default 16 KiB per-result allowance, so presentation never cuts them again.
-const SHELL_STREAM_CAP_BYTES: usize = 7 * 1024;
-/// Larger per-stream cap in Code mode where output goes into JS RAM (not LLM context).
-const CODE_SHELL_STREAM_CAP_BYTES: usize = 256 * 1024;
+const SHELL_STREAM_CAP_BYTES: usize = 4 * 1024;
 const SHELL_LOG_CAPTURE_CAP_BYTES: usize = 8 * 1024 * 1024;
 
 fn captured_shell_stream_text(raw: &[u8], discarded_bytes: usize) -> String {
@@ -3585,17 +3470,6 @@ pub(crate) fn resolve_workspace_path_from_root(root: &Path, path: &str) -> Resul
     resolve_workspace_path_from_root_inner(root, path, None)
 }
 
-/// Like [`resolve_workspace_path_from_root`], using a caller-held
-/// [`crate::project_index::ProjectIndexDaemon`] so hot multi-file loops skip
-/// locking the global daemon registry mutex on every file.
-pub(crate) fn resolve_workspace_path_from_root_with_daemon(
-    root: &Path,
-    path: &str,
-    daemon: Option<&crate::project_index::ProjectIndexDaemon>,
-) -> Result<PathBuf, String> {
-    resolve_workspace_path_from_root_inner(root, path, Some(daemon))
-}
-
 fn resolve_workspace_path_from_root_inner(
     root: &Path,
     path: &str,
@@ -3777,27 +3651,6 @@ mod argument_summary_tests {
         );
     }
 
-    #[test]
-    fn codemode_summary_is_the_first_statement_past_comments() {
-        let code = "\n// gather the files\n/* multi\nline */\nconst files = await slim.list({});\nreturn files;";
-        assert_eq!(
-            summarize_tool_arguments_for("codemode", &json!({ "code": code }).to_string()),
-            "const files = await slim.list({});…"
-        );
-        assert_eq!(
-            summarize_tool_arguments_for("codemode", &json!({"code": "return 1"}).to_string()),
-            "return 1"
-        );
-        assert_eq!(summarize_tool_arguments_for("codemode", "{}"), "");
-        assert_eq!(
-            summarize_tool_arguments_for("codemode", &json!({"code": "// only"}).to_string()),
-            ""
-        );
-        assert_eq!(
-            summarize_tool_arguments_for("codemode", &json!({"code": "/* unclosed"}).to_string()),
-            ""
-        );
-    }
 
     #[test]
     fn search_summary_names_the_searched_text() {
@@ -4204,7 +4057,7 @@ mod evidence_cache_tests {
         let registry = ToolRegistry::default();
         let read = || {
             registry.execute(
-                OperatingMode::ReadOnly,
+                OperatingMode::Auto,
                 &root,
                 "read",
                 r#"{"path":"data.txt"}"#,
@@ -4317,7 +4170,7 @@ mod evidence_cache_tests {
 
         let registry = ToolRegistry::default();
         let outline = registry.execute(
-            OperatingMode::ReadOnly,
+            OperatingMode::Auto,
             &root,
             "read",
             r#"{"path":"lib.rs","outline":true}"#,
@@ -4327,7 +4180,7 @@ mod evidence_cache_tests {
         assert!(outline.output.contains("L5-L7 fn pub fn beta()"));
 
         let syms = registry.execute(
-            OperatingMode::ReadOnly,
+            OperatingMode::Auto,
             &root,
             "read",
             r#"{"path":"lib.rs","symbols":["beta"]}"#,
@@ -4338,7 +4191,7 @@ mod evidence_cache_tests {
             .contains("[lines 5-7]\npub fn beta() -> usize {\n    1\n}"));
 
         let ranges = registry.execute(
-            OperatingMode::ReadOnly,
+            OperatingMode::Auto,
             &root,
             "read",
             r#"{"path":"lib.rs","ranges":[[1,3],[9,11]]}"#,
@@ -4362,7 +4215,7 @@ mod evidence_cache_tests {
         );
 
         let conflict = registry.execute(
-            OperatingMode::ReadOnly,
+            OperatingMode::Auto,
             &root,
             "read",
             r#"{"path":"lib.rs","outline":true,"ranges":[[1,2]]}"#,
@@ -4679,46 +4532,6 @@ mod evidence_cache_tests {
     }
 
     #[test]
-    fn resolve_workspace_path_with_daemon_uses_slab_and_preserves_confinement() {
-        let root = std::env::temp_dir().join(format!("slim-resolve-daemon-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("src")).unwrap();
-        let file = root.join("src/a.rs");
-        fs::write(&file, "pub fn x() {}\n").unwrap();
-        let canonical = fs::canonicalize(&root).unwrap();
-        let canon_file = fs::canonicalize(&file).unwrap();
-        let daemon = crate::project_index::for_workspace(&canonical).unwrap();
-        let _ = daemon
-            .read_file_cached(&canon_file)
-            .unwrap()
-            .expect("cached");
-
-        let resolved =
-            resolve_workspace_path_from_root_with_daemon(&canonical, "src/a.rs", Some(&daemon))
-                .expect("resolved with daemon");
-        assert_eq!(resolved, canon_file);
-        assert_eq!(
-            resolve_workspace_path_from_root_with_daemon(&canonical, "./src/a.rs", None)
-                .expect("resolved without daemon"),
-            canon_file
-        );
-        assert!(resolve_workspace_path_from_root_with_daemon(
-            &canonical,
-            "../escape",
-            Some(&daemon)
-        )
-        .is_err());
-        assert!(resolve_workspace_path_from_root_with_daemon(
-            &canonical,
-            "/etc/passwd",
-            Some(&daemon)
-        )
-        .is_err());
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn write_and_multi_file_patch_keep_slab_warm_and_authorize_follow_up_write() {
         let root =
             std::env::temp_dir().join(format!("slim-write-patch-slab-{}", std::process::id()));
@@ -4984,7 +4797,7 @@ mod action_fusion_tests {
             assert!(!root.join("invalid.txt").exists());
         }
         let read_only = registry.execute(
-            OperatingMode::ReadOnly,
+            OperatingMode::Auto,
             &root,
             "write",
             &json!({"path": "read_only.txt", "content": "saved", "then_run": {"command": "exit 0"}}).to_string(),

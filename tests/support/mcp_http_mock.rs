@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -48,9 +48,27 @@ impl Req {
 pub struct Shared {
     received: Mutex<Vec<Req>>,
     streams: Mutex<Vec<TcpStream>>,
+    stop: (Mutex<bool>, Condvar),
 }
 
 impl Shared {
+    pub fn wait_until_stopped(&self, max: Duration) {
+        let (lock, cv) = &self.stop;
+        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if !*guard {
+            let _ = cv.wait_timeout_while(guard, max, |stopped| !*stopped);
+        }
+    }
+
+    pub fn signal_stop(&self) {
+        let (lock, cv) = &self.stop;
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        cv.notify_all();
+        self.streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
     pub fn push_event(&self, data: &Value) {
         let mut streams = self
             .streams
@@ -91,6 +109,7 @@ impl Mock {
         let shared = Arc::new(Shared {
             received: Mutex::new(Vec::new()),
             streams: Mutex::new(Vec::new()),
+            stop: (Mutex::new(false), Condvar::new()),
         });
         let handler: Arc<Handler> = Arc::new(handler);
         let accept_shared = Arc::clone(&shared);
@@ -311,13 +330,19 @@ impl Default for Script {
     }
 }
 
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.shared.signal_stop();
+    }
+}
+
 /// A `GET` handler that opens an SSE stream, lets other handlers push events
-/// into it and holds it open.
+/// into it and holds it open until the mock is dropped.
 pub fn hold_stream() -> Box<Handler> {
     Box::new(|_, stream, shared| {
         sse_open(stream);
         shared.register_stream(stream);
-        thread::sleep(Duration::from_secs(8));
+        shared.wait_until_stopped(Duration::from_secs(8));
     })
 }
 

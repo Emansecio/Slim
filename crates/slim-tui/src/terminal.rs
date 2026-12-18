@@ -1,14 +1,12 @@
 use std::io::{self, Stdout, Write};
 
 use crossterm::cursor::{SetCursorStyle, Show};
-use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableMouseCapture,
-};
+use crossterm::event::{DisableBracketedPaste, DisableFocusChange, DisableMouseCapture};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EndSynchronizedUpdate, EnterAlternateScreen,
     LeaveAlternateScreen,
 };
-use crossterm::{execute, queue};
+use crossterm::execute;
 
 pub struct TerminalGuard {
     active: bool,
@@ -150,7 +148,8 @@ impl TerminalGuard {
     }
 
     pub fn enable_mouse_capture<W: Write>(&mut self, stdout: &mut W) -> io::Result<()> {
-        execute!(stdout, EnableMouseCapture)?;
+        stdout.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
+        stdout.flush()?;
         self.mouse_capture = true;
         Ok(())
     }
@@ -159,7 +158,7 @@ impl TerminalGuard {
         &mut self,
         writer: &mut W,
     ) -> io::Result<()> {
-        queue!(writer, EnableMouseCapture)?;
+        writer.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
         self.mouse_capture = true;
         Ok(())
     }

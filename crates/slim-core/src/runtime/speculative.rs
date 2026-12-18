@@ -35,7 +35,6 @@ pub(crate) enum SpeculativeOutcome {
         fingerprint: String,
         outcome: ToolExecutionOutcome,
     },
-    CodeMode(super::codemode::SpeculativeCodeModeOutcome),
 }
 
 pub(crate) struct SpeculativeReadEntry {
@@ -228,7 +227,6 @@ pub(crate) struct StreamSpeculatorConfig {
     pub(crate) max_read_calls: usize,
     pub(crate) tools: ToolRegistry,
     pub(crate) mcp: Option<Arc<super::McpManager>>,
-    pub(crate) subagents_enabled: bool,
     pub(crate) spec_cancel: CancellationToken,
     pub(crate) run_cancel: Option<CancellationToken>,
     pub(crate) sensitive_values: Vec<String>,
@@ -236,10 +234,8 @@ pub(crate) struct StreamSpeculatorConfig {
 
 pub(crate) struct StreamSpeculator {
     cfg: StreamSpeculatorConfig,
-    codemode_ctx: super::codemode::SpeculativeCodeModeContext,
     prewarm_sem: Arc<Semaphore>,
     warmed_paths: HashSet<String>,
-    prewarmed_codemode: bool,
     prewarmed_index: bool,
     anthropic_blocks: HashMap<u32, StreamingCallBuffer>,
     /// Tracks the just-opened Anthropic `tool_use` block so its paired
@@ -264,10 +260,8 @@ impl StreamSpeculator {
     pub(super) fn new(cfg: StreamSpeculatorConfig) -> Self {
         Self {
             cfg,
-            codemode_ctx: super::codemode::SpeculativeCodeModeContext::default(),
             prewarm_sem: Arc::new(Semaphore::new(MAX_PREWARM_CONCURRENCY)),
             warmed_paths: HashSet::new(),
-            prewarmed_codemode: false,
             prewarmed_index: false,
             anthropic_blocks: HashMap::new(),
             last_anthropic_start: None,
@@ -299,14 +293,6 @@ impl StreamSpeculator {
             return Vec::new();
         }
         std::mem::take(&mut self.prepared_calls)
-    }
-
-    pub(super) fn with_codemode_context(
-        mut self,
-        ctx: super::codemode::SpeculativeCodeModeContext,
-    ) -> Self {
-        self.codemode_ctx = ctx;
-        self
     }
 
     pub(super) fn on_event(&mut self, event: &ProviderEvent) {
@@ -592,12 +578,7 @@ impl StreamSpeculator {
         self.enqueue_path_prewarms(&paths);
     }
 
-    fn trigger_codemode_prewarm(&mut self) {
-        if !self.prewarmed_codemode {
-            self.prewarmed_codemode = true;
-            super::codemode::prewarm_worker_cell_with_flags(self.cfg.subagents_enabled);
-        }
-    }
+    fn trigger_codemode_prewarm(&mut self) {}
 
     fn trigger_index_prewarm(&mut self) {
         if !self.prewarmed_index {
@@ -632,6 +613,12 @@ impl StreamSpeculator {
             }
             if !self.warmed_paths.insert(raw.clone()) {
                 continue;
+            }
+            if let Some(daemon) = crate::project_index::existing_for_workspace(&canon_ws) {
+                let candidate = canon_ws.join(&raw);
+                if daemon.peek_file_cached(&candidate).is_some() {
+                    continue;
+                }
             }
             let canon_ws_clone = canon_ws.clone();
             let raw_clone = raw.clone();
@@ -680,92 +667,10 @@ impl StreamSpeculator {
         if matches!(name, "history_recall" | "todo" | "artifact_read") {
             return;
         }
-        if super::mode::code_mode_direct_refusal_for(self.cfg.mode, name, self.cfg.mcp.as_deref())
-        .is_some()
-        {
-            self.hazards.force_barrier();
-            return;
-        }
         if self.is_readonly_direct_mcp(name) {
             return;
         }
         if matches!(name, "codemode" | "batch_code") {
-            self.trigger_codemode_prewarm();
-            let mut cm_paths = Vec::new();
-            collect_codemode_read_literals(arguments, &mut cm_paths);
-            if !cm_paths.is_empty() {
-                self.enqueue_path_prewarms(&cm_paths);
-            }
-            if arguments.contains("slim.grepIndex(")
-                || arguments.contains("slim.graph(")
-                || arguments.contains("slim.glob(")
-                || arguments.contains("slim.outlineMany(")
-            {
-                self.trigger_index_prewarm();
-            }
-            let can_speculate_ro = !self.hazards.hard_barrier
-                && self.hazards.open_non_readonly.is_empty()
-                && self.hazards.mutated_paths.is_empty()
-                && self.dispatched.len() < self.cfg.max_read_calls
-                && ((name == "batch_code" && super::codemode::batch_code_enabled())
-                    || (name == "codemode" && self.cfg.mode.allows_mutation()));
-            if can_speculate_ro {
-                if let Ok(val) = serde_json::from_str::<Value>(arguments) {
-                    if let Some(code) = val.get("code").and_then(Value::as_str) {
-                        if super::codemode::is_strictly_readonly_program(code) {
-                            let revision_before = self.cfg.tools.workspace_revision();
-                            let (fs_epoch_before, git_dirty_epoch_before) = self
-                                .cfg
-                                .canonical_workspace
-                                .as_ref()
-                                .and_then(|root| crate::project_index::existing_for_workspace(root))
-                                .map_or((0, 0), |d| (d.fs_epoch(), d.git_dirty_epoch()));
-                            let fingerprint = crate::tools::hash_fields(&[
-                                b"slim-spec-codemode-v1",
-                                name.as_bytes(),
-                                arguments.as_bytes(),
-                            ]);
-                            let mode = self.cfg.mode;
-                            let cwd = self.cfg.cwd.clone();
-                            let call_name = name.to_owned();
-                            let args_owned = arguments.to_owned();
-                            let max_read_calls = self.cfg.max_read_calls;
-                            let tools = self.cfg.tools.clone();
-                            let subagents_enabled = self.cfg.subagents_enabled;
-                            let spec_cancel = self.cfg.spec_cancel.clone();
-                            let secrets = self.cfg.sensitive_values.clone();
-                            let codemode_ctx = self.codemode_ctx.clone();
-                            let handle = tokio::spawn(async move {
-                                super::codemode::run_readonly_speculative_cell_with_context(
-                                    mode,
-                                    cwd,
-                                    call_name,
-                                    args_owned,
-                                    max_read_calls,
-                                    tools,
-                                    subagents_enabled,
-                                    spec_cancel,
-                                    secrets,
-                                    codemode_ctx,
-                                )
-                                .await
-                                .map(SpeculativeOutcome::CodeMode)
-                            });
-                            self.dispatched.push((
-                                id.to_owned(),
-                                SpeculativeReadEntry {
-                                    fingerprint,
-                                    revision_before,
-                                    fs_epoch_before,
-                                    git_dirty_epoch_before,
-                                    handle,
-                                },
-                            ));
-                            return;
-                        }
-                    }
-                }
-            }
             self.hazards.force_barrier();
             return;
         }
@@ -1156,8 +1061,8 @@ fn collect_codemode_read_literals(snippet: &str, out: &mut Vec<String>) {
     }
 }
 
-pub(crate) fn is_strictly_readonly_codemode_program(code: &str) -> bool {
-    super::codemode::is_strictly_readonly_program(code)
+pub(crate) fn is_strictly_readonly_codemode_program(_code: &str) -> bool {
+    false
 }
 
 pub(crate) fn is_allowlisted_readonly_shell(args_json: &str) -> bool {
@@ -1199,12 +1104,6 @@ pub(crate) fn is_allowlisted_readonly_shell_prepared(
     is_allowlisted_readonly_shell_parts(command, args.as_deref(), false)
 }
 
-/// Strictly fail-closed classifier for read-only shell commands (git inspection
-/// + simple non-mutating inspection tools with zero shell metacharacters).
-pub(super) fn is_allowlisted_readonly_shell_value(val: &Value) -> bool {
-    is_allowlisted_readonly_shell_inner(val, false)
-}
-
 fn is_allowlisted_readonly_shell_inner(val: &Value, git_only: bool) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
@@ -1234,34 +1133,6 @@ fn is_allowlisted_readonly_shell_inner(val: &Value, git_only: bool) -> bool {
         None
     };
     is_allowlisted_readonly_shell_parts_with_echo(command, args_vec.as_deref(), git_only, false)
-}
-
-/// Checks explicit `slim.shell({ readonly: true })` requests against the strict
-/// read-only command allowlist, additionally permitting plain `echo` without
-/// shell metacharacters.
-pub(crate) fn is_allowlisted_explicit_readonly_shell_value(value: &Value) -> bool {
-    let Some(obj) = value.as_object() else {
-        return false;
-    };
-    let Some(command) = obj.get("command").and_then(Value::as_str) else {
-        return false;
-    };
-    let args_vec: Option<Vec<String>> = if let Some(arr) = obj.get("args").and_then(Value::as_array)
-    {
-        let mut collected = Vec::with_capacity(arr.len());
-        for item in arr {
-            let Some(s) = item.as_str() else {
-                return false;
-            };
-            collected.push(s.to_owned());
-        }
-        Some(collected)
-    } else if obj.get("args").is_some_and(|a| !a.is_null()) {
-        return false;
-    } else {
-        None
-    };
-    is_allowlisted_readonly_shell_parts_with_echo(command, args_vec.as_deref(), false, true)
 }
 
 fn is_allowlisted_readonly_shell_parts(
@@ -1397,7 +1268,6 @@ mod tests {
             max_read_calls: 16,
             tools: ToolRegistry::default(),
             mcp: None,
-            subagents_enabled: false,
             spec_cancel: CancellationToken::new(),
             run_cancel: None,
             sensitive_values: vec!["TOP_SECRET_CRED".to_owned()],

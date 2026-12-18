@@ -318,7 +318,7 @@ impl Runtime {
             .compaction_policy()
             .effective_settings_for_window(context_window_tokens);
         !self.is_already_compacted(messages)
-            && prepare_compaction(messages, &settings, ContextUsage::default()).is_some()
+            && crate::context::plan_compaction_cut(messages, &settings).is_some()
     }
 
     /// The context estimate the trigger and the compaction share: the last
@@ -440,8 +440,14 @@ impl Runtime {
         if self.is_already_compacted(st.messages) {
             return Ok(CompactionOutcome::Skipped);
         }
-        let effective_settings =
-            policy.effective_settings_for_window(st.config.context_window_tokens);
+        let soft_window = ctx
+            .client
+            .adapter()
+            .soft_compaction_window_cap()
+            .map_or(st.config.context_window_tokens, |cap| {
+                st.config.context_window_tokens.min(cap)
+            });
+        let effective_settings = policy.effective_settings_for_window(soft_window);
         let Some(mut preparation) =
             prepare_compaction(st.messages, &effective_settings, trigger.usage)
         else {
@@ -469,7 +475,7 @@ impl Runtime {
                     let spec_abort = join.abort_handle();
                     tokio::pin!(join);
                     tokio::select! {
-                        _ = tokio::time::timeout(std::time::Duration::from_secs(10), &mut join) => {}
+                        _ = tokio::time::timeout(std::time::Duration::from_secs(25), &mut join) => {}
                         _ = CancellationToken::cancelled_or_pending(parent_cancel) => {
                             spec_cancel.cancel();
                             spec_abort.abort();
@@ -748,18 +754,28 @@ impl Runtime {
         config: AgentLoopConfig,
         anchor: Option<UsageAnchor>,
         channel: mode::ChannelFrame,
+        had_mutation: bool,
     ) -> Result<Option<SpeculativeCompaction>, ProviderError> {
         let saved_sender = self.app.replace_event_sender(None);
         let saved_journal = self.app.run_journal.take();
         let next_seq = self.observed_next_seq(1);
         let result = self
-            .run_speculative_compaction_body(ctx, messages, config, anchor, channel, next_seq)
+            .run_speculative_compaction_body(
+                ctx,
+                messages,
+                config,
+                anchor,
+                channel,
+                next_seq,
+                had_mutation,
+            )
             .await;
         self.app.replace_event_sender(saved_sender);
         self.app.run_journal = saved_journal;
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_speculative_compaction_body<A: ProviderAdapter + Send + Sync + 'static>(
         &mut self,
         ctx: &LoopCtx<'_, A>,
@@ -768,6 +784,7 @@ impl Runtime {
         anchor: Option<UsageAnchor>,
         channel: mode::ChannelFrame,
         next_seq: u64,
+        had_mutation: bool,
     ) -> Result<Option<SpeculativeCompaction>, ProviderError> {
         let policy = self.compaction_policy();
         if self.is_cancelled() || !config.context_compaction_enabled || !policy.enabled || !policy.speculative {
@@ -782,9 +799,16 @@ impl Runtime {
             config.stable_tool_envelope,
         );
         let mut st = LoopState::new(messages, next_seq, config, anchor, channel);
+        st.had_mutation = had_mutation;
         let usage = self.context_usage(ctx.client.adapter(), &st, &tools);
-        let effective_settings =
-            policy.effective_settings_for_window(st.config.context_window_tokens);
+        let soft_window = ctx
+            .client
+            .adapter()
+            .soft_compaction_window_cap()
+            .map_or(st.config.context_window_tokens, |cap| {
+                st.config.context_window_tokens.min(cap)
+            });
+        let effective_settings = policy.effective_settings_for_window(soft_window);
         let Some(mut preparation) = prepare_compaction(st.messages, &effective_settings, usage)
         else {
             return Ok(None);

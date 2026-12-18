@@ -30,17 +30,17 @@ pub const MAX_DIRECT_TOOLS: usize = 96;
 /// in awareness until promoted by use or inspection.
 pub const DEFERRED_DIRECT_TOOLS_THRESHOLD: usize = 4;
 /// Declared description of a direct tool, in characters.
-const MAX_DIRECT_DESCRIPTION_CHARS: usize = 320;
+const MAX_DIRECT_DESCRIPTION_CHARS: usize = 160;
 /// Declared input schema of a direct tool, in serialized bytes. A larger
 /// schema is replaced by a permissive object schema and the model is pointed
 /// at `mcp {server, tool, describe:true}`.
-const MAX_DIRECT_SCHEMA_BYTES: usize = 2 * 1024;
+const MAX_DIRECT_SCHEMA_BYTES: usize = 1024;
 /// Max description chars kept per nested property inside a direct MCP schema.
-const MAX_DIRECT_PROP_DESCRIPTION_CHARS: usize = 96;
+const MAX_DIRECT_PROP_DESCRIPTION_CHARS: usize = 48;
 
 /// Server awareness block bounds.
 pub const MAX_AWARENESS_LINE_CHARS: usize = 140;
-pub const MAX_AWARENESS_BYTES: usize = 2048;
+pub const MAX_AWARENESS_BYTES: usize = 1024;
 
 /// Whether `name` can only be a direct MCP tool.
 pub fn is_direct_tool_name(name: &str) -> bool {

@@ -11,7 +11,7 @@ use crate::runtime::CancellationToken;
 use crate::tools::outline::extract_outline;
 use crate::tools::SKIP_DIR_NAMES;
 
-pub const DEFAULT_REPO_MAP_BYTES: usize = 1_200;
+pub const DEFAULT_REPO_MAP_BYTES: usize = 700;
 const MAX_SCAN_FILES: usize = 512;
 const MAX_SELECTED_FILES: usize = 24;
 const MAX_FILE_READ_BYTES: u64 = 256 * 1024;

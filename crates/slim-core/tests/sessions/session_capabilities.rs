@@ -90,11 +90,11 @@ fn catalog_composes_native_skill_and_mcp_policy_without_transport() {
     assert!(catalog
         .descriptor("tool.read")
         .expect("read")
-        .allows_mode(OperatingMode::ReadOnly));
+        .allows_mode(OperatingMode::Auto));
     assert!(!catalog
         .descriptor("tool.write")
         .expect("write")
-        .allows_mode(OperatingMode::Plan));
+        .allows_mode(OperatingMode::Auto));
     assert!(catalog
         .authorize(
             "skill.review",
@@ -113,7 +113,7 @@ fn catalog_composes_native_skill_and_mcp_policy_without_transport() {
     assert!(matches!(
         catalog.authorize(
             "mcp.fixture.resource.resource://offline",
-            OperatingMode::ReadOnly,
+            OperatingMode::Auto,
             AuthorizationGrant::None
         ),
         Err(CapabilityLedgerError::SelectionRequired { .. })
@@ -269,7 +269,7 @@ fn jsonl_e2e_skill_mcp_child_task_terminal_reopens_without_replay() {
                     dependencies: Vec::new(),
                 },
             },
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit
         )
         .expect("task"));
@@ -281,7 +281,7 @@ fn jsonl_e2e_skill_mcp_child_task_terminal_reopens_without_replay() {
                 revision: 2,
                 mutation: TaskMutation::PlanApprove,
             },
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit,
         )
         .expect("plan approval"));
@@ -415,12 +415,12 @@ fn typed_task_mutations_are_revisioned_idempotent_and_restorable() {
     assert!(service
         .apply_task_mutation(
             first.clone(),
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit
         )
         .expect("add"));
     assert!(!service
-        .apply_task_mutation(first, OperatingMode::Plan, AuthorizationGrant::Explicit)
+        .apply_task_mutation(first, OperatingMode::Auto, AuthorizationGrant::Explicit)
         .expect("idempotent retry"));
     assert_eq!(service.task_revision("todo"), 1);
     assert!(matches!(
@@ -435,7 +435,7 @@ fn typed_task_mutations_are_revisioned_idempotent_and_restorable() {
                     status: TaskTodoStatus::Completed,
                 },
             },
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit
         ),
         Err(CapabilityLedgerError::RevisionConflict { .. })
@@ -618,7 +618,7 @@ fn child_and_task_mutations_require_policy_and_child_depth_is_derived() {
                     status: None
                 },
             },
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::None,
         ),
         Err(CapabilityLedgerError::AuthorizationRequired { .. })
@@ -634,7 +634,7 @@ fn child_and_task_mutations_require_policy_and_child_depth_is_derived() {
                     title: "x".repeat(5 * 1024),
                 },
             },
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit,
         ),
         Err(CapabilityLedgerError::InvalidIdentifier(_))
@@ -747,7 +747,7 @@ fn mcp_selection_is_catalog_derived_and_manual_descriptors_cannot_bypass_it() {
     assert!(catalog
         .authorize(
             "mcp.selected.resource.resource://one",
-            OperatingMode::ReadOnly,
+            OperatingMode::Auto,
             AuthorizationGrant::None,
         )
         .is_ok());
@@ -760,7 +760,7 @@ fn mcp_selection_is_catalog_derived_and_manual_descriptors_cannot_bypass_it() {
     assert!(matches!(
         catalog.authorize(
             "mcp.unselected.resource.resource://two",
-            OperatingMode::ReadOnly,
+            OperatingMode::Auto,
             AuthorizationGrant::None,
         ),
         Err(CapabilityLedgerError::SelectionRequired { .. })
@@ -769,7 +769,7 @@ fn mcp_selection_is_catalog_derived_and_manual_descriptors_cannot_bypass_it() {
         catalog.add(CapabilityDescriptor {
             id: "manual.resource".into(),
             kind: CapabilityKind::McpResource,
-            allowed_modes: vec![OperatingMode::ReadOnly],
+            allowed_modes: vec![OperatingMode::Auto],
             authorization: AuthorizationRequirement::None,
             replay_policy: ReplayPolicy::Never,
             mutates_workspace: false,
@@ -800,7 +800,7 @@ fn task_fact_payload_is_bounded_before_append() {
                         dependencies: Vec::new(),
                     },
                 },
-                OperatingMode::Plan,
+                OperatingMode::Auto,
                 AuthorizationGrant::Explicit,
             )
             .expect("bounded root node");
@@ -818,7 +818,7 @@ fn task_fact_payload_is_bounded_before_append() {
                     dependencies,
                 },
             },
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit,
         ),
         Err(CapabilityLedgerError::InvalidIdentifier("fact"))
@@ -1043,7 +1043,7 @@ fn task_projection_enforces_todo_plan_and_goal_invariants() {
     service
         .apply_task_mutation(
             add_todo("todo-a-add", "todo-a"),
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit,
         )
         .expect("todo a add");
@@ -1059,14 +1059,14 @@ fn task_projection_enforces_todo_plan_and_goal_invariants() {
                     status: TaskTodoStatus::InProgress,
                 },
             },
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit,
         )
         .expect("todo a progress");
     service
         .apply_task_mutation(
             add_todo("todo-b-add", "todo-b"),
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit,
         )
         .expect("todo b add");
@@ -1082,7 +1082,7 @@ fn task_projection_enforces_todo_plan_and_goal_invariants() {
                     status: TaskTodoStatus::InProgress,
                 },
             },
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit,
         ),
         Err(CapabilityLedgerError::InvalidTaskTransition(_))
@@ -1099,7 +1099,7 @@ fn task_projection_enforces_todo_plan_and_goal_invariants() {
                     dependencies: vec!["missing".into()],
                 },
             },
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit,
         ),
         Err(CapabilityLedgerError::InvalidTaskTransition(_))
@@ -1131,7 +1131,7 @@ fn task_projection_enforces_todo_plan_and_goal_invariants() {
                     revision,
                     mutation,
                 },
-                OperatingMode::Plan,
+                OperatingMode::Auto,
                 AuthorizationGrant::Explicit,
             )
             .expect("valid plan mutation");
@@ -1144,7 +1144,7 @@ fn task_projection_enforces_todo_plan_and_goal_invariants() {
                 revision: 4,
                 mutation: TaskMutation::PlanApprove,
             },
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit,
         ),
         Err(CapabilityLedgerError::InvalidTaskTransition(_))
@@ -1167,7 +1167,7 @@ fn task_projection_enforces_todo_plan_and_goal_invariants() {
                     revision,
                     mutation,
                 },
-                OperatingMode::Plan,
+                OperatingMode::Auto,
                 AuthorizationGrant::Explicit,
             )
             .expect("valid goal mutation");
@@ -1180,7 +1180,7 @@ fn task_projection_enforces_todo_plan_and_goal_invariants() {
                 revision: 4,
                 mutation: TaskMutation::GoalConsume { amount: 1 },
             },
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit,
         ),
         Err(CapabilityLedgerError::InvalidTaskTransition(_))
@@ -1195,7 +1195,7 @@ fn task_projection_enforces_todo_plan_and_goal_invariants() {
                     assurance: slim_core::session::TaskGoalAssurance::Verified,
                 },
             },
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit,
         )
         .expect("complete goal");
@@ -1208,7 +1208,7 @@ fn builtin_capabilities_are_immutable_and_kind_policy_is_checked() {
         catalog.add(CapabilityDescriptor {
             id: "agent.child".into(),
             kind: CapabilityKind::Skill,
-            allowed_modes: vec![OperatingMode::Auto, OperatingMode::Plan],
+            allowed_modes: vec![OperatingMode::Auto, OperatingMode::Auto],
             authorization: AuthorizationRequirement::Explicit,
             replay_policy: ReplayPolicy::Never,
             mutates_workspace: false,

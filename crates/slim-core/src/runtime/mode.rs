@@ -1,12 +1,7 @@
 use crate::provider::{ProviderMessage, ProviderToolCall};
 
-pub fn mode_name(mode: crate::OperatingMode) -> &'static str {
-    match mode {
-        crate::OperatingMode::Auto => "Auto",
-        crate::OperatingMode::ReadOnly => "Read-only",
-        crate::OperatingMode::Plan => "Plan",
-        crate::OperatingMode::Code => "Code",
-    }
+pub fn mode_name(_mode: crate::OperatingMode) -> &'static str {
+    "Auto"
 }
 
 /// Suffix on the run's anchor user message ([`ChannelFrame`]). Durable JSONL stores the prompt only;
@@ -167,8 +162,8 @@ impl ChannelFrame {
             text.push_str("\n\n");
             text.push_str(block);
         }
-        if self.subagents && mode != crate::OperatingMode::Code {
-            text.push_str("\n\nAd-hoc subagents: call `subagent` (<=6 parallel) and `subagent_control` to parallelize independent work.");
+        if self.subagents {
+            text.push_str("\n\nAd-hoc subagents: `subagent` always runs in the background (<=6 parallel). Use `subagent_control` anytime to inspect (`status`/`wait`), `interrupt`, `pause`, `resume`, `message`, or `cancel`.");
         }
         text
     }
@@ -694,105 +689,16 @@ macro_rules! shell_note {
     };
 }
 
-pub(super) fn channel_stanza(mode: crate::OperatingMode, can_ask: bool) -> &'static str {
-    match (mode, can_ask) {
-        (crate::OperatingMode::Auto, true) => {
-            concat!("\n\nHarness channel: Auto, interactive. Act without asking. Batch multi-file read/search/disjoint edits via batch_code. Use ask_question only before uncovered irreversible data loss, external/prod writes, secret exposure, or unresolvable decisions.", shell_note!())
-        }
-        (crate::OperatingMode::Auto, false) => {
-            concat!("\n\nHarness channel: Auto, unattended. Batch multi-file read/search/disjoint edits via batch_code. ask_question is not available; pick the best reading and finish. Skip only uncovered irreversible data loss, external/prod writes, or secret exposure and report why.", shell_note!())
-        }
-        (crate::OperatingMode::Code, true) => {
-            concat!("\n\nHarness channel: Code, interactive. Act via codemode: combine search+read+patch+check in 1 cell (Promise.all), call finish(concise_answer) once checks pass to skip a closing turn, and return distilled summaries. Use ask_question only before irreversible loss, prod writes, secrets, or unresolvable decisions.", shell_note!())
-        }
-        (crate::OperatingMode::Code, false) => {
-            concat!("\n\nHarness channel: Code, unattended. Act via codemode: combine search+read+patch+check in 1 cell (Promise.all), call finish(concise_answer) once checks pass to skip a closing turn, and return distilled summaries. ask_question is not available; skip only irreversible loss, prod writes, or secrets and report why.", shell_note!())
-        }
-        (crate::OperatingMode::Plan, _) => {
-            "\n\nHarness channel: Plan. Inspect and report only; mutations, shell, todo, skill and ask_question unavailable."
-        }
-        (crate::OperatingMode::ReadOnly, true) => {
-            "\n\nHarness channel: Read-only, interactive. Inspect only; Use ask_question for undiscoverable decisions. write, patch, shell, todo and skill unavailable."
-        }
-        (crate::OperatingMode::ReadOnly, false) => {
-            "\n\nHarness channel: Read-only. Inspect only; write, patch, shell, todo, skill and ask_question unavailable."
-        }
+pub(super) fn channel_stanza(_mode: crate::OperatingMode, can_ask: bool) -> &'static str {
+    if can_ask {
+        concat!("\n\nHarness channel: Auto, interactive. Act without asking. Use ask_question only before uncovered irreversible data loss, external/prod writes, secret exposure, or unresolvable decisions.", shell_note!())
+    } else {
+        concat!("\n\nHarness channel: Auto, unattended. ask_question is not available; pick the best reading and finish. Skip only uncovered irreversible data loss, external/prod writes, or secret exposure and report why.", shell_note!())
     }
-}
-
-/// Code mode advertises only these tools: the program runner and the meta
-/// tools whose result belongs to the conversation (a question, the visible
-/// plan, skill instructions, a stored artifact). Workspace and MCP tools are
-/// reached from a `codemode` program, which calls the registry itself.
-const CODE_MODE_DIRECT_TOOLS: [&str; 8] = [
-    "codemode",
-    "artifact_read",
-    "history_recall",
-    "ask_question",
-    "todo",
-    "skill",
-    "subagent",
-    "subagent_control",
-];
-
-/// Prefix for in-process Swarm coordination MCP tools (`slim_swarm`) allowed
-/// directly in Code mode so Swarm workers can run in Code mode while keeping
-/// all other direct MCP tools routed through `codemode`.
-pub(super) const CODE_MODE_ALLOWED_DIRECT_MCP_PREFIX: &str = "mcp__slim_swarm__";
-
-pub(super) fn is_code_mode_allowed_direct_mcp(name: &str) -> bool {
-    name.starts_with(CODE_MODE_ALLOWED_DIRECT_MCP_PREFIX)
-        && name.len() > CODE_MODE_ALLOWED_DIRECT_MCP_PREFIX.len()
-}
-
-/// Refusal for a provider call that Code mode does not accept directly.
-/// `None` in every other mode and for the tools Code mode advertises.
-pub(super) fn code_mode_direct_refusal(mode: crate::OperatingMode, name: &str) -> Option<String> {
-    (mode == crate::OperatingMode::Code
-        && !CODE_MODE_DIRECT_TOOLS.contains(&name)
-        && !is_code_mode_allowed_direct_mcp(name))
-    .then(|| {
-        format!(
-            "{} is not callable directly in Code mode; call it from a codemode program: slim.<tool>(args) for native tools, tools.call('mcp.server.tool', args) for MCP",
-            name.chars().take(64).collect::<String>()
-        )
-    })
-}
-
-/// Like [`code_mode_direct_refusal`], but verifies `mcp__slim_swarm__*` actually
-/// resolves to an in-process host `slim_swarm` server on `mcp`.
-pub(super) fn code_mode_direct_refusal_for(
-    mode: crate::OperatingMode,
-    name: &str,
-    mcp: Option<&crate::mcp::McpManager>,
-) -> Option<String> {
-    if mode == crate::OperatingMode::Code
-        && is_code_mode_allowed_direct_mcp(name)
-        && !mcp.is_some_and(|manager| manager.is_code_mode_direct_tool(name))
-    {
-        return Some(format!(
-            "{} is not callable directly in Code mode; call it from a codemode program: slim.<tool>(args) for native tools, tools.call('mcp.server.tool', args) for MCP",
-            name.chars().take(64).collect::<String>()
-        ));
-    }
-    code_mode_direct_refusal(mode, name)
-}
-
-/// Refusal when the model mimics prior Code-mode history and calls `codemode`
-/// in Auto mode even though no MCP servers are enabled.
-pub(super) fn auto_mode_codemode_refusal(
-    mode: crate::OperatingMode,
-    name: &str,
-    mcp_enabled: bool,
-) -> Option<String> {
-    (mode == crate::OperatingMode::Auto && name == "codemode" && !mcp_enabled).then(|| {
-        "codemode is not available in Auto mode without MCP servers; call native workspace tools (read, list, search, write, patch, shell) directly".to_owned()
-    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{channel_stanza, CHANNEL_MARKER};
     use crate::OperatingMode;
 
     impl<'a> super::ChannelOverlay<'a> {
@@ -1285,232 +1191,11 @@ mod tests {
         assert_eq!(messages[2].content, "second prompt");
     }
 
-    #[test]
-    fn channel_stanza_matches_advertised_ask_question() {
-        let interactive = channel_stanza(OperatingMode::Auto, true);
-        let unattended = channel_stanza(OperatingMode::Auto, false);
-        assert!(interactive.starts_with(CHANNEL_MARKER));
-        assert!(unattended.starts_with(CHANNEL_MARKER));
-        assert!(interactive.contains("Auto, interactive"));
-        assert!(interactive.contains("Use ask_question"));
-        assert!(!interactive.contains("unattended"));
-        assert!(unattended.contains("Auto, unattended"));
-        assert!(unattended.contains("ask_question is not available"));
-        assert!(!unattended.contains("Auto, interactive"));
-        assert!(interactive.ends_with(shell_note!()));
-        assert!(unattended.ends_with(shell_note!()));
-        assert!(!channel_stanza(OperatingMode::Plan, true).contains("Shell runs"));
-        assert!(!channel_stanza(OperatingMode::ReadOnly, true).contains("Shell runs"));
-        assert!(channel_stanza(OperatingMode::Plan, true).contains("Plan."));
-        assert!(!channel_stanza(OperatingMode::Plan, true).contains("Use ask_question"));
-        let readonly = channel_stanza(OperatingMode::ReadOnly, true);
-        assert!(readonly.contains("Read-only, interactive"));
-        assert!(readonly.contains("Use ask_question"));
-        assert!(!channel_stanza(OperatingMode::ReadOnly, false).contains("Use ask_question"));
-    }
 
-    #[test]
-    fn code_stanza_steers_to_codemode_and_matches_advertised_ask_question() {
-        let interactive = channel_stanza(OperatingMode::Code, true);
-        let unattended = channel_stanza(OperatingMode::Code, false);
-        for stanza in [interactive, unattended] {
-            assert!(stanza.starts_with(CHANNEL_MARKER));
-            assert!(stanza.contains("codemode"));
-            assert!(stanza.contains("Promise.all"));
-            assert!(stanza.ends_with(shell_note!()));
-            assert!(!stanza.contains("Auto"));
-        }
-        assert!(interactive.contains("Code, interactive"));
-        assert!(interactive.contains("Use ask_question"));
-        assert!(unattended.contains("Code, unattended"));
-        assert!(unattended.contains("ask_question is not available"));
-        assert!(!unattended.contains("Use ask_question"));
-    }
 
-    #[test]
-    fn code_mode_refuses_every_direct_call_except_its_advertised_tools() {
-        use super::code_mode_direct_refusal;
-        for name in ["codemode", "artifact_read", "ask_question", "todo", "skill"] {
-            assert_eq!(code_mode_direct_refusal(OperatingMode::Code, name), None);
-        }
-        for name in [
-            "read",
-            "list",
-            "search",
-            "write",
-            "patch",
-            "shell",
-            "shell_job",
-            "mcp",
-            "mcp__fs__read",
-            "no_such_tool",
-        ] {
-            let refusal = code_mode_direct_refusal(OperatingMode::Code, name).expect(name);
-            assert!(refusal.starts_with(name), "{refusal}");
-            assert!(refusal.contains("not callable directly in Code mode"));
-            assert!(refusal.contains("codemode"));
-            for mode in [
-                OperatingMode::Auto,
-                OperatingMode::ReadOnly,
-                OperatingMode::Plan,
-            ] {
-                assert_eq!(code_mode_direct_refusal(mode, name), None, "{mode:?}");
-            }
-        }
-        assert_eq!(
-            code_mode_direct_refusal(OperatingMode::Code, "mcp__slim_swarm__board_post"),
-            None
-        );
-        assert_eq!(
-            code_mode_direct_refusal(OperatingMode::Code, "mcp__slim_swarm__team"),
-            None
-        );
-        assert!(code_mode_direct_refusal(OperatingMode::Code, "mcp__slim_swarm__").is_some());
-        assert!(code_mode_direct_refusal(OperatingMode::Code, "mcp__slim_swarm_evil__x").is_some());
-        let long = "x".repeat(500);
-        let refusal = code_mode_direct_refusal(OperatingMode::Code, &long).unwrap();
-        assert!(refusal.starts_with(&"x".repeat(64)));
-        assert!(!refusal.starts_with(&"x".repeat(65)));
-    }
 
-    #[test]
-    fn completed_large_codemode_calls_are_elided_while_failed_ones_stay_verbatim() {
-        use crate::provider::{ProviderMessage, ProviderToolCall};
-        let big_code = format!("const ok = true;\n{}", "// pad\n".repeat(700));
-        let mid_code = format!("const mid = 1;\n{}", "// pad\n".repeat(200));
-        let tiny_code = "return 42;";
-        let fail_code = format!("const fail = true;\n{}", "// pad\n".repeat(700));
-        let mut messages = vec![
-            ProviderMessage::user("run"),
-            ProviderMessage::assistant(
-                "",
-                vec![ProviderToolCall {
-                    id: "c1".into(),
-                    name: "codemode".into(),
-                    arguments: serde_json::json!({"code": big_code}).to_string(),
-                }],
-            ),
-            ProviderMessage::tool("codemode", "c1", "{\"done\":true}"),
-            ProviderMessage::assistant(
-                "",
-                vec![ProviderToolCall {
-                    id: "c2".into(),
-                    name: "codemode".into(),
-                    arguments: serde_json::json!({"code": fail_code}).to_string(),
-                }],
-            ),
-            ProviderMessage::tool(
-                "codemode",
-                "c2",
-                "codemode failed after 0 tool call(s); stored values and prior tool effects remain, do not replay the cell automatically.\nError: boom",
-            ),
-            ProviderMessage::assistant(
-                "",
-                vec![
-                    ProviderToolCall {
-                        id: "c3".into(),
-                        name: "codemode".into(),
-                        arguments: serde_json::json!({"code": mid_code}).to_string(),
-                    },
-                    ProviderToolCall {
-                        id: "c4".into(),
-                        name: "codemode".into(),
-                        arguments: serde_json::json!({"code": tiny_code}).to_string(),
-                    },
-                ],
-            ),
-            ProviderMessage::tool("codemode", "c3", "1"),
-            ProviderMessage::tool("codemode", "c4", "42"),
-        ];
-        let mut cache = super::WriteProjectionCache::default();
-        let overlay = super::ChannelOverlay::apply(
-            &mut messages,
-            OperatingMode::Code,
-            false,
-            Some(&mut cache),
-        );
-        let view = overlay.view();
-        let ok_args = &view[1].tool_calls[0].arguments;
-        assert!(ok_args.contains("completed codemode program elided"));
-        assert!(ok_args.contains("first=const ok = true;"));
-        assert!(!ok_args.contains("/*"));
-        assert!(ok_args.contains("never resend this marker"));
-        assert!(view[3].tool_calls[0]
-            .arguments
-            .contains("const fail = true;"));
-        let mid_args = &view[5].tool_calls[0].arguments;
-        assert!(
-            mid_args.contains("completed codemode program elided"),
-            "1.5 KiB cell above 1 KiB threshold should elide: {mid_args}"
-        );
-        assert!(mid_args.contains("first=const mid = 1;"));
-        assert_eq!(
-            view[5].tool_calls[1].arguments,
-            serde_json::json!({"code": tiny_code}).to_string()
-        );
-        drop(overlay);
-        assert!(messages[1].tool_calls[0].arguments.contains("// pad"));
-        assert!(messages[5].tool_calls[0].arguments.contains("// pad"));
-    }
 
-    #[test]
-    fn auto_mode_refuses_codemode_only_when_mcp_is_absent() {
-        use super::auto_mode_codemode_refusal;
-        let refusal = auto_mode_codemode_refusal(OperatingMode::Auto, "codemode", false)
-            .expect("Auto without MCP must guide back to native tools");
-        assert!(refusal.contains("native workspace tools"));
-        assert_eq!(
-            auto_mode_codemode_refusal(OperatingMode::Auto, "codemode", true),
-            None
-        );
-        assert_eq!(
-            auto_mode_codemode_refusal(OperatingMode::Code, "codemode", false),
-            None
-        );
-        assert_eq!(
-            auto_mode_codemode_refusal(OperatingMode::Auto, "read", false),
-            None
-        );
-    }
 
-    #[test]
-    fn codemode_elides_medium_programs_above_384_bytes_and_keeps_refused_calls_verbatim() {
-        use crate::provider::{ProviderMessage, ProviderToolCall};
-        let medium = format!("const ok = 1;\n{}", "// pad\n".repeat(70));
-        assert!(medium.len() > super::MIN_ELIDED_CODEMODE_BYTES && medium.len() < 1024);
-        let refused_code = format!("const bad = 1;\n{}", "// pad\n".repeat(70));
-        let mut messages = vec![
-            ProviderMessage::user("run"),
-            ProviderMessage::assistant(
-                "",
-                vec![
-                    ProviderToolCall {
-                        id: "m1".into(),
-                        name: "codemode".into(),
-                        arguments: serde_json::json!({"code": medium}).to_string(),
-                    },
-                    ProviderToolCall {
-                        id: "m2".into(),
-                        name: "codemode".into(),
-                        arguments: serde_json::json!({"code": refused_code}).to_string(),
-                    },
-                ],
-            ),
-            ProviderMessage::tool("codemode", "m1", "{\"ok\":true}"),
-            ProviderMessage::tool(
-                "codemode",
-                "m2",
-                "codemode is not available in Auto mode without MCP servers; call native workspace tools directly",
-            ),
-        ];
-        let overlay = super::ChannelOverlay::apply(&mut messages, OperatingMode::Code, false, None);
-        assert!(overlay.view()[1].tool_calls[0]
-            .arguments
-            .contains("completed codemode program elided"));
-        assert!(overlay.view()[1].tool_calls[1]
-            .arguments
-            .contains("const bad = 1;"));
-    }
 
     #[test]
     fn completed_large_patch_calls_are_projected_while_failures_stay_verbatim() {
@@ -1649,61 +1334,4 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn superseded_failed_codemode_arguments_elide_after_two_assistant_turns() {
-        use crate::provider::{ProviderMessage, ProviderToolCall};
-        let fail_code = format!("const bad = true;\n{}", "// pad\n".repeat(120));
-        let mut messages = vec![
-            ProviderMessage::user("run"),
-            ProviderMessage::assistant(
-                "",
-                vec![ProviderToolCall {
-                    id: "f1".into(),
-                    name: "codemode".into(),
-                    arguments: serde_json::json!({"code": fail_code}).to_string(),
-                }],
-            ),
-            ProviderMessage::tool(
-                "codemode",
-                "f1",
-                "codemode failed after 0 tool call(s).\nError: syntax",
-            ),
-            ProviderMessage::assistant(
-                "",
-                vec![ProviderToolCall {
-                    id: "ok1".into(),
-                    name: "codemode".into(),
-                    arguments: serde_json::json!({"code": "return 1;"}).to_string(),
-                }],
-            ),
-            ProviderMessage::tool("codemode", "ok1", "1"),
-            ProviderMessage::assistant("recovered", Vec::new()),
-        ];
-        let overlay = super::ChannelOverlay::apply(&mut messages, OperatingMode::Code, false, None);
-        let projected = &overlay.view()[1].tool_calls[0].arguments;
-        assert!(
-            projected.contains("superseded failed codemode program elided"),
-            "{projected}"
-        );
-        assert!(!projected.contains("// pad"));
-        drop(overlay);
-
-        // When prompt caching is active (`allow_delayed_elision = false`), failed
-        // codemode arguments stay verbatim instead of busting KV-cache 2 turns later.
-        let frame = super::ChannelFrame::new(&messages, None);
-        let cached_overlay = super::ChannelOverlay::apply_with_mcp_and_cache_policy(
-            &mut messages,
-            OperatingMode::Code,
-            false,
-            None,
-            &frame,
-            false,
-        );
-        assert!(
-            cached_overlay.view()[1].tool_calls[0]
-                .arguments
-                .contains("// pad"),
-            "active prompt cache must keep superseded failed codemode verbatim"
-        );
-    }
 }

@@ -75,6 +75,7 @@ pub(crate) fn validation_cache_enabled() -> bool {
 
 /// Returns a canonical normalized command string if `(command, args)` is an
 /// allowlisted, side-effect-free validation command eligible for receipt caching.
+#[cfg(test)]
 pub(crate) fn normalized_cacheable_validation(
     command: &str,
     args: Option<&[String]>,
@@ -273,6 +274,7 @@ fn daemon_for_cwd(
 
 /// Attempts to resolve a verified green validation receipt from `db` (or the
 /// shared L4 SQLite DB) when the workspace tree digest matches in O(1).
+#[cfg(test)]
 pub(crate) fn try_lookup_in(
     db: &Arc<CacheDb>,
     canonical_cwd: &Path,
@@ -302,20 +304,12 @@ pub(crate) fn try_lookup_in(
     }
 }
 
-pub(crate) fn try_lookup(
-    canonical_cwd: &Path,
-    command: &str,
-    args: Option<&[String]>,
-) -> Option<CachedValidationHit> {
-    let db = CacheDb::default_shared()?;
-    try_lookup_in(&db, canonical_cwd, command, args)
-}
-
 pub(crate) struct PreRunValidationSnapshot {
     pub(crate) tree_digest: [u8; 32],
     pub(crate) fs_epoch: u64,
 }
 
+#[cfg(test)]
 pub(crate) fn capture_pre_run(
     canonical_cwd: &Path,
     command: &str,
@@ -335,6 +329,55 @@ pub(crate) fn capture_pre_run(
         tree_digest,
         fs_epoch,
     })
+}
+
+pub(crate) enum ValidationPreCheck {
+    Hit(CachedValidationHit),
+    Miss(Option<PreRunValidationSnapshot>),
+}
+
+/// Combined lookup + pre-run snapshot capture that computes
+/// `daemon.workspace_tree_digest()` at most ONCE instead of twice on a miss.
+pub(crate) fn lookup_or_capture_pre_run(
+    canonical_cwd: &Path,
+    command: &str,
+    args: Option<&[String]>,
+) -> ValidationPreCheck {
+    if !validation_cache_enabled() {
+        return ValidationPreCheck::Miss(None);
+    }
+    let Some(norm) = normalize_validation(command, args) else {
+        return ValidationPreCheck::Miss(None);
+    };
+    let Some(daemon) = daemon_for_cwd(canonical_cwd) else {
+        return ValidationPreCheck::Miss(None);
+    };
+    let fs_epoch = daemon.fs_epoch();
+    let Some(tree_digest) = daemon.workspace_tree_digest() else {
+        return ValidationPreCheck::Miss(None);
+    };
+    if let Some(db) = CacheDb::default_shared() {
+        let (bin, unsets) = parse_env_prefix(&norm.key, command);
+        let env_digest = compute_env_digest_with_unsets(bin, &unsets);
+        let key = make_receipt_key(canonical_cwd, &norm.key);
+        match db.get_validation_receipt(&key, &tree_digest, &env_digest) {
+            Some(receipt) if receipt.exit_code == 0 => {
+                cache_db::record_validation_hit();
+                let output = format_cached_output(&receipt.stdout, receipt.duration_ms);
+                return ValidationPreCheck::Hit(CachedValidationHit { output });
+            }
+            _ => {
+                cache_db::record_validation_miss();
+            }
+        }
+    }
+    if daemon.fs_epoch() != fs_epoch {
+        return ValidationPreCheck::Miss(None);
+    }
+    ValidationPreCheck::Miss(Some(PreRunValidationSnapshot {
+        tree_digest,
+        fs_epoch,
+    }))
 }
 
 pub(crate) fn record_success_if_unchanged(
@@ -381,7 +424,7 @@ pub(crate) fn record_success_if_unchanged_in(
         return;
     };
     if daemon.fs_epoch() != pre.fs_epoch
-        || daemon.workspace_tree_digest() != Some(pre.tree_digest)
+        || (!daemon.watcher_active() && daemon.workspace_tree_digest() != Some(pre.tree_digest))
     {
         return;
     }
@@ -403,7 +446,7 @@ pub(crate) fn record_success_if_unchanged_in(
     // Close post-write TOCTOU window: if the workspace changed while writing
     // the SQLite row, poison the receipt so future lookups cannot match.
     if daemon.fs_epoch() != pre.fs_epoch
-        || daemon.workspace_tree_digest() != Some(pre.tree_digest)
+        || (!daemon.watcher_active() && daemon.workspace_tree_digest() != Some(pre.tree_digest))
     {
         db.put_validation_receipt(
             &key,

@@ -1197,7 +1197,11 @@ pub struct WrapCache {
     /// Byte-weighted so a few large bodies cannot exhaust memory. Stable blocks
     /// are re-wrapped every frame today; this makes them render from the last
     /// wrap until their content changes.
-    bodies: WeightedCache<(u64, u64, u16, u8), Vec<RatatuiLine<'static>>>,
+    bodies: WeightedCache<(u64, u64, u16, u8), Arc<Vec<RatatuiLine<'static>>>>,
+    /// Sticky hint from the last scrollback_index pass so overflowing sessions
+    /// with fewer blocks than viewport height probe `width - 1` directly
+    /// instead of building HeightIndex + parsing markdown tail twice per frame.
+    pub(crate) last_scrollbar_active: bool,
     /// Bodies that bypass the LRU (streaming or oversized): a few most-recent
     /// derivations kept so height measurement and paint share one wrap per
     /// content generation instead of re-wrapping every frame.
@@ -2315,7 +2319,7 @@ impl WrapCache {
         }
         if let Some(body) = self.bodies.get(&key) {
             self.body_hits = self.body_hits.saturating_add(1);
-            return body.clone();
+            return body.as_ref().clone();
         }
         // A stable body too large for the LRU waits in a scratch slot.
         if let Some((_, body)) = self
@@ -2330,7 +2334,7 @@ impl WrapCache {
         let body = produce();
         let bytes = weight(&body);
         if bytes <= MAX_CACHED_BODY_BYTES {
-            self.bodies.insert(key, body.clone(), bytes);
+            self.bodies.insert(key, Arc::new(body.clone()), bytes);
         } else {
             // Too large for the shared budget, but wrapping it again on
             // every frame it is visible costs milliseconds per frame: it
@@ -2346,7 +2350,7 @@ impl WrapCache {
 }
 
 const MAX_BODY_CACHE_ENTRIES: usize = 4_096;
-const MAX_BODY_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BODY_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHED_BODY_BYTES: usize = 128 * 1024;
 
 /// Approximate retained heap size of a wrapped body: struct sizes plus the
@@ -2372,6 +2376,7 @@ impl Default for WrapCache {
             heights: BoundedCache::new(16_384),
             height_misses: 0,
             bodies: WeightedCache::new(MAX_BODY_CACHE_ENTRIES, MAX_BODY_CACHE_BYTES),
+            last_scrollbar_active: false,
             scratch_bodies: Vec::new(),
             scratch_raw_bodies: Vec::new(),
             projections: Vec::new(),

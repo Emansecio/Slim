@@ -1885,19 +1885,6 @@ pub enum UiCommand {
         name: String,
         enabled: bool,
     },
-    /// `/memory` / `/memory list`: lists durable project memory entries.
-    MemoryList,
-    /// `/memory add [kind] <text>`: stores a persistent project memory entry.
-    MemoryAdd {
-        kind: String,
-        text: String,
-    },
-    /// `/memory rm <id>`: deletes a durable project memory entry by id/prefix.
-    MemoryRemove {
-        id: String,
-    },
-    /// `/memory clear`: removes every durable project memory entry for this workspace.
-    MemoryClear,
 }
 
 struct WakeInner {

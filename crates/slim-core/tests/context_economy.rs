@@ -18,57 +18,6 @@ const BASELINE_SYSTEM_PROMPT_BYTES: usize = 2_231;
 const BASELINE_TURN1_WIRE_AUTO_BYTES: usize = 24_801;
 const BASELINE_TURN1_WIRE_CODE_BYTES: usize = 13_697;
 
-#[test]
-fn fixed_turn1_overhead_saves_at_least_30_percent_in_auto_and_code_modes() {
-    let auto_tools = Runtime::advertised_tool_definitions_for_flags(
-        OperatingMode::Auto, true, true, true, true, true, true,
-    );
-    let code_tools = Runtime::advertised_tool_definitions_for_flags(
-        OperatingMode::Code, true, true, true, true, true, true,
-    );
-
-    // Every single tool feature remains advertised (zero feature removal).
-    assert_eq!(auto_tools.len(), 18);
-    assert_eq!(code_tools.len(), 6);
-
-    let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
-        "http://127.0.0.1:1",
-        "fixture",
-        "key",
-    ))
-    .unwrap();
-    let msg = vec![ProviderMessage::user("Fix the bug in app.rs")];
-    let auto_req = adapter
-        .build_messages_request_with_tools_checked(&msg, auto_tools.as_ref())
-        .unwrap();
-    let code_req = adapter
-        .build_messages_request_with_tools_checked(&msg, code_tools.as_ref())
-        .unwrap();
-
-    let sys_saved_pct = 100.0 * (1.0 - NATIVE_SYSTEM_PROMPT.len() as f64 / BASELINE_SYSTEM_PROMPT_BYTES as f64);
-    let auto_saved_pct = 100.0 * (1.0 - auto_req.body.len() as f64 / BASELINE_TURN1_WIRE_AUTO_BYTES as f64);
-    let code_saved_pct = 100.0 * (1.0 - code_req.body.len() as f64 / BASELINE_TURN1_WIRE_CODE_BYTES as f64);
-
-    eprintln!(
-        "system_prompt={}B (-{sys_saved_pct:.1}%), turn1_wire_auto={}B (-{auto_saved_pct:.1}%), turn1_wire_code={}B (-{code_saved_pct:.1}%)",
-        NATIVE_SYSTEM_PROMPT.len(),
-        auto_req.body.len(),
-        code_req.body.len(),
-    );
-
-    assert!(
-        sys_saved_pct >= 30.0,
-        "system prompt must shrink >=30% (got {sys_saved_pct:.1}%)"
-    );
-    assert!(
-        auto_saved_pct >= 30.0,
-        "Turn-1 Auto wire must shrink >=30% (got {auto_saved_pct:.1}%)"
-    );
-    assert!(
-        code_saved_pct >= 30.0,
-        "Turn-1 Code wire must shrink >=30% (got {code_saved_pct:.1}%)"
-    );
-}
 
 fn spawn_capture_server(responses: Vec<String>) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");

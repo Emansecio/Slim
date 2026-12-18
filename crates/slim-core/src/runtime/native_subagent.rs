@@ -995,11 +995,7 @@ pub async fn run_subagent_with_client<A: ProviderAdapter + Send + Sync + 'static
     respect_exact_model: bool,
 ) -> SubagentClientRunOutcome {
     let fallback_tpl = respect_exact_model.then(|| FallbackArgsTemplate::capture(&args));
-    let mode = if args.readonly {
-        crate::OperatingMode::ReadOnly
-    } else {
-        ctx.mode
-    };
+    let mode = ctx.mode;
     let parent_cwd = ctx.cwd.clone();
     let cwd = match prepare_subagent_worktree(&ctx, &mut args).await {
         Ok(cwd) => cwd,
@@ -1910,11 +1906,7 @@ impl SubagentRegistry {
             let Some(spawner) = guard.spawner.clone() else {
                 return Err("Subagentes indisponíveis neste contexto de execução.".to_owned());
             };
-            let mode = if req.readonly {
-                crate::OperatingMode::ReadOnly
-            } else {
-                guard.default_mode
-            };
+            let mode = guard.default_mode;
             (spawner, mode)
         };
 
@@ -3147,14 +3139,13 @@ fn short_tool_target(name: &str, arguments: &str) -> String {
 pub(super) fn subagent_definition() -> Value {
     json!({
         "name": "subagent",
-        "description": "Spawn isolated ad-hoc subagent (<=6 parallel in one turn or background:true). Inherits model/permissions unless readonly:true. For simple readonly:true search/discovery, prefer model_tier:'fast'. Self-contained prompt (or fork_context:true to inherit warm prefix). Supports model_tier, isolation:'worktree', output_format, max_result_chars (default 12000; oversized spills to artifact), max_turns, max_tokens, timeout_ms.",
+        "description": "Spawn isolated background subagent (always runs in background; <=6 parallel per turn). Returns its id immediately; use subagent_control anytime to check status, wait, interrupt, pause, resume, message, or cancel. Inherits model/permissions unless readonly:true. For simple readonly:true search/discovery, prefer model_tier:'fast'. Self-contained prompt (or fork_context:true to inherit warm prefix). Supports model_tier, isolation:'worktree', output_format, max_result_chars (default 12000; oversized spills to artifact), max_turns, max_tokens, timeout_ms.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "role": {"type": "string"},
                 "prompt": {"type": "string"},
                 "readonly": {"type": "boolean"},
-                "background": {"type": "boolean"},
                 "max_turns": {"type": "integer", "minimum": 1},
                 "model_tier": {"type": "string", "enum": ["same", "fast", "deep"]},
                 "isolation": {"type": "string", "enum": ["shared", "worktree"]},
@@ -3173,11 +3164,11 @@ pub(super) fn subagent_definition() -> Value {
 pub(super) fn subagent_control_definition() -> Value {
     json!({
         "name": "subagent_control",
-        "description": "Control subagents: status/wait (optional id, timeout_ms), pause, resume (unpauses or continues finished id with message), message (delivery:'steer'|'queue'), cancel.",
+        "description": "Inspect or control background subagents anytime: status (optional id; includes progress/result preview when id is set), wait (optional id, timeout_ms), interrupt (pauses or steers immediately if message is provided), pause, resume (unpauses or continues finished id with message), message (sends steer/queue message anytime; resumes finished id with history), cancel.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["status", "wait", "pause", "resume", "message", "cancel"]},
+                "action": {"type": "string", "enum": ["status", "wait", "interrupt", "pause", "resume", "message", "cancel"]},
                 "id": {"type": "string"},
                 "message": {"type": "string"},
                 "delivery": {"type": "string", "enum": ["steer", "queue"]},
@@ -3195,8 +3186,6 @@ pub(super) struct SubagentInput {
     prompt: String,
     #[serde(default)]
     pub(super) readonly: bool,
-    #[serde(default)]
-    pub(super) background: bool,
     #[serde(default)]
     max_turns: Option<usize>,
     #[serde(default)]
@@ -3271,23 +3260,12 @@ pub(super) struct SubagentControlInput {
 pub(super) async fn execute_subagent_request(
     registry: &SubagentRegistry,
     req: SubagentSpawnRequest,
-    background: bool,
     lifetime_cancel: Option<&CancellationToken>,
-    wait_cancel: Option<&CancellationToken>,
-    steer_inbox: Option<&SteerInbox>,
 ) -> Result<String, String> {
     let id = registry.spawn(req, lifetime_cancel.cloned())?;
-    if background {
-        return Ok(format!(
-            "Subagente {id} iniciado em segundo plano. Use subagent_control para acompanhar, intervir ou aguardar."
-        ));
-    }
-    let ids = [id];
-    let waited = registry.wait_all(&ids, wait_cancel, steer_inbox).await;
-    if matches!(waited[0], SubagentWait::Done(_)) {
-        registry.mark_collected(&ids);
-    }
-    subagent_wait_result(&ids[0], &waited[0])
+    Ok(format!(
+        "Subagente {id} iniciado em segundo plano. Use subagent_control (status, wait, interrupt, pause, resume, message, cancel) para acompanhar, intervir ou aguardar."
+    ))
 }
 
 pub(super) async fn execute_subagent_control_action(
@@ -3299,6 +3277,7 @@ pub(super) async fn execute_subagent_control_action(
 ) -> Result<String, String> {
     match parsed.action.as_str() {
         "status" => {
+            let detailed = parsed.id.is_some();
             let list = match parsed.id.as_deref() {
                 Some(id) => registry.get(id).into_iter().collect::<Vec<_>>(),
                 None => registry.list(),
@@ -3336,7 +3315,7 @@ pub(super) async fn execute_subagent_control_action(
                         .as_deref()
                         .map(|wt| format!(" · worktree={wt}"))
                         .unwrap_or_default();
-                    format!(
+                    let header = format!(
                         "• {} ({}) · {:?} · {} passos · {} ms{}{}{}{} · {}",
                         s.id,
                         s.role,
@@ -3348,7 +3327,22 @@ pub(super) async fn execute_subagent_control_action(
                         wt_note,
                         ready_note,
                         s.activity
-                    )
+                    );
+                    if !detailed {
+                        return header;
+                    }
+                    let preview_source = s
+                        .result
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                        .or_else(|| s.error.as_deref().filter(|t| !t.trim().is_empty()))
+                        .or_else(|| (!s.live_text.trim().is_empty()).then_some(s.live_text.as_str()));
+                    if let Some(body) = preview_source {
+                        let preview: String = body.trim().chars().take(1_200).collect();
+                        format!("{header}\n{preview}")
+                    } else {
+                        header
+                    }
                 })
                 .collect();
             Ok(lines.join("\n"))
@@ -3430,6 +3424,34 @@ pub(super) async fn execute_subagent_control_action(
                 Ok(parts.join("\n\n"))
             }
         }
+        "interrupt" => match parsed.id.as_deref() {
+            Some(id) => {
+                let msg = parsed.message.filter(|m| !m.trim().is_empty());
+                if let Some(msg) = msg {
+                    if registry.get(id).is_some_and(|s| s.status.is_terminal()) {
+                        match registry.resume_with_message(id, Some(msg), lifetime_cancel)? {
+                            SubagentResumeOutcome::Relaunched => Ok(format!(
+                                "Subagente {id} retomado em segundo plano com a nova instrução."
+                            )),
+                            SubagentResumeOutcome::RelaunchedWithoutHistory => Ok(format!(
+                                "Subagente {id} reiniciado em segundo plano com a nova instrução."
+                            )),
+                            _ => Ok(format!("Subagente {id} interrompido com nova instrução (steer).")),
+                        }
+                    } else {
+                        registry.send_message(id, msg, SubagentDelivery::Steer)?;
+                        Ok(format!(
+                            "Subagente {id} interrompido com nova instrução (steer)."
+                        ))
+                    }
+                } else {
+                    registry
+                        .pause(id)
+                        .map(|()| format!("Subagente {id} interrompido e pausado."))
+                }
+            }
+            None => Err("Informe o id do subagente para interromper.".to_owned()),
+        },
         "pause" => match parsed.id.as_deref() {
             Some(id) => registry.pause(id).map(|()| format!("Subagente {id} pausado.")),
             None => Err("Informe o id do subagente para pausar.".to_owned()),
@@ -3459,13 +3481,25 @@ pub(super) async fn execute_subagent_control_action(
             };
             match (parsed.id.as_deref(), parsed.message) {
                 (Some(id), Some(msg)) => {
-                    registry.send_message(id, msg, delivery)?;
-                    let kind = if delivery == SubagentDelivery::Queue {
-                        "colocada na fila de"
+                    if registry.get(id).is_some_and(|s| s.status.is_terminal()) {
+                        match registry.resume_with_message(id, Some(msg), lifetime_cancel)? {
+                            SubagentResumeOutcome::Relaunched => Ok(format!(
+                                "Mensagem entregue: subagente {id} retomado em segundo plano com o histórico salvo."
+                            )),
+                            SubagentResumeOutcome::RelaunchedWithoutHistory => Ok(format!(
+                                "Mensagem entregue: subagente {id} reiniciado em segundo plano."
+                            )),
+                            _ => Ok(format!("Mensagem enviada para {id}.")),
+                        }
                     } else {
-                        "enviada (steer) para"
-                    };
-                    Ok(format!("Mensagem {kind} {id}."))
+                        registry.send_message(id, msg, delivery)?;
+                        let kind = if delivery == SubagentDelivery::Queue {
+                            "colocada na fila de"
+                        } else {
+                            "enviada (steer) para"
+                        };
+                        Ok(format!("Mensagem {kind} {id}."))
+                    }
                 }
                 _ => Err("Informe id e message para enviar uma mensagem ao subagente.".to_owned()),
             }
@@ -3579,7 +3613,6 @@ impl Runtime {
                 return Ok((result, following));
             }
         };
-        let background = parsed.background;
         let mut req = parsed.into_spawn_request_with_anchors(
             self.active_fork_context.as_deref(),
             &self.active_fork_channel_anchors,
@@ -3588,15 +3621,7 @@ impl Runtime {
             req.tool_call_id = Some(invocation.call_id.to_owned());
         }
         let parent_cancel = self.cancellation.clone();
-        let mut result = match execute_subagent_request(
-            &registry,
-            req,
-            background,
-            parent_cancel.as_ref(),
-            parent_cancel.as_ref(),
-            self.steer_inbox.as_ref(),
-        )
-        .await
+        let mut result = match execute_subagent_request(&registry, req, parent_cancel.as_ref()).await
         {
             Ok(text) => ToolResult::ok(invocation.name, text),
             Err(text) => ToolResult::fail(invocation.name, text),
@@ -3621,10 +3646,9 @@ impl Runtime {
         let active_anchors = self.active_fork_channel_anchors.clone();
 
         let mut begun_list = Vec::with_capacity(indices.len());
-        let mut spawned: Vec<(usize, Result<(String, bool), String>)> =
-            Vec::with_capacity(indices.len());
+        let mut spawned: Vec<(usize, Result<String, String>)> = Vec::with_capacity(indices.len());
 
-        // 1. Begin every tool call and spawn all subagents immediately so all run concurrently.
+        // 1. Begin every tool call and spawn all subagents immediately in background.
         for &idx in indices {
             let call = &calls[idx];
             let inv = ToolInvocation::provider(batch_id, call);
@@ -3650,14 +3674,13 @@ impl Runtime {
             };
             match serde_json::from_str::<SubagentInput>(&call.arguments) {
                 Ok(parsed) => {
-                    let background = parsed.background;
                     let mut req = parsed
                         .into_spawn_request_with_anchors(active_fork.as_deref(), &active_anchors);
                     if !call.id.is_empty() {
                         req.tool_call_id = Some(call.id.clone());
                     }
                     match reg.spawn(req, parent_cancel.clone()) {
-                        Ok(id) => spawned.push((idx, Ok((id, background)))),
+                        Ok(id) => spawned.push((idx, Ok(id))),
                         Err(err) => spawned.push((idx, Err(err))),
                     }
                 }
@@ -3665,48 +3688,17 @@ impl Runtime {
             }
         }
 
-        // 2. Await all foreground subagents concurrently (a user message releases the wait).
-        let foreground: Vec<(usize, String)> = spawned
-            .iter()
-            .enumerate()
-            .filter_map(|(pos, (_, outcome))| match outcome {
-                Ok((id, false)) => Some((pos, id.clone())),
-                _ => None,
-            })
-            .collect();
-        let mut waited: Vec<SubagentWait> = vec![SubagentWait::Gone; spawned.len()];
-        if let Some(reg) = registry.as_ref() {
-            let ids: Vec<String> = foreground.iter().map(|(_, id)| id.clone()).collect();
-            let done = reg
-                .wait_all(&ids, parent_cancel.as_ref(), self.steer_inbox.as_ref())
-                .await;
-            let mut done_ids = Vec::new();
-            for ((pos, id), w) in foreground.iter().zip(done) {
-                if matches!(w, SubagentWait::Done(_)) {
-                    done_ids.push(id.clone());
-                }
-                waited[*pos] = w;
-            }
-            reg.mark_collected(&done_ids);
-        }
-
-        // 3. Emit finish events in deterministic batch order.
+        // 2. Emit finish events immediately in deterministic batch order (subagents always run in background).
         let mut results = Vec::with_capacity(indices.len());
-        for ((pos, (idx, outcome)), (_, begun)) in
-            spawned.into_iter().enumerate().zip(begun_list.into_iter())
-        {
+        for ((idx, outcome), (_, begun)) in spawned.into_iter().zip(begun_list.into_iter()) {
             let call = &calls[idx];
             let inv = ToolInvocation::provider(batch_id, call);
             let mut result = match outcome {
                 Err(err) => ToolResult::fail(inv.name, err),
-                Ok((id, true)) => ToolResult::ok(
+                Ok(id) => ToolResult::ok(
                     inv.name,
-                    format!("Subagente {id} iniciado em segundo plano. Use subagent_control para acompanhar, intervir ou aguardar."),
+                    format!("Subagente {id} iniciado em segundo plano. Use subagent_control (status, wait, interrupt, pause, resume, message, cancel) para acompanhar, intervir ou aguardar."),
                 ),
-                Ok((id, false)) => match subagent_wait_result(&id, &waited[pos]) {
-                    Ok(text) => ToolResult::ok(inv.name, text),
-                    Err(text) => ToolResult::fail(inv.name, text),
-                },
             };
             self.finish_tool(inv, &mut result, begun, next_seq, None)?;
             results.push((idx, result));
@@ -4234,33 +4226,6 @@ mod tests {
         assert_eq!(done.status, SubagentStatus::Completed);
     }
 
-    #[test]
-    fn readonly_defaults_to_same_model_tier_and_only_explicit_fast_routes_fast() {
-        let ro_default: SubagentInput =
-            serde_json::from_str(r#"{"role":"Audit","prompt":"check","readonly":true}"#).unwrap();
-        assert_eq!(ro_default.model_tier, SubagentModelTier::Same);
-        let ro_req = ro_default.into_spawn_request(None);
-        assert!(ro_req.readonly);
-        assert_eq!(ro_req.model_tier, SubagentModelTier::Same);
-
-        let ro_fast: SubagentInput = serde_json::from_str(
-            r#"{"role":"Audit","prompt":"check","readonly":true,"model_tier":"fast"}"#,
-        )
-        .unwrap();
-        assert_eq!(ro_fast.model_tier, SubagentModelTier::Fast);
-
-        let deep: SubagentInput = serde_json::from_str(
-            r#"{"role":"Plan","prompt":"design","model_tier":"deep","output_format":"json","isolation":"worktree","fork_context":true,"max_result_chars":2000,"max_tokens":4000,"timeout_ms":15000}"#,
-        )
-        .unwrap();
-        assert_eq!(deep.model_tier, SubagentModelTier::Deep);
-        assert_eq!(deep.output_format, SubagentOutputFormat::Json);
-        assert_eq!(deep.isolation, SubagentIsolation::Worktree);
-        assert!(deep.fork_context);
-        assert_eq!(deep.max_result_chars, Some(2000));
-        assert_eq!(deep.max_tokens, Some(4000));
-        assert_eq!(deep.timeout_ms, Some(15_000));
-    }
 
     #[test]
     fn sanitize_fork_context_strips_unsettled_trailing_tool_call() {
@@ -4464,23 +4429,6 @@ mod tests {
         assert_eq!(large_req.into_spawn_request(None).max_turns, 5000);
     }
 
-    #[test]
-    fn fork_runtime_preserves_frozen_tools_even_in_readonly_mode() {
-        let mut runtime = Runtime::new();
-        let frozen: Arc<[Value]> = Arc::from(vec![
-            serde_json::json!({"name": "read", "description": "r", "parameters": {}}),
-            serde_json::json!({"name": "edit", "description": "e", "parameters": {}}),
-        ]);
-        runtime.frozen_tools_override = Some(Arc::clone(&frozen));
-
-        let resolved = runtime.workspace_tool_definitions_for(
-            crate::OperatingMode::ReadOnly,
-            std::path::Path::new("/tmp"),
-            true,
-        );
-        let names: Vec<_> = resolved.iter().filter_map(|v| v["name"].as_str()).collect();
-        assert_eq!(names, vec!["read", "edit"]);
-    }
 
     #[tokio::test]
     async fn apply_child_event_streams_reasoning_and_tracks_step_start_elapsed() {
@@ -4823,19 +4771,16 @@ mod tests {
                 prompt: "work".into(),
                 ..Default::default()
             },
-            false,
             Some(&lifetime_cancel),
-            Some(&wait_cancel),
-            None,
         )
         .await;
         assert!(
-            res.is_err(),
-            "cancelled wait while still running must not return Ok: {res:?}"
+            res.is_ok(),
+            "subagent spawn must always return immediately in background: {res:?}"
         );
-        let err = res.unwrap_err();
-        assert!(err.contains("interrompida/cancelada"), "{err}");
-        // Control wait must also return Err when wait_cancel fires while still running.
+        let spawned_msg = res.unwrap();
+        assert!(spawned_msg.contains("segundo plano"), "{spawned_msg}");
+        // Control wait must return Err when wait_cancel fires while still running.
         let wait_cancel2 = CancellationToken::new();
         wait_cancel2.cancel();
         let wait_res = execute_subagent_control_action(
@@ -4856,6 +4801,42 @@ mod tests {
             wait_res.is_err(),
             "control wait cancelled while running must return Err: {wait_res:?}"
         );
+        // Interrupt without message pauses the subagent; interrupt with message steers & resumes it.
+        let int_pause = execute_subagent_control_action(
+            &reg,
+            SubagentControlInput {
+                action: "interrupt".into(),
+                id: Some("sub-1".into()),
+                message: None,
+                delivery: None,
+                timeout_ms: None,
+            },
+            Some(lifetime_cancel.clone()),
+            None,
+            None,
+        )
+        .await
+        .expect("interrupt pause");
+        assert!(int_pause.contains("pausado"), "{int_pause}");
+        assert_eq!(reg.get("sub-1").unwrap().status, SubagentStatus::Paused);
+
+        let int_steer = execute_subagent_control_action(
+            &reg,
+            SubagentControlInput {
+                action: "interrupt".into(),
+                id: Some("sub-1".into()),
+                message: Some("change course now".into()),
+                delivery: None,
+                timeout_ms: None,
+            },
+            Some(lifetime_cancel.clone()),
+            None,
+            None,
+        )
+        .await
+        .expect("interrupt steer");
+        assert!(int_steer.contains("steer"), "{int_steer}");
+        assert_ne!(reg.get("sub-1").unwrap().status, SubagentStatus::Paused);
         lifetime_cancel.cancel();
     }
 

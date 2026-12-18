@@ -361,15 +361,29 @@ pub(super) fn list(context: &Context, args: &[String]) -> i32 {
     };
     let load = mcp::load_mcp_from(&layered, &context.workspace, false);
     let manager = mcp::build_mcp_manager(&load, &context.workspace);
-    let rows = match runtime() {
-        Ok(runtime) => runtime.block_on(collect_rows(
-            &load,
-            &layered,
-            manager,
-            &context.workspace,
-            limit,
-        )),
-        Err(error) => return fail(&error),
+    let rows = if manager.is_none() {
+        let redact = |text: &str| redact_with_secrets(text, &[]);
+        let row_ctx = RowContext {
+            load: &load,
+            layered: &layered,
+            workspace: &context.workspace,
+            redact: &redact,
+        };
+        load.specs
+            .iter()
+            .map(|(name, spec)| build_row(name, spec, &row_ctx, None, None))
+            .collect()
+    } else {
+        match runtime() {
+            Ok(runtime) => runtime.block_on(collect_rows(
+                &load,
+                &layered,
+                manager,
+                &context.workspace,
+                limit,
+            )),
+            Err(error) => return fail(&error),
+        }
     };
 
     let mut notes = Vec::new();

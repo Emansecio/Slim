@@ -16,7 +16,7 @@ use super::{
 };
 use crate::runtime::CancellationToken;
 
-pub const DEFAULT_MAX_HITS: usize = 60;
+pub const DEFAULT_MAX_HITS: usize = 30;
 pub const MAX_HITS_CAP: usize = 500;
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 pub(crate) const MAX_CONTEXT_LINES: usize = 3;
@@ -4186,7 +4186,7 @@ mod tests {
         })
         .to_string();
         let prepared =
-            registry.prepare_invocation(OperatingMode::ReadOnly, &root, "search", &arguments);
+            registry.prepare_invocation(OperatingMode::Auto, &root, "search", &arguments);
         let outcome =
             registry.execute_prepared_with_cancellation_and_progress(&prepared, None, |_| {});
         assert!(outcome.result.success, "{}", outcome.result.output);

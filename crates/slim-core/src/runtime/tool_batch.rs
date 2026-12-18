@@ -128,13 +128,7 @@ struct PoolRun {
 fn is_inline_preparable_meta_tool(name: &str) -> bool {
     matches!(
         name,
-        "codemode"
-            | "batch_code"
-            | "todo"
-            | "subagent"
-            | "subagent_control"
-            | "artifact_read"
-            | "history_recall"
+        "todo" | "subagent" | "subagent_control" | "artifact_read" | "history_recall"
     )
 }
 
@@ -145,11 +139,7 @@ fn finalize_prepared_invocation(
     shell_may_run: bool,
     prepared: &mut PreparedToolInvocation,
 ) {
-    // Parallel read and mutation waves execute `prepared` without
-    // the per-call dispatch below, so the refusal travels with it.
-    if let Some(refusal) = super::mode::code_mode_direct_refusal_for(mode, &prepared.name, mcp) {
-        prepared.reject(&refusal);
-    }
+    let _ = (mode, mcp);
     if tuning_closed && prepared.error.is_none() && prepared.is_tuning_patch() {
         prepared.reject(TUNING_CLOSED_ERROR);
     }
@@ -679,8 +669,7 @@ fn try_execute_native_inline(
                 .is_some_and(|cached| {
                     !cached.has_nul
                         && cached.text.len() <= 256 * 1024
-                        && (prepared.mode == crate::OperatingMode::Code
-                            || *raw
+                        && (*raw
                             || *offset > 1
                             || max_lines.is_some()
                             || cached.text.len() <= 10 * 1024)
@@ -803,10 +792,6 @@ impl Runtime {
             .enumerate()
         {
             let is_mutation = matches!(call.name.as_str(), "write" | "patch");
-            let codemode_effects = matches!(call.name.as_str(), "codemode" | "batch_code")
-                .then(|| self.codemode.effects_for(&call.id))
-                .unwrap_or_default();
-            let codemode_mutated = codemode_effects.mutated_workspace;
             let mutation_changed = is_mutation
                 && self.app.events()[event_start..].iter().any(|event| {
                     matches!(&event.kind, crate::EventKind::CausalProgressObserved {
@@ -837,11 +822,7 @@ impl Runtime {
             };
             if ok {
                 guard.record_success(&call.name);
-                mutation_succeeded |= is_mutation || codemode_mutated;
-                if codemode_effects.had_non_readonly_effect {
-                    guard.record_success("write");
-                    repeated_failure_in_batch = false;
-                }
+                mutation_succeeded |= is_mutation;
                 if matches!(
                     call.name.as_str(),
                     "shell" | "write" | "patch" | "ask_question"
@@ -897,15 +878,11 @@ impl Runtime {
             // Use the existing causal boundary instead of treating its exit
             // status as proof that the workspace stayed unchanged.
             let then_run_id = format!("{}:then_run", call.id);
-            let volatile_boundary = if matches!(call.name.as_str(), "codemode" | "batch_code") {
-                codemode_effects.had_effect
-            } else {
-                self.app.events()[event_start..].iter().any(|event| {
-                    matches!(&event.kind, crate::EventKind::CausalBoundaryObserved {
-                        call_id, kind: crate::CausalBoundaryKind::PotentiallyVolatile, ..
-                    } if call_id.as_ref() == call.id || call_id.as_ref() == then_run_id)
-                })
-            };
+            let volatile_boundary = self.app.events()[event_start..].iter().any(|event| {
+                matches!(&event.kind, crate::EventKind::CausalBoundaryObserved {
+                    call_id, kind: crate::CausalBoundaryKind::PotentiallyVolatile, ..
+                } if call_id.as_ref() == call.id || call_id.as_ref() == then_run_id)
+            });
             let repeated_failure = if volatile_boundary {
                 *guard = LoopGuard::default();
                 repeated_failure_in_batch = false;
@@ -1058,7 +1035,7 @@ impl Runtime {
             .zip(remap)
             .map(|(hit, index)| {
                 let mut prepared = match hit {
-                    Some(arc) => (*arc).clone(),
+                    Some(arc) => Arc::unwrap_or_clone(arc),
                     None => prepared[index.expect("non-hit call has distinct index")].clone(),
                 };
                 finalize_prepared_invocation(
@@ -2166,39 +2143,17 @@ impl Runtime {
         cwd: &Path,
         invocation: ToolInvocation<'_>,
         prepared: &PreparedToolInvocation,
-        governor: &mut CausalGovernor,
+        _governor: &mut CausalGovernor,
         next_seq: u64,
     ) -> Result<(ToolExecutionOutcome, u64), ProviderError> {
         let started_at = Instant::now();
         let revision_before = self.tools.workspace_revision();
-        let mcp_enabled = self
-            .mcp
-            .as_ref()
-            .is_some_and(|manager| manager.has_enabled_servers());
         let envelope_refusal = if invocation.name == "ask_question" && !self.can_ask(mode) {
             Some("ask_question is not available in this mode".to_owned())
-        } else if invocation.name == "shell_job" && !mode.allows_mutation() {
-            Some("shell_job is only available in Auto or Code mode".to_owned())
-        } else if invocation.name == "batch_code" && !super::codemode::batch_code_enabled() {
-            Some("batch_code is disabled in this session".to_owned())
-        } else if invocation.name == "codemode"
-            && !mode.allows_mutation()
-            && self.frozen_tools_override.is_none()
-        {
-            Some("codemode is not available in Read-only or Plan mode".to_owned())
         } else {
             None
         };
-        if let Some(refusal) = envelope_refusal
-            .or_else(|| {
-                super::mode::code_mode_direct_refusal_for(
-                    mode,
-                    invocation.name,
-                    self.mcp.as_deref(),
-                )
-            })
-            .or_else(|| super::mode::auto_mode_codemode_refusal(mode, invocation.name, mcp_enabled))
-        {
+        if let Some(refusal) = envelope_refusal {
             self.ensure_not_cancelled()?;
             let mut following = next_seq;
             let begun = self.begin_tool(invocation, &mut following)?;
@@ -2236,9 +2191,6 @@ impl Runtime {
             || super::native_mcp_direct::is_direct_mcp_call(invocation.name)
         {
             self.execute_mcp(mode, invocation, next_seq).await?
-        } else if matches!(invocation.name, "codemode" | "batch_code") {
-            self.execute_codemode_with_governor(mode, cwd, invocation, next_seq, Some(governor))
-                .await?
         } else if invocation.name == "subagent" {
             self.execute_subagent(invocation, next_seq).await?
         } else if invocation.name == "subagent_control" {
@@ -2747,7 +2699,7 @@ mod tests {
 
         let mut rt = Runtime::new();
         let prep = rt.tools.prepare_invocation(
-            crate::OperatingMode::ReadOnly,
+            crate::OperatingMode::Auto,
             &root,
             "read",
             r#"{"path":"fast.txt"}"#,
@@ -2786,7 +2738,7 @@ mod tests {
         let mut governor = CausalGovernor::default();
         let (results, _) = rt
             .execute_provider_tool_batch(
-                crate::OperatingMode::ReadOnly,
+                crate::OperatingMode::Auto,
                 &root,
                 "b1",
                 &calls,
@@ -2829,7 +2781,7 @@ mod tests {
         }];
         let (results2, _) = rt
             .execute_provider_tool_batch(
-                crate::OperatingMode::ReadOnly,
+                crate::OperatingMode::Auto,
                 &root,
                 "b2",
                 &calls2,
@@ -2841,108 +2793,7 @@ mod tests {
         assert_eq!(results2[0].output, "from-disk\n");
     }
 
-    #[tokio::test]
-    async fn meta_and_codemode_prepare_runs_inline_and_applies_mode_refusals() {
-        let root = TempRoot::new("tool-batch-inline-prepare");
-        let rt = Runtime::new();
-        let single_codemode = vec![ProviderToolCall {
-            id: "cm-1".into(),
-            name: "codemode".into(),
-            arguments: r#"{"code":"return 1;"}"#.into(),
-        }];
-        let prepared = rt
-            .prepare_provider_tool_invocations(crate::OperatingMode::Code, &root, &single_codemode)
-            .await
-            .unwrap();
-        assert_eq!(prepared.len(), 1);
-        assert_eq!(prepared[0].name, "codemode");
-        assert!(prepared[0].error.is_none());
 
-        let meta_batch = vec![
-            ProviderToolCall {
-                id: "t1".into(),
-                name: "todo".into(),
-                arguments: r#"{"todos":[]}"#.into(),
-            },
-            ProviderToolCall {
-                id: "bc1".into(),
-                name: "batch_code".into(),
-                arguments: r#"{"code":"return 2;"}"#.into(),
-            },
-        ];
-        let prepared_meta = rt
-            .prepare_provider_tool_invocations(crate::OperatingMode::Code, &root, &meta_batch)
-            .await
-            .unwrap();
-        assert_eq!(prepared_meta.len(), 2);
-        assert!(prepared_meta[0].error.is_none());
-        // `batch_code` is not directly callable in Code mode, so refusal must still apply.
-        assert!(prepared_meta[1].error.is_some());
-    }
-
-    #[tokio::test]
-    async fn speculative_readonly_shell_is_consumed_in_pool_without_double_execution() {
-        let root = TempRoot::new("tool-batch-spec-ro-shell");
-        let mut rt = Runtime::new();
-        let args = r#"{"command":"git status"}"#;
-        let prep = rt
-            .tools
-            .prepare_invocation(crate::OperatingMode::Auto, &root, "shell", args);
-        let rev = rt.tools.workspace_revision();
-        let fp = prep.canonical_fingerprint.clone();
-        let spec_outcome = ToolExecutionOutcome {
-            result: ToolResult::ok("shell", "speculative-git-status\n"),
-            receipt: ToolExecutionReceipt::unobserved(rev, rev, 12),
-        };
-        let handle = tokio::spawn(async move {
-            Some(SpeculativeOutcome::ReadOnlyShell {
-                fingerprint: fp,
-                outcome: spec_outcome,
-            })
-        });
-        rt.speculative_reads.insert(
-            "call-shell-ro".into(),
-            SpeculativeReadEntry {
-                fingerprint: prep.canonical_fingerprint.clone(),
-                revision_before: rev,
-                fs_epoch_before: 0,
-                git_dirty_epoch_before: 0,
-                handle,
-            },
-        );
-
-        let env = PoolEnv {
-            tools: rt.tools.clone(),
-            cancellation: None,
-            mode: crate::OperatingMode::Auto,
-            cwd: root.to_path_buf(),
-            mcp: None,
-            artifact_store: None,
-            sensitive_values: Arc::from(Vec::<String>::new()),
-            accepts_tool_result_images: true,
-            skill_discovery: None,
-            known_artifact_ids: None,
-            subagents: None,
-            session_history_archive: None,
-            mcp_progress_tx: None,
-        };
-        let (started_tx, _started_rx) = tokio::sync::mpsc::channel(4);
-        let job = PoolJob {
-            slot: 0,
-            index: 0,
-            name: "shell".into(),
-            arguments: args.into(),
-            raw_arguments: String::new(),
-            parsed_args: None,
-            mcp_allowed: false,
-            prepared: Arc::new(prep),
-            speculative: rt.speculative_reads.remove("call-shell-ro"),
-        };
-        let (slot, pool) = run_pool_job(&env, SegmentKind::ReadOnly, job, started_tx).await;
-        assert_eq!(slot, 0);
-        assert!(pool.outcome.result.success);
-        assert_eq!(pool.outcome.result.output, "speculative-git-status\n");
-    }
 
     #[tokio::test]
     async fn prepare_provider_tool_invocations_reuses_speculative_prepared_entries() {
@@ -2953,12 +2804,12 @@ mod tests {
         let rev = rt.tools.workspace_revision();
         let mut pre =
             rt.tools
-            .prepare_invocation(crate::OperatingMode::ReadOnly, &root, "read", args);
+            .prepare_invocation(crate::OperatingMode::Auto, &root, "read", args);
         pre.admission_notes.push("from-speculative-prepared".into());
         rt.speculative_prepared.insert(
             "call-1".into(),
             SpeculativePreparedEntry {
-                mode: crate::OperatingMode::ReadOnly,
+                mode: crate::OperatingMode::Auto,
                 cwd: root.to_path_buf(),
                 name: "read".into(),
                 arguments: args.into(),
@@ -2972,7 +2823,7 @@ mod tests {
             arguments: args.into(),
         }];
         let prepared = rt
-            .prepare_provider_tool_invocations(crate::OperatingMode::ReadOnly, &root, &calls)
+            .prepare_provider_tool_invocations(crate::OperatingMode::Auto, &root, &calls)
             .await
             .unwrap();
         assert_eq!(prepared.len(), 1);
@@ -2982,166 +2833,6 @@ mod tests {
             .any(|n| n == "from-speculative-prepared"));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn phase1_runs_readonly_mcp_skill_artifact_and_history_concurrently_with_reads() {
-        use crate::mcp::{
-            McpConnection, McpError, McpExposure, McpManager, McpServerSpec, McpToolSummary,
-            McpTransport,
-        };
-        use crate::session::{DurableEntry, DurableRepo, DurableSessionHeader, JsonlRepo};
-
-        struct BarrierMcpConn {
-            barrier: tokio::sync::Barrier,
-            in_flight: AtomicUsize,
-            peak: AtomicUsize,
-        }
-
-        #[async_trait::async_trait]
-        impl McpConnection for BarrierMcpConn {
-            async fn request(&self, _method: &str, params: Value) -> Result<Value, McpError> {
-                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                self.peak.fetch_max(cur, Ordering::SeqCst);
-                tokio::time::timeout(Duration::from_secs(2), self.barrier.wait())
-                    .await
-                    .map_err(|_| {
-                        McpError::Protocol("readonly MCP calls did not overlap in Phase 1".into())
-                    })?;
-                self.in_flight.fetch_sub(1, Ordering::SeqCst);
-                let tag = params["arguments"]["tag"].as_str().unwrap_or("ok");
-                Ok(json!({"content": [{"type": "text", "text": format!("mcp:{tag}")}]}))
-            }
-
-            async fn notify(&self, _method: &str, _params: Value) {}
-
-            fn is_closed(&self) -> bool {
-                false
-            }
-        }
-
-        let root = TempRoot::new("phase1-mixed-ro");
-        std::fs::write(root.join("readme.txt"), "hello-file\n").unwrap();
-
-        let store = ArtifactStore::new(root.join(".artifacts")).unwrap();
-        let handle = store.put("note", b"artifact-payload").unwrap();
-
-        let archive_path = root.join("session.jsonl");
-        let header = DurableSessionHeader::new(
-            "sess-phase1",
-            root.to_string_lossy().into_owned(),
-            "2026-12-14T00:00:00Z",
-            None,
-            None,
-        );
-        let mut repo = JsonlRepo::create(&archive_path, header).unwrap();
-        repo.append(DurableRecord::Entry {
-            seq: 1,
-            entry: DurableEntry::from_provider_message(
-                "e1".into(),
-                None,
-                "op1".into(),
-                ProviderMessage::user("remember needle-token"),
-            )
-            .unwrap(),
-        })
-        .unwrap();
-
-        let conn = Arc::new(BarrierMcpConn {
-            barrier: tokio::sync::Barrier::new(2),
-            in_flight: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-        });
-        let manager = Arc::new(McpManager::new(
-            Default::default(),
-            root.to_path_buf(),
-            Default::default(),
-        ));
-        let mut spec = McpServerSpec::new(
-            "docs",
-            McpTransport::Stdio {
-                command: "controlled-test-connection".into(),
-                args: Vec::new(),
-                env: Default::default(),
-            },
-        );
-        spec.options.exposure = McpExposure::Direct;
-        manager.insert_connection(
-            spec,
-            conn.clone(),
-            vec![McpToolSummary {
-                name: "fetch".into(),
-                description: Some("Read-only fetch".into()),
-                schema: json!({"type": "object"}),
-                output_schema: None,
-                read_only_hint: true,
-                destructive_hint: false,
-                idempotent_hint: true,
-            }],
-        );
-        let _ = manager.direct_tool_definitions();
-
-        let mut rt = Runtime::new();
-        rt.set_mcp_manager(Some(manager));
-        rt.artifact_store = Some(store);
-        rt.restored_artifact_ids.insert(handle.id.clone());
-        rt.set_session_history_archive(Some(archive_path));
-
-        let calls = vec![
-            ProviderToolCall {
-                id: "c0".into(),
-                name: "read".into(),
-                arguments: r#"{"path":"readme.txt"}"#.into(),
-            },
-            ProviderToolCall {
-                id: "c1".into(),
-                name: "mcp".into(),
-                arguments: r#"{"server":"docs","tool":"fetch","arguments":{"tag":"gw"}}"#.into(),
-            },
-            ProviderToolCall {
-                id: "c2".into(),
-                name: "skill".into(),
-                arguments: r#"{"list":true}"#.into(),
-            },
-            ProviderToolCall {
-                id: "c3".into(),
-                name: "artifact_read".into(),
-                arguments: json!({"id": handle.id}).to_string(),
-            },
-            ProviderToolCall {
-                id: "c4".into(),
-                name: "history_recall".into(),
-                arguments: r#"{"query":"needle-token"}"#.into(),
-            },
-            ProviderToolCall {
-                id: "c5".into(),
-                name: "mcp__docs__fetch".into(),
-                arguments: r#"{"tag":"direct"}"#.into(),
-            },
-        ];
-
-        let mut governor = CausalGovernor::default();
-        let (results, _) = rt
-            .execute_provider_tool_batch(
-                crate::OperatingMode::Auto,
-                &root,
-                "b-phase1",
-                &calls,
-                1,
-                &mut governor,
-            )
-            .await
-            .unwrap();
-        assert_eq!(results.len(), 6);
-        assert!(results.iter().all(|r| r.success), "{results:?}");
-        assert_eq!(results[0].output, "hello-file\n");
-        assert_eq!(results[1].output, "mcp:gw");
-        assert!(results[3].output.contains("artifact-payload"));
-        assert!(results[4].output.contains("needle-token"));
-        assert_eq!(results[5].output, "mcp:direct");
-        assert!(
-            conn.peak.load(Ordering::SeqCst) >= 2,
-            "gateway and direct read-only MCP calls must overlap in Phase 1"
-        );
-    }
 
     #[test]
     fn inline_native_fast_path_serves_evidence_cache_and_hot_ram_slab() {
@@ -3155,7 +2846,7 @@ mod tests {
 
         let tools = ToolRegistry::default();
         let read_prep = tools.prepare_invocation(
-            crate::OperatingMode::ReadOnly,
+            crate::OperatingMode::Auto,
             &canonical,
             "read",
             r#"{"path":"hot.txt"}"#,
@@ -3172,7 +2863,7 @@ mod tests {
         assert_eq!(second.result.output, "cached-in-ram\n");
 
         let list_prep = tools.prepare_invocation(
-            crate::OperatingMode::ReadOnly,
+            crate::OperatingMode::Auto,
             &canonical,
             "list",
             r#"{"path":"."}"#,

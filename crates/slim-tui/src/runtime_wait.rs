@@ -139,7 +139,11 @@ fn wait_for_fds(
     // Keep the legacy 60 s cap as a defensive backstop even though callers
     // armed the signal and probed the lanes before entering.
     let timeout_ms = timeout.map_or(60_000, |value| {
-        i32::try_from(value.as_millis()).unwrap_or(i32::MAX).max(0)
+        if value.is_zero() {
+            0
+        } else {
+            i32::try_from(value.as_millis().max(1)).unwrap_or(i32::MAX)
+        }
     });
     // `poll` ignores negative descriptors (revents stays 0), so an absent
     // input keeps the wake fd at index 1 without a second code path.

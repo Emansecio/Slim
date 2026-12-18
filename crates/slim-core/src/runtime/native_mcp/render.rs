@@ -23,7 +23,7 @@ use crate::provider::{image_limits, ProviderContentBlock};
 
 /// Text the model sees inline per result. The runtime's own per-result
 /// allowance (16 KiB by default) applies on top, plus the artifact pointer.
-pub(in crate::runtime) const MCP_INLINE_TEXT_BYTES: usize = 10 * 1024;
+pub(in crate::runtime) const MCP_INLINE_TEXT_BYTES: usize = 5 * 1024;
 /// Largest text stored as an artifact; the rest is cut (marked).
 const MCP_FULL_TEXT_BYTES: usize = 8 * 1024 * 1024;
 /// Images sent inline per result and their base64 byte ceilings.

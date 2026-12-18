@@ -163,16 +163,7 @@ impl CapabilityCatalog {
         let mut next = self.clone();
         for name in registry.names_for_mode(OperatingMode::Auto) {
             let read_only = !registry.mutates_workspace(name).unwrap_or(true);
-            let allowed_modes = if read_only {
-                vec![
-                    OperatingMode::Auto,
-                    OperatingMode::ReadOnly,
-                    OperatingMode::Plan,
-                    OperatingMode::Code,
-                ]
-            } else {
-                vec![OperatingMode::Auto, OperatingMode::Code]
-            };
+            let allowed_modes = vec![OperatingMode::Auto];
             // Native tool names are supplied by the static registry and are
             // therefore already bounded and trusted.
             next.add(CapabilityDescriptor {
@@ -203,7 +194,7 @@ impl CapabilityCatalog {
         self.add(CapabilityDescriptor {
             id: format!("skill.{name}"),
             kind: CapabilityKind::Skill,
-            allowed_modes: vec![OperatingMode::Auto, OperatingMode::Code],
+            allowed_modes: vec![OperatingMode::Auto],
             authorization: if trusted {
                 AuthorizationRequirement::Trusted
             } else {
@@ -247,7 +238,7 @@ impl CapabilityCatalog {
             next.add(CapabilityDescriptor {
                 id: canonical_name(catalog.server_name(), tool),
                 kind: CapabilityKind::McpTool,
-                allowed_modes: vec![OperatingMode::Auto, OperatingMode::Code],
+                allowed_modes: vec![OperatingMode::Auto],
                 authorization: AuthorizationRequirement::Explicit,
                 replay_policy: ReplayPolicy::Never,
                 mutates_workspace: true,
@@ -262,7 +253,7 @@ impl CapabilityCatalog {
             next.add(CapabilityDescriptor {
                 id: id.clone(),
                 kind: CapabilityKind::McpResource,
-                allowed_modes: vec![OperatingMode::ReadOnly, OperatingMode::Plan],
+                allowed_modes: vec![OperatingMode::Auto],
                 authorization: AuthorizationRequirement::None,
                 replay_policy: ReplayPolicy::Never,
                 mutates_workspace: false,
@@ -282,7 +273,7 @@ impl CapabilityCatalog {
             next.add(CapabilityDescriptor {
                 id: id.clone(),
                 kind: CapabilityKind::McpPrompt,
-                allowed_modes: vec![OperatingMode::ReadOnly, OperatingMode::Plan],
+                allowed_modes: vec![OperatingMode::Auto],
                 authorization: AuthorizationRequirement::None,
                 replay_policy: ReplayPolicy::Never,
                 mutates_workspace: false,
@@ -311,11 +302,7 @@ impl CapabilityCatalog {
             next.add(CapabilityDescriptor {
                 id: id.into(),
                 kind,
-                allowed_modes: vec![
-                    OperatingMode::Auto,
-                    OperatingMode::Plan,
-                    OperatingMode::Code,
-                ],
+                allowed_modes: vec![OperatingMode::Auto],
                 authorization: AuthorizationRequirement::Explicit,
                 replay_policy: ReplayPolicy::Never,
                 mutates_workspace: false,

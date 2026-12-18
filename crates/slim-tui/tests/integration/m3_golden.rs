@@ -3,20 +3,6 @@ use slim_tui::input::cycle_mode;
 use slim_tui::inspector::{CommandPalette, InspectorKind, InspectorState};
 use slim_tui::theme::{glyph, resolve_theme, Capabilities, ColorDepth};
 
-#[test]
-fn mode_cycle_and_command_palette_are_deterministic() {
-    assert_eq!(cycle_mode(OperatingMode::Auto), OperatingMode::ReadOnly);
-    assert_eq!(cycle_mode(OperatingMode::ReadOnly), OperatingMode::Plan);
-    assert_eq!(cycle_mode(OperatingMode::Plan), OperatingMode::Code);
-    assert_eq!(cycle_mode(OperatingMode::Code), OperatingMode::Auto);
-    let palette = CommandPalette {
-        query: "/mode".into(),
-    };
-    assert_eq!(
-        palette.matches(&["/mode", "/compact", "/model"]),
-        vec!["/mode", "/model"]
-    );
-}
 
 #[test]
 fn inspectors_toggle_and_capabilities_degrade_safely() {

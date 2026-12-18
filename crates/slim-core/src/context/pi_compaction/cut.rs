@@ -290,6 +290,41 @@ pub struct CompactionPreparation {
     pub settings: CompactionSettings,
 }
 
+/// Lightweight cut-point planner for existence and cut-index checks.
+/// Computes the exact same `CutPointResult` as `prepare_compaction` without
+/// cloning any `ProviderMessage` or parsing `FileOperations` tool JSON.
+pub fn plan_compaction_cut(
+    messages: &[ProviderMessage],
+    settings: &CompactionSettings,
+) -> Option<CutPointResult> {
+    let end = messages.len();
+    let summary_index = last_compaction_summary_index(messages);
+    if summary_index == end.checked_sub(1) && summary_index.is_some() {
+        return None;
+    }
+    let boundary_start = summary_index.map_or(0, |index| index + 1);
+    let cut_points = find_valid_cut_points(messages, boundary_start, end);
+    if cut_points.is_empty() {
+        return None;
+    }
+    let mut cut_index = choose_cut_index(
+        messages,
+        boundary_start,
+        end,
+        settings.keep_recent_tokens,
+        &cut_points,
+    );
+    if let Some(continuation) = live_continuation_start(messages, boundary_start, end) {
+        cut_index = cut_index.min(continuation);
+    }
+    cut_index = keep_tool_pairs_together(messages, boundary_start, end, cut_index);
+    let cut = resolve_cut(messages, boundary_start, cut_index);
+    let has_summarizable = messages[boundary_start..cut.first_kept_index]
+        .iter()
+        .any(is_conversation);
+    has_summarizable.then_some(cut)
+}
+
 /// Plans a compaction of `messages` (the live history, including the summary
 /// message of a previous compaction, if any).
 ///
@@ -959,6 +994,57 @@ mod tests {
         ];
         let cut = find_cut_point(&history, 0, history.len(), 20_000);
         assert_eq!(cut.first_kept_index, 0);
-        assert!(prepare_compaction(&history, &DEFAULT_COMPACTION_SETTINGS, ContextUsage::default()).is_none());
+        let settings = CompactionSettings {
+            keep_recent_tokens: 20_000,
+            ..DEFAULT_COMPACTION_SETTINGS
+        };
+        assert!(prepare_compaction(&history, &settings, ContextUsage::default()).is_none());
+        assert!(plan_compaction_cut(&history, &settings).is_none());
+    }
+
+    #[test]
+    fn plan_compaction_cut_matches_prepare_compaction_and_is_faster() {
+        let mut history = Vec::new();
+        for i in 0..80 {
+            history.push(user(&format!("turn {i}: {}", "u".repeat(400))));
+            history.push(ProviderMessage::assistant(
+                format!("calling read {i}"),
+                vec![call(
+                    &format!("c{i}"),
+                    "read",
+                    &format!(r#"{{"path":"src/file_{i}.rs","offset":1,"lines":100}}"#),
+                )],
+            ));
+            history.push(ProviderMessage::tool(
+                "read",
+                format!("c{i}"),
+                format!("content {i}: {}", "x".repeat(4_000)),
+            ));
+        }
+        let settings = DEFAULT_COMPACTION_SETTINGS;
+        let prep = prepare_compaction(&history, &settings, ContextUsage::default())
+            .expect("history should compact");
+        let cut = plan_compaction_cut(&history, &settings).expect("cut should match");
+        assert_eq!(cut.first_kept_index, prep.first_kept_index);
+        assert_eq!(cut.is_split_turn, prep.is_split_turn);
+
+        let iters = 50;
+        let t_prep = std::time::Instant::now();
+        for _ in 0..iters {
+            let p = prepare_compaction(&history, &settings, ContextUsage::default());
+            std::hint::black_box(p);
+        }
+        let prep_us = t_prep.elapsed().as_micros();
+
+        let t_plan = std::time::Instant::now();
+        for _ in 0..iters {
+            let c = plan_compaction_cut(&history, &settings);
+            std::hint::black_box(c);
+        }
+        let plan_us = t_plan.elapsed().as_micros();
+        assert!(
+            plan_us < prep_us,
+            "expected plan_compaction_cut ({plan_us}us) < prepare_compaction ({prep_us}us)"
+        );
     }
 }

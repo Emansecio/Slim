@@ -1,20 +1,17 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
 
 use super::browser::{open_async, validate_browser_url, BrowserLauncher};
 use super::{
-    parse_json_response_bounded, OAuthCredential, OAuthEndpoints, OAuthError, OAuthProgress,
+    now_ms, parse_json_response_bounded, wait_cancelled, OAuthCredential, OAuthEndpoints,
+    OAuthError, OAuthProgress,
 };
 
-/// Public device-flow client, same value as the opencode and pi references.
-/// xAI has no browser-redirect login for API access; the device flow shows a
-/// user code the human approves at the verification URI.
 const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 const SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";
-/// Refresh 5 minutes before real expiry, like the pi reference.
 const EXPIRY_SKEW_MS: u64 = 300_000;
 
 #[derive(Deserialize)]
@@ -62,16 +59,13 @@ pub async fn login(
         user_code: Some(device.user_code.clone()),
     });
     let _ = open_async(browser, device.verification_uri.clone()).await;
-    let clamped_expires_secs = device.expires_in.clamp(1, 3600);
-    let deadline = now_ms().saturating_add(clamped_expires_secs.saturating_mul(1000));
-    let mut interval = device.poll_interval_secs();
+    let deadline = now_ms().saturating_add(device.expires_in.clamp(1, 3600).saturating_mul(1000));
+    let mut interval = device.interval.clamp(1, 300);
     let mut consecutive_transient = 0usize;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
-            _ = wait_cancelled_xai(&mut cancel) => {
-                return Err(OAuthError::Cancelled);
-            }
+            _ = wait_cancelled(&mut cancel) => return Err(OAuthError::Cancelled),
         }
         if now_ms() >= deadline {
             return Err(OAuthError::Timeout);
@@ -114,7 +108,7 @@ pub async fn login(
         consecutive_transient = 0;
         let value: serde_json::Value =
             parse_json_response_bounded(response, "xAI device token is invalid").await?;
-        match value.get("error").and_then(|value| value.as_str()) {
+        match value.get("error").and_then(|v| v.as_str()) {
             Some("authorization_pending") => continue,
             Some("slow_down") => {
                 interval = interval.saturating_add(5).min(300);
@@ -190,19 +184,11 @@ async fn parse_token(
         refresh: token
             .refresh_token
             .or_else(|| prior_refresh.map(str::to_owned))
-            .filter(|value| !value.is_empty())
+            .filter(|v| !v.is_empty())
             .ok_or_else(|| OAuthError::InvalidResponse("xAI refresh token is missing".into()))?,
         expires: now_ms().saturating_add(expires_ms).saturating_sub(skew),
         account_id: None,
     })
-}
-
-async fn wait_cancelled_xai(cancel: &mut watch::Receiver<bool>) {
-    while !*cancel.borrow() {
-        if cancel.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -219,19 +205,3 @@ struct DeviceCode {
 fn default_interval() -> u64 {
     5
 }
-
-impl DeviceCode {
-    /// Server-supplied poll interval, clamped: an absurd value would overflow
-    /// `Instant::now() + Duration::from_secs(interval)` inside `sleep`.
-    fn poll_interval_secs(&self) -> u64 {
-        self.interval.clamp(1, 300)
-    }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-

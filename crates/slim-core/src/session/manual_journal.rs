@@ -168,37 +168,6 @@ impl ManualRunJournal {
         self.remember_failure(result)
     }
 
-    pub(crate) fn record_facts_unsynced_batch(
-        &mut self,
-        facts: Vec<DurableFact>,
-    ) -> io::Result<()> {
-        self.check()?;
-        if facts.is_empty() {
-            return Ok(());
-        }
-        let mut seq = self.repo.next_seq()?;
-        let mut records = Vec::with_capacity(facts.len());
-        for (idx, fact) in facts.into_iter().enumerate() {
-            let record_seq = if idx == 0 {
-                seq
-            } else {
-                seq = seq.checked_add(1).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "durable session sequence overflowed",
-                    )
-                })?;
-                seq
-            };
-            records.push(DurableRecord::Fact {
-                seq: record_seq,
-                fact,
-            });
-        }
-        let result = self.repo.append_unsynced_batch(records);
-        self.remember_failure(result)
-    }
-
     pub(crate) fn sync_barrier(&mut self) -> io::Result<()> {
         self.check()?;
         let result = self.repo.sync_barrier();
@@ -2392,58 +2361,6 @@ mod tests {
             "mutating codemode must still force F_FULLFSYNC"
         );
         drop(journal);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn record_facts_unsynced_batch_writes_all_facts_in_order_without_sync() {
-        use crate::session::jsonl_repo::take_append_sync_calls;
-
-        let (root, mut journal) = fixture();
-        let _ = take_append_sync_calls();
-        journal.record_facts_unsynced_batch(Vec::new()).unwrap();
-        assert_eq!(take_append_sync_calls(), 0);
-
-        let facts = vec![
-            DurableFact {
-                namespace: "codemode.call.v1".into(),
-                key: "k1".into(),
-                value: serde_json::json!({"tool": "read", "ok": true}),
-            },
-            DurableFact {
-                namespace: "codemode.call.v1".into(),
-                key: "k2".into(),
-                value: serde_json::json!({"tool": "glob", "ok": true}),
-            },
-            DurableFact {
-                namespace: "codemode.call.v1".into(),
-                key: "k3".into(),
-                value: serde_json::json!({"tool": "grepIndex", "ok": true}),
-            },
-        ];
-        journal.record_facts_unsynced_batch(facts).unwrap();
-        assert_eq!(take_append_sync_calls(), 0, "unsynced batch must not fsync");
-        journal.sync_barrier().unwrap();
-        assert_eq!(take_append_sync_calls(), 1);
-        drop(journal);
-
-        let report = preflight_session(root.join("session.jsonl")).unwrap();
-        let persisted: Vec<(&str, u64)> = report
-            .records
-            .iter()
-            .filter_map(|r| match r {
-                DurableRecord::Fact { seq, fact } if fact.namespace == "codemode.call.v1" => {
-                    Some((fact.key.as_str(), *seq))
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(persisted.len(), 3);
-        assert_eq!(persisted[0].0, "k1");
-        assert_eq!(persisted[1].0, "k2");
-        assert_eq!(persisted[2].0, "k3");
-        assert_eq!(persisted[1].1, persisted[0].1 + 1);
-        assert_eq!(persisted[2].1, persisted[1].1 + 1);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -1,9 +1,5 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use slim_core::provider::{
@@ -11,24 +7,12 @@ use slim_core::provider::{
     COMMANDCODE_MODELS_URL,
 };
 
+pub use crate::catalog::CatalogSource;
+use crate::catalog::{self, FetchError, MemoCache};
+
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
-static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-struct MemoizedCache {
-    path: PathBuf,
-    stamp: Option<(SystemTime, u64)>,
-    snapshot: CatalogSnapshot,
-}
-
-static MEMO_CACHE: Mutex<Option<MemoizedCache>> = Mutex::new(None);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CatalogSource {
-    Live,
-    Cache,
-    Fallback,
-}
+static MEMO: MemoCache<CatalogSnapshot> = MemoCache::new();
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogSnapshot {
@@ -53,23 +37,21 @@ struct CacheEntry {
 pub struct CommandCodeCatalog {
     url: String,
     cache_path: PathBuf,
-    client: reqwest::Client,
+}
+
+fn failure(message: &str) -> slim_core::ProviderError {
+    slim_core::ProviderError::InvalidResponse {
+        message: format!("Command Code catalog {message}"),
+    }
 }
 
 impl CommandCodeCatalog {
     pub fn production() -> Result<Self, slim_core::ProviderError> {
-        let cache_path = if let Some(path) = std::env::var_os("SLIM_COMMANDCODE_MODELS_FILE") {
-            PathBuf::from(path)
-        } else {
-            let profile = crate::auth::user_home_var().ok_or_else(|| {
-                slim_core::ProviderError::InvalidResponse {
-                    message: "Command Code catalog cache path is unsafe".into(),
-                }
-            })?;
-            PathBuf::from(profile)
-                .join(".slim")
-                .join("command-code-models.json")
-        };
+        let cache_path = catalog::resolve_cache_path(
+            "SLIM_COMMANDCODE_MODELS_FILE",
+            "command-code-models.json",
+        )
+        .ok_or_else(|| failure("cache path is unsafe"))?;
         Self::at(COMMANDCODE_MODELS_URL, cache_path)
     }
 
@@ -77,15 +59,9 @@ impl CommandCodeCatalog {
         url: impl Into<String>,
         cache_path: impl Into<PathBuf>,
     ) -> Result<Self, slim_core::ProviderError> {
-        let client = slim_core::provider::shared_http_client(Duration::from_secs(15)).map_err(
-            |_| slim_core::ProviderError::InvalidResponse {
-                message: "Command Code catalog request failed".into(),
-            },
-        )?;
         Ok(Self {
             url: url.into(),
             cache_path: cache_path.into(),
-            client,
         })
     }
 
@@ -93,10 +69,10 @@ impl CommandCodeCatalog {
         self.load_cache().unwrap_or_else(|_| CatalogSnapshot {
             models: command_code_models()
                 .iter()
-                .map(|model| CommandCodeCatalogEntry {
-                    id: model.id.to_owned(),
-                    name: model.name.to_owned(),
-                    context_window: model.context_window,
+                .map(|m| CommandCodeCatalogEntry {
+                    id: m.id.to_owned(),
+                    name: m.name.to_owned(),
+                    context_window: m.context_window,
                 })
                 .collect(),
             source: CatalogSource::Fallback,
@@ -104,12 +80,7 @@ impl CommandCodeCatalog {
     }
 
     pub fn cache_is_fresh(&self, ttl: Duration) -> bool {
-        fs::symlink_metadata(&self.cache_path)
-            .ok()
-            .filter(|metadata| metadata.is_file())
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age <= ttl)
+        catalog::cache_is_fresh(&self.cache_path, ttl)
     }
 
     pub async fn refresh(&self) -> Result<CatalogSnapshot, slim_core::ProviderError> {
@@ -132,49 +103,38 @@ impl CommandCodeCatalog {
     }
 
     async fn refresh_unlocked(&self) -> Result<CatalogSnapshot, slim_core::ProviderError> {
-        let mut response = self
-            .client
-            .get(&self.url)
-            .timeout(Duration::from_secs(15))
-            .send()
+        let client = catalog::http_client(Duration::from_secs(15))
+            .map_err(|_| failure("request failed"))?;
+        let req = client.get(&self.url).timeout(Duration::from_secs(15));
+        let bytes = catalog::fetch_bounded(req, MAX_CATALOG_BYTES)
             .await
-            .map_err(|_| slim_core::ProviderError::InvalidResponse {
-                message: "Command Code catalog request failed".into(),
+            .map_err(|e| match e {
+                FetchError::Oversized => failure("exceeds its bound"),
+                FetchError::Unauthorized | FetchError::Network => failure("request failed"),
             })?;
-        if !response.status().is_success()
-            || response
-                .content_length()
-                .is_some_and(|length| length > MAX_CATALOG_BYTES as u64)
-        {
-            return Err(slim_core::ProviderError::InvalidResponse {
-                message: "Command Code catalog request failed".into(),
-            });
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) =
-            response
-                .chunk()
-                .await
-                .map_err(|_| slim_core::ProviderError::InvalidResponse {
-                    message: "Command Code catalog request failed".into(),
-                })?
-        {
-            let next_len = bytes.len().saturating_add(chunk.len());
-            if next_len > MAX_CATALOG_BYTES {
-                return Err(slim_core::ProviderError::InvalidResponse {
-                    message: "Command Code catalog exceeds its bound".into(),
-                });
-            }
-            bytes.extend_from_slice(&chunk);
-        }
         let models = parse_command_code_catalog(&bytes)?;
-        let this = self.clone();
+        let path = self.cache_path.clone();
         let to_write = models.clone();
-        tokio::task::spawn_blocking(move || this.write_cache(&to_write))
-            .await
-            .map_err(|_| slim_core::ProviderError::InvalidResponse {
-                message: "Command Code catalog cache I/O failed".into(),
-            })??;
+        tokio::task::spawn_blocking(move || {
+            let bytes = serde_json::to_vec_pretty(&CacheDocument {
+                version: 1,
+                models: to_write
+                    .iter()
+                    .map(|m| CacheEntry {
+                        id: m.id.clone(),
+                        name: m.name.clone(),
+                        context_window: m.context_window,
+                    })
+                    .collect(),
+            })
+            .map_err(|_| failure("schema is invalid"))?;
+            catalog::write_atomic(&path, ".command-code-models-", &bytes, MAX_CATALOG_BYTES)
+                .map_err(|_| failure("cache I/O failed"))?;
+            MEMO.invalidate(&path);
+            Ok::<_, slim_core::ProviderError>(())
+        })
+        .await
+        .map_err(|_| failure("cache I/O failed"))??;
         Ok(CatalogSnapshot {
             models,
             source: CatalogSource::Live,
@@ -182,121 +142,31 @@ impl CommandCodeCatalog {
     }
 
     fn load_cache(&self) -> Result<CatalogSnapshot, slim_core::ProviderError> {
-        let metadata = fs::symlink_metadata(&self.cache_path).map_err(|_| {
-            slim_core::ProviderError::InvalidResponse {
-                message: "Command Code catalog cache I/O failed".into(),
-            }
-        })?;
-        if metadata.file_type().is_symlink()
-            || !metadata.is_file()
-            || metadata.len() > MAX_CATALOG_BYTES as u64
-        {
-            return Err(slim_core::ProviderError::InvalidResponse {
-                message: "Command Code catalog cache path is unsafe".into(),
-            });
+        let stamp = catalog::inspect_cache_file(&self.cache_path, MAX_CATALOG_BYTES)
+            .map_err(|_| failure("cache I/O failed"))?;
+        if let Some(cached) = MEMO.get(&self.cache_path, stamp) {
+            return Ok(cached);
         }
-        let stamp = metadata.modified().ok().map(|m| (m, metadata.len()));
-        if stamp.is_some() {
-            if let Ok(guard) = MEMO_CACHE.lock() {
-                if let Some(memo) = guard.as_ref() {
-                    if memo.path == self.cache_path && memo.stamp == stamp {
-                        return Ok(memo.snapshot.clone());
-                    }
-                }
-            }
-        }
-        let bytes =
-            fs::read(&self.cache_path).map_err(|_| slim_core::ProviderError::InvalidResponse {
-                message: "Command Code catalog cache I/O failed".into(),
-            })?;
-        let document: CacheDocument = serde_json::from_slice(&bytes).map_err(|_| {
-            slim_core::ProviderError::InvalidResponse {
-                message: "Command Code catalog schema is invalid".into(),
-            }
-        })?;
-        if document.version != 1 || document.models.is_empty() {
-            return Err(slim_core::ProviderError::InvalidResponse {
-                message: "Command Code catalog schema is invalid".into(),
-            });
+        let (bytes, stamp) = catalog::read_bounded(&self.cache_path, MAX_CATALOG_BYTES)
+            .map_err(|_| failure("cache I/O failed"))?;
+        let doc: CacheDocument =
+            serde_json::from_slice(&bytes).map_err(|_| failure("schema is invalid"))?;
+        if doc.version != 1 || doc.models.is_empty() {
+            return Err(failure("schema is invalid"));
         }
         let snapshot = CatalogSnapshot {
-            models: document
+            models: doc
                 .models
                 .into_iter()
-                .map(|entry| CommandCodeCatalogEntry {
-                    id: entry.id,
-                    name: entry.name,
-                    context_window: entry.context_window.max(1),
+                .map(|e| CommandCodeCatalogEntry {
+                    id: e.id,
+                    name: e.name,
+                    context_window: e.context_window.max(1),
                 })
                 .collect(),
             source: CatalogSource::Cache,
         };
-        if let Ok(mut guard) = MEMO_CACHE.lock() {
-            *guard = Some(MemoizedCache {
-                path: self.cache_path.clone(),
-                stamp,
-                snapshot: snapshot.clone(),
-            });
-        }
+        MEMO.insert(&self.cache_path, stamp, snapshot.clone());
         Ok(snapshot)
     }
-
-    fn write_cache(
-        &self,
-        models: &[CommandCodeCatalogEntry],
-    ) -> Result<(), slim_core::ProviderError> {
-        let parent =
-            self.cache_path
-                .parent()
-                .ok_or_else(|| slim_core::ProviderError::InvalidResponse {
-                    message: "Command Code catalog cache path is unsafe".into(),
-                })?;
-        fs::create_dir_all(parent).map_err(|_| slim_core::ProviderError::InvalidResponse {
-            message: "Command Code catalog cache I/O failed".into(),
-        })?;
-        let bytes = serde_json::to_vec_pretty(&CacheDocument {
-            version: 1,
-            models: models
-                .iter()
-                .map(|model| CacheEntry {
-                    id: model.id.clone(),
-                    name: model.name.clone(),
-                    context_window: model.context_window,
-                })
-                .collect(),
-        })
-        .map_err(|_| slim_core::ProviderError::InvalidResponse {
-            message: "Command Code catalog schema is invalid".into(),
-        })?;
-        let temporary = parent.join(format!(
-            ".command-code-models-{}-{}.tmp",
-            std::process::id(),
-            TEMP_NONCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-                .map_err(|_| slim_core::ProviderError::InvalidResponse {
-                    message: "Command Code catalog cache I/O failed".into(),
-                })?;
-            file.write_all(&bytes)
-                .and_then(|_| file.sync_all())
-                .map_err(|_| slim_core::ProviderError::InvalidResponse {
-                    message: "Command Code catalog cache I/O failed".into(),
-                })?;
-            drop(file);
-            fs::rename(&temporary, &self.cache_path).map_err(|_| {
-                slim_core::ProviderError::InvalidResponse {
-                    message: "Command Code catalog cache I/O failed".into(),
-                }
-            })
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
-    }
 }
-

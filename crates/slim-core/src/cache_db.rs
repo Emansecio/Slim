@@ -297,12 +297,13 @@ impl CacheDb {
         let now = clamp_i64(now_unix_secs());
         let conn = self.lock_conn();
         let row: Option<(String, i64, i64)> = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT payload_json, expires_at, last_hit_at FROM provider_responses WHERE cache_key = ?1",
-                params![cache_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .optional()
+            .and_then(|mut stmt| {
+                stmt.query_row(params![cache_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()
+            })
             .ok()
             .flatten();
         let Some((payload, expires_at, last_hit_at)) = row else {
@@ -310,18 +311,18 @@ impl CacheDb {
             return None;
         };
         if now > expires_at {
-            let _ = conn.execute(
-                "DELETE FROM provider_responses WHERE cache_key = ?1",
-                params![cache_key],
-            );
+            let _ = conn
+                .prepare_cached("DELETE FROM provider_responses WHERE cache_key = ?1")
+                .and_then(|mut stmt| stmt.execute(params![cache_key]));
             PROVIDER_L4_MISSES.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         if now.saturating_sub(last_hit_at) >= LAST_HIT_REFRESH_SECS {
-            let _ = conn.execute(
-                "UPDATE provider_responses SET last_hit_at = ?1 WHERE cache_key = ?2",
-                params![now, cache_key],
-            );
+            let _ = conn
+                .prepare_cached(
+                    "UPDATE provider_responses SET last_hit_at = ?1 WHERE cache_key = ?2",
+                )
+                .and_then(|mut stmt| stmt.execute(params![now, cache_key]));
         }
         PROVIDER_L4_HITS.fetch_add(1, Ordering::Relaxed);
         Some(payload)
@@ -345,18 +346,30 @@ impl CacheDb {
         let ttl_clamped = clamp_i64(ttl_secs);
         let expires_at = now.saturating_add(ttl_clamped);
         let conn = self.lock_conn();
-        let _ = conn.execute(
-            "INSERT INTO provider_responses(cache_key, provider, model, payload_json, size_bytes, created_at, last_hit_at, ttl_secs, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)
-             ON CONFLICT(cache_key) DO UPDATE SET
-               payload_json = excluded.payload_json,
-               size_bytes = excluded.size_bytes,
-               created_at = excluded.created_at,
-               last_hit_at = excluded.last_hit_at,
-               ttl_secs = excluded.ttl_secs,
-               expires_at = excluded.expires_at",
-            params![cache_key, provider, model, payload_json, size, now, ttl_clamped, expires_at],
-        );
+        let _ = conn
+            .prepare_cached(
+                "INSERT INTO provider_responses(cache_key, provider, model, payload_json, size_bytes, created_at, last_hit_at, ttl_secs, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)
+                 ON CONFLICT(cache_key) DO UPDATE SET
+                   payload_json = excluded.payload_json,
+                   size_bytes = excluded.size_bytes,
+                   created_at = excluded.created_at,
+                   last_hit_at = excluded.last_hit_at,
+                   ttl_secs = excluded.ttl_secs,
+                   expires_at = excluded.expires_at",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    cache_key,
+                    provider,
+                    model,
+                    payload_json,
+                    size,
+                    now,
+                    ttl_clamped,
+                    expires_at
+                ])
+            });
         if self.provider_prune_due(size as u64) {
             prune_provider_table(&conn, now);
         }
@@ -386,11 +399,12 @@ impl CacheDb {
         let now = clamp_i64(now_unix_secs());
         let conn = self.lock_conn();
         let row: Option<(Vec<u8>, Vec<u8>, i32, String, String, i64, i64, i64)> = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT tree_digest, env_digest, exit_code, stdout, stderr, duration_ms, created_at, expires_at
                  FROM validation_receipts WHERE receipt_key = ?1",
-                params![receipt_key],
-                |r| {
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row(params![receipt_key], |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
@@ -401,9 +415,9 @@ impl CacheDb {
                         r.get(6)?,
                         r.get(7)?,
                     ))
-                },
-            )
-            .optional()
+                })
+                .optional()
+            })
             .ok()
             .flatten();
         let (td, ed, exit_code, stdout, stderr, duration_ms, created_at, expires_at) = row?;
@@ -446,36 +460,39 @@ impl CacheDb {
         let size_bytes = clamp_i64(total_bytes as u64);
         let duration_clamped = clamp_i64(duration_ms);
         let conn = self.lock_conn();
-        let _ = conn.execute(
-            "INSERT INTO validation_receipts(receipt_key, canonical_cwd, command_norm, tree_digest, env_digest, exit_code, stdout, stderr, duration_ms, created_at, ttl_secs, size_bytes, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-             ON CONFLICT(receipt_key) DO UPDATE SET
-               tree_digest = excluded.tree_digest,
-               env_digest = excluded.env_digest,
-               exit_code = excluded.exit_code,
-               stdout = excluded.stdout,
-               stderr = excluded.stderr,
-               duration_ms = excluded.duration_ms,
-               created_at = excluded.created_at,
-               ttl_secs = excluded.ttl_secs,
-               size_bytes = excluded.size_bytes,
-               expires_at = excluded.expires_at",
-            params![
-                receipt_key,
-                canonical_cwd,
-                command_norm,
-                tree_digest.as_slice(),
-                env_digest.as_slice(),
-                exit_code,
-                stdout,
-                stderr,
-                duration_clamped,
-                now,
-                ttl_clamped,
-                size_bytes,
-                expires_at,
-            ],
-        );
+        let _ = conn
+            .prepare_cached(
+                "INSERT INTO validation_receipts(receipt_key, canonical_cwd, command_norm, tree_digest, env_digest, exit_code, stdout, stderr, duration_ms, created_at, ttl_secs, size_bytes, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(receipt_key) DO UPDATE SET
+                   tree_digest = excluded.tree_digest,
+                   env_digest = excluded.env_digest,
+                   exit_code = excluded.exit_code,
+                   stdout = excluded.stdout,
+                   stderr = excluded.stderr,
+                   duration_ms = excluded.duration_ms,
+                   created_at = excluded.created_at,
+                   ttl_secs = excluded.ttl_secs,
+                   size_bytes = excluded.size_bytes,
+                   expires_at = excluded.expires_at",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    receipt_key,
+                    canonical_cwd,
+                    command_norm,
+                    tree_digest.as_slice(),
+                    env_digest.as_slice(),
+                    exit_code,
+                    stdout,
+                    stderr,
+                    duration_clamped,
+                    now,
+                    ttl_clamped,
+                    size_bytes,
+                    expires_at,
+                ])
+            });
         if self.validation_puts.fetch_add(1, Ordering::Relaxed) % 16 == 0 {
             prune_validation_table(&conn, now);
         }
@@ -485,18 +502,19 @@ impl CacheDb {
 
     pub fn get_catalog(&self, url: &str, scope_key: &str) -> Option<StoredCatalog> {
         let conn = self.lock_conn();
-        conn.query_row(
+        conn.prepare_cached(
             "SELECT etag, body, fetched_at FROM http_catalogs WHERE url = ?1 AND scope_key = ?2",
-            params![url, scope_key],
-            |r| {
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row(params![url, scope_key], |r| {
                 Ok(StoredCatalog {
                     etag: r.get(0)?,
                     body: r.get(1)?,
                     fetched_at: r.get::<_, i64>(2)?.max(0) as u64,
                 })
-            },
-        )
-        .optional()
+            })
+            .optional()
+        })
         .ok()
         .flatten()
     }
@@ -507,15 +525,16 @@ impl CacheDb {
         }
         let now = clamp_i64(now_unix_secs());
         let conn = self.lock_conn();
-        let _ = conn.execute(
-            "INSERT INTO http_catalogs(url, scope_key, etag, body, fetched_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(url, scope_key) DO UPDATE SET
-               etag = excluded.etag,
-               body = excluded.body,
-               fetched_at = excluded.fetched_at",
-            params![url, scope_key, etag, body, now],
-        );
+        let _ = conn
+            .prepare_cached(
+                "INSERT INTO http_catalogs(url, scope_key, etag, body, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(url, scope_key) DO UPDATE SET
+                   etag = excluded.etag,
+                   body = excluded.body,
+                   fetched_at = excluded.fetched_at",
+            )
+            .and_then(|mut stmt| stmt.execute(params![url, scope_key, etag, body, now]));
         prune_http_catalogs(&conn, now);
     }
 

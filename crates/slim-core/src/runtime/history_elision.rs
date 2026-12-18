@@ -1018,8 +1018,8 @@ pub(super) fn write_output_is_recovery(output: &str) -> bool {
         || output.contains("Example context only for the first match at line ")
 }
 
-const MICRO_PRUNE_MIN_BYTES: usize = 1_280;
-const MICRO_PRUNE_COMPACT_MIN_BYTES: usize = 384;
+const MICRO_PRUNE_MIN_BYTES: usize = 512;
+const MICRO_PRUNE_COMPACT_MIN_BYTES: usize = 256;
 const MICRO_PRUNE_CODEMODE_ARG_MIN_BYTES: usize = 220;
 const PRUNED_OLD_OUTPUT_PREFIX: &str = "[pruned old ";
 const SUPERSEDED_OUTPUT_PREFIX: &str = "[superseded ";

@@ -5,14 +5,14 @@
 # uma COPIA ESTATICA do binario, que NAO acompanha o codigo automaticamente.
 # Equivalente Unix de refresh-slim.ps1:
 #
-#   ./refresh-slim.sh            build release rapido + instalacao + smoke test
+#   ./refresh-slim.sh            build release rapido + instalacao + smoke test (preserva target/)
 #   ./refresh-slim.sh --test     idem, rodando cargo test --workspace antes
 #   ./refresh-slim.sh --fast     alias compativel do build release rapido (padrao)
 #   ./refresh-slim.sh --dist     build release com ThinLTO + opt-level=3 (perfil dist)
-#   ./refresh-slim.sh --keep     mantem target/ apos instalar (rebuild incremental)
+#   ./refresh-slim.sh --keep     alias compativel (preservar target/ agora e o padrao)
+#   ./refresh-slim.sh --clean    remove target/ apos instalar para economizar disco
 #
-# Por padrao o script economiza disco: ao final, `cargo clean` remove target/
-# (o binario instalado fica). Com --keep, o cache incremental e preservado.
+# Por padrao o cache incremental em target/ e preservado para rebuilds rapidos.
 set -eu
 
 root=$(cd "$(dirname "$0")" && pwd)
@@ -21,13 +21,14 @@ deploy="$install_dir/slim"
 built="$root/target/release/slim"
 run_tests=0
 dist=0
-keep=0
+keep=1
 for argument in "$@"; do
     case "$argument" in
         --test) run_tests=1 ;;
         --fast) ;;
         --dist) dist=1 ;;
         --keep) keep=1 ;;
+        --clean) keep=0 ;;
         *) echo "opcao desconhecida: $argument" >&2; exit 2 ;;
     esac
 done

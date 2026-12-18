@@ -38,7 +38,6 @@
 mod agent_loop;
 mod cancellation;
 mod capability_bridge;
-mod codemode;
 mod compaction_foreground;
 mod compaction_types;
 mod config;
@@ -148,18 +147,6 @@ pub use usage::{RequestUsage, UsageTotals};
 
 pub use workspace::{prewarm_workspace_context, without_workspace_snapshot};
 
-/// Pre-warms the dedicated QuickJS worker pool off the critical path so the
-/// first Code Mode or `batch_code` cell executes without cold-start latency.
-pub fn prewarm_codemode() {
-    codemode::prewarm_worker_cell();
-}
-
-/// Pre-warms the dedicated QuickJS worker pool with the exact native tool set
-/// matching `subagents_enabled` so Turn 1 hits a warm cell.
-pub fn prewarm_codemode_with_flags(subagents_enabled: bool) {
-    codemode::prewarm_worker_cell_with_flags(subagents_enabled);
-}
-
 use crate::context::{
     apply_compaction, estimate_context_tokens, estimate_system_and_tools_tokens,
     fit_summary_for_persistence, prepare_compaction, should_compact, usable_anchor,
@@ -244,7 +231,6 @@ pub struct Runtime {
     /// Re-read, full-rewrite and failing-command holds of this run.
     run_guards: run_guards::RunGuards,
     mcp: Option<Arc<McpManager>>,
-    codemode: codemode::CodeMode,
     token_estimator: AdaptiveTokenEstimator,
     /// Skill discovery memoized for one loop run (`Runtime` is per-turn).
     /// `None` inside means discovery failed; callers fall back to direct
@@ -381,12 +367,11 @@ impl Runtime {
             manual_retry: None,
             steer_inbox: None,
             shell_ends_batch: false,
-            read_presentation_bytes: 24 * 1024,
+            read_presentation_bytes: 12 * 1024,
             write_projection_cache: Mutex::new(mode::WriteProjectionCache::default()),
             tuning_closed: false,
             run_guards: run_guards::RunGuards::default(),
             mcp: None,
-            codemode: codemode::CodeMode::default(),
             token_estimator: AdaptiveTokenEstimator::default(),
             skill_discovery_cache: None,
             skill_discovery_error: None,
@@ -458,11 +443,6 @@ impl Runtime {
         self.known_artifact_scan_offset = events.len();
     }
 
-    pub(super) fn collect_known_artifact_ids(&mut self) -> std::collections::HashSet<String> {
-        self.sync_known_artifact_ids_state();
-        self.known_artifact_ids.clone()
-    }
-
     pub fn with_artifact_store(root: impl AsRef<Path>) -> std::io::Result<Self> {
         let mut runtime = Self::new();
         runtime.artifact_store = Some(ArtifactStore::new(root)?);
@@ -526,9 +506,8 @@ impl Runtime {
 
     /// Whether `ask_question` is advertised in `mode`. The tool set and the
     /// channel stanza must both derive from this so they never disagree.
-    fn can_ask(&self, mode: crate::OperatingMode) -> bool {
-        (self.interaction_route.is_some() || self.advertise_ask_question)
-            && mode != crate::OperatingMode::Plan
+    fn can_ask(&self, _mode: crate::OperatingMode) -> bool {
+        self.interaction_route.is_some() || self.advertise_ask_question
     }
 
     pub fn set_compaction_handle(&mut self, handle: CompactionHandle) {
@@ -724,34 +703,10 @@ impl Runtime {
         if let Some(definitions) = sets.get(&key) {
             return Arc::clone(definitions);
         }
-        if mode == crate::OperatingMode::Code {
-            let mut tools = vec![codemode::definition_for_with_subagents(
-                mode,
-                key.mcp_enabled,
-                key.subagents_enabled,
-            )];
-            if key.artifact_enabled {
-                tools.push(artifact_read_definition());
-            }
-            if key.history_recall_enabled {
-                tools.push(history_recall_definition());
-            }
-            if key.interaction_enabled {
-                tools.push(ask_question_definition());
-            }
-            tools.push(todo_tool_definition());
-            if key.skills_enabled {
-                tools.push(skill_tool_definition());
-            }
-            let definitions: Arc<[Value]> = tools.into();
-            sets.insert(key, Arc::clone(&definitions));
-            return definitions;
-        }
         let mut tools = ToolRegistry::default()
             .definitions_for_mode_shared(mode)
             .as_ref()
             .to_vec();
-        crate::tools::compact_provider_definitions(&mut tools);
         if key.artifact_enabled {
             tools.push(artifact_read_definition());
         }
@@ -765,20 +720,15 @@ impl Runtime {
             tools.push(native_subagent::subagent_definition());
             tools.push(native_subagent::subagent_control_definition());
         }
-        if mode.allows_mutation() {
-            tools.push(shell_jobs::definition());
-            tools.push(todo_tool_definition());
-            if key.skills_enabled {
-                tools.push(skill_tool_definition());
-            }
-            if key.mcp_enabled {
-                tools.push(mcp_tool_definition());
-                tools.push(codemode::definition(mode));
-            }
+        tools.push(shell_jobs::definition());
+        tools.push(todo_tool_definition());
+        if key.skills_enabled {
+            tools.push(skill_tool_definition());
         }
-        if mode == crate::OperatingMode::Auto && codemode::batch_code_enabled() {
-            tools.push(codemode::batch_code_definition());
+        if key.mcp_enabled {
+            tools.push(mcp_tool_definition());
         }
+        crate::tools::compact_provider_definitions(&mut tools);
         let definitions: Arc<[Value]> = tools.into();
         sets.insert(key, Arc::clone(&definitions));
         definitions
@@ -825,13 +775,8 @@ impl Runtime {
         if let Some(frozen) = self.frozen_tools_override.as_ref() {
             return Arc::clone(frozen);
         }
-        let advertised_mode = if stable_envelope && mode != crate::OperatingMode::Code {
-            crate::OperatingMode::Auto
-        } else {
-            mode
-        };
-        let _ = cwd;
-        self.tool_definition_set(advertised_mode)
+        let _ = (cwd, stable_envelope);
+        self.tool_definition_set(mode)
     }
 
     pub fn tools_for_mode(&self, mode: crate::OperatingMode) -> Vec<&'static str> {

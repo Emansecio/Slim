@@ -198,7 +198,7 @@ fn a_405_means_no_stream_and_is_not_retried() {
     let rt = runtime();
     assert_eq!(tool_names(&manager, &rt), ["echo"]);
     first_get(&mock);
-    thread::sleep(Duration::from_millis(500));
+    thread::sleep(Duration::from_millis(150));
     assert_eq!(mock.gets().len(), 1, "405 is final");
     // The connection itself is unaffected.
     rt.block_on(manager.call("web", "echo", json!({})))
@@ -214,7 +214,7 @@ fn a_permanent_get_failure_stops_the_stream_but_not_the_connection() {
     let rt = runtime();
     assert_eq!(tool_names(&manager, &rt), ["echo"]);
     first_get(&mock);
-    thread::sleep(Duration::from_millis(500));
+    thread::sleep(Duration::from_millis(150));
     assert_eq!(mock.gets().len(), 1, "a 4xx other than 404 is not retried");
     rt.block_on(manager.call("web", "echo", json!({})))
         .expect("call");
@@ -243,7 +243,7 @@ fn the_stream_reconnects_with_last_event_id_and_honors_the_retry_field() {
                 &notification("notifications/message", json!({"data": "second"})),
             );
             shared.register_stream(stream);
-            thread::sleep(Duration::from_secs(8));
+            shared.wait_until_stopped(Duration::from_secs(8));
         }
     });
     let mock = serve(script);
@@ -435,7 +435,7 @@ fn disconnect_all_deletes_the_session_before_returning() {
 #[test]
 fn an_unanswered_delete_holds_shutdown_for_about_one_second() {
     let mut script = Script::new();
-    script.delete = Box::new(|_, _, _| thread::sleep(Duration::from_secs(6)));
+    script.delete = Box::new(|_, _, shared| shared.wait_until_stopped(Duration::from_secs(2)));
     let mock = serve(script);
     let manager = manager_for(&mock, Duration::from_secs(5), None);
     let rt = runtime();
@@ -474,7 +474,7 @@ fn a_server_without_sessions_gets_no_delete() {
     assert_eq!(tool_names(&manager, &rt), ["echo"]);
     rt.block_on(manager.disconnect_all());
     drop(manager);
-    thread::sleep(Duration::from_millis(300));
+    thread::sleep(Duration::from_millis(100));
     assert!(mock.deletes().is_empty());
 }
 

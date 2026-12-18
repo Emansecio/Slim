@@ -22,8 +22,8 @@ mod serialize;
 mod summary;
 
 pub use cut::{
-    find_cut_point, find_turn_start_index, find_valid_cut_points, prepare_compaction,
-    CompactionPreparation, CutPointResult,
+    find_cut_point, find_turn_start_index, find_valid_cut_points, plan_compaction_cut,
+    prepare_compaction, CompactionPreparation, CutPointResult,
 };
 pub(crate) use estimate::ESTIMATED_ATTACHMENT_CHARS;
 pub(crate) use estimate::{estimate_message_request_chars, estimate_system_and_tools_chars};
@@ -66,7 +66,7 @@ pub struct CompactionSettings {
 pub const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = CompactionSettings {
     enabled: true,
     reserve_tokens: 16_384,
-    keep_recent_tokens: 20_000,
+    keep_recent_tokens: 10_000,
 };
 
 impl Default for CompactionSettings {

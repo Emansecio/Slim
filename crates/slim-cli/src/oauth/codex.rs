@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -12,7 +12,8 @@ use super::browser::{open_async, BrowserLauncher};
 use super::callback::{await_callback_listeners, bind_loopback_listeners};
 use super::pkce::{generate_pkce, generate_state};
 use super::{
-    parse_json_response_bounded, OAuthCredential, OAuthEndpoints, OAuthError, OAuthProgress,
+    now_ms, parse_json_response_bounded, wait_cancelled, OAuthCredential, OAuthEndpoints,
+    OAuthError, OAuthProgress,
 };
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -131,7 +132,6 @@ async fn device_login(
         user_code: Some(user_code.into()),
     });
     let _ = open_async(browser, endpoints.codex_device_verify.clone()).await;
-    // Cap overall device-code polling to 15 minutes regardless of server `interval` (`OA-9`).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15 * 60);
     loop {
         let now = tokio::time::Instant::now();
@@ -141,9 +141,7 @@ async fn device_login(
         let sleep_for = Duration::from_secs(interval).min(deadline - now);
         tokio::select! {
             _ = tokio::time::sleep(sleep_for) => {}
-            _ = wait_cancelled_codex(&mut cancel) => {
-                return Err(OAuthError::Cancelled);
-            }
+            _ = wait_cancelled(&mut cancel) => return Err(OAuthError::Cancelled),
         }
         let response = client
             .post(&endpoints.codex_device_token)
@@ -251,19 +249,11 @@ async fn parse_token(
         refresh: token
             .refresh_token
             .or_else(|| prior_refresh.map(str::to_owned))
-            .filter(|value| !value.is_empty())
+            .filter(|v| !v.is_empty())
             .ok_or_else(|| OAuthError::InvalidResponse("Codex refresh token is missing".into()))?,
         expires: now_ms().saturating_add(token.expires_in.min(365 * 86_400).saturating_mul(1000)),
         account_id: Some(account_id),
     })
-}
-
-async fn wait_cancelled_codex(cancel: &mut watch::Receiver<bool>) {
-    while !*cancel.borrow() {
-        if cancel.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    }
 }
 
 pub fn account_id(access_token: &str) -> Result<String, OAuthError> {
@@ -280,25 +270,15 @@ pub fn account_id(access_token: &str) -> Result<String, OAuthError> {
         .get(JWT_AUTH_CLAIM)
         .and_then(|claims| claims.get("chatgpt_account_id"))
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+        .filter(|v| !v.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| OAuthError::InvalidResponse("Codex account id is missing".into()))
 }
 
-/// Server-supplied poll interval, clamped: an absurd value would overflow
-/// `Instant::now() + Duration::from_secs(interval)` inside `sleep`.
 fn poll_interval_secs(value: &Value) -> u64 {
     value
         .get("interval")
-        .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
         .unwrap_or(5)
         .clamp(1, 300)
 }
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-

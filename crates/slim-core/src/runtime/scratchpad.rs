@@ -122,35 +122,6 @@ impl SessionScratchpad {
         }
     }
 
-    pub fn record_codemode_step(
-        &mut self,
-        tool_name: &str,
-        target_paths: &[std::path::PathBuf],
-        cwd: &std::path::Path,
-        command: Option<&str>,
-    ) {
-        match tool_name {
-            "write" | "patch" => {
-                for abs in target_paths {
-                    let rel = crate::tools::display_path(cwd, abs)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    push_unique_bounded(&mut self.touched_files, rel, MAX_ITEMS);
-                }
-            }
-            "shell" => {
-                if let Some(cmd) = command.map(str::trim).filter(|c| is_check_command(c)) {
-                    push_unique_bounded(
-                        &mut self.verified_commands,
-                        compact_check_command(cmd),
-                        12,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-
     pub fn render_compact(&self, max_bytes: usize) -> Option<String> {
         if self.touched_files.is_empty()
             && self.verified_commands.is_empty()

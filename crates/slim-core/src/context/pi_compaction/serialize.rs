@@ -68,6 +68,35 @@ pub(super) fn truncate_for_summary(text: &str, max_chars: usize) -> String {
     )
 }
 
+/// Head+tail truncation for tool outputs: keeps 40% head (command/header context)
+/// and 60% tail (compiler errors, test failures, stack traces, exit codes) so
+/// compaction summaries never lose the root cause of failures.
+pub(super) fn truncate_tool_result_for_summary(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    let head_chars = max_chars * 2 / 5;
+    let tail_chars = max_chars.saturating_sub(head_chars);
+    let head_end = text
+        .char_indices()
+        .nth(head_chars)
+        .map_or(text.len(), |(idx, _)| idx);
+    let tail_start = if tail_chars == 0 {
+        text.len()
+    } else {
+        text.char_indices()
+            .nth(total.saturating_sub(tail_chars))
+            .map_or(0, |(idx, _)| idx)
+    };
+    let head = &text[..head_end];
+    let tail = &text[tail_start..];
+    format!(
+        "{head}\n\n[... {} more characters truncated]\n\n{tail}",
+        total - max_chars
+    )
+}
+
 /// A parsed JSON value whose objects keep the order of the source text (the
 /// order of a JS object, which is what Pi stringifies). `serde_json::Value`
 /// sorts keys.
@@ -429,7 +458,7 @@ fn serialize_conversation_inner<'a>(
                 if !text.is_empty() {
                     parts.push(format!(
                         "[Tool result]: {}",
-                        truncate_for_summary(&text, TOOL_RESULT_MAX_CHARS)
+                        truncate_tool_result_for_summary(&text, TOOL_RESULT_MAX_CHARS)
                     ));
                 }
             }
@@ -450,13 +479,17 @@ mod tests {
     // Pi: compaction-serialization.test.ts
     #[test]
     fn truncates_long_tool_results() {
-        let long = "x".repeat(5000);
+        let long = format!(
+            "HEADER_START {} FINAL_ERROR_E0425_EXIT_1",
+            "x".repeat(5000)
+        );
         let result = serialize_conversation([&tool_result(long)]);
 
         assert!(result.contains("[Tool result]:"));
-        assert!(result.contains("[... 3000 more characters truncated]"));
+        assert!(result.contains("HEADER_START"));
+        assert!(result.contains("FINAL_ERROR_E0425_EXIT_1"));
+        assert!(result.contains("more characters truncated]"));
         assert!(!result.contains(&"x".repeat(3000)));
-        assert!(result.contains(&"x".repeat(2000)));
     }
 
     #[test]

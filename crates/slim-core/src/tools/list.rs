@@ -10,7 +10,7 @@ use super::{
 };
 use crate::runtime::CancellationToken;
 
-pub const DEFAULT_MAX_ENTRIES: usize = 100;
+pub const DEFAULT_MAX_ENTRIES: usize = 60;
 pub const MAX_ENTRIES_CAP: usize = 500;
 const MAX_DIRECTORY_ENTRIES: usize = 10_000;
 const MAX_LIST_SNAPSHOTS: usize = 64;

@@ -532,16 +532,22 @@ fn apply_edits_in_memory(
         let mut expected = Cow::Borrowed(expected.as_str());
         let mut replacement = Cow::Borrowed(replacement.as_str());
         let mut found = first_two_matches(&updated, expected.as_ref());
-        // Reconcile explicitly supplied LF excerpts with uniform CRLF,
-        // before any write, without relaxing content matching or guessing in mixed files.
+        // Reconcile explicitly supplied LF excerpts with CRLF files (including
+        // mixed CRLF/LF files when CRLF matches uniquely), before any write.
         let mut normalized_crlf = found.seen == 0
             && expected.contains('\n')
             && !expected.contains('\r')
-            && has_only_crlf_newlines(&updated);
+            && updated.contains("\r\n");
         if normalized_crlf {
-            expected = Cow::Owned(expected.replace('\n', "\r\n"));
-            replacement = Cow::Owned(super::write::with_crlf_line_endings(&replacement));
-            found = first_two_matches(&updated, expected.as_ref());
+            let crlf_expected = expected.replace('\n', "\r\n");
+            let crlf_found = first_two_matches(&updated, &crlf_expected);
+            if crlf_found.seen > 0 {
+                expected = Cow::Owned(crlf_expected);
+                replacement = Cow::Owned(super::write::with_crlf_line_endings(&replacement));
+                found = crlf_found;
+            } else {
+                normalized_crlf = false;
+            }
         } else if (found.seen == 1 || (*replace_all && found.seen >= 2))
             && contains_bare_lf(&replacement)
             && has_only_crlf_newlines(&updated)
@@ -1466,8 +1472,9 @@ fn find_unique_trimmed_line_match(
             return Err(ToolError::Cancelled.into());
         }
         if exp_has_trailing_nl {
-            let last = &file_lines[start + exp_lines.len() - 1];
-            if last.end_with_nl == last.end_without_nl {
+            let last_idx = start + exp_lines.len() - 1;
+            let last = &file_lines[last_idx];
+            if last.end_with_nl == last.end_without_nl && last_idx + 1 != file_lines.len() {
                 continue;
             }
         }

@@ -1,6 +1,7 @@
 pub mod antigravity_catalog;
 mod auth;
 mod bound_adapter;
+pub(crate) mod catalog;
 mod cli;
 pub mod codex_catalog;
 pub mod command_code_catalog;
@@ -26,7 +27,7 @@ pub use auth::{
     load_auth_snapshot_at, redact, resolve_api_key, resolve_provider_credential, save_api_key,
     save_api_key_file, AuthError, AuthSnapshot, ProviderCredential,
 };
-pub use cli::{run_cli, CliOutput};
+pub use cli::{classify_cli_invocation, run_cli, CliInvocation, CliOutput};
 pub use config::{
     canonical_provider_key, global_config_fingerprint_without_subagents, global_config_path,
     load_layered_for, parse_provider_key, project_config_path, save_global_subagent_config,

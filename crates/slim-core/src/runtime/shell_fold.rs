@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 
-const MIN_FOLD_BYTES: usize = 768;
+const MIN_FOLD_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CommandFlavor {
@@ -128,7 +128,7 @@ pub(crate) fn fold_shell_output(command: &str, raw_output: &str, success: bool) 
     out.push_str(folded_body.trim_end());
     let orig_len = raw_output.len();
     let approx_final = out.len() + 48;
-    if approx_final > orig_len.saturating_mul(75) / 100 {
+    if approx_final > orig_len.saturating_mul(85) / 100 {
         return None;
     }
     let _ = write!(

@@ -95,7 +95,6 @@ impl Drop for OAuthCredentialRequest {
 
 #[derive(Clone)]
 struct OAuthWorker {
-    client: reqwest::Client,
     endpoints: OAuthEndpoints,
     browser: Arc<dyn BrowserLauncher>,
     store: OAuthStore,
@@ -104,6 +103,26 @@ struct OAuthWorker {
     warning_notify: Arc<tokio::sync::Notify>,
     background_inflight: Arc<[AtomicBool; 4]>,
     lifecycle: Arc<OAuthLifecycle>,
+}
+
+fn oauth_http_client() -> Result<reqwest::Client, OAuthError> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .pool_idle_timeout(Duration::from_secs(600))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .build()
+        .map_err(|_| OAuthError::Transport("OAuth HTTP client creation failed".into()))?;
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 pub struct OAuthService {
@@ -180,33 +199,8 @@ impl OAuthService {
         browser: Arc<dyn BrowserLauncher>,
         store: OAuthStore,
     ) -> Result<Self, OAuthError> {
-        // Every service uses the same transport policy, so the process builds
-        // the client (TLS configuration and root store) once and each service,
-        // one per embedded engine, shares it.
-        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-        let client = match CLIENT.get() {
-            Some(client) => client.clone(),
-            None => {
-                let client = reqwest::Client::builder()
-                    .connect_timeout(Duration::from_secs(15))
-                    .timeout(Duration::from_secs(30))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .tcp_nodelay(true)
-                    .tcp_keepalive(Some(Duration::from_secs(30)))
-                    .pool_idle_timeout(Duration::from_secs(600))
-                    .http2_keep_alive_interval(Duration::from_secs(30))
-                    .http2_keep_alive_timeout(Duration::from_secs(10))
-                    .http2_keep_alive_while_idle(true)
-                    .build()
-                    .map_err(|_| {
-                        OAuthError::Transport("OAuth HTTP client creation failed".into())
-                    })?;
-                CLIENT.get_or_init(|| client).clone()
-            }
-        };
         let lifecycle = Arc::new(OAuthLifecycle::new());
         let worker = OAuthWorker {
-            client,
             endpoints,
             browser,
             store,
@@ -272,24 +266,26 @@ impl OAuthService {
 
     pub fn save_api_key(&self, provider: &str, key: &str) -> Result<(), OAuthError> {
         self.worker.store.save_api_key(provider, key)?;
-        if provider == OAuthProvider::Xai.key() {
-            self.worker.invalidate_local(OAuthProvider::Xai);
+        if let Some(oauth_provider) = store::parse_provider(provider) {
+            self.worker.invalidate_local(oauth_provider);
         }
         Ok(())
     }
 
     pub fn activate_api_key(&self, provider: &str) -> Result<Option<String>, OAuthError> {
         let key = self.worker.store.activate_api_key(provider)?;
-        if key.is_some() && provider == OAuthProvider::Xai.key() {
-            self.worker.invalidate_local(OAuthProvider::Xai);
+        if key.is_some() {
+            if let Some(oauth_provider) = store::parse_provider(provider) {
+                self.worker.invalidate_local(oauth_provider);
+            }
         }
         Ok(key)
     }
 
     pub fn remove_api_key(&self, provider: &str) -> Result<(), OAuthError> {
         self.worker.store.remove_api_key(provider)?;
-        if provider == OAuthProvider::Xai.key() {
-            self.worker.invalidate_local(OAuthProvider::Xai);
+        if let Some(oauth_provider) = store::parse_provider(provider) {
+            self.worker.invalidate_local(oauth_provider);
         }
         Ok(())
     }
@@ -316,10 +312,11 @@ impl OAuthService {
         progress: mpsc::UnboundedSender<OAuthProgress>,
         cancel: watch::Receiver<bool>,
     ) -> Result<OAuthCredential, OAuthError> {
+        let client = oauth_http_client()?;
         let credential = match provider {
             OAuthProvider::Anthropic => {
                 anthropic::login(
-                    &self.worker.client,
+                    &client,
                     &self.worker.endpoints,
                     self.worker.browser.clone(),
                     &progress,
@@ -329,7 +326,7 @@ impl OAuthService {
             }
             OAuthProvider::OpenAiCodex => {
                 codex::login(
-                    &self.worker.client,
+                    &client,
                     &self.worker.endpoints,
                     self.worker.browser.clone(),
                     &progress,
@@ -339,7 +336,7 @@ impl OAuthService {
             }
             OAuthProvider::Xai => {
                 xai::login(
-                    &self.worker.client,
+                    &client,
                     &self.worker.endpoints,
                     self.worker.browser.clone(),
                     &progress,
@@ -365,8 +362,9 @@ impl OAuthService {
         cancel: watch::Receiver<bool>,
         manual_code_rx: oneshot::Receiver<String>,
     ) -> Result<OAuthCredential, OAuthError> {
+        let client = oauth_http_client()?;
         let credential = antigravity_cli::login(
-            &self.worker.client,
+            &client,
             self.worker.browser.clone(),
             &progress,
             cancel,
@@ -385,8 +383,9 @@ impl OAuthService {
         progress: mpsc::UnboundedSender<OAuthProgress>,
         cancel: watch::Receiver<bool>,
     ) -> Result<OAuthCredential, OAuthError> {
+        let client = oauth_http_client()?;
         devin::login(
-            &self.worker.client,
+            &client,
             &self.worker.endpoints,
             self.worker.browser.clone(),
             &progress,
@@ -1170,34 +1169,32 @@ impl OAuthWorker {
         credential: &OAuthCredential,
         control: Arc<RefreshControl>,
     ) -> Result<OAuthCredential, OAuthError> {
+        let client = oauth_http_client()?;
         match provider {
             OAuthProvider::Anthropic => {
                 let control = Arc::clone(&control);
-                anthropic::refresh_with_dispatch(
-                    &self.client,
-                    &self.endpoints,
-                    credential,
-                    move || control.begin_dispatch(),
-                )
+                anthropic::refresh_with_dispatch(&client, &self.endpoints, credential, move || {
+                    control.begin_dispatch()
+                })
                 .await
             }
             OAuthProvider::OpenAiCodex => {
                 let control = Arc::clone(&control);
-                codex::refresh_with_dispatch(&self.client, &self.endpoints, credential, move || {
+                codex::refresh_with_dispatch(&client, &self.endpoints, credential, move || {
                     control.begin_dispatch()
                 })
                 .await
             }
             OAuthProvider::Xai => {
                 let control = Arc::clone(&control);
-                xai::refresh_with_dispatch(&self.client, &self.endpoints, credential, move || {
+                xai::refresh_with_dispatch(&client, &self.endpoints, credential, move || {
                     control.begin_dispatch()
                 })
                 .await
             }
             OAuthProvider::AntigravityCli => {
                 let control = Arc::clone(&control);
-                antigravity_cli::refresh_with_dispatch(&self.client, credential, move || {
+                antigravity_cli::refresh_with_dispatch(&client, credential, move || {
                     control.begin_dispatch()
                 })
                 .await
@@ -1859,11 +1856,19 @@ impl OAuthService {
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+pub(super) async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    while !*cancel.borrow() {
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 fn expiry_ms(expires: u64) -> u64 {

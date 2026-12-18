@@ -27,9 +27,6 @@ Modes:
   --tui              Open the fullscreen TUI (default)
   --headless         Run one prompt without the TUI
   --fake             Use the deterministic offline provider
-  --plan             Allow inspection without workspace mutations
-  --read-only        Disable workspace mutations
-  --code             Full access through codemode programs (JavaScript per step)
 
 Provider:
   --provider NAME    Provider route
@@ -55,7 +52,7 @@ Output:
   --jsonl            Emit machine-readable JSON Lines
 
 Other:
-  --trust-project    Trust this project's slim.toml (MCP servers, LSP overrides) for this run
+  --trust-project    Trust this project's slim.toml (MCP servers, endpoint overrides) for this run
   --mcp-config <file>
                      Add the [mcp.servers] of this TOML file for this run (trusted, never saved)
   -h, --help         Show this help
@@ -132,12 +129,6 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, CliOutput> {
         mcp_config: None,
     };
     let mut index = 0;
-    // `--code` grants full access, so it cannot share a run with the
-    // inspection-only modes; `--plan` and `--read-only` keep last-wins.
-    let mut code_flag = false;
-    let mut inspection_flag = false;
-    // Parsed flags are the only evidence of a selected mode: values such as
-    // `--prompt "--plan"` are prompt text, not a mode selection.
     while index < args.len() {
         match args[index].as_str() {
             "--tui" => parsed.tui = true,
@@ -150,18 +141,6 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, CliOutput> {
             "--adaptive-reasoning" => parsed.adaptive_reasoning = Some(true),
             "--verbose" => parsed.verbose = true,
             "--trust-project" => parsed.trust_project = true,
-            "--plan" => {
-                parsed.mode = OperatingMode::Plan;
-                inspection_flag = true;
-            }
-            "--read-only" => {
-                parsed.mode = OperatingMode::ReadOnly;
-                inspection_flag = true;
-            }
-            "--code" => {
-                parsed.mode = OperatingMode::Code;
-                code_flag = true;
-            }
             "--jsonl" => parsed.format = OutputFormat::Jsonl,
             "--prompt" | "--provider" | "--model" | "--endpoint" | "--session" | "--resume"
             | "--recover" | "--image" | "--effort" | "--thinking-display" | "--experiment-id"
@@ -214,12 +193,6 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, CliOutput> {
     .into_iter()
     .filter(|present| *present)
     .count();
-    if code_flag && inspection_flag {
-        return Err(failure(
-            ExitCode::InputRequired,
-            "--code cannot be combined with --plan or --read-only\n",
-        ));
-    }
     if session_modes > 1 {
         return Err(failure(
             ExitCode::InputRequired,
@@ -235,17 +208,117 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, CliOutput> {
     Ok(parsed)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CliInvocation {
+    pub is_special: bool,
+    pub is_headless: bool,
+    pub needs_stdin: bool,
+}
+
+const VALUE_OPTIONS: &[&str] = &[
+    "--prompt",
+    "--provider",
+    "--model",
+    "--endpoint",
+    "--session",
+    "--resume",
+    "--recover",
+    "--image",
+    "--effort",
+    "--thinking-display",
+    "--experiment-id",
+    "--task-id",
+    "--mcp-config",
+];
+
+const FLAG_OPTIONS: &[&str] = &[
+    "--verbose",
+    "--jsonl",
+    "--headless",
+    "--tui",
+    "--fake",
+    "--abandon-pending",
+    "--fast",
+    "--normal",
+    "--anthropic-fast",
+    "--adaptive-reasoning",
+    "--trust-project",
+];
+
+/// Flag-aware scan of raw CLI arguments so option values (e.g. `--prompt "--help"`)
+/// are never mistaken for flags or positional prompts.
+pub fn classify_cli_invocation(args: &[String]) -> CliInvocation {
+    let mut is_special = false;
+    let mut is_headless = false;
+    let mut has_prompt = false;
+    let mut has_recover = false;
+    let mut all_known = true;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "--help" | "-h" | "--version" | "-V") {
+            is_special = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--headless" {
+            is_headless = true;
+        }
+        if VALUE_OPTIONS.contains(&arg) {
+            if arg == "--prompt" && args.get(i + 1).is_some() {
+                has_prompt = true;
+            }
+            if arg == "--recover" {
+                has_recover = true;
+            }
+            if args.get(i + 1).is_none() {
+                all_known = false;
+                break;
+            }
+            i += 2;
+            continue;
+        }
+        if FLAG_OPTIONS.contains(&arg) {
+            i += 1;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            has_prompt = true;
+            all_known = false;
+        } else {
+            all_known = false;
+        }
+        i += 1;
+    }
+    CliInvocation {
+        is_special,
+        is_headless,
+        needs_stdin: !is_special && !has_prompt && !has_recover && all_known,
+    }
+}
+
 pub fn run_cli<I, S>(args: I, stdin: &str) -> CliOutput
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
     let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        return success(HELP);
-    }
-    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
-        return success("slim 0.1.0\n");
+    {
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if VALUE_OPTIONS.contains(&arg) {
+                i += 2;
+                continue;
+            }
+            if matches!(arg, "--help" | "-h") {
+                return success(HELP);
+            }
+            if matches!(arg, "--version" | "-V") {
+                return success("slim 0.1.0\n");
+            }
+            i += 1;
+        }
     }
 
     let ParsedArgs {
@@ -339,16 +412,17 @@ where
         }
     }
 
-    let provider_requested = provider.is_some()
-        || endpoint.is_some()
-        || model.is_some()
-        || session_path.is_some()
-        || resume_path.is_some()
-        || recover_path.is_some()
-        || experiment_id.is_some()
-        || task_id.is_some()
-        || !image_paths.is_empty()
-        || environment_provider.is_some();
+    let provider_requested = !fake
+        && (provider.is_some()
+            || endpoint.is_some()
+            || model.is_some()
+            || session_path.is_some()
+            || resume_path.is_some()
+            || recover_path.is_some()
+            || experiment_id.is_some()
+            || task_id.is_some()
+            || !image_paths.is_empty()
+            || environment_provider.is_some());
     if provider_requested {
         let provider_name = provider
             .or(environment_provider)
@@ -769,7 +843,7 @@ fn resolve_layered_endpoint(
     (resolved, warning)
 }
 
-const UNSUPPORTED_PROVIDER_MESSAGE: &str = "unsupported provider; use openai-compatible, openai-codex, anthropic, opencode-go, opencode-zen, clinepass, command-code, xai, open-design, devin, or antigravity-cli";
+const UNSUPPORTED_PROVIDER_MESSAGE: &str = "unsupported provider; use openai-compatible, openai-codex, anthropic, opencode-go, opencode-zen, clinepass, command-code, xai, open-design, devin, antigravity-cli, or qoder-cli";
 
 /// Maps a provider name (flag, `SLIM_PROVIDER`, stored key) to its kind; the
 /// error is the user-facing refusal shared by the headless and TUI entries.

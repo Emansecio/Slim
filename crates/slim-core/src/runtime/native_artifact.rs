@@ -284,6 +284,7 @@ impl Runtime {
         self.read_artifact_page_with_cap(arguments, 16 * 1024)
     }
 
+    #[cfg(test)]
     pub(super) fn read_artifact_page_with_cap(
         &self,
         arguments: &str,
@@ -293,6 +294,7 @@ impl Runtime {
             .map(|(output, _)| output)
     }
 
+    #[cfg(test)]
     fn read_artifact_with_cap(
         &self,
         arguments: &str,

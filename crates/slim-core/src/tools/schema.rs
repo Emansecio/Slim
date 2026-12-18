@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 pub(crate) fn compact_provider_definitions(tools: &mut [Value]) {
     hide_legacy_fields(tools);
     deduplicate_descriptions(tools);
+    strip_redundant_validation_keywords(tools);
 }
 
 fn hide_legacy_fields(tools: &mut [Value]) {
@@ -44,6 +45,15 @@ fn deduplicate_descriptions(tools: &mut [Value]) {
                     "Read UTF-8 text (<=1000 lines/call; use returned offset to page) or PNG/JPEG/GIF/WebP image. Supports outline:true, symbols:[...], ranges:[[start,end]] (1-based), or raw:true for full text. Full read authorizes overwrite; prefer search+patch for local edits.".into(),
                 );
                 strip_property_descriptions(&mut tool["input_schema"]);
+                if let Some(offset) = tool
+                    .pointer_mut("/input_schema/properties/offset")
+                    .and_then(Value::as_object_mut)
+                {
+                    offset.insert(
+                        "description".into(),
+                        Value::String("1-based line offset.".into()),
+                    );
+                }
             }
             Some("list") => {
                 tool["description"] = Value::String(
@@ -109,6 +119,46 @@ fn strip_property_descriptions(schema: &mut Value) {
             }
         }
         _ => {}
+    }
+}
+
+/// Strips JSON Schema validation keywords that Slim enforces natively in Rust
+/// admission/deserialization (`additionalProperties`, `minimum`, `maximum`,
+/// `minLength`, `maxLength`, `minItems`, `maxItems`, `default`). Saves ~2 KB
+/// (~500 tokens) per turn across all advertised tools without altering types
+/// or required fields.
+fn strip_redundant_validation_keywords(tools: &mut [Value]) {
+    fn strip_value(schema: &mut Value) {
+        match schema {
+            Value::Object(map) => {
+                for key in [
+                    "additionalProperties",
+                    "minimum",
+                    "maximum",
+                    "minLength",
+                    "maxLength",
+                    "minItems",
+                    "maxItems",
+                    "default",
+                ] {
+                    map.remove(key);
+                }
+                for child in map.values_mut() {
+                    strip_value(child);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    strip_value(child);
+                }
+            }
+            _ => {}
+        }
+    }
+    for tool in tools {
+        if let Some(schema) = tool.get_mut("input_schema") {
+            strip_value(schema);
+        }
     }
 }
 
@@ -275,6 +325,41 @@ mod tests {
             for rule in rules {
                 assert!(condensed.contains(rule), "{name} lost {rule}");
             }
+        }
+    }
+
+    #[test]
+    fn compact_provider_definitions_strips_redundant_validation_keywords() {
+        let registry = crate::tools::ToolRegistry::default();
+        let baseline = registry.definitions_for_mode(crate::OperatingMode::Auto);
+        let mut compacted = baseline.clone();
+        compact_provider_definitions(&mut compacted);
+        let baseline_bytes = serde_json::to_vec(&baseline).unwrap().len();
+        let compacted_bytes = serde_json::to_vec(&compacted).unwrap().len();
+        eprintln!(
+            "compact_provider_definitions baseline={baseline_bytes} compacted={compacted_bytes} saved_pct={:.1}%",
+            (1.0 - (compacted_bytes as f64 / baseline_bytes as f64)) * 100.0
+        );
+        // Native 6 tools shrink by >45% from baseline.
+        assert!(
+            compacted_bytes * 100 <= baseline_bytes * 55,
+            "expected >=45% reduction: baseline={baseline_bytes}, compacted={compacted_bytes}"
+        );
+        let json_str = serde_json::to_string(&compacted).unwrap();
+        for forbidden in [
+            "\"additionalProperties\"",
+            "\"minimum\"",
+            "\"maximum\"",
+            "\"minLength\"",
+            "\"maxLength\"",
+            "\"minItems\"",
+            "\"maxItems\"",
+            "\"default\"",
+        ] {
+            assert!(
+                !json_str.contains(forbidden),
+                "compacted schema still contains {forbidden}"
+            );
         }
     }
 }

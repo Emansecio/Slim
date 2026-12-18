@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
@@ -8,7 +8,8 @@ use super::browser::{open_async, BrowserLauncher};
 use super::callback::{await_callback_listeners, bind_loopback_listeners};
 use super::pkce::{generate_pkce, generate_state};
 use super::{
-    parse_json_response_bounded, OAuthCredential, OAuthEndpoints, OAuthError, OAuthProgress,
+    now_ms, parse_json_response_bounded, OAuthCredential, OAuthEndpoints, OAuthError,
+    OAuthProgress,
 };
 
 const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -34,9 +35,8 @@ pub async fn login(
     let state = generate_state()?;
     let listeners = bind_loopback_listeners(CALLBACK_PORT).await?;
     let redirect = format!("http://localhost:{CALLBACK_PORT}{CALLBACK_PATH}");
-    let mut url = reqwest::Url::parse(&endpoints.anthropic_authorize).map_err(|_| {
-        OAuthError::InvalidResponse("Anthropic authorization URL is invalid".into())
-    })?;
+    let mut url = reqwest::Url::parse(&endpoints.anthropic_authorize)
+        .map_err(|_| OAuthError::InvalidResponse("Anthropic authorization URL is invalid".into()))?;
     url.query_pairs_mut()
         .append_pair("code", "true")
         .append_pair("client_id", CLIENT_ID)
@@ -126,18 +126,11 @@ async fn parse_token(
         refresh: token
             .refresh_token
             .or_else(|| prior_refresh.map(str::to_owned))
-            .filter(|value| !value.is_empty())
+            .filter(|v| !v.is_empty())
             .ok_or_else(|| {
                 OAuthError::InvalidResponse("Anthropic refresh token is missing".into())
             })?,
         expires: now_ms().saturating_add(token.expires_in.saturating_mul(1000)),
         account_id: None,
     })
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }

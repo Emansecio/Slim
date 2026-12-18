@@ -35,7 +35,7 @@ fn registry_search_honors_max_hits_and_offset() {
     }
     let registry = ToolRegistry::default();
     let first = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"query":"token","path":"src","max_hits":2,"offset":1}"#,
@@ -62,7 +62,7 @@ fn registry_search_honors_max_hits_and_offset() {
         "cursor": cursor,
     })
     .to_string();
-    let second = registry.execute(OperatingMode::ReadOnly, &root, "search", &arguments);
+    let second = registry.execute(OperatingMode::Auto, &root, "search", &arguments);
     assert!(second.success);
     assert_eq!(
         second
@@ -83,7 +83,7 @@ fn registry_search_accepts_multiple_patterns_and_identifies_each_hit() {
     for text in ["alpha and beta\n", "alpha and beta\r\n", "alpha and beta"] {
         fs::write(root.join("both.txt"), text).expect("write");
         let result = registry.execute(
-            OperatingMode::ReadOnly,
+            OperatingMode::Auto,
             &root,
             "search",
             r#"{"patterns":["alpha","beta"],"path":"."}"#,
@@ -110,7 +110,7 @@ fn repeated_search_patterns_use_a_self_contained_legend_on_each_page() {
     let mut cursor = None;
     for page in 0..2 {
         let result = registry.execute(
-            OperatingMode::ReadOnly,
+            OperatingMode::Auto,
             &root,
             "search",
             &serde_json::json!({"path": ".", "patterns": patterns, "max_hits": 20, "cursor": cursor.clone().unwrap_or_default()}).to_string(),
@@ -167,7 +167,7 @@ fn multipattern_search_reserves_coverage_for_late_pattern() {
     let body = format!("{}RARE_ONLY\n", "COMMON\n".repeat(600));
     fs::write(root.join("data.txt"), body).expect("fixture");
     let result = ToolRegistry::default().execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"path":"data.txt","patterns":["COMMON","RARE_ONLY"],"max_hits":500}"#,
@@ -200,7 +200,7 @@ fn multipattern_search_distinguishes_absence_and_cursor_continuation() {
     fs::write(root.join("data.txt"), "COMMON\n".repeat(600)).expect("fixture");
     let registry = ToolRegistry::default();
     let absent = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"path":"data.txt","patterns":["COMMON","MISSING"],"max_hits":500}"#,
@@ -223,7 +223,7 @@ fn multipattern_search_distinguishes_absence_and_cursor_continuation() {
     let body = format!("{}RARE_ONLY\n", "COMMON\n".repeat(600));
     fs::write(root.join("data.txt"), body).expect("fixture");
     let first = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"path":"data.txt","patterns":["COMMON","RARE_ONLY"],"max_hits":499}"#,
@@ -232,7 +232,7 @@ fn multipattern_search_distinguishes_absence_and_cursor_continuation() {
     assert!(!first.output.contains("601: RARE_ONLY"));
     let cursor = cursor_from(&first.output);
     let second = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         &serde_json::json!({
@@ -261,7 +261,7 @@ fn multipattern_search_marks_uncovered_pattern_when_work_budget_ends() {
         fs::write(root.join(format!("file-{index:04}.txt")), "COMMON\n").expect("fixture");
     }
     let result = ToolRegistry::default().execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"path":".","patterns":["COMMON","MISSING"],"max_hits":500}"#,
@@ -295,7 +295,7 @@ fn registry_search_does_not_report_io_failures_for_binary_ignored_or_healthy_emp
         .expect("git init");
 
     let result = ToolRegistry::default().execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"query":"needle","path":"."}"#,
@@ -333,7 +333,7 @@ fn search_in_repo_with_dist_does_not_materialize_large_artifact() {
 
     let registry = ToolRegistry::default();
     let result = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"query":"onboarding","path":"."}"#,
@@ -345,7 +345,7 @@ fn search_in_repo_with_dist_does_not_materialize_large_artifact() {
     // A miss is where the skipped trees matter: the footer says what was not
     // searched.
     let miss = registry.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"query":"absent-term","path":"."}"#,
@@ -370,13 +370,13 @@ fn lost_list_and_search_snapshots_require_explicit_restart() {
 
     let producer = ToolRegistry::default();
     let first_list = producer.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "list",
         r#"{"path":".","max_entries":1}"#,
     );
     let first_search = producer.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"query":"needle","path":".","max_hits":1}"#,
@@ -388,13 +388,13 @@ fn lost_list_and_search_snapshots_require_explicit_restart() {
     // The next offset would refer to a different hit after this external edit.
     fs::remove_file(root.join("f-0.txt")).expect("remove first hit");
     let next_list = consumer.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "list",
         &serde_json::json!({"path": ".", "max_entries": 1, "cursor": list_cursor}).to_string(),
     );
     let next_search = consumer.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         &serde_json::json!({
@@ -411,7 +411,7 @@ fn lost_list_and_search_snapshots_require_explicit_restart() {
     assert!(!next_search.success, "{}", next_search.output);
     assert!(next_search.output.contains("start a new search"));
     let restarted = consumer.execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"query":"needle","path":"."}"#,
@@ -430,7 +430,7 @@ fn search_ignores_macos_finder_and_appledouble_litter() {
     fs::write(root.join(".DS_Store"), "needle").expect("ds store");
     fs::write(root.join("._real.txt"), "needle").expect("appledouble");
     let result = ToolRegistry::default().execute(
-        OperatingMode::ReadOnly,
+        OperatingMode::Auto,
         &root,
         "search",
         r#"{"query":"needle","path":"."}"#,
@@ -472,7 +472,7 @@ fn search_skips_fifos_instead_of_blocking_on_them() {
     let scan_root = root.clone();
     let result = within_timeout(move || {
         ToolRegistry::default().execute(
-            OperatingMode::ReadOnly,
+            OperatingMode::Auto,
             &scan_root,
             "search",
             r#"{"query":"needle","path":"."}"#,

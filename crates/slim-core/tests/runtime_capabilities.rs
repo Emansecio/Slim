@@ -169,7 +169,7 @@ fn task_models_authorize_apply_and_reopen_without_replay() {
         assert!(bridge
             .apply_task_mutation(
                 task_request(key, entity, revision, mutation),
-                OperatingMode::Plan,
+                OperatingMode::Auto,
                 AuthorizationGrant::Explicit,
             )
             .expect("task mutation"));
@@ -186,14 +186,14 @@ fn task_models_authorize_apply_and_reopen_without_replay() {
     assert!(bridge
         .apply_task_mutation(
             duplicate_todo.clone(),
-            OperatingMode::ReadOnly,
+            OperatingMode::Auto,
             AuthorizationGrant::None,
         )
         .is_err());
     assert!(!bridge
         .apply_task_mutation(
             duplicate_todo,
-            OperatingMode::Plan,
+            OperatingMode::Auto,
             AuthorizationGrant::Explicit,
         )
         .expect("authorized duplicate is idempotent"));
@@ -230,34 +230,13 @@ fn runtime_catalog_preserves_native_modes_and_mcp_selection_boundary() {
     assert!(catalog
         .descriptor("tool.read")
         .expect("read")
-        .allows_mode(OperatingMode::ReadOnly));
+        .allows_mode(OperatingMode::Auto));
     assert!(!catalog
         .descriptor("tool.write")
         .expect("write")
-        .allows_mode(OperatingMode::Plan));
+        .allows_mode(OperatingMode::Auto));
 }
 
-#[test]
-fn code_mode_holds_the_same_capabilities_as_auto() {
-    let mut mcp = McpCatalog::new("fixture");
-    mcp.add_tool("fake");
-    mcp.add_resource("resource");
-    let mut catalog = CapabilityCatalog::with_native_tools();
-    catalog.add_skill("review").expect("skill");
-    catalog.add_mcp_catalog(&mcp).expect("catalog");
-    for descriptor in catalog.list() {
-        assert_eq!(
-            descriptor.allows_mode(OperatingMode::Code),
-            descriptor.allows_mode(OperatingMode::Auto),
-            "{}",
-            descriptor.id
-        );
-    }
-    assert!(catalog
-        .descriptor("tool.write")
-        .expect("write")
-        .allows_mode(OperatingMode::Code));
-}
 
 #[test]
 fn cancellation_token_broadcasts_to_all_waiters() {

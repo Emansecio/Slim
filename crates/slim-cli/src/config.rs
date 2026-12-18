@@ -339,6 +339,15 @@ impl McpConfig {
     /// Fails loud on ambiguous server entries so a typo cannot silently
     /// disable or reroute a configured server.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_startup_wait()?;
+        let mut normalized_names = BTreeMap::new();
+        for (name, server) in &self.servers {
+            validate_server_entry(name, server, &mut normalized_names)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_startup_wait(&self) -> Result<(), String> {
         if self
             .startup_wait_ms
             .is_some_and(|wait| wait > MAX_MCP_STARTUP_WAIT_MS)
@@ -346,110 +355,6 @@ impl McpConfig {
             return Err(format!(
                 "mcp.startup_wait_ms must be at most {MAX_MCP_STARTUP_WAIT_MS}"
             ));
-        }
-        let mut normalized_names = BTreeMap::new();
-        for (name, server) in &self.servers {
-            if name.is_empty()
-                || name.len() > 64
-                || !name
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-            {
-                return Err(format!(
-                    "mcp.servers.{name}: name must match ^[A-Za-z0-9_-]{{1,64}}$"
-                ));
-            }
-            // Tool names (`mcp__<server>__<tool>`) fold `-` into `_`, so two
-            // servers differing only there would be indistinguishable.
-            if let Some(other) = normalized_names.insert(name.replace('-', "_"), name) {
-                return Err(format!(
-                    "mcp.servers.{name}: name collides with mcp.servers.{other} (names that differ only in '-' and '_' are the same server)"
-                ));
-            }
-            match (server.command.is_some(), server.url.is_some()) {
-                (true, true) => {
-                    return Err(format!(
-                        "mcp.servers.{name}: set either command (stdio) or url (http), not both"
-                    ))
-                }
-                (false, false) => {
-                    return Err(format!(
-                        "mcp.servers.{name}: missing command (stdio) or url (http)"
-                    ))
-                }
-                _ => {}
-            }
-            if let Some(command) = &server.command {
-                if command.trim().is_empty() {
-                    return Err(format!("mcp.servers.{name}: command must not be empty"));
-                }
-            }
-            if let Some(url) = &server.url {
-                if !url.starts_with("http://") && !url.starts_with("https://") {
-                    return Err(format!(
-                        "mcp.servers.{name}: url must start with http:// or https://"
-                    ));
-                }
-            }
-            if let Some(cwd) = &server.cwd {
-                if server.command.is_none() {
-                    return Err(format!(
-                        "mcp.servers.{name}: cwd applies to stdio servers (command) only"
-                    ));
-                }
-                if cwd.trim().is_empty() || cwd.contains('\0') {
-                    return Err(format!("mcp.servers.{name}: cwd must be a non-empty path"));
-                }
-            }
-            if let Some(description) = &server.description {
-                if description.trim().is_empty() {
-                    return Err(format!("mcp.servers.{name}: description must not be empty"));
-                }
-                if description.len() > MAX_MCP_DESCRIPTION_BYTES {
-                    return Err(format!(
-                        "mcp.servers.{name}: description must be at most {MAX_MCP_DESCRIPTION_BYTES} bytes"
-                    ));
-                }
-            }
-            if server.tool_exposure.keys().any(String::is_empty) {
-                return Err(format!(
-                    "mcp.servers.{name}: tool_exposure keys must not be empty"
-                ));
-            }
-            if let Some(oauth) = &server.oauth {
-                if server.url.is_none() {
-                    return Err(format!(
-                        "mcp.servers.{name}: oauth applies to HTTP servers (url) only"
-                    ));
-                }
-                if oauth.client_id.as_deref().is_some_and(str::is_empty) {
-                    return Err(format!(
-                        "mcp.servers.{name}: oauth.client_id must not be empty"
-                    ));
-                }
-                if oauth.client_secret.is_some() && oauth.client_id.is_none() {
-                    return Err(format!(
-                        "mcp.servers.{name}: oauth.client_secret requires oauth.client_id"
-                    ));
-                }
-                if oauth.callback_port == Some(0) {
-                    return Err(format!(
-                        "mcp.servers.{name}: oauth.callback_port must be between 1 and 65535"
-                    ));
-                }
-                if let Some(url) = &oauth.auth_server_metadata_url {
-                    if !https_or_loopback(url) {
-                        return Err(format!(
-                            "mcp.servers.{name}: oauth.auth_server_metadata_url must use https (http only on localhost, 127.0.0.1, or [::1])"
-                        ));
-                    }
-                }
-            }
-            if !(1_000..=600_000).contains(&server.timeout_ms) {
-                return Err(format!(
-                    "mcp.servers.{name}: timeout_ms must be between 1000 and 600000"
-                ));
-            }
         }
         Ok(())
     }
@@ -1398,23 +1303,136 @@ pub(crate) fn load_layered_lenient_for(
         .mcp
         .servers
         .retain(|name, _| !invalid.contains_key(name));
-    // Merged entries are checked one at a time, then added together so a name
-    // collision blames the later name only.
     let candidates = std::mem::take(&mut layered.mcp.servers);
     let mut accepted = McpConfig {
         startup_wait_ms: layered.mcp.startup_wait_ms,
         ..McpConfig::default()
     };
-    accepted.validate()?;
+    accepted.validate_startup_wait()?;
+    let mut normalized_names = BTreeMap::new();
     for (name, server) in candidates {
-        accepted.servers.insert(name.clone(), server);
-        if let Err(error) = accepted.validate() {
-            accepted.servers.remove(&name);
-            invalid.insert(name, error);
+        match validate_server_entry(&name, &server, &mut normalized_names) {
+            Ok(()) => {
+                accepted.servers.insert(name, server);
+            }
+            Err(error) => {
+                invalid.insert(name, error);
+            }
         }
     }
     layered.mcp = accepted;
     Ok((layered, invalid.into_iter().collect()))
+}
+
+pub(crate) fn validate_server_entry(
+    name: &str,
+    server: &McpServerConfig,
+    normalized_names: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return Err(format!(
+            "mcp.servers.{name}: name must match ^[A-Za-z0-9_-]{{1,64}}$"
+        ));
+    }
+    let normalized = name.replace('-', "_");
+    if let Some(other) = normalized_names.get(&normalized) {
+        return Err(format!(
+            "mcp.servers.{name}: name collides with mcp.servers.{other} (names that differ only in '-' and '_' are the same server)"
+        ));
+    }
+    match (server.command.is_some(), server.url.is_some()) {
+        (true, true) => {
+            return Err(format!(
+                "mcp.servers.{name}: set either command (stdio) or url (http), not both"
+            ))
+        }
+        (false, false) => {
+            return Err(format!(
+                "mcp.servers.{name}: missing command (stdio) or url (http)"
+            ))
+        }
+        _ => {}
+    }
+    if server.command.as_deref().is_some_and(|c| c.trim().is_empty()) {
+        return Err(format!("mcp.servers.{name}: command must not be empty"));
+    }
+    if server
+        .url
+        .as_deref()
+        .is_some_and(|u| !u.starts_with("http://") && !u.starts_with("https://"))
+    {
+        return Err(format!(
+            "mcp.servers.{name}: url must start with http:// or https://"
+        ));
+    }
+    if let Some(cwd) = &server.cwd {
+        if server.command.is_none() {
+            return Err(format!(
+                "mcp.servers.{name}: cwd applies to stdio servers (command) only"
+            ));
+        }
+        if cwd.trim().is_empty() || cwd.contains('\0') {
+            return Err(format!("mcp.servers.{name}: cwd must be a non-empty path"));
+        }
+    }
+    if let Some(desc) = &server.description {
+        if desc.trim().is_empty() {
+            return Err(format!("mcp.servers.{name}: description must not be empty"));
+        }
+        if desc.len() > MAX_MCP_DESCRIPTION_BYTES {
+            return Err(format!(
+                "mcp.servers.{name}: description must be at most {MAX_MCP_DESCRIPTION_BYTES} bytes"
+            ));
+        }
+    }
+    if server.tool_exposure.keys().any(String::is_empty) {
+        return Err(format!(
+            "mcp.servers.{name}: tool_exposure keys must not be empty"
+        ));
+    }
+    if let Some(oauth) = &server.oauth {
+        if server.url.is_none() {
+            return Err(format!(
+                "mcp.servers.{name}: oauth applies to HTTP servers (url) only"
+            ));
+        }
+        if oauth.client_id.as_deref().is_some_and(str::is_empty) {
+            return Err(format!(
+                "mcp.servers.{name}: oauth.client_id must not be empty"
+            ));
+        }
+        if oauth.client_secret.is_some() && oauth.client_id.is_none() {
+            return Err(format!(
+                "mcp.servers.{name}: oauth.client_secret requires oauth.client_id"
+            ));
+        }
+        if oauth.callback_port == Some(0) {
+            return Err(format!(
+                "mcp.servers.{name}: oauth.callback_port must be between 1 and 65535"
+            ));
+        }
+        if oauth
+            .auth_server_metadata_url
+            .as_deref()
+            .is_some_and(|u| !https_or_loopback(u))
+        {
+            return Err(format!(
+                "mcp.servers.{name}: oauth.auth_server_metadata_url must use https (http only on localhost, 127.0.0.1, or [::1])"
+            ));
+        }
+    }
+    if !(1_000..=600_000).contains(&server.timeout_ms) {
+        return Err(format!(
+            "mcp.servers.{name}: timeout_ms must be between 1000 and 600000"
+        ));
+    }
+    normalized_names.insert(normalized, name.to_owned());
+    Ok(())
 }
 
 /// A project entry that only turns a server off cannot start anything, so it
@@ -1478,10 +1496,8 @@ pub(crate) fn merge_layer_as(target: &mut LayeredConfig, source: FileConfig, ori
             for (name, server) in servers {
                 let touches_beyond_disable = !is_disable_only(&server);
                 let entry = target.mcp.servers.entry(name).or_default();
-                // The project layer owns an entry once it sets anything but
-                // `enabled = false` (which can only reduce what runs).
-                if origin == McpOrigin::Project && touches_beyond_disable {
-                    entry.origin = McpOrigin::Project;
+                if touches_beyond_disable {
+                    entry.origin = origin;
                 }
                 // A layer that picks one transport clears the other's keys so
                 // `command`+`url` never coexist in the merged entry.

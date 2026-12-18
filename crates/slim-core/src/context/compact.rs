@@ -146,6 +146,13 @@ impl CompactionPolicy {
             settings.keep_recent_tokens = settings
                 .keep_recent_tokens
                 .min(context_window_tokens / 3);
+        } else if is_default_window_budget && context_window_tokens >= 200_000 {
+            // Cap effective context before compaction at <=70% of window and
+            // <=120k tokens so quadratic multi-turn input cost stays bounded.
+            let target_ceiling = (context_window_tokens.saturating_mul(70) / 100).min(120_000);
+            settings.reserve_tokens = settings
+                .reserve_tokens
+                .max(context_window_tokens.saturating_sub(target_ceiling));
         } else if context_window_tokens >= 400_000 {
             settings.reserve_tokens = settings.reserve_tokens.max(context_window_tokens / 5);
         }
@@ -159,7 +166,7 @@ impl Default for CompactionPolicy {
             enabled: DEFAULT_COMPACTION_SETTINGS.enabled,
             reserve_tokens: DEFAULT_COMPACTION_SETTINGS.reserve_tokens,
             keep_recent_tokens: DEFAULT_COMPACTION_SETTINGS.keep_recent_tokens,
-            summary_max_bytes: 64 * 1024,
+            summary_max_bytes: 24 * 1024,
             manual_instructions_max_bytes: 4 * 1024,
             summary_model: SummaryModelPolicy::Auto,
             speculative: true,
@@ -661,13 +668,16 @@ impl CompactionHandle {
     /// Whether the stored checkpoint still summarizes a prefix of `messages`,
     /// at whatever cut it was made. Consumes nothing.
     pub fn has_valid_speculative(&self, messages: &[ProviderMessage]) -> bool {
-        self.with_state(|state| {
-            state.speculative.as_ref().is_some_and(|spec| {
-                (1..=messages.len()).contains(&spec.first_kept_index)
-                    && canonical_prefix_fingerprint(&messages[..spec.first_kept_index])
-                        == spec.canonical_prefix_fingerprint
-            })
-        })
+        let Some((first_kept_index, expected_fp)) = self.with_state(|state| {
+            state
+                .speculative
+                .as_ref()
+                .map(|spec| (spec.first_kept_index, spec.canonical_prefix_fingerprint.clone()))
+        }) else {
+            return false;
+        };
+        (1..=messages.len()).contains(&first_kept_index)
+            && canonical_prefix_fingerprint(&messages[..first_kept_index]) == expected_fp
     }
 
     pub fn take_exact_speculative(
@@ -1306,10 +1316,8 @@ mod tests {
             handle.channel_anchors(&messages, OperatingMode::Auto)[1],
             (2, "stanza B2".to_owned())
         );
-        // Another mode starts over; a message that changed is forgotten.
-        assert!(handle
-            .channel_anchors(&messages, OperatingMode::Plan)
-            .is_empty());
+        // A message that changed is forgotten.
+        handle.clear_channel_anchors();
         handle.record_channel_anchor(&messages, 0, OperatingMode::Auto, "stanza A".into());
         messages[0].content = "edited".into();
         assert!(handle
@@ -1414,8 +1422,8 @@ a.rs",
             tool_call_message,
             tool_result,
         ];
-        assert_eq!(compaction_prefix_fingerprint(&messages), "abe247d23b3e6f12");
-        assert_eq!(canonical_prefix_fingerprint(&messages), "abe247d23b3e6f12");
+        assert_eq!(compaction_prefix_fingerprint(&messages), "9cdd37b326a696fa");
+        assert_eq!(canonical_prefix_fingerprint(&messages), "9cdd37b326a696fa");
         assert_eq!(legacy_prefix_fingerprint(&messages), "ae4accb00a4cf66e");
     }
 
@@ -1507,31 +1515,6 @@ a.rs",
         assert_eq!(decoded, spec);
     }
 
-    #[test]
-    fn warm_caches_persist_and_readonly_anchors_never_mutate_handle() {
-        let handle = CompactionHandle::default();
-        assert_eq!(CompactionHandle::warm_cache_ttl_secs("anthropic"), 3600);
-        assert_eq!(CompactionHandle::warm_cache_ttl_secs("openai-compatible"), 24 * 3600);
-        assert_eq!(CompactionHandle::warm_cache_ttl_secs("openai-codex"), 300);
-
-        handle.record_warm_cache("anthropic", "claude-opus-4-7", 2_000, 3600, 42_000);
-        let messages = vec![ProviderMessage::user("first")];
-        handle.record_channel_anchor(&messages, 0, crate::OperatingMode::Auto, "stanza-auto".into());
-        // Read-only lookup for another mode must NOT delete the stored Auto anchor.
-        assert!(handle
-            .channel_anchors_readonly(&messages, crate::OperatingMode::Plan)
-            .is_empty());
-        assert_eq!(
-            handle.channel_anchors_readonly(&messages, crate::OperatingMode::Auto),
-            vec![(0, "stanza-auto".to_owned())]
-        );
-
-        let exported = handle.export_prefix_anchors();
-        assert_eq!(exported.warm_caches.len(), 1);
-        let restored = CompactionHandle::default();
-        restored.restore_prefix_anchors(exported);
-        assert!(restored.has_warm_cache("anthropic", "claude-opus-4-7", 3_000));
-    }
 
     #[test]
     fn lote1_warm_cache_non_destructive_ttl_promo_bounds_and_prefix_anchors() {

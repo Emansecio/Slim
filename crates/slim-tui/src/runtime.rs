@@ -184,6 +184,7 @@ fn run_loop(
     let mut paste_decoder = PasteStreamDecoder::default();
     let mut coalescer = EventCoalescer::new(1024, Duration::from_millis(16));
     let mut visible_stream_started = false;
+    let mut last_draw_at: Option<Instant> = None;
     // A drag-resize delivers a size per pixel step; the transcript is measured
     // and wrapped once, at the size that holds.
     let mut resize_settles_at: Option<Duration> = None;
@@ -284,6 +285,8 @@ fn run_loop(
         control_closed = control_drain == LaneDrain::Closed;
 
         if let Some(stream_events) = stream_events {
+            let leading_edge_ready =
+                last_draw_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(16));
             reduce_stream_events(
                 &mut queue,
                 channels,
@@ -293,7 +296,7 @@ fn run_loop(
                 &mut dirty,
                 &clipboard_tx,
                 stream_events,
-                false,
+                leading_edge_ready,
             )?;
         }
         stream_closed = stream_drain == LaneDrain::Closed;
@@ -328,6 +331,7 @@ fn run_loop(
             // buffers, current_buffer_mut is the reset back buffer.
             let (selection_text, regions, motion_visible) =
                 draw_state(backend, &mut state, capabilities, &mut render_cache)?;
+            last_draw_at = Some(Instant::now());
             state.selection_text = selection_text;
             frame_layout = Some((regions, motion_visible));
             // Event-driven draws already paint the current animation/status
@@ -1229,7 +1233,7 @@ fn scrollback_index<'a>(
     let fold_rev = state.revisions.fold;
     let dirty_from = state.dirty_from_block();
     let dirty_base = state.dirty_base_content_rev();
-    if scrollbar_is_guaranteed(state.blocks(), viewport) {
+    if cache.last_scrollbar_active || scrollbar_is_guaranteed(state.blocks(), viewport) {
         let content_width = width.saturating_sub(1);
         let index = cache.height_index(
             state.blocks(),
@@ -1240,6 +1244,7 @@ fn scrollback_index<'a>(
             dirty_base,
         );
         if viewport > 0 && index.total_rows > viewport {
+            cache.last_scrollbar_active = true;
             return (index, content_width, true);
         }
         let full_index = cache.height_index(
@@ -1250,6 +1255,7 @@ fn scrollback_index<'a>(
             dirty_from,
             dirty_base,
         );
+        cache.last_scrollbar_active = false;
         return (full_index, width, false);
     }
     let index = cache.height_index(
@@ -1270,8 +1276,10 @@ fn scrollback_index<'a>(
             dirty_from,
             dirty_base,
         );
+        cache.last_scrollbar_active = true;
         return (index, content_width, true);
     }
+    cache.last_scrollbar_active = false;
     (index, width, false)
 }
 
@@ -6517,23 +6525,7 @@ fn footer_segment_style(
     // takes the navigation blue, Plan the reasoning violet and Code the amber
     // of full access exercised through programs. A fresh change still gets the short weight emphasis.
     if segment == mode_name(state.mode) {
-        let hue = match state.mode {
-            slim_core::OperatingMode::Auto => None,
-            slim_core::OperatingMode::ReadOnly => Some(palette.accent),
-            slim_core::OperatingMode::Plan => Some(palette.reasoning),
-            slim_core::OperatingMode::Code => Some(palette.warning),
-        };
-        if let Some(hue) = hue {
-            return if active {
-                hue.add_modifier(Modifier::BOLD)
-            } else {
-                settled(
-                    hue,
-                    confirmed_setting_phase(segment, state, capabilities),
-                    capabilities.color_depth,
-                )
-            };
-        }
+        let _ = (active, capabilities, palette);
     }
     if lower.starts_with("execução ") {
         if let Some(execution) = &state.last_execution {

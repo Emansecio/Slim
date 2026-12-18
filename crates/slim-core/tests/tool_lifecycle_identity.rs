@@ -8,7 +8,7 @@ fn direct_tool_lifecycle_has_stable_identity_redacted_arguments_and_duration() {
 
     let (_, next_seq) = runtime
         .execute_tool(
-            OperatingMode::ReadOnly,
+            OperatingMode::Auto,
             &root,
             "read",
             r#"{"path":"super-secret-token"}"#,

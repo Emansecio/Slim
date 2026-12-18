@@ -1,28 +1,17 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use slim_core::provider::{
     fetch_open_design_catalog, open_design_models, OpenDesignCatalogEntry, OPEN_DESIGN_MODELS_URL,
 };
 
-pub use crate::command_code_catalog::CatalogSource;
+pub use crate::catalog::CatalogSource;
+use crate::catalog::{self, MemoCache};
 
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
-static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-struct MemoizedCache {
-    path: PathBuf,
-    stamp: Option<(SystemTime, u64)>,
-    snapshot: OpenDesignCatalogSnapshot,
-}
-
-static MEMO_CACHE: Mutex<Option<MemoizedCache>> = Mutex::new(None);
+static MEMO: MemoCache<OpenDesignCatalogSnapshot> = MemoCache::new();
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenDesignCatalogSnapshot {
@@ -32,7 +21,7 @@ pub struct OpenDesignCatalogSnapshot {
 
 impl OpenDesignCatalogSnapshot {
     pub fn find(&self, id: &str) -> Option<&OpenDesignCatalogEntry> {
-        self.models.iter().find(|model| model.id == id)
+        self.models.iter().find(|m| m.id == id)
     }
 }
 
@@ -58,7 +47,6 @@ struct CacheEntry {
 pub struct OpenDesignCatalog {
     url: String,
     cache_path: PathBuf,
-    client: reqwest::Client,
 }
 
 fn failure(message: &str) -> slim_core::ProviderError {
@@ -69,15 +57,11 @@ fn failure(message: &str) -> slim_core::ProviderError {
 
 impl OpenDesignCatalog {
     pub fn production() -> Result<Self, slim_core::ProviderError> {
-        let cache_path = if let Some(path) = std::env::var_os("SLIM_OPEN_DESIGN_MODELS_FILE") {
-            PathBuf::from(path)
-        } else {
-            let profile =
-                crate::auth::user_home_var().ok_or_else(|| failure("cache path is unsafe"))?;
-            PathBuf::from(profile)
-                .join(".slim")
-                .join("open-design-models.json")
-        };
+        let cache_path = catalog::resolve_cache_path(
+            "SLIM_OPEN_DESIGN_MODELS_FILE",
+            "open-design-models.json",
+        )
+        .ok_or_else(|| failure("cache path is unsafe"))?;
         Self::at(OPEN_DESIGN_MODELS_URL, cache_path)
     }
 
@@ -85,40 +69,31 @@ impl OpenDesignCatalog {
         url: impl Into<String>,
         cache_path: impl Into<PathBuf>,
     ) -> Result<Self, slim_core::ProviderError> {
-        let client = slim_core::provider::shared_http_client(Duration::from_secs(15))
-            .map_err(|_| failure("request failed"))?;
         Ok(Self {
             url: url.into(),
             cache_path: cache_path.into(),
-            client,
         })
     }
 
     pub fn load_or_fallback(&self) -> OpenDesignCatalogSnapshot {
-        self.load_cache()
-            .unwrap_or_else(|_| OpenDesignCatalogSnapshot {
-                models: open_design_models()
-                    .iter()
-                    .map(|model| OpenDesignCatalogEntry {
-                        id: model.id.to_owned(),
-                        name: model.name.to_owned(),
-                        context_window: model.context_window,
-                        max_output_tokens: model.max_output_tokens,
-                        accepts_images: model.accepts_images,
-                        default: model.id == slim_core::provider::OPEN_DESIGN_DEFAULT_MODEL,
-                    })
-                    .collect(),
-                source: CatalogSource::Fallback,
-            })
+        self.load_cache().unwrap_or_else(|_| OpenDesignCatalogSnapshot {
+            models: open_design_models()
+                .iter()
+                .map(|m| OpenDesignCatalogEntry {
+                    id: m.id.to_owned(),
+                    name: m.name.to_owned(),
+                    context_window: m.context_window,
+                    max_output_tokens: m.max_output_tokens,
+                    accepts_images: m.accepts_images,
+                    default: m.id == slim_core::provider::OPEN_DESIGN_DEFAULT_MODEL,
+                })
+                .collect(),
+            source: CatalogSource::Fallback,
+        })
     }
 
     pub fn cache_is_fresh(&self, ttl: Duration) -> bool {
-        fs::symlink_metadata(&self.cache_path)
-            .ok()
-            .filter(|metadata| metadata.is_file())
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age <= ttl)
+        catalog::cache_is_fresh(&self.cache_path, ttl)
     }
 
     pub async fn refresh(
@@ -148,12 +123,34 @@ impl OpenDesignCatalog {
         &self,
         api_key: &str,
     ) -> Result<OpenDesignCatalogSnapshot, slim_core::ProviderError> {
-        let models = fetch_open_design_catalog(&self.client, &self.url, api_key).await?;
-        let this = self.clone();
+        let client = catalog::http_client(Duration::from_secs(15))
+            .map_err(|_| failure("request failed"))?;
+        let models = fetch_open_design_catalog(&client, &self.url, api_key).await?;
+        let path = self.cache_path.clone();
         let to_write = models.clone();
-        tokio::task::spawn_blocking(move || this.write_cache(&to_write))
-            .await
-            .map_err(|_| failure("cache I/O failed"))??;
+        tokio::task::spawn_blocking(move || {
+            let bytes = serde_json::to_vec_pretty(&CacheDocument {
+                version: 1,
+                models: to_write
+                    .iter()
+                    .map(|m| CacheEntry {
+                        id: m.id.clone(),
+                        name: m.name.clone(),
+                        context_window: m.context_window,
+                        max_output_tokens: m.max_output_tokens,
+                        accepts_images: m.accepts_images,
+                        default: m.default,
+                    })
+                    .collect(),
+            })
+            .map_err(|_| failure("schema is invalid"))?;
+            catalog::write_atomic(&path, ".open-design-models-", &bytes, MAX_CATALOG_BYTES)
+                .map_err(|_| failure("cache I/O failed"))?;
+            MEMO.invalidate(&path);
+            Ok::<_, slim_core::ProviderError>(())
+        })
+        .await
+        .map_err(|_| failure("cache I/O failed"))??;
         Ok(OpenDesignCatalogSnapshot {
             models,
             source: CatalogSource::Live,
@@ -161,41 +158,29 @@ impl OpenDesignCatalog {
     }
 
     fn load_cache(&self) -> Result<OpenDesignCatalogSnapshot, slim_core::ProviderError> {
-        let metadata =
-            fs::symlink_metadata(&self.cache_path).map_err(|_| failure("cache I/O failed"))?;
-        if metadata.file_type().is_symlink()
-            || !metadata.is_file()
-            || metadata.len() > MAX_CATALOG_BYTES as u64
-        {
-            return Err(failure("cache path is unsafe"));
+        let stamp = catalog::inspect_cache_file(&self.cache_path, MAX_CATALOG_BYTES)
+            .map_err(|_| failure("cache I/O failed"))?;
+        if let Some(cached) = MEMO.get(&self.cache_path, stamp) {
+            return Ok(cached);
         }
-        let stamp = metadata.modified().ok().map(|m| (m, metadata.len()));
-        if stamp.is_some() {
-            if let Ok(guard) = MEMO_CACHE.lock() {
-                if let Some(memo) = guard.as_ref() {
-                    if memo.path == self.cache_path && memo.stamp == stamp {
-                        return Ok(memo.snapshot.clone());
-                    }
-                }
-            }
-        }
-        let bytes = fs::read(&self.cache_path).map_err(|_| failure("cache I/O failed"))?;
-        let document: CacheDocument =
+        let (bytes, stamp) = catalog::read_bounded(&self.cache_path, MAX_CATALOG_BYTES)
+            .map_err(|_| failure("cache I/O failed"))?;
+        let doc: CacheDocument =
             serde_json::from_slice(&bytes).map_err(|_| failure("schema is invalid"))?;
-        if document.version != 1 || document.models.is_empty() {
+        if doc.version != 1 || doc.models.is_empty() {
             return Err(failure("schema is invalid"));
         }
-        let models: Vec<OpenDesignCatalogEntry> = document
+        let models: Vec<OpenDesignCatalogEntry> = doc
             .models
             .into_iter()
-            .filter(|entry| slim_core::provider::is_open_design_model_id(&entry.id))
-            .map(|entry| OpenDesignCatalogEntry {
-                id: entry.id,
-                name: entry.name,
-                context_window: entry.context_window.max(1),
-                max_output_tokens: entry.max_output_tokens.max(1),
-                accepts_images: entry.accepts_images,
-                default: entry.default,
+            .filter(|e| slim_core::provider::is_open_design_model_id(&e.id))
+            .map(|e| OpenDesignCatalogEntry {
+                id: e.id,
+                name: e.name,
+                context_window: e.context_window.max(1),
+                max_output_tokens: e.max_output_tokens.max(1),
+                accepts_images: e.accepts_images,
+                default: e.default,
             })
             .collect();
         if models.is_empty() {
@@ -205,61 +190,7 @@ impl OpenDesignCatalog {
             models,
             source: CatalogSource::Cache,
         };
-        if let Ok(mut guard) = MEMO_CACHE.lock() {
-            *guard = Some(MemoizedCache {
-                path: self.cache_path.clone(),
-                stamp,
-                snapshot: snapshot.clone(),
-            });
-        }
+        MEMO.insert(&self.cache_path, stamp, snapshot.clone());
         Ok(snapshot)
     }
-
-    fn write_cache(
-        &self,
-        models: &[OpenDesignCatalogEntry],
-    ) -> Result<(), slim_core::ProviderError> {
-        let parent = self
-            .cache_path
-            .parent()
-            .ok_or_else(|| failure("cache path is unsafe"))?;
-        fs::create_dir_all(parent).map_err(|_| failure("cache I/O failed"))?;
-        let bytes = serde_json::to_vec_pretty(&CacheDocument {
-            version: 1,
-            models: models
-                .iter()
-                .map(|model| CacheEntry {
-                    id: model.id.clone(),
-                    name: model.name.clone(),
-                    context_window: model.context_window,
-                    max_output_tokens: model.max_output_tokens,
-                    accepts_images: model.accepts_images,
-                    default: model.default,
-                })
-                .collect(),
-        })
-        .map_err(|_| failure("schema is invalid"))?;
-        let temporary = parent.join(format!(
-            ".open-design-models-{}-{}.tmp",
-            std::process::id(),
-            TEMP_NONCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-                .map_err(|_| failure("cache I/O failed"))?;
-            file.write_all(&bytes)
-                .and_then(|_| file.sync_all())
-                .map_err(|_| failure("cache I/O failed"))?;
-            drop(file);
-            fs::rename(&temporary, &self.cache_path).map_err(|_| failure("cache I/O failed"))
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
-    }
 }
-
