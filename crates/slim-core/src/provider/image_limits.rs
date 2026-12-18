@@ -455,9 +455,7 @@ pub(crate) fn degrade_history_images_for_anthropic(
 }
 
 fn invalid(message: &str) -> ProviderError {
-    ProviderError::InvalidResponse {
-        message: message.into(),
-    }
+    ProviderError::invalid(message)
 }
 
 // Read metadata only: no pixel allocation, decompression or automatic resizing.

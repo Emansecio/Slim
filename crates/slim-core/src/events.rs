@@ -203,6 +203,14 @@ pub enum EventKind {
     UsageBreakdown {
         usage: UsageBreakdown,
     },
+    ContextUsage {
+        used_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_tokens: Option<u64>,
+    },
+    CumulativeUsage {
+        usage: UsageBreakdown,
+    },
     Usage {
         input_tokens: u64,
         output_tokens: u64,

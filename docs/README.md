@@ -21,7 +21,6 @@ momento em que foram produzidos.
 - [`DESIGN-SLIM-TUI.md`](DESIGN-SLIM-TUI.md): contrato visual e funcional da TUI.
 - [`DECISOES-GRILL-PRE-IMPLEMENTACAO.md`](DECISOES-GRILL-PRE-IMPLEMENTACAO.md): decisões fechadas e limites.
 - [`PLANO-IMPLEMENTACAO.md`](PLANO-IMPLEMENTACAO.md): plano e gates históricos.
-- [`PROPOSTA-LSP-JS-TS.md`](PROPOSTA-LSP-JS-TS.md): proposta e implementação nativa de LSP para JavaScript/TypeScript, preservação de Rust e extensão futura para Python.
 - [`mockups/tui-redesign.html`](mockups/tui-redesign.html): mockup navegável da revisão visual de 18/10/2026 (proposta histórica; o contrato vigente é [`DESIGN-SLIM-TUI.md`](DESIGN-SLIM-TUI.md)).
 
 ## Validação e estudos

@@ -103,8 +103,8 @@ async fn run_mcp_direct_dispatch(
         )
         .await
     {
-        McpRequestOutcome::Completed(Ok(value)) => McpRequestOutcome::Completed(Ok(
-            render_call_tool_result_offloaded(
+        McpRequestOutcome::Completed(Ok(value)) => {
+            McpRequestOutcome::Completed(Ok(render_call_tool_result_offloaded(
                 value,
                 &server,
                 &tool,
@@ -113,8 +113,8 @@ async fn run_mcp_direct_dispatch(
                 Some(&manager),
                 env.accepts_tool_result_images,
             )
-            .await,
-        )),
+            .await))
+        }
         McpRequestOutcome::Completed(Err(err)) => McpRequestOutcome::Completed(Err(err)),
         McpRequestOutcome::InterruptedBeforeSend {
             interruption,
@@ -160,9 +160,8 @@ impl Runtime {
             .frozen_promoted_direct_mcp_tools
             .as_ref()
             .unwrap_or(&self.promoted_direct_mcp_tools);
-        let mut exposed = Vec::with_capacity(
-            crate::mcp::DEFERRED_DIRECT_TOOLS_THRESHOLD + promoted.len(),
-        );
+        let mut exposed =
+            Vec::with_capacity(crate::mcp::DEFERRED_DIRECT_TOOLS_THRESHOLD + promoted.len());
         let mut deferred = Vec::new();
         for (idx, def) in direct.into_iter().enumerate() {
             let name = def.get("name").and_then(Value::as_str).unwrap_or("");
@@ -179,12 +178,8 @@ impl Runtime {
     /// exposed MCP direct tools. Direct tools are Auto-only like the
     /// `mcp` gateway except for servers explicitly allowlisted for read-only/plan
     /// host coordination (e.g. `slim_swarm`).
-    pub(super) fn tool_definition_set(
-        &self,
-        mode: crate::OperatingMode,
-        code_intel_enabled: bool,
-    ) -> Arc<[Value]> {
-        let base = self.base_tool_definition_set(mode, code_intel_enabled);
+    pub(super) fn tool_definition_set(&self, mode: crate::OperatingMode) -> Arc<[Value]> {
+        let base = self.base_tool_definition_set(mode);
         // Code mode reaches regular MCP tools through codemode discovery, but
         // keeps in-process Swarm coordination tools (`mcp__slim_swarm__*`)
         // directly advertised so Swarm workers can run in Code mode.
@@ -702,7 +697,10 @@ mod tests {
         runtime.mcp = Some(manager);
         let (exposed, deferred) = runtime.split_direct_mcp_definitions();
         assert_eq!(exposed.len(), crate::mcp::DEFERRED_DIRECT_TOOLS_THRESHOLD);
-        assert_eq!(deferred.len(), 18 - crate::mcp::DEFERRED_DIRECT_TOOLS_THRESHOLD);
+        assert_eq!(
+            deferred.len(),
+            18 - crate::mcp::DEFERRED_DIRECT_TOOLS_THRESHOLD
+        );
 
         let awareness = runtime
             .mcp_awareness(crate::OperatingMode::Auto)
@@ -728,7 +726,9 @@ mod tests {
 
         // During an active run, promotions are buffered until the next run so
         // `tools` stays byte-identical mid-run and preserves the prompt cache.
-        runtime.prepare_loop_capabilities(std::path::Path::new(".")).unwrap();
+        runtime
+            .prepare_loop_capabilities(std::path::Path::new("."))
+            .unwrap();
         runtime
             .promoted_direct_mcp_tools
             .insert("mcp__big__tool_16".into());
@@ -738,7 +738,9 @@ mod tests {
             .any(|v| v["name"].as_str() == Some("mcp__big__tool_16")));
 
         // Next run snapshots the promotion.
-        runtime.prepare_loop_capabilities(std::path::Path::new(".")).unwrap();
+        runtime
+            .prepare_loop_capabilities(std::path::Path::new("."))
+            .unwrap();
         let (next_run_exposed, _) = runtime.split_direct_mcp_definitions();
         assert!(next_run_exposed
             .iter()
@@ -764,10 +766,7 @@ mod tests {
             ) -> Result<Value, crate::mcp::McpError> {
                 let current = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
                 self.max_in_flight.fetch_max(current, Ordering::AcqRel);
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    self.barrier.wait(),
-                )
+                tokio::time::timeout(std::time::Duration::from_secs(2), self.barrier.wait())
                 .await
                 .map_err(|_| crate::mcp::McpError::Protocol("calls did not overlap".into()))?;
                 self.in_flight.fetch_sub(1, Ordering::AcqRel);

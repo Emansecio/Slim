@@ -115,6 +115,7 @@ static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 /// cache hit) is evicted by later ones.
 const MAX_PENDING_REQUESTS: usize = 8;
 
+#[derive(Clone)]
 pub(crate) struct PendingAcpPayload {
     pub(crate) model: String,
     pub(crate) effort: Option<String>,
@@ -586,7 +587,7 @@ impl ProviderAdapter for AntigravityCliAdapter {
         Box::pin(async move {
             let pending = request
                 .connect_request_id
-                .and_then(|id| self.pending.lock().ok()?.remove(&id));
+                .and_then(|id| self.pending.lock().ok()?.get(&id).cloned());
             let payload = match pending {
                 Some(payload) => payload,
                 // A request built as plain JSON (`build_messages_request_with_tools`).
@@ -605,7 +606,26 @@ impl ProviderAdapter for AntigravityCliAdapter {
                 session_key: self.session.session_key.clone(),
                 ephemeral: payload.ephemeral,
             };
-            host::run_acp_step(client, step, events_tx).await
+            let result = host::run_acp_step(client, step, events_tx).await;
+            let keep_for_retry = result.as_ref().is_err_and(|err| {
+                err.is_retryable()
+                    || matches!(
+                        err,
+                        ProviderError::TransientRemote { .. }
+                            | ProviderError::Http {
+                                status: 429 | 500..=599,
+                                ..
+                            }
+                    )
+            });
+            if !keep_for_retry {
+                if let Some(id) = request.connect_request_id {
+                    if let Ok(mut map) = self.pending.lock() {
+                        map.remove(&id);
+                    }
+                }
+            }
+            result
         })
     }
 }
@@ -635,13 +655,12 @@ pub(crate) fn acp_effort_rank(effort: &str) -> Option<u8> {
 }
 
 fn parse_acp_body(body: &[u8], default_model: &str) -> Result<PendingAcpPayload, ProviderError> {
-    let body: Value = serde_json::from_slice(body).map_err(|_| ProviderError::InvalidResponse {
-        message: "Antigravity ACP request body is invalid JSON".into(),
-    })?;
+    let body: Value = serde_json::from_slice(body)
+        .map_err(|_| ProviderError::invalid("Antigravity ACP request body is invalid JSON"))?;
     let text = |field: &str| body.get(field).and_then(Value::as_str);
     let list = |field: &str| body.get(field).and_then(Value::as_array);
-    let parsed_tools = list("tools")
-        .map_or_else(Vec::new, |tools| parse_antigravity_tool_definitions(tools));
+    let parsed_tools =
+        list("tools").map_or_else(Vec::new, |tools| parse_antigravity_tool_definitions(tools));
     let tools_key = host::tools_fingerprint(&parsed_tools);
     Ok(PendingAcpPayload {
         model: text("model").unwrap_or(default_model).to_owned(),
@@ -746,7 +765,9 @@ pub(crate) fn build_cached_acp_message(m: &ProviderMessage, fp: u64) -> CachedAc
         .saturating_add(32);
     for block in &m.content_blocks {
         match block {
-            super::ProviderContentBlock::Text(t) => extra_bytes = extra_bytes.saturating_add(t.len()),
+            super::ProviderContentBlock::Text(t) => {
+                extra_bytes = extra_bytes.saturating_add(t.len())
+            }
             super::ProviderContentBlock::Image { data, .. }
             | super::ProviderContentBlock::Audio { data, .. }
             | super::ProviderContentBlock::File { data, .. } => {
@@ -922,7 +943,10 @@ mod tests {
             agy_authorization_code("http://localhost:8080/cb?code=abc123&state=s").unwrap(),
             "abc123"
         );
-        assert_eq!(agy_authorization_code("  raw_code_42  ").unwrap(), "raw_code_42");
+        assert_eq!(
+            agy_authorization_code("  raw_code_42  ").unwrap(),
+            "raw_code_42"
+        );
         assert!(agy_authorization_code("   ").is_err());
     }
 
@@ -1008,8 +1032,16 @@ mod tests {
         let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
         for chunk in bytes.chunks(3) {
             let b0 = u32::from(chunk[0]);
-            let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
-            let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+            let b1 = if chunk.len() > 1 {
+                u32::from(chunk[1])
+            } else {
+                0
+            };
+            let b2 = if chunk.len() > 2 {
+                u32::from(chunk[2])
+            } else {
+                0
+            };
             let n = (b0 << 16) | (b1 << 8) | b2;
             out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
             out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
@@ -1060,14 +1092,17 @@ mod tests {
         )
         .await
         .unwrap();
-        let stream = TcpStream::connect(("127.0.0.1", bridge.port())).await.unwrap();
+        let stream = TcpStream::connect(("127.0.0.1", bridge.port()))
+            .await
+            .unwrap();
         let (r, mut w) = stream.into_split();
         let mut lines = BufReader::new(r).lines();
 
         w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n")
             .await
             .unwrap();
-        let listed: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let listed: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(listed["result"]["tools"][0]["name"], "read");
 
         w.write_all(
@@ -1122,9 +1157,8 @@ mod tests {
             email: None,
             account_id: None,
         };
-        let mk_cfg = || {
-            ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "")
-        };
+        let mk_cfg =
+            || ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "");
         let a = AntigravityCliAdapter::new(mk_cfg(), cred.clone(), PathBuf::from("."));
         let b = AntigravityCliAdapter::new(mk_cfg(), cred.clone(), PathBuf::from("."));
         assert_ne!(
@@ -1137,7 +1171,9 @@ mod tests {
         assert_eq!(c.session_key(), "sess-42");
 
         // A subagent never continues the parent's session, named or not.
-        let fork = c.fork_conversation().expect("antigravity forks conversations");
+        let fork = c
+            .fork_conversation()
+            .expect("antigravity forks conversations");
         assert_ne!(fork.session_key(), "sess-42");
         assert_ne!(fork.session_key(), a.session_key());
         assert!(fork.session.owned);
@@ -1164,7 +1200,10 @@ mod tests {
         let compaction = pending.remove(&compaction_id).unwrap();
         assert!(compaction.ephemeral);
         assert!(compaction.tools.is_empty());
-        assert_eq!(compaction.system_prompt, crate::context::SUMMARIZATION_SYSTEM_PROMPT);
+        assert_eq!(
+            compaction.system_prompt,
+            crate::context::SUMMARIZATION_SYSTEM_PROMPT
+        );
         assert_eq!(compaction.messages[0]["content"], "old history");
         let turn = pending.remove(&turn_id).unwrap();
         assert!(!turn.ephemeral);
@@ -1224,18 +1263,14 @@ mod tests {
         let prepared = adapter
             .prepare_messages_request_with_tools_checked(&messages, &tools)
             .unwrap();
-        let expected = crate::context::estimate_system_and_tools_chars(
-            adapter.system_prompt(),
-            &tools,
-        ) + messages
+        let expected =
+            crate::context::estimate_system_and_tools_chars(adapter.system_prompt(), &tools)
+                + messages
             .iter()
             .map(crate::context::estimate_message_request_chars)
             .sum::<u64>();
         assert_eq!(prepared.serialized_chars(), expected);
-        let content_only = messages
-            .iter()
-            .map(|m| m.content.len() as u64)
-            .sum::<u64>()
+        let content_only = messages.iter().map(|m| m.content.len() as u64).sum::<u64>()
             + adapter.system_prompt().len() as u64;
         assert!(
             prepared.serialized_chars() > content_only,
@@ -1249,7 +1284,10 @@ mod tests {
         let ids: Vec<u64> = (0..=MAX_PENDING_REQUESTS)
             .map(|_| {
                 adapter
-                    .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &[])
+                    .prepare_messages_request_with_tools_checked(
+                        &[ProviderMessage::user("hi")],
+                        &[],
+                    )
                     .unwrap()
                     .connect_request_id
                     .unwrap()
@@ -1284,7 +1322,8 @@ mod tests {
             email: None,
             account_id: None,
         };
-        let cfg = ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "");
+        let cfg =
+            ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "");
         AntigravityCliAdapter::new(cfg, cred, PathBuf::from("."))
     }
 
@@ -1305,7 +1344,10 @@ mod tests {
             host::extract_config_current_value(&payload, "thought_level").as_deref(),
             Some("high")
         );
-        assert_eq!(host::extract_config_current_value(&payload, "missing"), None);
+        assert_eq!(
+            host::extract_config_current_value(&payload, "missing"),
+            None
+        );
     }
 
     #[test]
@@ -1349,7 +1391,10 @@ mod tests {
         let t0 = tokio::time::Instant::now();
         // Single announced & received call snaps quickly (1ms).
         let d_single = host::next_tool_debounce_deadline(t0, t0, 1, 1);
-        assert_eq!(d_single.saturating_duration_since(t0), std::time::Duration::from_millis(1));
+        assert_eq!(
+            d_single.saturating_duration_since(t0),
+            std::time::Duration::from_millis(1)
+        );
 
         // 6 announced calls, only 1 arrived so far -> extends window (3ms).
         let d_pending = host::next_tool_debounce_deadline(t0, t0, 1, 6);
@@ -1361,12 +1406,18 @@ mod tests {
         // Once all 6 arrive, snaps immediately back to 1ms.
         let t1 = t0 + std::time::Duration::from_millis(2);
         let d_done = host::next_tool_debounce_deadline(t1, t0, 6, 6);
-        assert_eq!(d_done.saturating_duration_since(t1), std::time::Duration::from_millis(1));
+        assert_eq!(
+            d_done.saturating_duration_since(t1),
+            std::time::Duration::from_millis(1)
+        );
 
         // Hard cap (15ms) is never exceeded even if some announced calls never arrive.
         let t_late = t0 + std::time::Duration::from_millis(14);
         let d_cap = host::next_tool_debounce_deadline(t_late, t0, 2, 6);
-        assert_eq!(d_cap.saturating_duration_since(t0), std::time::Duration::from_millis(15));
+        assert_eq!(
+            d_cap.saturating_duration_since(t0),
+            std::time::Duration::from_millis(15)
+        );
     }
 
     #[test]
@@ -1385,7 +1436,12 @@ mod tests {
             .unwrap();
         let overridden = adapter.with_model_override(prepared, "gemini-4-neon");
         let id = overridden.connect_request_id.expect("acp request id");
-        let payload = adapter.pending.lock().unwrap().remove(&id).expect("pending payload");
+        let payload = adapter
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .expect("pending payload");
         assert_eq!(payload.model, "gemini-4-neon");
         assert_eq!(payload.effort.as_deref(), Some("low"));
         assert!(payload.ephemeral);
@@ -1413,7 +1469,8 @@ mod tests {
             email: None,
             account_id: None,
         };
-        let cfg = ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "");
+        let cfg =
+            ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "");
         let adapter = AntigravityCliAdapter::new(cfg, cred.clone(), PathBuf::from("."));
         let tools = vec![json!({
             "name": "read",
@@ -1422,7 +1479,10 @@ mod tests {
         })];
         let first = adapter.cached_tools(&tools);
         let second = adapter.cached_tools(&tools);
-        assert!(Arc::ptr_eq(&first, &second), "unchanged tools must share Arc");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "unchanged tools must share Arc"
+        );
         let changed = vec![json!({
             "name": "write",
             "description": "Write a file",
@@ -1462,7 +1522,8 @@ mod tests {
             email: None,
             account_id: None,
         };
-        let cfg = ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "");
+        let cfg =
+            ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "");
         let adapter = AntigravityCliAdapter::new(cfg, cred, PathBuf::from("."));
         assert!(adapter.accepts_tool_result_images());
 
@@ -1476,8 +1537,14 @@ mod tests {
             ]),
         ];
         let serialized = serialize_acp_messages(&msgs);
-        assert_eq!(host::extract_message_images(&serialized[0]), vec![("image/png".into(), "AQID".into())]);
-        assert_eq!(host::extract_message_images(&serialized[2]), vec![("image/png".into(), "BAUG".into())]);
+        assert_eq!(
+            host::extract_message_images(&serialized[0]),
+            vec![("image/png".into(), "AQID".into())]
+        );
+        assert_eq!(
+            host::extract_message_images(&serialized[2]),
+            vec![("image/png".into(), "BAUG".into())]
+        );
         let transcript = host::format_transcript(&serialized[..1]);
         assert!(transcript.contains("[image attached]"), "{transcript}");
         let blocks = host::build_prompt_blocks_with_images(
@@ -1500,11 +1567,8 @@ mod tests {
             email: None,
             account_id: None,
         };
-        let cfg_high = ProviderConfig::openai(
-            ANTIGRAVITY_DEFAULT_BASE_URL,
-            ANTIGRAVITY_DEFAULT_MODEL,
-            "",
-        )
+        let cfg_high =
+            ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "")
         .with_reasoning_effort("high");
         let adapter_high = AntigravityCliAdapter::new(cfg_high, cred.clone(), PathBuf::from("."));
         assert_eq!(adapter_high.compaction_low_effort(), Some("low"));
@@ -1515,7 +1579,12 @@ mod tests {
         let req_id = req.connect_request_id.unwrap();
         let lowered = adapter_high.with_adaptive_reasoning_effort(req, "low");
         assert_eq!(lowered.reasoning_effort.as_deref(), Some("low"));
-        let payload = adapter_high.pending.lock().unwrap().remove(&req_id).unwrap();
+        let payload = adapter_high
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&req_id)
+            .unwrap();
         assert_eq!(payload.effort.as_deref(), Some("low"));
         assert!(!payload.ephemeral);
 
@@ -1534,14 +1603,11 @@ mod tests {
         assert!(compact_payload.ephemeral);
 
         // Adaptive reasoning never raises low -> high.
-        let cfg_low = ProviderConfig::openai(
-            ANTIGRAVITY_DEFAULT_BASE_URL,
-            ANTIGRAVITY_DEFAULT_MODEL,
-            "",
-        )
+        let cfg_low =
+            ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, "")
         .with_reasoning_effort("low");
-        let adapter_low = AntigravityCliAdapter::new(cfg_low, cred, PathBuf::from("."))
-            .with_ephemeral(true);
+        let adapter_low =
+            AntigravityCliAdapter::new(cfg_low, cred, PathBuf::from(".")).with_ephemeral(true);
         let req_low = adapter_low
             .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &[])
             .unwrap();
@@ -1581,5 +1647,55 @@ mod tests {
         let warm_payload = adapter.pending.lock().unwrap().remove(&warm_id).unwrap();
         let cold_payload = cold.pending.lock().unwrap().remove(&cold_id).unwrap();
         assert_eq!(warm_payload.messages, cold_payload.messages);
+    }
+
+    #[tokio::test]
+    async fn stream_acp_retains_pending_payload_for_retryable_error() {
+        let _dir_guard = std::env::temp_dir().join("slim-agy-retry-preserve-test");
+        let adapter = AntigravityCliAdapter::new(
+            ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, ""),
+            AgyCredential {
+                access: "ya29.test".into(),
+                refresh: "1//ref".into(),
+                expires_ms: u64::MAX / 2,
+                email: None,
+                account_id: None,
+            },
+            std::env::temp_dir(),
+        );
+        let req = adapter
+            .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &[])
+            .unwrap();
+        let id = req.connect_request_id.expect("request id");
+        // Point to an impossible binary path so pre-output spawn fails with a retryable Transport error.
+        let prev = std::env::var_os("SLIM_AGY_BINARY");
+        unsafe {
+            std::env::set_var("SLIM_AGY_BINARY", "/nonexistent-slim-agy-binary-for-test");
+        }
+        let client = Client::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let first_err = adapter.stream_acp(&client, req, tx).await.unwrap_err();
+        assert!(
+            first_err.is_retryable(),
+            "expected retryable transport error, got: {first_err:?}"
+        );
+        assert!(
+            adapter.pending.lock().unwrap().contains_key(&id),
+            "pending payload must stay cached across retryable errors"
+        );
+        let req2 = adapter
+            .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &[])
+            .unwrap()
+            .with_connect_request_id(id);
+        let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        let second_err = adapter.stream_acp(&client, req2, tx2).await.unwrap_err();
+        assert!(
+            !format!("{second_err:?}").contains("invalid JSON"),
+            "retry must not fail with invalid JSON: {second_err:?}"
+        );
+        match prev {
+            Some(v) => unsafe { std::env::set_var("SLIM_AGY_BINARY", v) },
+            None => unsafe { std::env::remove_var("SLIM_AGY_BINARY") },
+        }
     }
 }

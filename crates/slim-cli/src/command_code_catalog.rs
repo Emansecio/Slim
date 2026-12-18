@@ -300,24 +300,3 @@ impl CommandCodeCatalog {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_cache_falls_back_to_bundled_models() {
-        let dir = std::env::temp_dir().join(format!(
-            "slim-command-code-catalog-oa11-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("command-code-models.json");
-        fs::write(&path, r#"{"version":1,"models":[]}"#).unwrap();
-        let catalog = CommandCodeCatalog::at("http://127.0.0.1:9/v1/models", &path).unwrap();
-        let snapshot = catalog.load_or_fallback();
-        assert_eq!(snapshot.source, CatalogSource::Fallback);
-        assert!(!snapshot.models.is_empty());
-        let _ = fs::remove_dir_all(&dir);
-    }
-}

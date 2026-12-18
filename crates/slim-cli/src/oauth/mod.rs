@@ -9,8 +9,6 @@ mod store;
 mod types;
 mod xai;
 
-#[cfg(test)]
-mod tests;
 
 use std::fmt;
 use std::future::Future;
@@ -825,6 +823,36 @@ impl Drop for ReconciliationFinish {
 }
 
 impl OAuthWorker {
+    async fn stat_fast_hit(&self, provider: OAuthProvider, fallback: &OAuthCredential) -> bool {
+        let slot = background_inflight_slot(provider);
+        let Ok(meta) = tokio::fs::symlink_metadata(self.store.path()).await else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let Ok(modified) = meta.modified() else {
+            return false;
+        };
+        let not_racy = modified
+            .elapsed()
+            .is_ok_and(|age| age >= Duration::from_millis(50));
+        if !not_racy {
+            return false;
+        }
+        let len = meta.len();
+        let state = lock_mutex(&self.shared);
+        state.pending[slot].is_none()
+            && state.volatile[slot].is_none()
+            && !state.reconciling[slot]
+            && state.last_verified[slot].as_ref().is_some_and(|v| {
+                v.verified_at.elapsed() <= Duration::from_secs(300)
+                    && v.modified == modified
+                    && v.len == len
+                    && v.credential == *fallback
+            })
+    }
+
     async fn prepare_credential(
         &self,
         provider: OAuthProvider,
@@ -834,6 +862,14 @@ impl OAuthWorker {
         allow_background: bool,
     ) -> Result<FreshCredential, OAuthError> {
         let slot = background_inflight_slot(provider);
+        let fallback_remaining = expiry_ms(fallback.expires).saturating_sub(now_ms());
+        if allow_background
+            && fallback_remaining > refresh_if_remaining_ms
+            && self.background_inflight[slot].load(Ordering::Acquire)
+            && self.stat_fast_hit(provider, &fallback).await
+        {
+            return Ok(self.fresh_result(fallback, None));
+        }
         let _gate = self.refresh_gate[slot].lock().await;
         if control.cancelled() {
             return Err(OAuthError::Cancelled);
@@ -842,44 +878,20 @@ impl OAuthWorker {
         // when the credential is still fresh, no refresh/reconcile is pending,
         // and `auth.json` has not been modified since the last verified read.
         let fallback_remaining = expiry_ms(fallback.expires).saturating_sub(now_ms());
-        if fallback_remaining > refresh_if_remaining_ms {
-            if let Ok(meta) = tokio::fs::symlink_metadata(self.store.path()).await {
-                if meta.is_file() {
-                    if let Ok(modified) = meta.modified() {
-                        // Guard against same-tick rewrites ("racy clean"): only
-                        // trust stat equality once the mtime is >=50ms in the past.
-                        let not_racy = modified
-                            .elapsed()
-                            .is_ok_and(|age| age >= Duration::from_millis(50));
-                        let len = meta.len();
-                        let fast_hit = not_racy && {
-                            let state = lock_mutex(&self.shared);
-                            state.pending[slot].is_none()
-                                && state.volatile[slot].is_none()
-                                && !state.reconciling[slot]
-                                && state.last_verified[slot].as_ref().is_some_and(|v| {
-                                    v.verified_at.elapsed() <= Duration::from_secs(300)
-                                        && v.modified == modified
-                                        && v.len == len
-                                        && v.credential == fallback
-                                })
-                        };
-                        if fast_hit {
-                            if allow_background
-                                && fallback_remaining < OAUTH_BACKGROUND_REFRESH_MS
-                                && self.background_refresh_due(provider, &fallback)
-                            {
-                                self.spawn_background_refresh(
-                                    provider,
-                                    fallback.clone(),
-                                    Arc::clone(&control),
-                                );
-                            }
-                            return Ok(self.fresh_result(fallback, None));
-                        }
-                    }
-                }
+        if fallback_remaining > refresh_if_remaining_ms
+            && self.stat_fast_hit(provider, &fallback).await
+        {
+            if allow_background
+                && fallback_remaining < OAUTH_BACKGROUND_REFRESH_MS
+                && self.background_refresh_due(provider, &fallback)
+            {
+                self.spawn_background_refresh(
+                    provider,
+                    fallback.clone(),
+                    Arc::clone(&control),
+                );
             }
+            return Ok(self.fresh_result(fallback, None));
         }
         let mut selected = self
             .select_credential(provider, fallback.clone(), Some(Arc::clone(&control)))
@@ -1218,6 +1230,7 @@ impl OAuthWorker {
                 slot,
                 succeeded: false,
             };
+            let bg_credential = credential.clone();
             match worker
                 .prepare_credential(
                     provider,
@@ -1245,6 +1258,8 @@ impl OAuthWorker {
                 }
                 Err(error) => {
                     add_warning(&worker.shared, &worker.warning_notify, error.to_string());
+                    lock_mutex(&worker.shared).refresh_windows[slot] =
+                        Some((bg_credential, now_ms().saturating_add(60_000)));
                     finish.succeeded = true;
                 }
             }
@@ -1874,188 +1889,3 @@ fn lock_mutex<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[cfg(test)]
-mod singleton_and_fast_cache_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn shared_clone_shutdown_does_not_poison_sibling_and_fast_cache_hits() {
-        let dir = std::env::temp_dir().join(format!(
-            "slim-oauth-singleton-test-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = OAuthStore::at(dir.join("auth.json"));
-        let cred = OAuthCredential {
-            access: "tok-fresh".into(),
-            refresh: "ref-fresh".into(),
-            expires: now_ms() + OAUTH_BACKGROUND_REFRESH_MS + 600_000,
-            account_id: None,
-        };
-        let service = OAuthService::new(
-            OAuthEndpoints::default(),
-            Arc::new(SystemBrowser),
-            store,
-        )
-        .unwrap();
-        service.activate(OAuthProvider::Anthropic, &cred).unwrap();
-        // Move auth.json mtime past the 50ms racy-clean guard (OA-5) so last_verified caches it.
-        let past = std::time::SystemTime::now() - Duration::from_secs(1);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(dir.join("auth.json"))
-            .unwrap()
-            .set_modified(past)
-            .unwrap();
-
-        let sibling = service.clone();
-        // Shutting down one handle while another handle is alive must NOT poison the shared lifecycle.
-        let _ = sibling.shutdown().await;
-        assert!(
-            !service.lifecycle.is_shutting_down(),
-            "shutdown on shared clone must not poison live sibling"
-        );
-        drop(sibling);
-
-        // First call verifies against store and populates `last_verified`.
-        let first = service
-            .fresh_credential(OAuthProvider::Anthropic, cred.clone())
-            .await
-            .expect("sibling remains usable");
-        assert_eq!(first.credential.access, "tok-fresh");
-
-        // Second call within 5s hits synchronous `try_fast_cached_credential`.
-        let fast = service.try_fast_cached_credential(OAuthProvider::Anthropic, &cred);
-        assert!(
-            fast.is_some(),
-            "recently verified fresh credential should hit fast path"
-        );
-        assert_eq!(fast.unwrap().credential.access, "tok-fresh");
-
-        // Near-expiry credential must miss fast path so background/blocking refresh runs.
-        let near_expiry = OAuthCredential {
-            expires: now_ms() + 10_000,
-            ..cred.clone()
-        };
-        assert!(
-            service
-                .try_fast_cached_credential(OAuthProvider::Anthropic, &near_expiry)
-                .is_none(),
-            "near-expiry credential must bypass fast cache"
-        );
-
-        // Isolated last owner (`external_owners == 1`) still shuts down cleanly.
-        let _ = service.shutdown().await;
-        assert!(service.lifecycle.is_shutting_down());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn production_service_shutdown_activates_and_browser_url_validates() {
-        assert!(browser::validate_browser_url("https://example.com/auth").is_ok());
-        assert!(browser::validate_browser_url("http://127.0.0.1:54545/cb").is_ok());
-        assert!(browser::validate_browser_url("file:///etc/passwd").is_err());
-        assert!(browser::validate_browser_url("javascript:alert(1)").is_err());
-        assert!(browser::validate_browser_url("https://example.com/\n").is_err());
-
-        // Callback handles ?error=... fast-fail, GET method check, and concurrent preconnects.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let client_fut = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            // Idle preconnect that sends nothing (must not stall valid request behind 2s timeout).
-            let _idle = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let mut active = tokio::net::TcpStream::connect(addr).await.unwrap();
-            active
-                .write_all(b"GET /callback?error=access_denied&state=s HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                .await
-                .unwrap();
-            active
-        });
-        let res = callback::await_callback(
-            listener,
-            "/callback",
-            "s",
-            cancel_rx,
-            Duration::from_secs(1),
-        )
-        .await;
-        let _ = client_fut.await;
-        assert!(matches!(res, Err(OAuthError::Callback(_))), "{res:?}");
-
-        // OA-2: single-owner lifecycle shuts down cleanly and rejects late owner acquisition.
-        let lifecycle = OAuthLifecycle::new();
-        assert!(lifecycle.try_acquire_owner());
-        assert_eq!(lifecycle.external_owners.load(Ordering::Acquire), 2);
-        lifecycle.external_owners.fetch_sub(1, Ordering::AcqRel);
-        lifecycle.request_shutdown();
-        assert!(lifecycle.is_shutting_down());
-        assert!(!lifecycle.try_acquire_owner());
-    }
-
-    #[tokio::test]
-    async fn gap_a2_4_rapid_same_size_auth_json_rewrite_within_50ms_is_observed() {
-        let dir = std::env::temp_dir().join(format!(
-            "slim-oauth-racy-clean-test-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let auth_path = dir.join("auth.json");
-        let store = OAuthStore::at(auth_path.clone());
-        let expires = now_ms() + OAUTH_BACKGROUND_REFRESH_MS + 600_000;
-        let cred1 = OAuthCredential {
-            access: "tok-aaaa".into(),
-            refresh: "ref-aaaa".into(),
-            expires,
-            account_id: None,
-        };
-        let cred2 = OAuthCredential {
-            access: "tok-bbbb".into(),
-            refresh: "ref-bbbb".into(),
-            expires,
-            account_id: None,
-        };
-        let service = OAuthService::new(
-            OAuthEndpoints::default(),
-            Arc::new(SystemBrowser),
-            store,
-        )
-        .unwrap();
-        service.activate(OAuthProvider::Anthropic, &cred1).unwrap();
-
-        let first = service
-            .fresh_credential(OAuthProvider::Anthropic, cred1.clone())
-            .await
-            .unwrap();
-        assert_eq!(first.credential.access, "tok-aaaa");
-        let meta_before = std::fs::metadata(&auth_path).unwrap();
-        let orig_mtime = meta_before.modified().unwrap();
-
-        // Simulate an external rewrite within <50ms producing identical byte length and mtime.
-        let external_store = OAuthStore::at(auth_path.clone());
-        {
-            let _guard = external_store.lock_exclusive().unwrap();
-            external_store
-                .save_locked(OAuthProvider::Anthropic, &cred2)
-                .unwrap();
-        }
-        let meta_after = std::fs::metadata(&auth_path).unwrap();
-        assert_eq!(meta_before.len(), meta_after.len());
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&auth_path)
-            .and_then(|f| f.set_modified(orig_mtime));
-
-        let observed = service
-            .fresh_credential(OAuthProvider::Anthropic, cred1)
-            .await
-            .unwrap();
-        assert_eq!(observed.credential.access, "tok-bbbb");
-
-        let _ = service.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}

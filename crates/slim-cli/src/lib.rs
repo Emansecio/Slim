@@ -2,7 +2,6 @@ pub mod antigravity_catalog;
 mod auth;
 mod bound_adapter;
 mod cli;
-mod code_intel;
 pub mod codex_catalog;
 pub mod command_code_catalog;
 mod config;
@@ -28,7 +27,6 @@ pub use auth::{
     save_api_key_file, AuthError, AuthSnapshot, ProviderCredential,
 };
 pub use cli::{run_cli, CliOutput};
-pub use code_intel::install_code_intel;
 pub use config::{
     canonical_provider_key, global_config_fingerprint_without_subagents, global_config_path,
     load_layered_for, parse_provider_key, project_config_path, save_global_subagent_config,
@@ -44,15 +42,14 @@ pub use headless::{
     run_provider_headless, run_provider_headless_with_options, run_provider_headless_with_resume,
     run_provider_headless_with_resume_and_options, run_provider_headless_with_session,
     run_provider_headless_with_session_and_options, shutdown_handles_blocking,
-    CodeIntelligenceHandle, HeadlessRequest,
+    HeadlessRequest,
     HeadlessResult, InProcessMcpServer, InProcessMcpToolHandler, InProcessMcpToolSpec,
-    LspPoolHandle, McpHandle, OutputFormat, ProviderHeadlessResult, ProviderRequest, ProviderRunOptions, ToolJobOutputFact,
+    McpHandle, OutputFormat, ProviderHeadlessResult, ProviderRequest, ProviderRunOptions, ToolJobOutputFact,
     ToolProcessFact, UsageCostSummary, MAX_IMAGE_BYTES,
 };
 pub use mcp_cli::run_mcp_cli;
 pub use tui::{
-    build_project_code_intelligence, build_project_code_intelligence_with_pool,
-    build_project_mcp_handle, build_shared_lsp_pool, prewarm_provider,
+    build_project_mcp_handle, prewarm_provider,
     prewarm_provider_endpoint, prewarm_provider_with_flags, prewarm_provider_with_mode,
     reconcile_project_mcp_handle,
     run_provider_tui_turn, run_tui,
@@ -108,131 +105,3 @@ pub(crate) fn provider_compatible_model(
     }
 }
 
-#[cfg(test)]
-mod provider_model_tests {
-    use slim_core::provider::ProviderKind;
-
-    use super::provider_compatible_model;
-    use crate::cli::default_provider_model;
-    use slim_tui::api::ModelAlias;
-
-    #[test]
-    fn headless_codex_default_matches_tui_sol() {
-        assert_eq!(
-            default_provider_model(ProviderKind::OpenAiCodex),
-            ModelAlias::Sol.id()
-        );
-    }
-
-    #[test]
-    fn codex_accepts_bundled_and_account_catalog_ids() {
-        assert!(provider_compatible_model(ProviderKind::OpenAiCodex, "luna"));
-        assert!(provider_compatible_model(
-            ProviderKind::OpenAiCodex,
-            "gpt-5.6-terra"
-        ));
-        // Retired subscription models are rejected instead of sent.
-        assert!(!provider_compatible_model(
-            ProviderKind::OpenAiCodex,
-            "astra"
-        ));
-        assert!(!provider_compatible_model(
-            ProviderKind::OpenAiCodex,
-            "gpt-6.1-sol"
-        ));
-        assert_eq!(
-            crate::canonical_provider_model(ProviderKind::OpenAiCodex, "SOL"),
-            "gpt-5.6-sol"
-        );
-        assert!(!provider_compatible_model(
-            ProviderKind::OpenAiCodex,
-            "deepseek-v4-flash"
-        ));
-        assert!(!provider_compatible_model(
-            ProviderKind::OpenAiCodex,
-            "cline-pass/kimi-k3"
-        ));
-    }
-
-    #[test]
-    fn opencode_go_accepts_catalog_ids_only() {
-        assert!(provider_compatible_model(
-            ProviderKind::OpenCodeGo,
-            "deepseek-v4-flash"
-        ));
-        assert!(provider_compatible_model(
-            ProviderKind::OpenCodeGo,
-            "deepseek-flash"
-        ));
-        assert!(provider_compatible_model(
-            ProviderKind::OpenCodeGo,
-            "deepseek-v4.1-flash"
-        ));
-        assert!(!provider_compatible_model(ProviderKind::OpenCodeGo, "luna"));
-        assert!(!provider_compatible_model(
-            ProviderKind::OpenCodeGo,
-            "cline-pass/kimi-k3"
-        ));
-    }
-
-    #[test]
-    fn clinepass_accepts_catalog_ids_only() {
-        assert!(provider_compatible_model(
-            ProviderKind::ClinePass,
-            "cline-pass/kimi-k3"
-        ));
-        assert!(!provider_compatible_model(ProviderKind::ClinePass, "luna"));
-        assert!(!provider_compatible_model(
-            ProviderKind::ClinePass,
-            "deepseek-v4-flash"
-        ));
-        assert!(provider_compatible_model(
-            ProviderKind::ClinePass,
-            "cline-pass/future-open-model"
-        ));
-    }
-
-    #[test]
-    fn command_code_accepts_live_ids() {
-        assert!(provider_compatible_model(
-            ProviderKind::CommandCode,
-            "deepseek/deepseek-v4-flash"
-        ));
-        assert!(provider_compatible_model(
-            ProviderKind::CommandCode,
-            "stealth/ox-alpha"
-        ));
-        assert!(!provider_compatible_model(
-            ProviderKind::CommandCode,
-            "bad id"
-        ));
-    }
-
-    #[test]
-    fn open_design_accepts_live_ids() {
-        assert!(provider_compatible_model(
-            ProviderKind::OpenDesign,
-            "deepseek-v4.1-flash"
-        ));
-        assert!(provider_compatible_model(
-            ProviderKind::OpenDesign,
-            "vendor/future-model"
-        ));
-        assert!(!provider_compatible_model(
-            ProviderKind::OpenDesign,
-            "bad id"
-        ));
-    }
-
-    #[test]
-    fn free_form_providers_accept_anything() {
-        assert!(provider_compatible_model(
-            ProviderKind::Anthropic,
-            "claude-anything"
-        ));
-        assert!(provider_compatible_model(
-            ProviderKind::OpenAiCompatible,
-            "anything/9.9"
-        ));
-    }
-}

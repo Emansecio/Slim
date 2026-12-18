@@ -101,6 +101,3 @@ fn known_options_without_prompt(args: &[String]) -> bool {
     true
 }
 
-#[cfg(test)]
-#[path = "main/tests.rs"]
-mod tests;

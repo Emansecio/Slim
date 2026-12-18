@@ -12,8 +12,8 @@ Harness de coding agent em Rust (`crates/slim-core`, `crates/slim-cli`, `crates/
 ## Testes, build e lint
 
 - **Mudança só documental:** não rode testes.
-- **Mudança de código:** rode apenas o teste focado que cobre o comportamento alterado (`cargo test -p <crate> --lib <módulo>` ou `cargo test -p <crate> --test <arquivo> <filtro>`, localizado via `rg -l '<símbolo>' crates tests`) e `cargo check`/`cargo clippy` nos crates afetados. Adicione testes de regressão para bugs corrigidos e comportamento novo.
-- **Gates pesados só sob pedido explícito:** suíte completa do crate, `cargo test --workspace`, `./refresh-slim.sh --test`, `e2e_v1`, `e2e_offline`, `smoke_workspace`, `real_*` e `--ignored` (exceto `visual_snapshots` em mudanças visuais).
+- **Mudança de código:** rode SOMENTE os testes diretamente referentes à alteração (`cargo test -p <crate> --lib <módulo/teste>` ou `cargo test -p <crate> --test <arquivo> <filtro>`, localizado via `rg -l '<símbolo>' crates tests`). Nunca rode suítes de outros módulos/provedores ou `cargo check --tests` amplo sem pedido explícito. Adicione teste de regressão focado para bugs corrigidos e comportamento novo.
+- **Gates pesados só sob pedido explícito:** suíte completa do crate/módulo amplo, `cargo test --workspace`, `cargo check --tests` em múltiplos crates, `./refresh-slim.sh --test`, `e2e_v1`, `e2e_offline`, `smoke_workspace`, `real_*` e `--ignored` (exceto `visual_snapshots` em mudanças visuais).
 - Mantenha um único processo Cargo por vez neste checkout e preserve `target/`.
 
 ## Verificação visual da TUI

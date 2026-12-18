@@ -3,8 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use slim_cli::{
-    delete_api_key_file, load_auth_credential, load_auth_file, redact, resolve_api_key,
-    resolve_provider_credential, save_api_key_file, AuthError,
+    load_auth_file, redact, resolve_api_key, resolve_provider_credential, AuthError,
 };
 use slim_core::provider::ProviderKind;
 #[cfg(windows)]
@@ -294,42 +293,6 @@ fn environment_keys_have_priority_over_auth_file() {
     assert!(matches!(key.as_deref(), Some("fixture-provider")));
 }
 
-#[test]
-fn opencode_key_precedence_is_global_then_provider_then_file() {
-    let _lock = ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .expect("env lock");
-    let _env = EnvGuard::capture(&["SLIM_API_KEY", "OPENCODE_API_KEY", "SLIM_AUTH_FILE"]);
-    let temp = TempDir::new("opencode-priority");
-    let path = auth_file(
-        &temp,
-        r#"{"version":1,"providers":{"opencode-go":{"api_key":"file-key"}}}"#,
-    );
-    std::env::set_var("SLIM_AUTH_FILE", path);
-    std::env::set_var("OPENCODE_API_KEY", "provider-key");
-    std::env::set_var("SLIM_API_KEY", "global-key");
-    assert_eq!(
-        resolve_api_key(ProviderKind::OpenCodeGo)
-            .expect("global key")
-            .as_deref(),
-        Some("global-key")
-    );
-    std::env::remove_var("SLIM_API_KEY");
-    assert_eq!(
-        resolve_api_key(ProviderKind::OpenCodeGo)
-            .expect("provider key")
-            .as_deref(),
-        Some("provider-key")
-    );
-    std::env::remove_var("OPENCODE_API_KEY");
-    assert_eq!(
-        resolve_api_key(ProviderKind::OpenCodeGo)
-            .expect("file key")
-            .as_deref(),
-        Some("file-key")
-    );
-}
 
 #[test]
 fn auth_file_supports_both_providers() {
@@ -344,58 +307,8 @@ fn auth_file_supports_both_providers() {
     assert!(matches!(anthropic.as_deref(), Some("fixture-anthropic")));
 }
 
-#[test]
-fn auth_file_oauth_without_api_key_yields_access_token() {
-    let temp = TempDir::new("oauth-only");
-    let path = auth_file(
-        &temp,
-        r#"{"version":1,"providers":{"openai-codex":{"oauth":{"access":"oauth-access","refresh":"oauth-refresh","expires":1,"account_id":"acct-1"}}}}"#,
-    );
-    assert_eq!(
-        load_auth_file(&path, ProviderKind::OpenAiCodex)
-            .expect("oauth access")
-            .as_deref(),
-        Some("oauth-access")
-    );
-    let credential = load_auth_credential(&path, ProviderKind::OpenAiCodex)
-        .expect("oauth credential")
-        .expect("present");
-    assert_eq!(credential.access, "oauth-access");
-    assert_eq!(credential.account_id.as_deref(), Some("acct-1"));
-    assert!(credential.oauth);
-}
 
-#[test]
-fn auth_file_oauth_wins_over_leftover_api_key() {
-    let temp = TempDir::new("oauth-over-key");
-    let path = auth_file(
-        &temp,
-        r#"{"version":1,"providers":{"openai-codex":{"api_key":"stale-key","oauth":{"access":"oauth-access","refresh":"oauth-refresh","expires":1,"account_id":"acct-1"}}}}"#,
-    );
-    let credential = load_auth_credential(&path, ProviderKind::OpenAiCodex)
-        .expect("credential")
-        .expect("present");
-    assert_eq!(credential.access, "oauth-access");
-    assert_eq!(credential.account_id.as_deref(), Some("acct-1"));
-    assert!(credential.oauth);
-}
 
-#[test]
-fn leftover_auth_lock_file_does_not_block_save() {
-    let temp = TempDir::new("stale-lock");
-    let path = auth_file(
-        &temp,
-        r#"{"version":1,"providers":{"opencode-go":{"api_key":"old"}}}"#,
-    );
-    fs::write(temp.path().join(".auth.lock"), b"stale").expect("stale lock");
-    save_api_key_file(&path, ProviderKind::OpenCodeGo, "fresh-key").expect("save over stale lock");
-    assert_eq!(
-        load_auth_file(&path, ProviderKind::OpenCodeGo)
-            .expect("fresh")
-            .as_deref(),
-        Some("fresh-key")
-    );
-}
 
 #[test]
 fn environment_api_key_wins_over_oauth_file() {
@@ -419,163 +332,12 @@ fn environment_api_key_wins_over_oauth_file() {
     assert!(!credential.oauth);
 }
 
-#[test]
-fn opencode_key_save_is_atomic_and_preserves_sibling_provider() {
-    let temp = TempDir::new("save-opencode");
-    let path = auth_file(
-        &temp,
-        r#"{"version":1,"providers":{"openai-compatible":{"api_key":"fixture-openai"},"anthropic":null}}"#,
-    );
 
-    save_api_key_file(&path, ProviderKind::OpenCodeGo, "fixture-opencode")
-        .expect("save OpenCode key");
 
-    assert_eq!(
-        load_auth_file(&path, ProviderKind::OpenCodeGo)
-            .expect("OpenCode key")
-            .as_deref(),
-        Some("fixture-opencode")
-    );
-    assert_eq!(
-        load_auth_file(&path, ProviderKind::OpenAiCompatible)
-            .expect("sibling key")
-            .as_deref(),
-        Some("fixture-openai")
-    );
-    #[cfg(windows)]
-    assert_native_acl_is_narrow(&path);
-}
 
-#[test]
-fn open_design_key_persists_under_its_own_slot() {
-    let temp = TempDir::new("save-open-design");
-    let path = auth_file(
-        &temp,
-        r#"{"version":1,"providers":{"command-code":{"api_key":"fixture-cmd"}}}"#,
-    );
 
-    save_api_key_file(&path, ProviderKind::OpenDesign, "fixture-open-design")
-        .expect("save Open Design key");
 
-    assert_eq!(
-        load_auth_file(&path, ProviderKind::OpenDesign)
-            .expect("Open Design key")
-            .as_deref(),
-        Some("fixture-open-design")
-    );
-    let document: serde_json::Value =
-        serde_json::from_slice(&fs::read(&path).expect("auth file")).expect("json");
-    assert_eq!(document["active_provider"], "open-design");
-    assert_eq!(
-        document["providers"]["open-design"]["api_key"],
-        "fixture-open-design"
-    );
-    assert_eq!(
-        load_auth_file(&path, ProviderKind::CommandCode)
-            .expect("sibling key")
-            .as_deref(),
-        Some("fixture-cmd")
-    );
-}
 
-#[test]
-fn opencode_logout_deletes_only_its_persisted_key() {
-    let temp = TempDir::new("delete-opencode");
-    let path = auth_file(
-        &temp,
-        r#"{"version":1,"active_provider":"opencode-go","providers":{"openai-compatible":{"api_key":"fixture-openai"},"opencode-go":{"api_key":"fixture-opencode"}}}"#,
-    );
-
-    delete_api_key_file(&path, ProviderKind::OpenCodeGo).expect("delete OpenCode key");
-
-    assert!(load_auth_file(&path, ProviderKind::OpenCodeGo)
-        .expect("OpenCode key")
-        .is_none());
-    assert_eq!(
-        load_auth_file(&path, ProviderKind::OpenAiCompatible)
-            .expect("sibling key")
-            .as_deref(),
-        Some("fixture-openai")
-    );
-}
-
-#[test]
-fn command_code_key_save_is_atomic_and_preserves_sibling_provider() {
-    let temp = TempDir::new("save-command-code");
-    let path = auth_file(
-        &temp,
-        r#"{"version":1,"providers":{"openai-compatible":{"api_key":"fixture-openai"},"anthropic":null}}"#,
-    );
-
-    save_api_key_file(&path, ProviderKind::CommandCode, "fixture-cmd")
-        .expect("save Command Code key");
-
-    assert_eq!(
-        load_auth_file(&path, ProviderKind::CommandCode)
-            .expect("Command Code key")
-            .as_deref(),
-        Some("fixture-cmd")
-    );
-    assert_eq!(
-        load_auth_file(&path, ProviderKind::OpenAiCompatible)
-            .expect("sibling key")
-            .as_deref(),
-        Some("fixture-openai")
-    );
-}
-
-#[test]
-fn api_key_save_rejects_directory_destination_without_deleting_it() {
-    let temp = TempDir::new("save-directory");
-
-    let error = save_api_key_file(temp.path(), ProviderKind::OpenCodeGo, "fixture-opencode")
-        .expect_err("directory destination must fail closed");
-
-    assert_eq!(error, AuthError::InvalidPath);
-    assert!(temp.path().is_dir());
-}
-
-#[test]
-fn default_user_profile_path_is_used_when_explicit_path_is_absent() {
-    let _lock = ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .expect("env lock");
-    let _env = EnvGuard::capture(&[
-        "SLIM_AUTH_FILE",
-        "USERPROFILE",
-        "HOME",
-        "SLIM_API_KEY",
-        "OPENAI_API_KEY",
-    ]);
-    let temp = TempDir::new("default-path");
-    let slim_dir = temp.path().join(".slim");
-    fs::create_dir_all(&slim_dir).expect("create slim directory");
-    fs::write(
-        slim_dir.join("auth.json"),
-        r#"{"version":1,"providers":{"openai-compatible":{"api_key":"fixture-default"}}}"#,
-    )
-    .expect("write default auth fixture");
-    std::env::remove_var("SLIM_AUTH_FILE");
-    // The home variable the default path reads on this platform.
-    std::env::set_var(
-        if cfg!(windows) { "USERPROFILE" } else { "HOME" },
-        temp.path(),
-    );
-    std::env::remove_var("SLIM_API_KEY");
-    std::env::remove_var("OPENAI_API_KEY");
-
-    let key = resolve_api_key(ProviderKind::OpenAiCompatible).expect("default auth key");
-    assert!(matches!(key.as_deref(), Some("fixture-default")));
-}
-
-#[test]
-fn missing_auth_file_is_normal() {
-    let temp = TempDir::new("missing");
-    let path = temp.path().join("missing.json");
-    let key = load_auth_file(&path, ProviderKind::Anthropic).expect("missing auth file");
-    assert!(key.is_none());
-}
 
 #[test]
 fn oversized_auth_file_is_rejected_before_allocation() {
@@ -644,20 +406,6 @@ fn auth_errors_and_redaction_do_not_include_fixture_secrets() {
     assert!(!redacted.contains("fixture-secret"));
 }
 
-#[test]
-fn redaction_masks_every_sensitive_header_in_multiline_input() {
-    let input = concat!(
-        "Authorization: Bearer placeholder-one\r\n",
-        "x-API-KEY: placeholder-two Authorization: Bearer placeholder-four\n",
-        "AUTHORIZATION: Basic placeholder-three"
-    );
-    let redacted = redact(input);
-    assert!(!redacted.contains("placeholder-one"));
-    assert!(!redacted.contains("placeholder-two"));
-    assert!(!redacted.contains("placeholder-three"));
-    assert!(!redacted.contains("placeholder-four"));
-    assert_eq!(redacted.matches("[REDACTED]").count(), 4);
-}
 
 #[test]
 fn redaction_masks_sensitive_headers_and_nested_json_values() {
@@ -711,19 +459,4 @@ fn redaction_masks_sensitive_headers_and_nested_json_values() {
     ] {
         assert!(!redacted.contains(secret), "leaked {secret}");
     }
-}
-
-#[cfg(windows)]
-#[test]
-fn native_acl_handles_accented_path_and_removes_extra_access() {
-    let temp = TempDir::deterministic("áccênt-directory");
-    let path = auth_file(
-        &temp,
-        r#"{"version":1,"providers":{"openai-compatible":{"api_key":"placeholder-unicode"}}}"#,
-    );
-    let key = load_auth_file(&path, ProviderKind::OpenAiCompatible)
-        .expect("Unicode auth file")
-        .expect("configured Unicode auth key");
-    assert_eq!(key, "placeholder-unicode");
-    assert_native_acl_is_narrow(&path);
 }

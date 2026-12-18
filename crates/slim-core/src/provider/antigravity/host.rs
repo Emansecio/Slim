@@ -133,6 +133,14 @@ struct Conversation {
     /// Whether the previous prompt on this live ACP session completed cleanly
     /// (`TurnEvent::Done(Ok)`), so `agy` already holds its own assistant reply.
     last_completed_cleanly: bool,
+    /// Number of runtime steps served within the currently open `session/prompt`
+    /// (`1` on the initial prompt, incremented on each parked-tool resume).
+    /// When `> 1`, ACP `result.usage` is cumulative across all internal calls.
+    prompt_steps: u32,
+    /// Number of `usage_update` notifications with `used > 0` observed during
+    /// the currently open `session/prompt`. If `> 1` even on step 1 (e.g.
+    /// `agy`-internal tools/retries), `result.usage` is also cumulative.
+    prompt_usage_updates: u32,
     last_used: Instant,
 }
 
@@ -179,6 +187,8 @@ impl Conversation {
             prompt: None,
             parked: HashMap::new(),
             last_completed_cleanly: false,
+            prompt_steps: 0,
+            prompt_usage_updates: 0,
             last_used: Instant::now(),
         };
         conversation.adopt_config(&created);
@@ -274,8 +284,13 @@ impl Conversation {
             return true;
         };
         self.last_completed_cleanly = false;
+        self.prompt_steps = 0;
+        self.prompt_usage_updates = 0;
         self.skip_parked_calls();
-        let mut settled = !matches!(response.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        let mut settled = !matches!(
+            response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
         if !settled {
             self.server
                 .notify("session/cancel", json!({ "sessionId": self.session_id }));
@@ -331,7 +346,9 @@ fn spare_slot_key(account_key: &str, cwd: &Path) -> (String, PathBuf) {
     (account_key.to_owned(), canonical_cwd(cwd))
 }
 
-fn take_idle_slots(map: &mut HashMap<impl Eq + std::hash::Hash, ConversationSlot>) -> Vec<ConversationSlot> {
+fn take_idle_slots(
+    map: &mut HashMap<impl Eq + std::hash::Hash, ConversationSlot>,
+) -> Vec<ConversationSlot> {
     let mut evicted = Vec::new();
     map.retain(|_, slot| {
         if Arc::strong_count(slot) > 1 {
@@ -424,7 +441,10 @@ fn conversation_slot(key: &str) -> ConversationSlot {
                     })
             });
         }
-        (Arc::clone(pool.conversations.entry(key.to_owned()).or_default()), evicted)
+        (
+            Arc::clone(pool.conversations.entry(key.to_owned()).or_default()),
+            evicted,
+        )
     };
     drop(evicted);
     slot
@@ -518,10 +538,12 @@ async fn server_with_tools(
     if no_tools {
         if let Some(server) = servers
             .iter()
-            .find(|s| matches_cred(s))
+            .find(|s| matches_cred(s) && !s.is_swapping_tools())
         {
             let guard = server.begin_attach();
+            if !server.is_swapping_tools() {
             return Ok((Arc::clone(server), None, guard));
+        }
         }
     } else if let Some(server) = servers
         .iter()
@@ -536,8 +558,7 @@ async fn server_with_tools(
         if !matches_cred(&s) {
             return None;
         }
-        s.try_begin_tool_swap(own_session)
-            .map(|guard| (s, guard))
+        s.try_begin_tool_swap(own_session).map(|guard| (s, guard))
     }) {
         server.set_tools(tools.to_vec(), tools_key.to_owned()).await;
         let guard = server.begin_attach();
@@ -637,7 +658,10 @@ async fn attach(
     // fresh on the target server instead.
     if let Some(mut moving) = slot.take_if(|c| !Arc::ptr_eq(&c.server, &server)) {
         if !moving.delivered.is_empty()
-            && moving.move_to(Arc::clone(&server), session_cwd).await.is_ok()
+            && moving
+                .move_to(Arc::clone(&server), session_cwd)
+                .await
+                .is_ok()
         {
             *slot = Some(moving);
         }
@@ -666,7 +690,10 @@ fn extends(messages: &[u64], delivered: &[u64]) -> bool {
 }
 
 pub(crate) fn message_id_from_value(message: &Value) -> u64 {
-    let role = message.get("role").and_then(Value::as_str).unwrap_or("user");
+    let role = message
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("user");
     let field = |name| message.get(name).and_then(Value::as_str);
     let mut hasher = DefaultHasher::new();
     role.hash(&mut hasher);
@@ -699,6 +726,13 @@ fn transport_error(message: String) -> ProviderError {
     }
 }
 
+fn retryable_transport_error(message: String) -> ProviderError {
+    ProviderError::Transport {
+        safe_to_retry: true,
+        message,
+    }
+}
+
 /// Runs one Slim runtime turn over `agy acp`, streaming `ProviderEvent`s into `events_tx`.
 pub async fn run_acp_step(
     client: &Client,
@@ -708,7 +742,7 @@ pub async fn run_acp_step(
     let started = Instant::now();
     let account = Account::stage_async(&input.credential)
         .await
-        .map_err(transport_error)?;
+        .map_err(retryable_transport_error)?;
     let shared;
     let mut held;
     let mut throwaway = None;
@@ -734,11 +768,15 @@ pub async fn run_acp_step(
         claimed_spare,
     )
     .await;
-    if result.is_err() {
+    if let Err(err) = &result {
         if let Some(failed) = slot.take() {
-            // A process started with an older credential may hold a token it
-            // could not renew: stop handing it new sessions.
-            if failed.server.credential_version != account.credential_version {
+            let should_evict = failed.server.credential_version != account.credential_version
+                || !failed.server.is_alive()
+                || matches!(
+                    err,
+                    ProviderError::Transport { .. } | ProviderError::Http { status: 401, .. }
+                );
+            if should_evict {
                 pool()
                     .servers
                     .retain(|server| !Arc::ptr_eq(server, &failed.server));
@@ -827,6 +865,7 @@ async fn run_step(
             let prev_delivered = conversation.delivered.len();
             let dev_notes = collect_trailing_developer_notes(&input.messages, prev_delivered);
             conversation.deliver_parked_results(&input.messages, &dev_notes);
+            conversation.prompt_steps = conversation.prompt_steps.saturating_add(1);
             resumed = true;
         } else if !conversation.parked.is_empty() {
             // The runtime concluded early (e.g. Code Mode `finish(answer)`) or
@@ -845,13 +884,13 @@ async fn run_step(
     if !resumed {
         attach(client, account, input, message_ids, slot)
             .await
-            .map_err(transport_error)?;
+            .map_err(retryable_transport_error)?;
     }
     let conversation = slot.as_mut().expect("conversation attached");
     if !resumed {
         configure_session(conversation, &input.model, input.effort.as_deref())
             .await
-            .map_err(transport_error)?;
+            .map_err(retryable_transport_error)?;
         // A new session gets the system prompt and the whole transcript; a
         // live one only what Slim added since (without re-echoing the reply
         // `agy` already generated and stored in its native ACP history).
@@ -859,13 +898,18 @@ async fn run_step(
         let system = (first_prompt && !input.system_prompt.trim().is_empty())
             .then(|| input.system_prompt.clone());
         let raw_delta = &input.messages[conversation.delivered.len()..];
-        let delta = live_session_delta(raw_delta, !first_prompt && conversation.last_completed_cleanly);
+        let delta = live_session_delta(
+            raw_delta,
+            !first_prompt && conversation.last_completed_cleanly,
+        );
         let text = format_transcript(delta);
         let delta_images: Vec<(String, String)> = delta
             .iter()
             .flat_map(|m| extract_message_images(m.as_ref()))
             .collect();
         conversation.last_completed_cleanly = false;
+        conversation.prompt_steps = 1;
+        conversation.prompt_usage_updates = 0;
         let response = conversation
             .server
             .request(
@@ -913,6 +957,8 @@ async fn run_step(
     cancel.armed = false;
     if result.is_ok() && conversation.prompt.is_none() {
         conversation.last_completed_cleanly = true;
+        conversation.prompt_steps = 0;
+        conversation.prompt_usage_updates = 0;
     }
     result
 }
@@ -1017,10 +1063,12 @@ async fn drive_turn(
     resumed: bool,
 ) -> Result<bool, ProviderError> {
     let serial_flag = conversation.server.serial_dispatch_flag();
+    let cumulative_usage = conversation.prompt_steps > 1;
     let Conversation {
         streams,
         prompt,
         parked,
+        prompt_usage_updates,
         ..
     } = conversation;
     drive_turn_streams_with_serial(
@@ -1030,6 +1078,8 @@ async fn drive_turn(
         events_tx,
         started,
         resumed,
+        cumulative_usage,
+        prompt_usage_updates,
         Some(serial_flag),
     )
     .await
@@ -1044,7 +1094,19 @@ async fn drive_turn_streams(
     started: Instant,
     resumed: bool,
 ) -> Result<bool, ProviderError> {
-    drive_turn_streams_with_serial(streams, prompt, parked, events_tx, started, resumed, None).await
+    let mut usage_updates = 0u32;
+    drive_turn_streams_with_serial(
+        streams,
+        prompt,
+        parked,
+        events_tx,
+        started,
+        resumed,
+        resumed,
+        &mut usage_updates,
+        None,
+    )
+    .await
 }
 
 async fn drive_turn_streams_with_serial(
@@ -1054,16 +1116,22 @@ async fn drive_turn_streams_with_serial(
     events_tx: &UnboundedSender<ProviderEvent>,
     started: Instant,
     resumed: bool,
+    cumulative_usage: bool,
+    prompt_usage_updates: &mut u32,
     serial_flag: Option<&AtomicBool>,
 ) -> Result<bool, ProviderError> {
     let Some(response) = prompt.as_mut() else {
-        return Err(transport_error("Antigravity CLI has no prompt in flight".into()));
+        return Err(transport_error(
+            "Antigravity CLI has no prompt in flight".into(),
+        ));
     };
     let mut output = TurnOutput {
         events: events_tx,
         emitted_any: false,
         in_reasoning: false,
         text_tail: String::new(),
+        leading_text: String::new(),
+        cumulative_usage,
     };
     let mut awaiting_first_byte = true;
     let mut saw_inference_activity = false;
@@ -1175,8 +1243,15 @@ async fn drive_turn_streams_with_serial(
                     saw_inference_activity = true;
                 }
                 if kind == "usage_update" {
-                    if let Some((breakdown, _, _)) = extract_update_usage(&update) {
-                        let _ = events_tx.send(ProviderEvent::UsageBreakdown { usage: breakdown });
+                    if let Some((used_tokens, window_tokens)) = extract_acp_context_usage(&update) {
+                        *prompt_usage_updates = prompt_usage_updates.saturating_add(1);
+                        if *prompt_usage_updates > 1 {
+                            output.cumulative_usage = true;
+                        }
+                        let _ = events_tx.send(ProviderEvent::ContextUsage {
+                            used_tokens,
+                            window_tokens,
+                        });
                     }
                     let _ = events_tx.send(ProviderEvent::Heartbeat);
                     continue;
@@ -1226,6 +1301,12 @@ struct TurnOutput<'a> {
     in_reasoning: bool,
     /// Tail of the reply, where `agy` prints quota notices.
     text_tail: String,
+    /// Leading prefix of the reply (up to 512 bytes), where `agy` prints
+    /// executor/safety error banners instead of failing the RPC.
+    leading_text: String,
+    /// Whether this `session/prompt` spanned multiple internal steps (`> 1`),
+    /// making `result.usage` cumulative billing rather than context occupancy.
+    cumulative_usage: bool,
 }
 
 impl TurnOutput<'_> {
@@ -1259,6 +1340,14 @@ impl TurnOutput<'_> {
         if let Some(err) = quota_notice_error(&line_probe) {
             return Err(err);
         }
+        if self.leading_text.len() < 512 {
+            let remaining = 512 - self.leading_text.len();
+            let take = text.floor_char_boundary(remaining.min(text.len()));
+            self.leading_text.push_str(&text[..take]);
+        }
+        if let Some(err) = executor_notice_error(&self.leading_text) {
+            return Err(err);
+        }
         self.text_tail.push_str(&text);
         if self.text_tail.len() > 2048 {
             let cut = self.text_tail.len() - 1024;
@@ -1285,10 +1374,25 @@ impl TurnOutput<'_> {
     fn finish(mut self, result: RpcResult) -> Result<bool, ProviderError> {
         self.end_reasoning();
         let result = result.map_err(|message| {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("authentication required")
+                || lower.contains("unauthenticated")
+                || lower.contains("not logged in")
+                || lower.contains("unauthorized")
+            {
+                return ProviderError::Http {
+                    status: 401,
+                    retry_after: None,
+                    message,
+                };
+            }
             quota_error_from_rpc(&message).unwrap_or(ProviderError::Remote { message })
         })?;
         if let Some(rate) = quota_notice_error(&self.text_tail) {
             return Err(rate);
+        }
+        if let Some(exec_err) = executor_notice_error(&self.leading_text) {
+            return Err(exec_err);
         }
         // Slim cancels by dropping the step, so nobody is left to read a
         // cancelled outcome: here it means `agy` gave the turn up by itself.
@@ -1299,6 +1403,11 @@ impl TurnOutput<'_> {
             });
         }
         if let Some((breakdown, input_tokens, output_tokens)) = extract_prompt_usage(&result) {
+            if self.cumulative_usage {
+                let _ = self
+                    .events
+                    .send(ProviderEvent::CumulativeUsage { usage: breakdown });
+            } else {
             let _ = self
                 .events
                 .send(ProviderEvent::UsageBreakdown { usage: breakdown });
@@ -1307,6 +1416,7 @@ impl TurnOutput<'_> {
                 output_tokens,
             });
         }
+        }
         let _ = self.events.send(ProviderEvent::Stopped {
             reason: "stop".into(),
         });
@@ -1314,11 +1424,18 @@ impl TurnOutput<'_> {
     }
 }
 
-fn extract_update_usage(update: &Value) -> Option<(UsageBreakdown, u64, u64)> {
-    extract_prompt_usage(update).or_else(|| {
-        let wrapped = json!({ "usage": update });
-        extract_prompt_usage(&wrapped)
-    })
+/// Extracts active context-window occupancy (`used`, optional `size`) from an
+/// ACP `session/update` (`sessionUpdate == "usage_update"`).
+pub(crate) fn extract_acp_context_usage(update: &Value) -> Option<(u64, Option<u64>)> {
+    let used = update.get("used").and_then(Value::as_u64)?;
+    if used == 0 {
+        return None;
+    }
+    let size = update
+        .get("size")
+        .and_then(Value::as_u64)
+        .filter(|&s| s > 0);
+    Some((used, size))
 }
 
 fn extract_prompt_usage(result: &Value) -> Option<(UsageBreakdown, u64, u64)> {
@@ -1401,6 +1518,7 @@ pub async fn probe_antigravity_models(
         if let Some(advertised) = existing.advertised_models() {
             return Ok(collapse_advertised_models(&advertised));
         }
+        let _guard = existing.begin_attach();
         let session = Conversation::open(existing, &cwd).await?;
         let advertised = session.advertised_models.clone().unwrap_or_default();
         return Ok(collapse_advertised_models(&advertised));
@@ -1419,6 +1537,7 @@ pub async fn probe_antigravity_models(
     if let Some(advertised) = server.advertised_models() {
         return Ok(collapse_advertised_models(&advertised));
     }
+    let _guard = server.begin_attach();
     let session = Conversation::open(server, &cwd).await?;
     let advertised = session.advertised_models.clone().unwrap_or_default();
     let spare = spare_slot(&account.key, &cwd);
@@ -1594,7 +1713,30 @@ pub fn quota_notice_error(text: &str) -> Option<ProviderError> {
     None
 }
 
-pub(crate) fn extract_config_option_values(payload: &Value, config_id: &str) -> Option<Vec<String>> {
+/// Detects `agy` agent-executor / content-safety error banners streamed as
+/// `agent_message_chunk` with `stopReason: "end_turn"` (e.g. during `/compact`),
+/// only when the reply itself starts with the warning banner so ordinary text
+/// quoting the phrase never false-positives.
+pub fn executor_notice_error(leading_text: &str) -> Option<ProviderError> {
+    let trimmed = leading_text.trim_start();
+    let has_warning_prefix =
+        trimmed.starts_with('⚠') || trimmed.starts_with("agent executor error:");
+    if !has_warning_prefix {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_executor_error = lower.contains("agent executor error:")
+        || lower.contains("blocked by content safety filters")
+        || lower.contains("prohibited use policy");
+    is_executor_error.then(|| ProviderError::Remote {
+        message: format!("Antigravity CLI executor error: {}", trimmed.trim()),
+    })
+}
+
+pub(crate) fn extract_config_option_values(
+    payload: &Value,
+    config_id: &str,
+) -> Option<Vec<String>> {
     let options = payload.get("configOptions")?.as_array()?;
     let opt = options
         .iter()
@@ -1632,9 +1774,7 @@ fn collapse_advertised_models(advertised: &[String]) -> Vec<AntigravityCatalogEn
             }
         } else {
             let known = super::antigravity_model(base);
-            let mut levels: Vec<String> = effort
-                .map(|e| vec![e.to_owned()])
-                .unwrap_or_else(|| {
+            let mut levels: Vec<String> = effort.map(|e| vec![e.to_owned()]).unwrap_or_else(|| {
                     known.map_or_else(
                         || vec!["low".into(), "medium".into(), "high".into()],
                         |m| m.reasoning_levels.iter().map(|s| (*s).to_owned()).collect(),
@@ -1646,7 +1786,8 @@ fn collapse_advertised_models(advertised: &[String]) -> Vec<AntigravityCatalogEn
             index.insert(base.to_owned(), out.len());
             out.push(AntigravityCatalogEntry {
                 id: base.to_owned(),
-                display_name: known.map_or_else(|| prettify_model_id(base), |m| m.display_name.to_owned()),
+                display_name: known
+                    .map_or_else(|| prettify_model_id(base), |m| m.display_name.to_owned()),
                 context_window: known.map_or(200_000, |m: &AntigravityModel| m.context_window),
                 max_output_tokens: known.map_or(64_000, |m: &AntigravityModel| m.max_output_tokens),
                 reasoning_levels: levels,
@@ -1686,7 +1827,10 @@ fn extract_update_text(update: &Value) -> Option<String> {
     {
         return Some(text.to_owned());
     }
-    update.get("text").and_then(Value::as_str).map(str::to_owned)
+    update
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 /// Safe byte ceiling for a reconstructed transcript sent in a single `session/prompt`.
@@ -1712,7 +1856,10 @@ fn trailing_tool_messages<T: Borrow<Value>>(messages: &[T]) -> impl Iterator<Ite
         .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
 }
 
-fn collect_trailing_developer_notes(messages: &[Arc<Value>], already_delivered: usize) -> Vec<String> {
+fn collect_trailing_developer_notes(
+    messages: &[Arc<Value>],
+    already_delivered: usize,
+) -> Vec<String> {
     let mut notes = Vec::new();
     for (idx, msg) in messages.iter().enumerate().rev() {
         let role = msg.get("role").and_then(Value::as_str);
@@ -1809,8 +1956,8 @@ pub(crate) fn format_transcript<T: Borrow<Value>>(messages: &[T]) -> String {
         return String::new();
     }
 
-    let total_bytes: usize = entries.iter().map(String::len).sum::<usize>()
-        + entries.len().saturating_sub(1) * 2;
+    let total_bytes: usize =
+        entries.iter().map(String::len).sum::<usize>() + entries.len().saturating_sub(1) * 2;
     if total_bytes <= MAX_TRANSCRIPT_BYTES {
         return entries.join("\n\n");
     }
@@ -1956,7 +2103,8 @@ pub fn prewarm_antigravity_host_with_tools(
         }
         map.insert(cooldown_key, now);
     }
-    let Ok(client) = crate::provider::shared_http_client(crate::provider::PRODUCTION_CONNECT_TIMEOUT)
+    let Ok(client) =
+        crate::provider::shared_http_client(crate::provider::PRODUCTION_CONNECT_TIMEOUT)
     else {
         return;
     };
@@ -1991,7 +2139,9 @@ pub fn prewarm_antigravity_host_with_tools(
                     && !conv.server.advertises_superset(&tools)
                 {
                     let _attaching = ATTACHING.lock().await;
-                    if conv.server.tools_key() != tools_key && !conv.server.advertises_superset(&tools) {
+                    if conv.server.tools_key() != tools_key
+                        && !conv.server.advertises_superset(&tools)
+                    {
                         if let Some(_swap_guard) =
                             conv.server.try_begin_tool_swap(Some(&conv.session_id))
                         {
@@ -2100,8 +2250,7 @@ fn ensure_bridge_cwd(bridge_cwd: &Path) -> Result<(), String> {
             return Ok(());
         }
     }
-    std::fs::create_dir_all(bridge_cwd)
-        .map_err(|e| format!("Failed to create bridge cwd: {e}"))?;
+    std::fs::create_dir_all(bridge_cwd).map_err(|e| format!("Failed to create bridge cwd: {e}"))?;
     let mut guard = CREATED
         .get_or_init(|| std::sync::Mutex::new(HashSet::new()))
         .lock()
@@ -2137,7 +2286,10 @@ fn ensure_bridge_agent(gemini_dir: &Path) -> Result<(), String> {
 }
 
 fn write_bridge_agent(gemini_dir: &Path) -> Result<(), String> {
-    let path = gemini_dir.join("config").join("agents").join(format!("{AGENT_NAME}.md"));
+    let path = gemini_dir
+        .join("config")
+        .join("agents")
+        .join(format!("{AGENT_NAME}.md"));
     if std::fs::read_to_string(&path).ok().as_deref() == Some(BRIDGE_AGENT_MD) {
         return Ok(());
     }
@@ -2373,13 +2525,17 @@ done
         }
 
         // Mismatched cwd, account, or credential version must not claim the spare.
-        assert!(claim_spare_conversation(&account, &other_dir).await.is_none());
+        assert!(claim_spare_conversation(&account, &other_dir)
+            .await
+            .is_none());
         let other_account = Account {
             key: format!("other-{unique}"),
             gemini_dir: gemini_dir.clone(),
             credential_version: "v1".into(),
         };
-        assert!(claim_spare_conversation(&other_account, &work_dir).await.is_none());
+        assert!(claim_spare_conversation(&other_account, &work_dir)
+            .await
+            .is_none());
         let stale_cred_account = Account {
             key: account_key.clone(),
             gemini_dir: gemini_dir.clone(),
@@ -2391,7 +2547,9 @@ done
             .await
             .expect("matching warm spare should be claimed");
         assert_eq!(claimed.session_id, "warm-sess-1");
-        assert!(claim_spare_conversation(&account, &work_dir).await.is_none());
+        assert!(claim_spare_conversation(&account, &work_dir)
+            .await
+            .is_none());
 
         // `attach` + `configure_session` reuses the claimed conversation in-place
         // without opening a second ACP session or re-sending matching config RPCs.
@@ -2436,11 +2594,16 @@ done
             let spare = spare_slot(&account.key, &work_dir);
             *spare.lock().await = slot.take();
         }
-        assert!(claim_spare_conversation(&stale_cred_account, &work_dir).await.is_none());
+        assert!(claim_spare_conversation(&stale_cred_account, &work_dir)
+            .await
+            .is_none());
 
         let log = std::fs::read_to_string(&log_file).unwrap();
         let new_count = log.lines().filter(|l| *l == "session/new").count();
-        let cfg_count = log.lines().filter(|l| *l == "session/set_config_option").count();
+        let cfg_count = log
+            .lines()
+            .filter(|l| *l == "session/set_config_option")
+            .count();
         assert_eq!(new_count, 1, "expected exactly 1 session/new, log:\n{log}");
         assert_eq!(
             cfg_count, 2,
@@ -2575,6 +2738,8 @@ done
             emitted_any: true,
             in_reasoning: false,
             text_tail: String::new(),
+            leading_text: String::new(),
+            cumulative_usage: false,
         };
         let emitted = output
             .finish(Ok(json!({
@@ -2620,10 +2785,7 @@ done
 
     #[tokio::test]
     async fn drive_turn_emits_tool_queue_continuation_only_for_resumed_serial_calls() {
-        async fn run_case(
-            resumed: bool,
-            send_usage_update: bool,
-        ) -> Vec<ProviderEvent> {
+        async fn run_case(resumed: bool, send_usage_update: bool) -> Vec<ProviderEvent> {
             let (updates_tx, updates_rx) = tokio::sync::mpsc::unbounded_channel();
             let (calls_tx, calls_rx) = tokio::sync::mpsc::unbounded_channel();
             let (_prompt_tx, prompt_rx) = oneshot::channel::<RpcResult>();
@@ -2837,6 +2999,8 @@ done
             prompt: None,
             parked,
             last_completed_cleanly: false,
+            prompt_steps: 0,
+            prompt_usage_updates: 0,
             last_used: Instant::now(),
         };
         let msgs = vec![
@@ -2885,6 +3049,8 @@ done
             prompt: None,
             parked: HashMap::new(),
             last_completed_cleanly: false,
+            prompt_steps: 0,
+            prompt_usage_updates: 0,
             last_used: Instant::now() - IDLE_RETIRE - Duration::from_secs(5),
         };
         let slot_k = slot_key("ag2-test-acct", "idle-sess");
@@ -2926,5 +3092,166 @@ done
             !active.iter().any(|s| Arc::ptr_eq(s, &server)),
             "account_servers must not return a retired idle server"
         );
+    }
+
+    #[tokio::test]
+    async fn drive_turn_emits_context_usage_and_marks_multi_step_result_cumulative() {
+        // 1. Resumed multi-step ACP prompt: emits real-time ContextUsage from `usage_update`
+        // and CumulativeUsage (never single-step UsageBreakdown/Usage) on Done.
+        let (updates_tx, updates_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_calls_tx, calls_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut streams = SessionStreams {
+            updates: updates_rx,
+            calls: calls_rx,
+        };
+        let (done_tx, done_rx) = oneshot::channel::<RpcResult>();
+        let mut prompt = Some(done_rx);
+        let mut parked = HashMap::new();
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        updates_tx
+            .send(SessionUpdateEvent::Other(json!({
+                "sessionUpdate": "usage_update",
+                "used": 58_160,
+                "size": 1_000_000
+            })))
+            .unwrap();
+        updates_tx
+            .send(SessionUpdateEvent::AgentMessageChunk("done".into()))
+            .unwrap();
+        done_tx
+            .send(Ok(json!({
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 61_837,
+                    "outputTokens": 15_080,
+                    "cachedReadTokens": 402_830,
+                    "cachedWriteTokens": 0,
+                    "thoughtTokens": 3_107,
+                    "totalTokens": 479_747
+                }
+            })))
+            .unwrap();
+
+        drive_turn_streams(
+            &mut streams,
+            &mut prompt,
+            &mut parked,
+            &events_tx,
+            Instant::now(),
+            true,
+        )
+        .await
+        .unwrap();
+        let mut events = Vec::new();
+        while let Ok(ev) = events_rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events.contains(&ProviderEvent::ContextUsage {
+                used_tokens: 58_160,
+                window_tokens: Some(1_000_000),
+            }),
+            "usage_update must emit ContextUsage: {events:?}"
+        );
+        assert!(
+            events.contains(&ProviderEvent::CumulativeUsage {
+                usage: UsageBreakdown {
+                    uncached_input_tokens: 61_837,
+                    cache_write_tokens: 0,
+                    cache_read_tokens: 402_830,
+                    output_tokens: 15_080,
+                    reasoning_tokens: 3_107,
+                    usage_unknown: false,
+                },
+            }),
+            "multi-step ACP Done must emit CumulativeUsage: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                ProviderEvent::UsageBreakdown { .. } | ProviderEvent::Usage { .. }
+            )),
+            "multi-step ACP Done must not emit single-request Usage/UsageBreakdown: {events:?}"
+        );
+
+        // 2. Multiple `usage_update` notifications even on step 1 (internal agy tool/retry)
+        // also mark Done as CumulativeUsage.
+        let (updates_tx2, updates_rx2) = tokio::sync::mpsc::unbounded_channel();
+        let (_calls_tx2, calls_rx2) = tokio::sync::mpsc::unbounded_channel();
+        let mut streams2 = SessionStreams {
+            updates: updates_rx2,
+            calls: calls_rx2,
+        };
+        let (done_tx2, done_rx2) = oneshot::channel::<RpcResult>();
+        let mut prompt2 = Some(done_rx2);
+        let mut parked2 = HashMap::new();
+        let (events_tx2, mut events_rx2) = tokio::sync::mpsc::unbounded_channel();
+        updates_tx2
+            .send(SessionUpdateEvent::Other(json!({
+                "sessionUpdate": "usage_update",
+                "used": 16_509,
+                "size": 1_000_000
+            })))
+            .unwrap();
+        updates_tx2
+            .send(SessionUpdateEvent::Other(json!({
+                "sessionUpdate": "usage_update",
+                "used": 24_061,
+                "size": 1_000_000
+            })))
+            .unwrap();
+        done_tx2
+            .send(Ok(json!({
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 20_000,
+                    "outputTokens": 1_300,
+                    "cachedReadTokens": 13_690
+                }
+            })))
+            .unwrap();
+        drive_turn_streams(
+            &mut streams2,
+            &mut prompt2,
+            &mut parked2,
+            &events_tx2,
+            Instant::now(),
+            false,
+        )
+        .await
+        .unwrap();
+        let mut events2 = Vec::new();
+        while let Ok(ev) = events_rx2.try_recv() {
+            events2.push(ev);
+        }
+        assert!(
+            events2
+                .iter()
+                .any(|e| matches!(e, ProviderEvent::CumulativeUsage { .. })),
+            "multiple usage_update events in one step must emit CumulativeUsage: {events2:?}"
+        );
+    }
+
+    #[test]
+    fn executor_notice_error_catches_safety_banners_without_false_positives() {
+        let safety_banner = "\n⚠ agent executor error: generating and executing: A response attempt was blocked by content safety filters: The prompt could not be submitted.";
+        assert!(executor_notice_error(safety_banner).is_some());
+
+        // Normal prose discussing the error banner later in the reply must not trigger.
+        let normal_prose = "Resumo da investigação:\nO erro `⚠ agent executor error: blocked by content safety filters` ocorreu no /compact.";
+        assert!(executor_notice_error(normal_prose).is_none());
+
+        // TurnOutput::on_message_chunk aborts with Err instead of letting compaction save the banner.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut out = TurnOutput {
+            events: &tx,
+            emitted_any: false,
+            in_reasoning: false,
+            text_tail: String::new(),
+            leading_text: String::new(),
+            cumulative_usage: false,
+        };
+        assert!(out.on_message_chunk(safety_banner.into()).is_err());
     }
 }

@@ -9,7 +9,7 @@ estático.
 
 Harness de coding agent em Rust para Windows x64/MSVC e macOS (arm64). O
 projeto reúne CLI headless, TUI fullscreen, providers, ferramentas nativas,
-sessões, compactação e integração LSP em um único workspace.
+sessões e compactação em um único workspace.
 
 > **Estado:** checkpoint de integração parcial (`0.1.0`), ainda não uma v1
 > concluída. O estado executável é definido pelo código; relatórios e medições
@@ -48,14 +48,14 @@ configuração, providers, MCP, autenticação e contratos operacionais.
 
 ## Build, testes e instalação local
 
-Rode o mínimo que cobre o que foi alterado (nenhum teste em mudança só documental):
+Rode SOMENTE os testes diretamente referentes à alteração (nenhum teste em mudança só documental):
 
 ```sh
 cargo test -p slim-core --lib run_guards   # teste focado no comportamento alterado
 cargo check -p slim-core                   # alternativa para checagem de compilação
 ```
 
-Suíte do crate, `cargo test --workspace` e o refresh com `--test`/`-Test` só sob pedido explícito. O comando `slim` instalado (`~/.local/bin/slim` no macOS; `%USERPROFILE%\bin\Slim.exe` no Windows) é uma cópia estática que não acompanha o checkout automaticamente; após alterar código, publique via `./refresh-slim.sh` (ou `.\refresh-slim.ps1` no Windows) conforme [AGENTS.md](AGENTS.md).
+Suítes amplas de outros módulos/crates, `cargo test --workspace`, `cargo check --tests` em múltiplos crates e refresh com `--test`/`-Test` só sob pedido explícito. O comando `slim` instalado (`~/.local/bin/slim` no macOS; `%USERPROFILE%\bin\Slim.exe` no Windows) é uma cópia estática que não acompanha o checkout automaticamente; após alterar código, publique via `./refresh-slim.sh` (ou `.\refresh-slim.ps1` no Windows) conforme [AGENTS.md](AGENTS.md).
 
 ## Configuração
 
@@ -118,7 +118,6 @@ respeita `Retry-After` e mantém a causa da parada na conversa. Consulte a
 | `crates/slim-core/` | runtime, providers, ferramentas, contexto e persistência |
 | `crates/slim-cli/` | binário, headless, configuração e composição do produto |
 | `crates/slim-tui/` | estado, reducer, renderização e interação terminal |
-| `crates/slim-lsp/` | integração semântica via Language Server Protocol |
 | `tests/` | testes de integração entre crates registrados pelo `slim-cli` |
 | `docs/` | contratos, arquitetura, planos e índice documental |
 | `bench/` | harnesses e relatórios de benchmark |

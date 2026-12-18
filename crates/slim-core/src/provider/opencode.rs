@@ -50,13 +50,11 @@ impl<F: OpenCodeFlavor> OpenCodeAdapter<F> {
                 .flat_map(|message| &message.content_blocks)
                 .any(|block| matches!(block, ProviderContentBlock::Image { .. }))
         {
-            return Err(ProviderError::InvalidResponse {
-                message: format!(
+            return Err(ProviderError::invalid(format!(
                     "{} model {} does not accept images",
                     F::LABEL,
                     self.model.id
-                ),
-            });
+                )));
         }
         Ok(())
     }
@@ -67,18 +65,14 @@ impl<F: OpenCodeFlavor> OpenCodeAdapter<F> {
         api_key: &str,
         reasoning_effort: Option<&str>,
     ) -> Result<Self, ProviderError> {
-        let model = F::lookup(model_id).ok_or_else(|| ProviderError::InvalidResponse {
-            message: format!("unsupported {} model: {model_id}", F::LABEL),
-        })?;
+        let model = F::lookup(model_id).ok_or_else(|| ProviderError::invalid(format!("unsupported {} model: {model_id}", F::LABEL)))?;
         let reasoning_effort = match reasoning_effort {
             Some(effort) if model.reasoning_levels.iter().any(|level| level == effort) => {
                 Some(effort)
             }
             Some(_) if F::DROPS_EFFORT_WITHOUT_LEVELS && model.reasoning_levels.is_empty() => None,
             Some(_) => {
-                return Err(ProviderError::InvalidResponse {
-                    message: format!("unsupported {} reasoning effort", F::LABEL),
-                })
+                return Err(ProviderError::invalid(format!("unsupported {} reasoning effort", F::LABEL)))
             }
             None => None,
         };
@@ -132,13 +126,11 @@ impl<F: OpenCodeFlavor> OpenCodeAdapter<F> {
                 )
             }
             OpenCodeApi::AnthropicMessages => {
-                return Err(ProviderError::InvalidResponse {
-                    message: format!(
+                return Err(ProviderError::invalid(format!(
                         "{} model {} uses the messages API, which is not wired",
                         F::LABEL,
                         model.id
-                    ),
-                })
+                    )))
             }
             OpenCodeApi::Responses => {
                 let mut responses = ResponsesWire::new(

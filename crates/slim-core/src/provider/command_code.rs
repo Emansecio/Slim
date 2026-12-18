@@ -254,9 +254,7 @@ fn validate_model_id(id: &str) -> Result<(), ()> {
 }
 
 fn invalid_catalog(message: &str) -> ProviderError {
-    ProviderError::InvalidResponse {
-        message: message.into(),
-    }
+    ProviderError::invalid(message)
 }
 
 pub struct CommandCodeAdapter {
@@ -272,9 +270,7 @@ impl CommandCodeAdapter {
         api_key: &str,
         reasoning_effort: Option<&str>,
     ) -> Result<Self, ProviderError> {
-        validate_model_id(model).map_err(|_| ProviderError::InvalidResponse {
-            message: format!("unsupported Command Code model: {model}"),
-        })?;
+        validate_model_id(model).map_err(|_| ProviderError::invalid(format!("unsupported Command Code model: {model}")))?;
         let api = command_code_api(model);
         let wire = match api {
             CommandCodeApi::ChatCompletions => {

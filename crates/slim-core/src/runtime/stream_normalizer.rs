@@ -410,6 +410,8 @@ impl ProviderStreamNormalizer {
                 ProviderEvent::Usage { .. }
                     | ProviderEvent::UsagePartial { .. }
                     | ProviderEvent::UsageBreakdown { .. }
+                    | ProviderEvent::ContextUsage { .. }
+                    | ProviderEvent::CumulativeUsage { .. }
                     | ProviderEvent::CacheWriteTtl { .. }
             )
         {
@@ -428,21 +430,17 @@ impl ProviderStreamNormalizer {
             return Err(error);
         }
         if !self.stopped {
-            return Err(ProviderError::InvalidResponse {
-                message: NO_STOP_REASON_MESSAGE.into(),
-            });
+            return Err(ProviderError::invalid(NO_STOP_REASON_MESSAGE));
         }
         // A call still open at the stop is promoted, not rejected: the
         // argument gate below refuses truncated JSON, and an identified call
         // with invalid JSON stays repairable by the loop.
         self.take_open_anthropic_calls();
         self.flush_text(app)?;
-        let raw_stop_reason =
-            self.stop_reason
+        let raw_stop_reason = self
+            .stop_reason
                 .clone()
-                .ok_or_else(|| ProviderError::InvalidResponse {
-                    message: NO_STOP_REASON_MESSAGE.into(),
-                })?;
+            .ok_or_else(|| ProviderError::invalid(NO_STOP_REASON_MESSAGE))?;
         let stop = classify_provider_stop_reason(&raw_stop_reason, &self.sensitive_values)?;
         let codex_completed_with_calls = self.wire == Wire::Responses
             && raw_stop_reason.trim().eq_ignore_ascii_case("completed")
@@ -459,10 +457,9 @@ impl ProviderStreamNormalizer {
             calls.sort_by_key(|call| call.index.unwrap_or(u32::MAX));
             calls.extend(std::mem::take(&mut self.standalone_calls));
             if calls.is_empty() {
-                return Err(ProviderError::InvalidResponse {
-                    message: "provider required tool execution but emitted no complete tool call"
-                        .into(),
-                });
+                return Err(ProviderError::invalid(
+                    "provider required tool execution but emitted no complete tool call",
+                ));
             }
             let mut call_ids = std::collections::BTreeSet::new();
             let mut normalized = Vec::with_capacity(calls.len());
@@ -482,9 +479,7 @@ impl ProviderStreamNormalizer {
                                 .any(|secret| !secret.is_empty() && value.contains(secret))
                         }))
                 {
-                    return Err(ProviderError::InvalidResponse {
-                        message: "tool call contains registered sensitive material; use a configured credential reference".into(),
-                    });
+                    return Err(ProviderError::invalid("tool call contains registered sensitive material; use a configured credential reference"));
                 }
                 if call.id.as_deref().is_some_and(|id| !call_ids.insert(id)) {
                     return Err(ProviderError::MalformedToolCall);
@@ -526,18 +521,14 @@ impl ProviderStreamNormalizer {
         if self.error.is_some() {
             return self.finish(app).map(|turn| turn.next_seq);
         }
-        let raw_stop_reason =
-            self.stop_reason
+        let raw_stop_reason = self
+            .stop_reason
                 .as_deref()
-                .ok_or_else(|| ProviderError::InvalidResponse {
-                    message: NO_STOP_REASON_MESSAGE.into(),
-                })?;
+            .ok_or_else(|| ProviderError::invalid(NO_STOP_REASON_MESSAGE))?;
         if classify_provider_stop_reason(raw_stop_reason, &self.sensitive_values)?
             != ProviderTurnStop::Normal
         {
-            return Err(ProviderError::InvalidResponse {
-                message: "provider did not complete successfully".into(),
-            });
+            return Err(ProviderError::invalid("provider did not complete successfully"));
         }
         let turn = self.finish(app)?;
         Ok(turn.next_seq)
@@ -554,13 +545,13 @@ impl ProviderStreamNormalizer {
                 ProviderEvent::Usage { .. }
                     | ProviderEvent::UsagePartial { .. }
                     | ProviderEvent::UsageBreakdown { .. }
+                    | ProviderEvent::ContextUsage { .. }
+                    | ProviderEvent::CumulativeUsage { .. }
                     | ProviderEvent::CacheWriteTtl { .. }
                     | ProviderEvent::Stopped { .. }
             )
         {
-            return Err(ProviderError::InvalidResponse {
-                message: "provider emitted events after stop".into(),
-            });
+            return Err(ProviderError::invalid("provider emitted events after stop"));
         }
         if event_closes_reasoning(&event) {
             self.close_reasoning(app)?;
@@ -610,6 +601,22 @@ impl ProviderStreamNormalizer {
                 app,
                 &mut self.next_seq,
                 crate::EventKind::UsageBreakdown { usage },
+            ),
+            ProviderEvent::ContextUsage {
+                used_tokens,
+                window_tokens,
+            } => push_runtime_event(
+                app,
+                &mut self.next_seq,
+                crate::EventKind::ContextUsage {
+                    used_tokens,
+                    window_tokens,
+                },
+            ),
+            ProviderEvent::CumulativeUsage { usage } => push_runtime_event(
+                app,
+                &mut self.next_seq,
+                crate::EventKind::CumulativeUsage { usage },
             ),
             ProviderEvent::CacheWriteTtl { .. } => Ok(()),
             ProviderEvent::ResponseCacheHit => {
@@ -749,9 +756,7 @@ impl ProviderStreamNormalizer {
     ) -> Result<(), ProviderError> {
         if let Some(previous) = self.chat_reasoning.as_mut() {
             if previous.scope_id != state.scope_id || previous.model != state.model {
-                return Err(ProviderError::InvalidResponse {
-                    message: "Chat reasoning scope changed during a response".into(),
-                });
+                return Err(ProviderError::invalid("Chat reasoning scope changed during a response"));
             }
             previous.content.push_str(&state.content);
             for detail in state.details {
@@ -775,9 +780,7 @@ impl ProviderStreamNormalizer {
         output_tokens: u64,
     ) -> Result<(), ProviderError> {
         if self.terminal_usage_seen {
-            return Err(ProviderError::InvalidResponse {
-                message: "provider emitted terminal usage more than once".into(),
-            });
+            return Err(ProviderError::invalid("provider emitted terminal usage more than once"));
         }
         self.terminal_usage_seen = true;
         push_runtime_event(
@@ -801,9 +804,7 @@ impl ProviderStreamNormalizer {
         if (input_complete && self.input_usage_complete_seen)
             || (output_complete && self.output_usage_complete_seen)
         {
-            return Err(ProviderError::InvalidResponse {
-                message: "provider repeated a complete usage component".into(),
-            });
+            return Err(ProviderError::invalid("provider repeated a complete usage component"));
         }
         self.input_usage_complete_seen |= input_complete;
         self.output_usage_complete_seen |= output_complete;
@@ -959,9 +960,7 @@ impl ProviderStreamNormalizer {
             if existing.trim().eq_ignore_ascii_case(reason.trim()) {
                 return Ok(());
             }
-            return Err(ProviderError::InvalidResponse {
-                message: "provider emitted more than one stop reason".into(),
-            });
+            return Err(ProviderError::invalid("provider emitted more than one stop reason"));
         }
         self.stop_reason = Some(reason);
         self.flush_text(app)?;
@@ -1658,7 +1657,10 @@ mod tests {
             "".to_owned(),
         ];
         // No secret first byte in tail: returns full length immediately.
-        assert_eq!(safe_stream_split("hello world", &secrets), "hello world".len());
+        assert_eq!(
+            safe_stream_split("hello world", &secrets),
+            "hello world".len()
+        );
         // Partial ASCII prefix held back at tail.
         assert_eq!(safe_stream_split("token=sk-li", &secrets), "token=".len());
         // Partial multibyte UTF-8 prefix held back cleanly at char boundary.
@@ -1685,15 +1687,29 @@ mod tests {
             "secret-alpha".to_owned(),
         ];
         let s3 = vec!["secret-alpha".to_owned(), "secret-gamma".to_owned()];
-        assert_eq!(sensitive_values_fingerprint(&s1), sensitive_values_fingerprint(&s2));
-        assert_ne!(sensitive_values_fingerprint(&s1), sensitive_values_fingerprint(&s3));
+        assert_eq!(
+            sensitive_values_fingerprint(&s1),
+            sensitive_values_fingerprint(&s2)
+        );
+        assert_ne!(
+            sensitive_values_fingerprint(&s1),
+            sensitive_values_fingerprint(&s3)
+        );
 
         // Mismatched fingerprint MUST keep full redaction active.
         let mut app = AppHandle::fake();
         let mut norm = ProviderStreamNormalizer::new(ProviderKind::OpenAiCompatible, 1, s1.clone())
             .with_pre_redacted_secrets_fp(sensitive_values_fingerprint(&s3));
-        norm.push(&mut app, ProviderEvent::TextDelta("leak=secret-alpha".into()));
-        norm.push(&mut app, ProviderEvent::Stopped { reason: "stop".into() });
+        norm.push(
+            &mut app,
+            ProviderEvent::TextDelta("leak=secret-alpha".into()),
+        );
+        norm.push(
+            &mut app,
+            ProviderEvent::Stopped {
+                reason: "stop".into(),
+            },
+        );
         norm.finish(&mut app).expect("finish");
         let text: String = app
             .drain_events()
@@ -1709,7 +1725,10 @@ mod tests {
         let mut app2 = AppHandle::fake();
         let mut fast = ProviderStreamNormalizer::new(ProviderKind::OpenAiCompatible, 1, s1.clone())
             .with_pre_redacted_secrets_fp(sensitive_values_fingerprint(&s1));
-        fast.push(&mut app2, ProviderEvent::TextDelta("prefix=secret-a".into()));
+        fast.push(
+            &mut app2,
+            ProviderEvent::TextDelta("prefix=secret-a".into()),
+        );
         let immediate: Vec<_> = app2
             .events()
             .iter()
@@ -1783,14 +1802,19 @@ mod tests {
             },
         );
 
-        let _res = norm.finish(&mut app).expect("overlapping Anthropic calls must normalize");
+        let _res = norm
+            .finish(&mut app)
+            .expect("overlapping Anthropic calls must normalize");
         let prepared: Vec<_> = app
             .drain_events()
             .into_iter()
             .filter_map(|e| match e.kind {
-                crate::EventKind::ProviderToolCall { id, name, arguments, .. } => {
-                    Some((id, name, arguments))
-                }
+                crate::EventKind::ProviderToolCall {
+                    id,
+                    name,
+                    arguments,
+                    ..
+                } => Some((id, name, arguments)),
                 _ => None,
             })
             .collect();

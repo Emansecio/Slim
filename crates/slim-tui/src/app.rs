@@ -3950,6 +3950,43 @@ impl AppState {
                     self.cache_write_tokens.saturating_add(cache_write_tokens);
                 self.revisions.status += 1;
             }
+            UiEvent::ContextUsage {
+                used_tokens,
+                window_tokens,
+            } => {
+                if used_tokens > 0 {
+                    self.context_tokens = used_tokens;
+                    self.request_context_base_tokens = used_tokens;
+                    self.context_exact = true;
+                    if let Some(window) = window_tokens.filter(|&w| w > 0) {
+                        if self.context_window_tokens == 0 {
+                            self.context_window_tokens = window;
+                        }
+                    }
+                    self.revisions.status += 1;
+                }
+            }
+            UiEvent::CumulativeUsage {
+                uncached_input_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                output_tokens,
+                ..
+            } => {
+                let total_in = uncached_input_tokens
+                    .saturating_add(cache_read_tokens)
+                    .saturating_add(cache_write_tokens);
+                let (next_in, in_ovf) = self.input_tokens.overflowing_add(total_in);
+                let (next_out, out_ovf) = self.output_tokens.overflowing_add(output_tokens);
+                self.input_tokens = if in_ovf { u64::MAX } else { next_in };
+                self.output_tokens = if out_ovf { u64::MAX } else { next_out };
+                self.input_tokens_overflowed |= in_ovf;
+                self.output_tokens_overflowed |= out_ovf;
+                self.cache_read_tokens = self.cache_read_tokens.saturating_add(cache_read_tokens);
+                self.cache_write_tokens =
+                    self.cache_write_tokens.saturating_add(cache_write_tokens);
+                self.revisions.status += 1;
+            }
             UiEvent::RequestCompleted {
                 provider_latency_ms,
             } => self.recalculate_tok_per_sec(provider_latency_ms),
@@ -4917,6 +4954,40 @@ mod tests {
 
         assert_eq!(state.context_tokens, 18_000);
         assert_eq!(state.context_window_tokens, 200_000);
+    }
+
+    #[test]
+    fn context_usage_tracks_window_while_cumulative_usage_only_updates_billing_totals() {
+        let mut state = AppState::default();
+        state.apply_event(UiEvent::RunStarted {
+            run_id: 1,
+            max_mutating_tool_calls: 0,
+            max_read_tool_calls: 0,
+            max_turns: 0,
+        });
+        state.apply_event(UiEvent::UsageEstimate {
+            request_id: 1,
+            context_tokens: 23_475,
+            context_window_tokens: 1_000_000,
+        });
+        state.apply_event(UiEvent::ContextUsage {
+            used_tokens: 58_160,
+            window_tokens: Some(1_000_000),
+        });
+        state.apply_event(UiEvent::CumulativeUsage {
+            uncached_input_tokens: 61_837,
+            cache_read_tokens: 402_830,
+            cache_write_tokens: 0,
+            output_tokens: 15_080,
+            reasoning_tokens: 3_107,
+        });
+        state.apply_event(UiEvent::RunCompleted { run_id: 1 });
+
+        assert_eq!(state.context_tokens, 58_160);
+        assert_eq!(state.context_window_tokens, 1_000_000);
+        assert_eq!(state.input_tokens, 464_667);
+        assert_eq!(state.output_tokens, 15_080);
+        assert_eq!(state.cache_read_tokens, 402_830);
     }
 
     #[test]

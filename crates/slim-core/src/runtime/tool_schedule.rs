@@ -9,17 +9,8 @@ pub(super) enum ToolCallBucket {
 
 pub(super) fn tool_call_bucket(name: &str) -> ToolCallBucket {
     match name {
-        "read"
-        | "list"
-        | "search"
-        | "code_intel"
-        | "history_recall"
-        | "glob"
-        | "git"
-        | "readMany"
-        | "outlineMany"
-        | "grepIndex"
-        | "graph" => ToolCallBucket::Read,
+        "read" | "list" | "search" | "history_recall" | "glob" | "git" | "readMany"
+        | "outlineMany" | "grepIndex" | "graph" => ToolCallBucket::Read,
         _ => ToolCallBucket::Mutating,
     }
 }
@@ -37,8 +28,7 @@ pub(super) fn tool_call_slots(call: &ProviderToolCall) -> usize {
 }
 
 pub(super) fn tool_call_slots_value(name: &str, arguments: &Value) -> usize {
-    if matches!(name, "write" | "patch")
-        && arguments.get("then_run").is_some_and(Value::is_object)
+    if matches!(name, "write" | "patch") && arguments.get("then_run").is_some_and(Value::is_object)
     {
         2
     } else {
@@ -58,10 +48,8 @@ pub fn tool_call_is_read_only(name: &str) -> bool {
 }
 
 pub(super) fn tool_call_is_parallel_snapshot_read(tools: &ToolRegistry, name: &str) -> bool {
-    matches!(
-        name,
-        "code_intel" | "skill" | "artifact_read" | "history_recall"
-    ) || tools
+    matches!(name, "skill" | "artifact_read" | "history_recall")
+        || tools
         .operational_spec(name)
         .is_some_and(|spec| spec.effect_class == ToolEffectClass::SnapshotRead)
 }
@@ -251,7 +239,6 @@ pub(super) fn snapshot_depends_on_prior_mutation(
         // Semantic results span the whole workspace: a patch to b.rs changes
         // the references of a symbol in a.rs. Path equality cannot prove
         // independence, so any prior file mutation blocks anticipation.
-        "code_intel" => true,
         // Session artifacts and durable history archive are immutable to
         // workspace file writes/patches in the current batch.
         "artifact_read" | "history_recall" => false,
@@ -650,10 +637,7 @@ mod tests {
 
     #[test]
     fn disjoint_ready_reads_overlap_unrelated_mutations_and_block_conflicts() {
-        let root = std::env::temp_dir().join(format!(
-            "slim-schedule-dag-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("slim-schedule-dag-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         for name in ["a.rs", "b.rs", "c.rs", "d.rs"] {
@@ -688,10 +672,8 @@ mod tests {
 
     #[test]
     fn search_dependency_is_scoped_to_overlapping_subtrees() {
-        let root = std::env::temp_dir().join(format!(
-            "slim-schedule-search-scope-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("slim-schedule-search-scope-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("crates/a")).unwrap();
         std::fs::create_dir_all(root.join("crates/b")).unwrap();
@@ -751,11 +733,7 @@ mod tests {
             }
         }
 
-        let manager = McpManager::new(
-            Default::default(),
-            std::env::temp_dir(),
-            Default::default(),
-        );
+        let manager = McpManager::new(Default::default(), std::env::temp_dir(), Default::default());
         let mut spec = McpServerSpec::new(
             "docs",
             McpTransport::Stdio {
@@ -790,10 +768,8 @@ mod tests {
             ],
         );
 
-        let root = std::env::temp_dir().join(format!(
-            "slim-schedule-phase1-ro-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("slim-schedule-phase1-ro-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.txt"), "hello\n").unwrap();
@@ -875,7 +851,10 @@ mod tests {
         for (barrier_name, barrier_args) in [
             ("shell_job", json!({"action": "wait", "job_id": "shell-1"})),
             ("subagent_control", json!({"action": "wait", "id": "sub-1"})),
-            ("subagent", json!({"role": "coder", "prompt": "edit out.txt"})),
+            (
+                "subagent",
+                json!({"role": "coder", "prompt": "edit out.txt"}),
+            ),
         ] {
             let calls = vec![
                 ProviderToolCall {
@@ -889,9 +868,12 @@ mod tests {
                     arguments: json!({"path": "out.txt"}).to_string(),
                 },
             ];
-            let pairs: Vec<(String, String)> =
-                calls.iter().map(|c| (c.name.clone(), c.arguments.clone())).collect();
-            let prepared = registry.prepare_invocations(OperatingMode::Auto, root.to_path_buf(), &pairs);
+            let pairs: Vec<(String, String)> = calls
+                .iter()
+                .map(|c| (c.name.clone(), c.arguments.clone()))
+                .collect();
+            let prepared =
+                registry.prepare_invocations(OperatingMode::Auto, root.to_path_buf(), &pairs);
             let parsed = super::super::tool_arguments::BatchParsedArgs::new(calls.len());
             let phase1 = super::phase1_snapshot_indices_with_context(
                 &registry, &prepared, &calls, &parsed, None,

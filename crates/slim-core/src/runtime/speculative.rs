@@ -2,7 +2,7 @@
 //! - Stage 1 (streaming deltas): non-blocking slab + LSP `didOpen` pre-warm
 //!   and QuickJS worker pre-warm before tool arguments finish streaming.
 //! - Stage 2 (call completion across all wires): speculatively dispatch
-//!   read-only `read`/`list`/`search`, `code_intel`, and allowlisted readonly
+//!   read-only `read`/`list`/`search`, and allowlisted readonly
 //!   `git` shell calls on `Responses`, `Anthropic`, and `Chat`/`Devin` wires.
 //! - Stage 3 (`SpeculativeHazardTracker`): fail-closed tracking of mutated
 //!   paths so disjoint `read`/`list` calls after clean `write`/`patch` still
@@ -30,11 +30,6 @@ pub(crate) enum SpeculativeOutcome {
     Native {
         fingerprint: String,
         outcome: ToolExecutionOutcome,
-    },
-    CodeIntel {
-        fingerprint: String,
-        result: ToolResult,
-        presentation: Option<crate::tools::CodeIntelPresentation>,
     },
     ReadOnlyShell {
         fingerprint: String,
@@ -159,13 +154,7 @@ impl SpeculativeHazardTracker {
     pub(super) fn on_call_started(&mut self, key: &str, name: &str) {
         if !matches!(
             name,
-            "read"
-                | "list"
-                | "search"
-                | "code_intel"
-                | "history_recall"
-                | "todo"
-                | "artifact_read"
+            "read" | "list" | "search" | "history_recall" | "todo" | "artifact_read"
         ) {
             self.open_non_readonly.insert(key.to_owned());
         }
@@ -189,8 +178,7 @@ impl SpeculativeHazardTracker {
             {
                 for path in &prep.target_paths {
                     self.mutated_paths.push(path.clone());
-                    self.mutated_keys
-                        .insert(crate::tools::path_identity(path));
+                    self.mutated_keys.insert(crate::tools::path_identity(path));
                 }
                 return;
             }
@@ -239,7 +227,6 @@ pub(crate) struct StreamSpeculatorConfig {
     pub(crate) canonical_workspace: Option<PathBuf>,
     pub(crate) max_read_calls: usize,
     pub(crate) tools: ToolRegistry,
-    pub(crate) code_intel: Option<Arc<dyn CodeIntelligence>>,
     pub(crate) mcp: Option<Arc<super::McpManager>>,
     pub(crate) subagents_enabled: bool,
     pub(crate) spec_cancel: CancellationToken,
@@ -323,7 +310,13 @@ impl StreamSpeculator {
     }
 
     pub(super) fn on_event(&mut self, event: &ProviderEvent) {
-        if self.aborted_by_secret || self.cfg.run_cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        if self.aborted_by_secret
+            || self
+                .cfg
+                .run_cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
             return;
         }
         match event {
@@ -365,13 +358,14 @@ impl StreamSpeculator {
                 if matches!(name.as_str(), "codemode" | "batch_code") {
                     self.trigger_codemode_prewarm();
                 }
-                self.anthropic_blocks.insert(
-                    *index,
-                    StreamingCallBuffer::new(id.clone(), name.clone()),
-                );
+                self.anthropic_blocks
+                    .insert(*index, StreamingCallBuffer::new(id.clone(), name.clone()));
                 self.last_anthropic_start = Some((*index, name.clone()));
             }
-            ProviderEvent::ToolCallInputDelta { index, partial_json } => {
+            ProviderEvent::ToolCallInputDelta {
+                index,
+                partial_json,
+            } => {
                 self.last_anthropic_start = None;
                 let closed = {
                     let Some(buf) = self.anthropic_blocks.get_mut(index) else {
@@ -453,22 +447,20 @@ impl StreamSpeculator {
                 }
                 self.active_chat_index = Some(effective_index);
                 let mut need_codemode_prewarm = false;
-                let closed = {
-                    let slot = self
-                        .chat_slots
-                        .entry(effective_index)
-                        .or_insert_with(|| StreamingCallBuffer::new(String::new(), String::new()));
+                let closed =
+                    {
+                        let slot = self.chat_slots.entry(effective_index).or_insert_with(|| {
+                            StreamingCallBuffer::new(String::new(), String::new())
+                        });
                     if let Some(id_val) = id.as_deref().filter(|s| !s.is_empty()) {
                         slot.id = id_val.to_owned();
                     }
                     if let Some(name_val) = name.as_deref().filter(|s| !s.is_empty()) {
                         slot.name = name_val.to_owned();
                         if !super::native_mcp_direct::is_direct_mcp_call(name_val)
-                            || !self
-                                .cfg
-                                .mcp
-                                .as_ref()
-                                .is_some_and(|manager| manager.is_direct_tool_read_only(name_val))
+                                || !self.cfg.mcp.as_ref().is_some_and(|manager| {
+                                    manager.is_direct_tool_read_only(name_val)
+                                })
                         {
                             self.hazards
                                 .on_call_started(&format!("c:{effective_index}"), name_val);
@@ -528,7 +520,13 @@ impl StreamSpeculator {
         }
     }
 
-    pub(super) fn finish(self, stream_ok: bool) -> (Vec<(String, SpeculativeReadEntry)>, Vec<tokio::task::JoinHandle<()>>) {
+    pub(super) fn finish(
+        self,
+        stream_ok: bool,
+    ) -> (
+        Vec<(String, SpeculativeReadEntry)>,
+        Vec<tokio::task::JoinHandle<()>>,
+    ) {
         if !stream_ok || self.aborted_by_secret {
             self.cfg.spec_cancel.cancel();
             for (_, entry) in self.dispatched {
@@ -567,40 +565,37 @@ impl StreamSpeculator {
     }
 
     fn scan_buffer_for_prewarm_anthropic(&mut self, index: u32) {
-        let (allow_lsp, wants_index, paths) = {
+        let (wants_index, paths) = {
             let Some(buf) = self.anthropic_blocks.get_mut(&index) else {
                 return;
             };
-            let (allow_lsp, paths) = extract_paths_from_buffer(buf);
-            (allow_lsp, buf.wants_index, paths)
+            let paths = extract_paths_from_buffer(buf);
+            (buf.wants_index, paths)
         };
         if wants_index {
             self.trigger_index_prewarm();
         }
-        self.enqueue_path_prewarms(allow_lsp, &paths);
+        self.enqueue_path_prewarms(&paths);
     }
 
     fn scan_buffer_for_prewarm_chat(&mut self, index: u32) {
-        let (allow_lsp, wants_index, paths) = {
+        let (wants_index, paths) = {
             let Some(buf) = self.chat_slots.get_mut(&index) else {
                 return;
             };
-            let (allow_lsp, paths) = extract_paths_from_buffer(buf);
-            (allow_lsp, buf.wants_index, paths)
+            let paths = extract_paths_from_buffer(buf);
+            (buf.wants_index, paths)
         };
         if wants_index {
             self.trigger_index_prewarm();
         }
-        self.enqueue_path_prewarms(allow_lsp, &paths);
+        self.enqueue_path_prewarms(&paths);
     }
 
     fn trigger_codemode_prewarm(&mut self) {
         if !self.prewarmed_codemode {
             self.prewarmed_codemode = true;
-            super::codemode::prewarm_worker_cell_with_flags(
-                self.cfg.code_intel.is_some(),
-                self.cfg.subagents_enabled,
-            );
+            super::codemode::prewarm_worker_cell_with_flags(self.cfg.subagents_enabled);
         }
     }
 
@@ -619,7 +614,7 @@ impl StreamSpeculator {
         }
     }
 
-    fn enqueue_path_prewarms(&mut self, allow_lsp_spawn: bool, raw_paths: &[String]) {
+    fn enqueue_path_prewarms(&mut self, raw_paths: &[String]) {
         if raw_paths.is_empty() {
             return;
         }
@@ -641,8 +636,6 @@ impl StreamSpeculator {
             let canon_ws_clone = canon_ws.clone();
             let raw_clone = raw.clone();
             let sem = Arc::clone(&self.prewarm_sem);
-            let ws_root = self.cfg.cwd.clone();
-            let code_intel = self.cfg.code_intel.clone();
             let cancel = self.cfg.spec_cancel.clone();
             let handle = tokio::spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
@@ -651,26 +644,16 @@ impl StreamSpeculator {
                 if cancel.is_cancelled() {
                     return;
                 }
-                let abs = match tokio::task::spawn_blocking(move || {
-                    let abs = crate::tools::resolve_workspace_path_from_root(&canon_ws_clone, &raw_clone)
+                let _ = tokio::task::spawn_blocking(move || {
+                    let abs =
+                        crate::tools::resolve_workspace_path_from_root(&canon_ws_clone, &raw_clone)
                         .ok()?;
                     if let Some(daemon) = crate::project_index::existing_for_path(&abs) {
                         let _ = daemon.read_file_cached(&abs);
                     }
                     Some(abs)
                 })
-                .await
-                {
-                    Ok(Some(abs)) => abs,
-                    _ => return,
-                };
-                if cancel.is_cancelled() {
-                    return;
-                }
-                if let Some(ci) = code_intel {
-                    ci.prewarm_file(&ws_root, &abs, allow_lsp_spawn, Some(cancel))
                         .await;
-                }
             });
             self.prewarm_handles.push(handle);
         }
@@ -697,11 +680,7 @@ impl StreamSpeculator {
         if matches!(name, "history_recall" | "todo" | "artifact_read") {
             return;
         }
-        if super::mode::code_mode_direct_refusal_for(
-            self.cfg.mode,
-            name,
-            self.cfg.mcp.as_deref(),
-        )
+        if super::mode::code_mode_direct_refusal_for(self.cfg.mode, name, self.cfg.mcp.as_deref())
         .is_some()
         {
             self.hazards.force_barrier();
@@ -713,9 +692,9 @@ impl StreamSpeculator {
         if matches!(name, "codemode" | "batch_code") {
             self.trigger_codemode_prewarm();
             let mut cm_paths = Vec::new();
-            let wants_lsp = collect_codemode_read_literals(arguments, &mut cm_paths);
+            collect_codemode_read_literals(arguments, &mut cm_paths);
             if !cm_paths.is_empty() {
-                self.enqueue_path_prewarms(wants_lsp, &cm_paths);
+                self.enqueue_path_prewarms(&cm_paths);
             }
             if arguments.contains("slim.grepIndex(")
                 || arguments.contains("slim.graph(")
@@ -752,7 +731,6 @@ impl StreamSpeculator {
                             let args_owned = arguments.to_owned();
                             let max_read_calls = self.cfg.max_read_calls;
                             let tools = self.cfg.tools.clone();
-                            let code_intel = self.cfg.code_intel.clone();
                             let subagents_enabled = self.cfg.subagents_enabled;
                             let spec_cancel = self.cfg.spec_cancel.clone();
                             let secrets = self.cfg.sensitive_values.clone();
@@ -765,7 +743,6 @@ impl StreamSpeculator {
                                     args_owned,
                                     max_read_calls,
                                     tools,
-                                    code_intel,
                                     subagents_enabled,
                                     spec_cancel,
                                     secrets,
@@ -796,7 +773,7 @@ impl StreamSpeculator {
         let is_shell_ro = name == "shell"
             && self.cfg.mode.allows_mutation()
             && is_allowlisted_readonly_shell(arguments);
-        let is_native_ro = matches!(name, "read" | "list" | "search" | "code_intel");
+        let is_native_ro = matches!(name, "read" | "list" | "search");
         if !is_native_ro && !is_shell_ro {
             if matches!(name, "write" | "patch") && !self.hazards.hard_barrier {
                 let revision_before = self.cfg.tools.workspace_revision();
@@ -849,49 +826,6 @@ impl StreamSpeculator {
             let cwd = self.cfg.cwd.clone();
             let name_owned = name.to_owned();
             let args_owned = arguments.to_owned();
-            if name == "code_intel" {
-                let code_intel = self.cfg.code_intel.clone();
-                let cancel = self.cfg.spec_cancel.clone();
-                let handle = tokio::spawn(async move {
-                    if cancel.is_cancelled() {
-                        return None;
-                    }
-                    let tools_for_prep = tools_clone;
-                    let prep_res = tokio::task::spawn_blocking(move || {
-                        tools_for_prep.prepare_invocation(mode, cwd, &name_owned, &args_owned)
-                    })
-                    .await
-                    .ok()?;
-                    if prep_res.error.is_some() || cancel.is_cancelled() {
-                        return None;
-                    }
-                    let fp = prep_res.canonical_fingerprint.clone();
-                    let req = super::native_code_intel::prepared_code_intel_request(&prep_res);
-                    let (result, presentation) =
-                        super::native_code_intel::run_code_intel_request(
-                            code_intel,
-                            req,
-                            Some(cancel),
-                        )
-                        .await;
-                    Some(SpeculativeOutcome::CodeIntel {
-                        fingerprint: fp,
-                        result,
-                        presentation,
-                    })
-                });
-                self.dispatched.push((
-                    id.to_owned(),
-                    SpeculativeReadEntry {
-                        fingerprint: String::new(),
-                        revision_before,
-                        fs_epoch_before,
-                        git_dirty_epoch_before,
-                        handle,
-                    },
-                ));
-                return;
-            }
             let spec_cancel = self.cfg.spec_cancel.clone();
             let run_cancel = self.cfg.run_cancel.clone();
             let is_shell = is_shell_ro;
@@ -1019,7 +953,7 @@ fn contains_sensitive(secrets: &[String], text: &str) -> bool {
     !secrets.is_empty() && super::redaction::redact_values(secrets, text) != text
 }
 
-fn extract_paths_from_buffer(buf: &mut StreamingCallBuffer) -> (bool, Vec<String>) {
+fn extract_paths_from_buffer(buf: &mut StreamingCallBuffer) -> Vec<String> {
     let mut paths = Vec::new();
     let is_codemode = matches!(buf.name.as_str(), "codemode" | "batch_code");
     let bytes = buf.args.as_bytes();
@@ -1034,8 +968,8 @@ fn extract_paths_from_buffer(buf: &mut StreamingCallBuffer) -> (bool, Vec<String
         // so inner brackets like `ranges: [[1,50]]` never prematurely stop Stage-1 prewarming.
         let mut scan_pos = buf.codemode_depth_offset.min(bytes.len());
         let mut list_extract_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut active_span_start = (buf.codemode_list_paren_depth > 0)
-            .then_some(cursor.max(buf.codemode_list_start));
+        let mut active_span_start =
+            (buf.codemode_list_paren_depth > 0).then_some(cursor.max(buf.codemode_list_start));
         while scan_pos < bytes.len() {
             if buf.codemode_list_paren_depth == 0 {
                 let lookback = buf.args.floor_char_boundary(scan_pos.saturating_sub(24));
@@ -1091,7 +1025,6 @@ fn extract_paths_from_buffer(buf: &mut StreamingCallBuffer) -> (bool, Vec<String
             }
         }
 
-        let wants_lsp = buf.args.contains("slim.code_intel(");
         if slice.contains("slim.grepIndex(")
             || slice.contains("slim.graph(")
             || slice.contains("slim.glob(")
@@ -1102,7 +1035,7 @@ fn extract_paths_from_buffer(buf: &mut StreamingCallBuffer) -> (bool, Vec<String
         buf.scanned_offset = buf
             .args
             .floor_char_boundary(buf.args.len().saturating_sub(256));
-        return (wants_lsp, paths);
+        return paths;
     }
 
     while let Some(rel_pos) = buf.args[cursor..].find("\"path\"") {
@@ -1157,7 +1090,7 @@ fn extract_paths_from_buffer(buf: &mut StreamingCallBuffer) -> (bool, Vec<String
     } else {
         buf.scanned_offset = cursor;
     }
-    (buf.name == "code_intel", paths)
+    paths
 }
 
 fn collect_quoted_path_literals(window: &str, out: &mut Vec<String>) {
@@ -1198,21 +1131,21 @@ fn collect_quoted_path_literals(window: &str, out: &mut Vec<String>) {
     }
 }
 
-fn collect_codemode_read_literals(snippet: &str, out: &mut Vec<String>) -> bool {
-    let wants_lsp = snippet.contains("slim.code_intel(");
+fn collect_codemode_read_literals(snippet: &str, out: &mut Vec<String>) {
     for needle in [
         "slim.read(",
         "slim.readMany(",
         "slim.outlineMany(",
         "slim.patch(",
         "slim.patchMany(",
-        "slim.code_intel(",
     ] {
         let mut idx = 0;
         while let Some(pos) = snippet[idx..].find(needle) {
             let after = &snippet[idx + pos + needle.len()..];
             let cap = if matches!(needle, "slim.readMany(" | "slim.outlineMany(") {
-                after.find(')').map_or(after.len().min(2048), |p| p.min(2048))
+                after
+                    .find(')')
+                    .map_or(after.len().min(2048), |p| p.min(2048))
             } else {
                 256
             };
@@ -1221,7 +1154,6 @@ fn collect_codemode_read_literals(snippet: &str, out: &mut Vec<String>) -> bool 
             idx += pos + needle.len();
         }
     }
-    wants_lsp
 }
 
 pub(crate) fn is_strictly_readonly_codemode_program(code: &str) -> bool {
@@ -1286,8 +1218,8 @@ fn is_allowlisted_readonly_shell_inner(val: &Value, git_only: bool) -> bool {
     let Some(command) = obj.get("command").and_then(Value::as_str) else {
         return false;
     };
-    let args_vec: Option<Vec<String>> = if let Some(args) = obj.get("args").and_then(Value::as_array)
-    {
+    let args_vec: Option<Vec<String>> =
+        if let Some(args) = obj.get("args").and_then(Value::as_array) {
         let mut collected = Vec::with_capacity(args.len());
         for a in args {
             let Some(s) = a.as_str() else {
@@ -1314,7 +1246,8 @@ pub(crate) fn is_allowlisted_explicit_readonly_shell_value(value: &Value) -> boo
     let Some(command) = obj.get("command").and_then(Value::as_str) else {
         return false;
     };
-    let args_vec: Option<Vec<String>> = if let Some(arr) = obj.get("args").and_then(Value::as_array) {
+    let args_vec: Option<Vec<String>> = if let Some(arr) = obj.get("args").and_then(Value::as_array)
+    {
         let mut collected = Vec::with_capacity(arr.len());
         for item in arr {
             let Some(s) = item.as_str() else {
@@ -1463,7 +1396,6 @@ mod tests {
             canonical_workspace: std::fs::canonicalize(root).ok(),
             max_read_calls: 16,
             tools: ToolRegistry::default(),
-            code_intel: None,
             mcp: None,
             subagents_enabled: false,
             spec_cancel: CancellationToken::new(),
@@ -1475,23 +1407,24 @@ mod tests {
     #[test]
     fn incremental_json_path_extractor_handles_split_fragments_and_patch_files() {
         let mut buf = StreamingCallBuffer::new("c1".into(), "patch".into());
-        assert_eq!(extract_paths_from_buffer(&mut buf).1, Vec::<String>::new());
+        assert_eq!(extract_paths_from_buffer(&mut buf), Vec::<String>::new());
 
         buf.args.push_str(r#"{"files":[{"pa"#);
-        assert_eq!(extract_paths_from_buffer(&mut buf).1, Vec::<String>::new());
+        assert_eq!(extract_paths_from_buffer(&mut buf), Vec::<String>::new());
 
         buf.args.push_str(r#"th":"src/al"#);
-        assert_eq!(extract_paths_from_buffer(&mut buf).1, Vec::<String>::new());
+        assert_eq!(extract_paths_from_buffer(&mut buf), Vec::<String>::new());
 
-        buf.args.push_str(r#"pha.rs","edits":[]},{"path":"src/beta.rs"#);
+        buf.args
+            .push_str(r#"pha.rs","edits":[]},{"path":"src/beta.rs"#);
         assert_eq!(
-            extract_paths_from_buffer(&mut buf).1,
+            extract_paths_from_buffer(&mut buf),
             vec!["src/alpha.rs".to_owned()]
         );
 
         buf.args.push_str(r#"","edits":[]}]}"#);
         assert_eq!(
-            extract_paths_from_buffer(&mut buf).1,
+            extract_paths_from_buffer(&mut buf),
             vec!["src/beta.rs".to_owned()]
         );
     }
@@ -1502,21 +1435,36 @@ mod tests {
         // arrived: that offset must never land inside a character.
         let mut buf = StreamingCallBuffer::new("c1".into(), "mcp".into());
         buf.args.push_str(r#"{"value":"descriç123456"#);
-        assert_eq!(extract_paths_from_buffer(&mut buf).1, Vec::<String>::new());
+        assert_eq!(extract_paths_from_buffer(&mut buf), Vec::<String>::new());
         buf.args.push_str(r#"","path":"src/a.rs"}"#);
-        assert_eq!(extract_paths_from_buffer(&mut buf).1, vec!["src/a.rs".to_owned()]);
+        assert_eq!(
+            extract_paths_from_buffer(&mut buf),
+            vec!["src/a.rs".to_owned()]
+        );
 
         let mut program = StreamingCallBuffer::new("c2".into(), "codemode".into());
-        program.args.push_str(&format!(r#"{{"code":"// ç{}"#, "x".repeat(23)));
-        assert_eq!(extract_paths_from_buffer(&mut program).1, Vec::<String>::new());
+        program
+            .args
+            .push_str(&format!(r#"{{"code":"// ç{}"#, "x".repeat(23)));
+        assert_eq!(
+            extract_paths_from_buffer(&mut program),
+            Vec::<String>::new()
+        );
         // A 256-byte window after the call that ends inside a character.
-        program.args.push_str(&format!("slim.read('src/b.rs'){}ção", " ".repeat(244)));
-        assert_eq!(extract_paths_from_buffer(&mut program).1, vec!["src/b.rs".to_owned()]);
+        program
+            .args
+            .push_str(&format!("slim.read('src/b.rs'){}ção", " ".repeat(244)));
+        assert_eq!(
+            extract_paths_from_buffer(&mut program),
+            vec!["src/b.rs".to_owned()]
+        );
     }
 
     #[test]
     fn readonly_git_allowlist_accepts_safe_queries_and_rejects_injection() {
-        assert!(is_allowlisted_readonly_git(r#"{"command":"git status -s"}"#));
+        assert!(is_allowlisted_readonly_git(
+            r#"{"command":"git status -s"}"#
+        ));
         assert!(is_allowlisted_readonly_git(
             r#"{"command":"git","args":["log","-n","5","--oneline"]}"#
         ));
@@ -1554,7 +1502,8 @@ mod tests {
         });
         spec.on_event(&ProviderEvent::ToolCallInputDelta {
             index: 0,
-            partial_json: r#"{"path":"a.txt","edits":[{"expected":"AAA","replacement":"AAA2"}]}"#.into(),
+            partial_json: r#"{"path":"a.txt","edits":[{"expected":"AAA","replacement":"AAA2"}]}"#
+                .into(),
         });
         spec.on_event(&ProviderEvent::ContentBlockStop { index: 0 });
 
@@ -1613,30 +1562,11 @@ mod tests {
             arguments: r#"{"path":"TOP_SECRET_CRED"}"#.into(),
         });
         let (entries, _) = spec.finish(true);
-        assert!(entries.is_empty(), "secret gate must abort and discard all speculative tasks");
-    }
-
-    #[test]
-    fn codemode_path_extractor_handles_json_escaped_double_quotes_and_code_intel_lsp() {
-        let mut buf = StreamingCallBuffer::new("c_esc".into(), "codemode".into());
-        buf.args.push_str(
-            r#"{"code":"await Promise.all([slim.read({path:\"src/app.rs\"}), slim.readMany([\"src/lib.rs\"]), slim.outlineMany({paths:[\"src/mod.rs\"]}), slim.patch({path:\"src/edit.rs\"}), slim.code_intel({action:\"definition\", path:\"src/ci.rs\"})]);"}"#,
-        );
-        let (allow_lsp, paths) = extract_paths_from_buffer(&mut buf);
-        assert!(allow_lsp, "slim.code_intel( should enable allow_lsp_spawn");
-        for expected in [
-            "src/app.rs",
-            "src/lib.rs",
-            "src/mod.rs",
-            "src/edit.rs",
-            "src/ci.rs",
-        ] {
             assert!(
-                paths.contains(&expected.to_owned()),
-                "missing `{expected}` in {paths:?}"
+            entries.is_empty(),
+            "secret gate must abort and discard all speculative tasks"
             );
         }
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn anthropic_real_adapter_events_dispatch_speculative_reads() {
@@ -1879,26 +1809,29 @@ mod tests {
     fn codemode_prewarm_survives_nested_ranges_brackets_long_paths_and_triggers_index() {
         let mut buf = StreamingCallBuffer::new("c_nested".into(), "codemode".into());
         // Chunk 1: `ranges: [[1,50]]` has inner `]` brackets that must NOT close the list.
-        buf.args.push_str(
-            r#"{"code":"await slim.readMany([{path:\"src/first.rs\",ranges:[[1,50]]}"#,
-        );
-        let (_, p1) = extract_paths_from_buffer(&mut buf);
+        buf.args
+            .push_str(r#"{"code":"await slim.readMany([{path:\"src/first.rs\",ranges:[[1,50]]}"#);
+        let p1 = extract_paths_from_buffer(&mut buf);
         assert!(p1.contains(&"src/first.rs".to_owned()), "{p1:?}");
         assert!(buf.codemode_list_paren_depth > 0);
 
         // Chunk 2: second element arrives after nested `]]` — must still be extracted!
-        buf.args.push_str(r#", {path:\"src/second.rs\",ranges:[[10,20]]}]); "#);
-        let (_, p2) = extract_paths_from_buffer(&mut buf);
+        buf.args
+            .push_str(r#", {path:\"src/second.rs\",ranges:[[10,20]]}]); "#);
+        let p2 = extract_paths_from_buffer(&mut buf);
         assert!(p2.contains(&"src/second.rs".to_owned()), "{p2:?}");
         assert_eq!(buf.codemode_list_paren_depth, 0);
 
         // Chunk 3 + 4: long path (>60 chars) split across SSE chunks keeps `slim.read(` prefix.
-        let long_prefix = "crates/slim-core/src/runtime/codemode/very_deep_nested_directory/sub_module";
+        let long_prefix =
+            "crates/slim-core/src/runtime/codemode/very_deep_nested_directory/sub_module";
         assert!(long_prefix.len() > 64);
-        buf.args.push_str(&format!(r#"await slim.read(\"{long_prefix}"#));
+        buf.args
+            .push_str(&format!(r#"await slim.read(\"{long_prefix}"#));
         let _ = extract_paths_from_buffer(&mut buf);
-        buf.args.push_str(r#"/target_file.rs\"); await slim.glob(\"src/**/*.rs\");"}"#);
-        let (_, p4) = extract_paths_from_buffer(&mut buf);
+        buf.args
+            .push_str(r#"/target_file.rs\"); await slim.glob(\"src/**/*.rs\");"}"#);
+        let p4 = extract_paths_from_buffer(&mut buf);
         let expected_long = format!("{long_prefix}/target_file.rs");
         assert!(
             p4.contains(&expected_long),
@@ -1939,19 +1872,35 @@ mod tests {
         assert_eq!(prepared[0].0, "r1");
         assert_eq!(prepared[0].1.name, "read");
         let (entries, _) = spec.finish(true);
-        assert_eq!(entries.len(), 2, "both read and Auto-mode readonly codemode speculate");
+        assert_eq!(
+            entries.len(),
+            2,
+            "both read and Auto-mode readonly codemode speculate"
+        );
         assert_eq!(entries[0].0, "r1");
         assert_eq!(entries[1].0, "cm1");
     }
 
     #[test]
     fn readonly_shell_allowlist_blocks_tail_follow() {
-        assert!(!is_allowlisted_readonly_shell(r#"{"command":"tail -f app.log"}"#));
-        assert!(!is_allowlisted_readonly_shell(r#"{"command":"tail -F app.log"}"#));
-        assert!(!is_allowlisted_readonly_shell(r#"{"command":"tail --follow app.log"}"#));
-        assert!(!is_allowlisted_readonly_shell(r#"{"command":"tail -n10f app.log"}"#));
-        assert!(is_allowlisted_readonly_shell(r#"{"command":"tail -n 20 app.log"}"#));
-        assert!(is_allowlisted_readonly_shell(r#"{"command":"cat app.log"}"#));
+        assert!(!is_allowlisted_readonly_shell(
+            r#"{"command":"tail -f app.log"}"#
+        ));
+        assert!(!is_allowlisted_readonly_shell(
+            r#"{"command":"tail -F app.log"}"#
+        ));
+        assert!(!is_allowlisted_readonly_shell(
+            r#"{"command":"tail --follow app.log"}"#
+        ));
+        assert!(!is_allowlisted_readonly_shell(
+            r#"{"command":"tail -n10f app.log"}"#
+        ));
+        assert!(is_allowlisted_readonly_shell(
+            r#"{"command":"tail -n 20 app.log"}"#
+        ));
+        assert!(is_allowlisted_readonly_shell(
+            r#"{"command":"cat app.log"}"#
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1981,7 +1930,10 @@ mod tests {
         run_cancel.cancel();
         drop(spec);
         assert!(spec_cancel.is_cancelled());
-        tokio::time::timeout(std::time::Duration::from_secs(5), run_cancel.wait_for_native_work())
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_cancel.wait_for_native_work(),
+        )
             .await
             .expect("wait_for_native_work completes promptly after run_cancel");
     }

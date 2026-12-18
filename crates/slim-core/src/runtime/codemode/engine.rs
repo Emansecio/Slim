@@ -138,7 +138,9 @@ thread_local! {
 
 static PRELUDE_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
 
-fn compile_prelude_bytecode_in_ctx<'js>(ctx: &Ctx<'js>) -> Option<rquickjs::Module<'js, rquickjs::module::Declared>> {
+fn compile_prelude_bytecode_in_ctx<'js>(
+    ctx: &Ctx<'js>,
+) -> Option<rquickjs::Module<'js, rquickjs::module::Declared>> {
     let src = format!("export default {PRELUDE};");
     let module = Module::declare(ctx.clone(), "slim_prelude", src).ok()?;
     if PRELUDE_BYTECODE.get().is_none() {
@@ -526,7 +528,11 @@ fn hash_natives_list(natives: &[&str]) -> u64 {
     hasher.finish().max(1)
 }
 
-fn spawn_pool_worker(shared: &Arc<WorkerShared>, idx: usize, initial: Option<WorkerMsg>) -> Arc<WorkerSlot> {
+fn spawn_pool_worker(
+    shared: &Arc<WorkerShared>,
+    idx: usize,
+    initial: Option<WorkerMsg>,
+) -> Arc<WorkerSlot> {
     let slot = Arc::new(WorkerSlot {
         pending: Mutex::new(initial),
         cvar: Condvar::new(),
@@ -682,7 +688,8 @@ fn build_warm_cell(
             let lazy_lines_getter = native_lazy_lines_getter(&ctx)?;
             let object_proto: Object = ctx.eval("Object.prototype")?;
             let array_proto: Object = ctx.eval("Array.prototype")?;
-            let base_global_atoms = collect_own_prop_atoms(&ctx, &ctx.globals()).unwrap_or_default();
+            let base_global_atoms =
+                collect_own_prop_atoms(&ctx, &ctx.globals()).unwrap_or_default();
             let base_obj_proto_count = own_prop_count(&ctx, &object_proto).unwrap_or(0);
             let base_arr_proto_count = own_prop_count(&ctx, &array_proto).unwrap_or(0);
             let atoms = WarmAtoms::new(&ctx)?;
@@ -857,9 +864,8 @@ fn js_worker_loop(shared: Arc<WorkerShared>, idx: usize, slot: Arc<WorkerSlot>) 
                             "unknown panic".to_owned()
                         };
                         if let Some(tx) = reply_slot.take() {
-                            let _ = tx.send(Output::failed(format!(
-                                "QuickJS worker panicked: {detail}"
-                            )));
+                            let _ = tx
+                                .send(Output::failed(format!("QuickJS worker panicked: {detail}")));
                         }
                     }
                 }
@@ -1686,9 +1692,8 @@ fn console_duplicates_output(output: &str, console_text: &str) -> bool {
 struct Bridge {
     next_ticket: Counter<u32>,
     in_flight: Counter<usize>,
-    pending_promises: RefCell<
-        HashMap<u32, (Persistent<Function<'static>>, Persistent<Function<'static>>)>,
-    >,
+    pending_promises:
+        RefCell<HashMap<u32, (Persistent<Function<'static>>, Persistent<Function<'static>>)>>,
     outbound_calls: RefCell<Vec<CallRequest>>,
     outbound_stores: RefCell<Vec<(String, Value)>>,
     queued_completions: RefCell<VecDeque<(u32, Result<Payload, String>)>>,
@@ -2177,8 +2182,7 @@ fn interpret_with_slot(
                 }
             }
         };
-        let eval_promise =
-            eval_fn.and_then(|func| func.call::<_, Promise>(()).map_err(&caught));
+        let eval_promise = eval_fn.and_then(|func| func.call::<_, Promise>(()).map_err(&caught));
         let eval_promise_val = eval_promise
             .as_ref()
             .ok()
@@ -2251,8 +2255,7 @@ fn interpret_with_slot(
     drop(returned);
     drop(sender);
     const MAX_CONTEXT_REUSES: usize = 64;
-    let can_keep_runtime =
-        !was_interrupted && !cpu_exceeded && !worker_rt.runtime.is_job_pending();
+    let can_keep_runtime = !was_interrupted && !cpu_exceeded && !worker_rt.runtime.is_job_pending();
     if can_keep_runtime {
         let context_clean =
             is_pool_worker && cell.reuses < MAX_CONTEXT_REUSES && check_and_reset_warm_cell(&cell);
@@ -2365,10 +2368,7 @@ fn native_diff_text_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
                 p += 1;
             }
             let mut s = 0usize;
-            while s < a.len() - p
-                && s < b.len() - p
-                && a[a.len() - 1 - s] == b[b.len() - 1 - s]
-            {
+            while s < a.len() - p && s < b.len() - p && a[a.len() - 1 - s] == b[b.len() - 1 - s] {
                 s += 1;
             }
             let a_mid = &a[p..a.len() - s];
@@ -2472,7 +2472,12 @@ fn format_js_rejection<'js>(ctx: &Ctx<'js>, reason: rquickjs::Value<'js>) -> Str
     } else {
         format!("{:?}", reason.type_of())
     };
-    text.lines().next().unwrap_or("rejected").chars().take(200).collect()
+    text.lines()
+        .next()
+        .unwrap_or("rejected")
+        .chars()
+        .take(200)
+        .collect()
 }
 
 fn result_json<'js>(ctx: &Ctx<'js>, value: rquickjs::Value<'js>) -> rquickjs::Result<String> {
@@ -2608,7 +2613,13 @@ fn js_value_to_json<'js>(
                     }
                     items.push(Value::Null);
                 } else {
-                    items.push(js_value_to_json(ctx, item, depth + 1, budget, object_proto)?);
+                    items.push(js_value_to_json(
+                        ctx,
+                        item,
+                        depth + 1,
+                        budget,
+                        object_proto,
+                    )?);
                 }
             }
             Ok(Value::Array(items))
@@ -2653,7 +2664,10 @@ fn js_value_to_json<'js>(
                 if *budget > MAX_JSON_BYTES {
                     return Err("host request exceeds 1 MiB".into());
                 }
-                map.insert(k, js_value_to_json(ctx, v, depth + 1, budget, object_proto)?);
+                map.insert(
+                    k,
+                    js_value_to_json(ctx, v, depth + 1, budget, object_proto)?,
+                );
             }
             Ok(Value::Object(map))
         }
@@ -2666,7 +2680,10 @@ fn js_value_to_json<'js>(
 /// Starts an async `tools.call` on the host, creating the Promise directly in
 /// Rust (`ctx.promise()`) and buffering outbound calls for the current JS tick
 /// into `Request::CallBatch`.
-fn slot_call_function<'js>(ctx: &Ctx<'js>, slot: ActiveCellSlot) -> rquickjs::Result<Function<'js>> {
+fn slot_call_function<'js>(
+    ctx: &Ctx<'js>,
+    slot: ActiveCellSlot,
+) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>,
@@ -2692,9 +2709,15 @@ fn slot_call_function<'js>(ctx: &Ctx<'js>, slot: ActiveCellSlot) -> rquickjs::Re
             active.bridge.next_ticket.set(ticket.wrapping_add(1));
             active.bridge.pending_promises.borrow_mut().insert(
                 ticket,
-                (Persistent::save(&ctx, resolve), Persistent::save(&ctx, reject)),
+                (
+                    Persistent::save(&ctx, resolve),
+                    Persistent::save(&ctx, reject),
+                ),
             );
-            active.bridge.in_flight.set(active.bridge.in_flight.get() + 1);
+            active
+                .bridge
+                .in_flight
+                .set(active.bridge.in_flight.get() + 1);
             let should_flush = {
                 let mut outbound = active.bridge.outbound_calls.borrow_mut();
                 outbound.push(CallRequest {
@@ -2756,7 +2779,8 @@ fn slot_helper_function<'js>(
                         Exception::throw_message(&ctx, "describeTool() expects a tool name")
                     })?
                     .to_string()?;
-                if let Some(local) = super::discovery::describe_native_for_worker(&name, active.natives)
+                if let Some(local) =
+                    super::discovery::describe_native_for_worker(&name, active.natives)
                 {
                     return match local {
                         Some(arc_val) => json_value_to_js(&ctx, &arc_val, 0),
@@ -2785,8 +2809,7 @@ fn slot_helper_function<'js>(
                         })?
                         .to_string()?;
                     budget = budget.saturating_add(key.len());
-                    let value =
-                        js_value_to_json(&ctx, arg2, 0, &mut budget, object_proto.as_ref())
+                    let value = js_value_to_json(&ctx, arg2, 0, &mut budget, object_proto.as_ref())
                             .map_err(|e| Exception::throw_message(&ctx, &e))?;
                     if active.can_cache_store {
                         if key.is_empty() || key.len() > 128 {
@@ -2804,7 +2827,10 @@ fn slot_helper_function<'js>(
                                 ));
                             }
                             active.outbound_store_count.set(count.saturating_add(1));
-                            active.store_cache.borrow_mut().insert(key.clone(), Value::Null);
+                            active
+                                .store_cache
+                                .borrow_mut()
+                                .insert(key.clone(), Value::Null);
                             let flush_now = {
                                 let mut out = active.bridge.outbound_stores.borrow_mut();
                                 out.push((key, Value::Null));
@@ -2823,7 +2849,10 @@ fn slot_helper_function<'js>(
                                 &Value::String(key.clone()),
                                 512,
                             ),
-                            super::calls::json_serialized_len_bounded(&value, super::MAX_STATE_BYTES),
+                            super::calls::json_serialized_len_bounded(
+                                &value,
+                                super::MAX_STATE_BYTES,
+                            ),
                         ) {
                             let entry_bytes = key_bytes.saturating_add(2).saturating_add(val_bytes);
                             let projected = active
@@ -2976,11 +3005,7 @@ fn slot_helper_function<'js>(
                                     .push_back((ticket, result));
                             }
                             Ok(WorkerWake::CompletionBatch(batch)) => {
-                                active
-                                    .bridge
-                                    .queued_completions
-                                    .borrow_mut()
-                                    .extend(batch);
+                                active.bridge.queued_completions.borrow_mut().extend(batch);
                             }
                             Ok(WorkerWake::Interrupt) => {}
                             Err(_) => return Err(HOST_DISCONNECTED.into()),
@@ -3267,7 +3292,10 @@ fn grep_index_to_js<'js>(
         let item = Object::new(ctx.clone())?;
         item.set(atoms.query.clone(), hit.query.as_str())?;
         item.set(atoms.path.clone(), hit.path.as_str())?;
-        item.set(atoms.line.clone(), i32::try_from(hit.line).unwrap_or(i32::MAX))?;
+        item.set(
+            atoms.line.clone(),
+            i32::try_from(hit.line).unwrap_or(i32::MAX),
+        )?;
         item.set(atoms.text.clone(), hit.text.as_str())?;
         if let Some(ctx_lines) = hit.context.as_ref() {
             let carr = Array::new(ctx.clone())?;
@@ -3324,7 +3352,10 @@ fn search_structured_to_js<'js>(
     for (idx, h) in payload.hits.iter().enumerate() {
         let item = Object::new(ctx.clone())?;
         item.set(atoms.path.clone(), h.path.as_str())?;
-        item.set(atoms.line.clone(), i32::try_from(h.line).unwrap_or(i32::MAX))?;
+        item.set(
+            atoms.line.clone(),
+            i32::try_from(h.line).unwrap_or(i32::MAX),
+        )?;
         item.set(atoms.text.clone(), h.text.as_str())?;
         let carr = Array::new(ctx.clone())?;
         for (cidx, (ln, txt)) in h.context.iter().enumerate() {
@@ -3337,10 +3368,16 @@ fn search_structured_to_js<'js>(
         hits.set(idx, item)?;
     }
     root.set(atoms.hits.clone(), hits)?;
-    root.set(atoms.total.clone(), i32::try_from(payload.total).unwrap_or(i32::MAX))?;
+    root.set(
+        atoms.total.clone(),
+        i32::try_from(payload.total).unwrap_or(i32::MAX),
+    )?;
     match &payload.next_cursor {
         Some(c) => root.set(atoms.next_cursor.clone(), c.as_str())?,
-        None => root.set(atoms.next_cursor.clone(), rquickjs::Value::new_null(ctx.clone()))?,
+        None => root.set(
+            atoms.next_cursor.clone(),
+            rquickjs::Value::new_null(ctx.clone()),
+        )?,
     }
     root.set(atoms.capped.clone(), payload.capped)?;
     Ok(root.into_value())
@@ -3357,10 +3394,16 @@ fn list_structured_to_js<'js>(
         entries.set(idx, e.as_str())?;
     }
     root.set(atoms.entries.clone(), entries)?;
-    root.set(atoms.total.clone(), i32::try_from(payload.total).unwrap_or(i32::MAX))?;
+    root.set(
+        atoms.total.clone(),
+        i32::try_from(payload.total).unwrap_or(i32::MAX),
+    )?;
     match &payload.next_cursor {
         Some(c) => root.set(atoms.next_cursor.clone(), c.as_str())?,
-        None => root.set(atoms.next_cursor.clone(), rquickjs::Value::new_null(ctx.clone()))?,
+        None => root.set(
+            atoms.next_cursor.clone(),
+            rquickjs::Value::new_null(ctx.clone()),
+        )?,
     }
     Ok(root.into_value())
 }
@@ -3465,13 +3508,22 @@ fn graph_to_js<'js>(
     let root = Object::new(ctx.clone())?;
     match payload {
         GraphPayload::Definitions(hits) => {
-            root.set(atoms.definitions.clone(), graph_edge_hits_to_js(ctx, hits, atoms)?)?;
+            root.set(
+                atoms.definitions.clone(),
+                graph_edge_hits_to_js(ctx, hits, atoms)?,
+            )?;
         }
         GraphPayload::Callers(hits) => {
-            root.set(atoms.callers.clone(), graph_edge_hits_to_js(ctx, hits, atoms)?)?;
+            root.set(
+                atoms.callers.clone(),
+                graph_edge_hits_to_js(ctx, hits, atoms)?,
+            )?;
         }
         GraphPayload::Callees(hits) => {
-            root.set(atoms.callees.clone(), graph_edge_hits_to_js(ctx, hits, atoms)?)?;
+            root.set(
+                atoms.callees.clone(),
+                graph_edge_hits_to_js(ctx, hits, atoms)?,
+            )?;
         }
         GraphPayload::Imports {
             path,
@@ -3566,7 +3618,10 @@ fn stat_to_js<'js>(
         }
         match st.modified_ms {
             Some(ms) => obj.set(atoms.modified_ms.clone(), u64_to_js(ctx, ms))?,
-            None => obj.set(atoms.modified_ms.clone(), rquickjs::Value::new_null(ctx.clone()))?,
+            None => obj.set(
+                atoms.modified_ms.clone(),
+                rquickjs::Value::new_null(ctx.clone()),
+            )?,
         }
         map.set(raw_path.as_str(), obj)?;
     }
@@ -3843,7 +3898,10 @@ fn skip_ts_type(b: &[u8], start: usize) -> usize {
                 saw_fn_params = false;
                 let (word, end) = read_ident(b, i).unwrap_or(("", i + 1));
                 let after = skip_ws_inline(b, end);
-                if matches!(word, "readonly" | "keyof" | "typeof" | "infer" | "is" | "asserts") {
+                if matches!(
+                    word,
+                    "readonly" | "keyof" | "typeof" | "infer" | "is" | "asserts"
+                ) {
                     i = after;
                     continue;
                 }
@@ -4189,7 +4247,21 @@ pub(super) fn has_likely_ts_syntax(code: &str) -> bool {
 fn regex_can_follow(prev: u8) -> bool {
     matches!(
         prev,
-        b'(' | b',' | b'=' | b':' | b'[' | b'!' | b'&' | b'|' | b'?' | b'{' | b'}' | b';' | b'\n' | b'+' | b'-' | b'*'
+        b'(' | b','
+            | b'='
+            | b':'
+            | b'['
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'?'
+            | b'{'
+            | b'}'
+            | b';'
+            | b'\n'
+            | b'+'
+            | b'-'
+            | b'*'
     )
 }
 
@@ -4289,8 +4361,7 @@ pub(super) fn strip_typescript_annotations(code: &str) -> String {
                                     }
                                     b'\n' if depth == 0 => {
                                         let next_tok = skip_ws_and_comments(b, j + 1);
-                                        if next_tok < b.len()
-                                            && matches!(b[next_tok], b'|' | b'&')
+                                        if next_tok < b.len() && matches!(b[next_tok], b'|' | b'&')
                                         {
                                             j = next_tok;
                                             continue;
@@ -4334,9 +4405,7 @@ pub(super) fn strip_typescript_annotations(code: &str) -> String {
                         } else {
                             after_p
                         };
-                        after_ret + 1 < b.len()
-                            && b[after_ret] == b'='
-                            && b[after_ret + 1] == b'>'
+                        after_ret + 1 < b.len() && b[after_ret] == b'=' && b[after_ret + 1] == b'>'
                     };
                     if is_generic_arrow {
                         i = close;
@@ -4351,8 +4420,19 @@ pub(super) fn strip_typescript_annotations(code: &str) -> String {
                 .is_some_and(|pb| is_ident_cont(pb) || matches!(pb, b')' | b']'))
             && matches!(
                 b.get(i + 1),
-                Some(b'.' | b'[' | b'(' | b',' | b';' | b')' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
-                    | None
+                Some(
+                    b'.' | b'['
+                        | b'('
+                        | b','
+                        | b';'
+                        | b')'
+                        | b']'
+                        | b'}'
+                        | b' '
+                        | b'\t'
+                        | b'\r'
+                        | b'\n'
+                ) | None
             )
         {
             i += 1;
@@ -4369,19 +4449,16 @@ pub(super) fn strip_typescript_annotations(code: &str) -> String {
             let return_type_end = if fn_context && after_close < b.len() && b[after_close] == b':' {
                 let end_t = skip_ts_type(b, after_close + 1);
                 let after_t = skip_ws_and_comments(b, end_t);
-                let valid_ret = (after_t + 1 < b.len()
-                    && b[after_t] == b'='
-                    && b[after_t + 1] == b'>')
+                let valid_ret =
+                    (after_t + 1 < b.len() && b[after_t] == b'=' && b[after_t + 1] == b'>')
                     || (after_t < b.len() && b[after_t] == b'{');
                 valid_ret.then_some(end_t)
             } else {
                 None
             };
-            let is_arrow = after_close + 1 < b.len()
-                && b[after_close] == b'='
-                && b[after_close + 1] == b'>';
-            let is_fn_before = matches!(prev_word(&out), "function" | "async" | "catch")
-                || {
+            let is_arrow =
+                after_close + 1 < b.len() && b[after_close] == b'=' && b[after_close + 1] == b'>';
+            let is_fn_before = matches!(prev_word(&out), "function" | "async" | "catch") || {
                     let without_name = out.trim_end();
                     let name_start = prev_word_start(without_name);
                     prev_word(&without_name[..name_start]) == "function"
@@ -4470,7 +4547,6 @@ fn is_readonly_slim_method(prop: &str) -> bool {
             | "outlineMany"
             | "grepIndex"
             | "graph"
-            | "code_intel"
             | "readArtifact"
             | "stat"
     )
@@ -4876,7 +4952,17 @@ fn is_strictly_readonly_slice(b: &[u8], saw_readonly_call: &mut bool, depth: usi
             prev_kw_allows_regex = !after_dot
                 && matches!(
                     word,
-                    "return" | "case" | "throw" | "typeof" | "void" | "delete" | "in" | "of" | "await" | "yield" | "new"
+                    "return"
+                        | "case"
+                        | "throw"
+                        | "typeof"
+                        | "void"
+                        | "delete"
+                        | "in"
+                        | "of"
+                        | "await"
+                        | "yield"
+                        | "new"
                 );
             prev_non_ws = b[end - 1];
             i = end;
@@ -4899,7 +4985,10 @@ mod ts_strip_regression_tests {
 
     #[test]
     fn strip_typescript_annotations_handles_unclosed_param_list_ending_with_multibyte_char() {
-        assert_eq!(strip_typescript_annotations("function f(x: é"), "function f(xé");
+        assert_eq!(
+            strip_typescript_annotations("function f(x: é"),
+            "function f(xé"
+        );
         assert_eq!(
             strip_typescript_annotations("function f(x: number // é"),
             "function f(x // é"

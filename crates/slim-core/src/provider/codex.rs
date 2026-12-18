@@ -24,43 +24,7 @@ fn codex_input_fingerprint(
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     u8::from(is_first).hash(&mut h);
-    message.role.hash(&mut h);
-    message.content.hash(&mut h);
-    message.tool_call_id.hash(&mut h);
-    message.content_blocks.len().hash(&mut h);
-    for block in &message.content_blocks {
-        match block {
-            ProviderContentBlock::Text(t) => {
-                1u8.hash(&mut h);
-                t.hash(&mut h);
-            }
-            ProviderContentBlock::Image { media_type, data } => {
-                2u8.hash(&mut h);
-                media_type.hash(&mut h);
-                data.hash(&mut h);
-            }
-            ProviderContentBlock::Audio { media_type, data } => {
-                3u8.hash(&mut h);
-                media_type.hash(&mut h);
-                data.hash(&mut h);
-            }
-            ProviderContentBlock::File { media_type, data } => {
-                4u8.hash(&mut h);
-                media_type.hash(&mut h);
-                data.hash(&mut h);
-            }
-            ProviderContentBlock::Unsupported { kind } => {
-                5u8.hash(&mut h);
-                kind.hash(&mut h);
-            }
-        }
-    }
-    message.tool_calls.len().hash(&mut h);
-    for call in &message.tool_calls {
-        call.id.hash(&mut h);
-        call.name.hash(&mut h);
-        call.arguments.hash(&mut h);
-    }
+    crate::provider::hash_message_identity(&mut h, message);
     if message.role == "assistant" {
         let mut count = 0u64;
         for state in message
@@ -89,9 +53,7 @@ pub struct OpenAiCodexAdapter {
 impl OpenAiCodexAdapter {
     pub fn new(mut config: ProviderConfig) -> Result<Self, ProviderError> {
         if config.kind != ProviderKind::OpenAiCodex {
-            return Err(ProviderError::InvalidResponse {
-                message: "provider kind mismatch".into(),
-            });
+            return Err(ProviderError::invalid("provider kind mismatch"));
         }
         if let Some(id) = normalize_codex_model_id(&config.model) {
             config.model = id.into();
@@ -102,9 +64,7 @@ impl OpenAiCodexAdapter {
             (codex_model(&config.model), config.reasoning_effort())
         {
             if !model.reasoning_levels.contains(&effort) {
-                return Err(ProviderError::InvalidResponse {
-                    message: "unsupported Codex reasoning effort for this model".into(),
-                });
+                return Err(ProviderError::invalid("unsupported Codex reasoning effort for this model"));
             }
         }
         match config.auth() {
@@ -118,9 +78,7 @@ impl OpenAiCodexAdapter {
                 tools_cache: Mutex::new(None),
                 wire_prefix_cache: Mutex::new(Vec::new()),
             }),
-            _ => Err(ProviderError::InvalidResponse {
-                message: "Codex OAuth requires a ChatGPT account id".into(),
-            }),
+            _ => Err(ProviderError::invalid("Codex OAuth requires a ChatGPT account id")),
         }
     }
 
@@ -768,15 +726,11 @@ impl ProviderAdapter for OpenAiCodexAdapter {
                     {
                         let cached_input_tokens = cache_read_tokens
                             .checked_add(cache_write_tokens)
-                            .ok_or_else(|| ProviderError::InvalidResponse {
-                                message: "Codex cached input overflowed u64".into(),
-                            })?;
+                            .ok_or_else(|| ProviderError::invalid("Codex cached input overflowed u64"))?;
                         let uncached_input_tokens = input_tokens
                             .map(|tokens| {
                                 tokens.checked_sub(cached_input_tokens).ok_or_else(|| {
-                                    ProviderError::InvalidResponse {
-                                        message: "Codex cached input exceeded total input".into(),
-                                    }
+                                    ProviderError::invalid("Codex cached input exceeded total input")
                                 })
                             })
                             .transpose()?

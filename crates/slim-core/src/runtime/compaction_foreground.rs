@@ -836,9 +836,7 @@ impl Runtime {
             Some(combined) => combined,
             None => preparation
                 .assemble_summary(answers.history.as_deref(), answers.turn_prefix.as_deref())
-                .map_err(|message| ProviderError::InvalidResponse {
-                    message: message.into(),
-                })?,
+                .map_err(|message| ProviderError::invalid(message))?,
         };
         let redacted = self.redact_sensitive(&raw_text);
         let file_lists = crate::context::compute_file_lists(&preparation.file_ops);
@@ -1591,9 +1589,7 @@ impl Runtime {
                 },
             )?;
             self.calibrate_latest_request(raw.calibration_eligible, raw.cache_ttl_secs);
-            return Err(ProviderError::InvalidResponse {
-                message: "summary provider attempted to call a tool".into(),
-            });
+            return Err(ProviderError::invalid("summary provider attempted to call a tool"));
         }
         let validation_result = if raw.stream_result.is_ok() {
             raw.collected.validate()
@@ -1665,9 +1661,7 @@ impl Runtime {
             smallest.bound_conversation(fixed);
             let (smallest_request, smallest_tokens) = prepare(&smallest)?;
             if !fits(smallest_tokens) {
-                return Err(ProviderError::InvalidResponse {
-                    message: "compaction request still exceeds context window".into(),
-                });
+                return Err(ProviderError::invalid("compaction request still exceeds context window"));
             }
             let (small_len, full_len) = (smallest.prompt.len(), request.prompt.len());
             if small_len >= full_len {
@@ -1829,9 +1823,7 @@ impl Runtime {
             Some(combined) => combined,
             None => preparation
                 .assemble_summary(answers.history.as_deref(), answers.turn_prefix.as_deref())
-                .map_err(|message| ProviderError::InvalidResponse {
-                    message: message.into(),
-                })?,
+                .map_err(|message| ProviderError::invalid(message))?,
         };
         // The summarizer saw redacted history; its answer is redacted again
         // before it is stored or shown to the model.

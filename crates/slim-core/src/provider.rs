@@ -20,6 +20,7 @@ mod codex;
 mod command_code;
 mod devin;
 mod endpoint;
+mod hosted_chat;
 pub(crate) mod image_limits;
 mod open_design;
 mod opencode;
@@ -68,13 +69,6 @@ pub use open_design::{
     parse_open_design_catalog, OpenDesignAdapter, OpenDesignCatalogEntry, OpenDesignModel,
     OPEN_DESIGN_BASE_URL, OPEN_DESIGN_DEFAULT_MODEL, OPEN_DESIGN_MODELS_URL,
 };
-pub use qoder::{
-    invalidate_qoder_cli_status_cache, is_qoder_model_id, prewarm_qoder_host,
-    prewarm_qoder_host_with_tools, probe_qoder_cli_status_cached, probe_qoder_cli_status_sync,
-    probe_qoder_models, qoder_model, qoder_models, resolve_qoder_cli_binary, run_qoder_cli_login,
-    shutdown_qoder_cli_pool, QoderCatalogEntry, QoderCliAdapter, QoderCliStatus, QoderModel,
-    QODER_DEFAULT_BASE_URL, QODER_DEFAULT_MODEL, QODER_LOCAL_CLI_SENTINEL,
-};
 pub use opencode_go::{
     is_trusted_opencode_base_url, open_code_model, open_code_models, register_open_code_models,
     resolve_open_code_model, OpenCodeApi, OpenCodeGoAdapter, OpenCodeModel, OpenCodeModelSpec,
@@ -84,6 +78,14 @@ pub use opencode_go::{
 pub use opencode_zen::{
     zen_model, zen_models, OpenCodeZenAdapter, OPENCODE_ZEN_BASE_URL, OPENCODE_ZEN_DEFAULT_MODEL,
     OPENCODE_ZEN_MODELS_URL, OPENCODE_ZEN_PUBLIC_KEY,
+};
+pub use qoder::{
+    cached_qoder_cli_status, invalidate_qoder_cli_status_cache, is_qoder_model_id,
+    prewarm_qoder_host, prewarm_qoder_host_with_tools, probe_qoder_cli_status_cached,
+    probe_qoder_cli_status_sync, probe_qoder_models, qoder_model, qoder_models,
+    resolve_qoder_cli_binary, run_qoder_cli_login, shutdown_qoder_cli_pool, QoderCatalogEntry,
+    QoderCliAdapter, QoderCliStatus, QoderModel, QODER_DEFAULT_BASE_URL, QODER_DEFAULT_MODEL,
+    QODER_LOCAL_CLI_SENTINEL,
 };
 pub use xai::{
     is_xai_model_id, xai_model, xai_models, XaiAdapter, XaiModel, XAI_BASE_URL, XAI_DEFAULT_MODEL,
@@ -322,6 +324,20 @@ pub enum ProviderEvent {
     /// Provider-native token decomposition. This accompanies the additive
     /// usage event without collapsing cache activity into fresh input.
     UsageBreakdown {
+        usage: UsageBreakdown,
+    },
+    /// Current active context window occupancy reported directly by a stateful
+    /// provider (e.g. ACP `usage_update` `used`/`size`), independent of
+    /// cumulative multi-step billing totals.
+    ContextUsage {
+        used_tokens: u64,
+        window_tokens: Option<u64>,
+    },
+    /// Cumulative billing breakdown summed across multiple internal model calls
+    /// inside a single stateful prompt (e.g. ACP `session/prompt` spanning
+    /// parked tool calls). Counts toward billing/cache telemetry but never
+    /// represents single-request context window occupancy.
+    CumulativeUsage {
         usage: UsageBreakdown,
     },
     /// Anthropic-reported split of cache creation tokens by TTL tier (5m vs 1h).
@@ -591,6 +607,14 @@ pub(crate) enum ProviderCallOutcome {
 }
 
 impl ProviderError {
+    /// A response the provider or the caller can fix; the message is safe to
+    /// show and never carries a credential.
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::InvalidResponse {
+            message: message.into(),
+        }
+    }
+
     /// Whether the provider explicitly classified this failure as transient.
     /// Callers must still check delivery, tool effects, cancellation and budgets
     /// before deciding whether a request can actually be repeated.
@@ -2228,8 +2252,8 @@ impl PreparedProviderRequest {
         let collect_item_hashes = adapter.wire_kind() != ProviderKind::Anthropic;
         let encoded =
             encode_request_body_with_options(&body, collect_delta_items, collect_item_hashes)
-                .map_err(|_| ProviderError::InvalidResponse {
-                    message: "provider request body could not be encoded".into(),
+                .map_err(|_| {
+                    ProviderError::invalid("provider request body could not be encoded")
                 })?;
         Ok(Self::assemble(
             url,
@@ -2809,9 +2833,7 @@ pub trait ProviderAdapter {
         _payload: &[u8],
         _trailer: bool,
     ) -> Result<Vec<ProviderEvent>, ProviderError> {
-        Err(ProviderError::InvalidResponse {
-            message: "adapter does not speak the Connect protocol".into(),
-        })
+        Err(ProviderError::invalid("adapter does not speak the Connect protocol"))
     }
     /// Allocates an isolated per-stream Connect frame parser when the adapter
     /// maintains per-stream state across frames.
@@ -2829,9 +2851,7 @@ pub trait ProviderAdapter {
         _events_tx: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool, ProviderError>> + Send + 'a>> {
         Box::pin(async {
-            Err(ProviderError::InvalidResponse {
-                message: "adapter does not speak the ACP protocol".into(),
-            })
+            Err(ProviderError::invalid("adapter does not speak the ACP protocol"))
         })
     }
     /// A copy of this adapter bound to a provider-side conversation of its own,
@@ -3123,10 +3143,8 @@ fn harden_compaction_request<A: ProviderAdapter + ?Sized>(
         .headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("anthropic-version"));
-    let mut body: Value =
-        serde_json::from_str(&request.body).map_err(|_| ProviderError::InvalidResponse {
-            message: "provider compaction request body is invalid JSON".into(),
-        })?;
+    let mut body: Value = serde_json::from_str(&request.body)
+        .map_err(|_| ProviderError::invalid("provider compaction request body is invalid JSON"))?;
     harden_compaction_body(&mut body, anthropic_wire)?;
     // Anthropic-wire cache markers bill a write that can never be read back
     // under the compaction system prompt; other wires only carry a free
@@ -3134,8 +3152,8 @@ fn harden_compaction_request<A: ProviderAdapter + ?Sized>(
     if !anthropic_wire {
         adapter.materialize_prompt_cache_intent(&mut body);
     }
-    request.body = serde_json::to_string(&body).map_err(|_| ProviderError::InvalidResponse {
-        message: "provider compaction request body could not be encoded".into(),
+    request.body = serde_json::to_string(&body).map_err(|_| {
+        ProviderError::invalid("provider compaction request body could not be encoded")
     })?;
     Ok(request)
 }
@@ -3525,10 +3543,8 @@ fn apply_compaction_effort_and_thinking(
 }
 
 fn harden_compaction_body(body: &mut Value, anthropic_wire: bool) -> Result<(), ProviderError> {
-    let object = body
-        .as_object_mut()
-        .ok_or_else(|| ProviderError::InvalidResponse {
-            message: "provider compaction request body must be an object".into(),
+    let object = body.as_object_mut().ok_or_else(|| {
+        ProviderError::invalid("provider compaction request body must be an object")
         })?;
     replace_compaction_authority(object, anthropic_wire)?;
     // Any affinity key created before replacing the system authority describes
@@ -3586,9 +3602,9 @@ fn replace_compaction_authority(
         );
         return Ok(());
     }
-    Err(ProviderError::InvalidResponse {
-        message: "provider compaction request has no supported system authority field".into(),
-    })
+    Err(ProviderError::invalid(
+        "provider compaction request has no supported system authority field",
+    ))
 }
 
 pub async fn run_http_provider_messages<A: ProviderAdapter>(
@@ -3631,9 +3647,7 @@ pub async fn run_http_provider_messages<A: ProviderAdapter>(
             context_tokens: estimated_tokens,
         },
     ))
-    .map_err(|message| ProviderError::InvalidResponse {
-        message: message.into(),
-    })?;
+    .map_err(|message| ProviderError::invalid(message))?;
     let mut normalizer = crate::runtime::ProviderStreamNormalizer::new(
         client.adapter().wire_kind(),
         request_next_seq,
@@ -3675,9 +3689,7 @@ pub async fn run_http_provider_messages<A: ProviderAdapter>(
                 failed: true,
             },
         ))
-        .map_err(|message| ProviderError::InvalidResponse {
-            message: message.into(),
-        })?;
+        .map_err(|message| ProviderError::invalid(message))?;
         return Err(error);
     }
     let result = normalizer.finish_free(app);
@@ -3701,9 +3713,7 @@ pub async fn run_http_provider_messages<A: ProviderAdapter>(
             failed: result.is_err(),
         },
     ))
-    .map_err(|message| ProviderError::InvalidResponse {
-        message: message.into(),
-    })?;
+    .map_err(|message| ProviderError::invalid(message))?;
     if result.is_ok() && provider_messages_are_text_only(messages) {
         let ledger = crate::runtime::UsageTotals::from_events(&app.events()[event_start..], false);
         if let Some(usage) = ledger
@@ -4865,9 +4875,7 @@ mod request_accounting_tests {
 fn checked_provider_next_seq(current: u64) -> Result<u64, ProviderError> {
     current
         .checked_add(1)
-        .ok_or_else(|| ProviderError::InvalidResponse {
-            message: "provider event sequence exhausted".into(),
-        })
+        .ok_or_else(|| ProviderError::invalid("provider event sequence exhausted"))
 }
 
 pub struct HttpProviderClient<A> {
@@ -5394,9 +5402,7 @@ fn build_http_client(connect: Duration) -> Result<Client, ProviderError> {
         .http2_keep_alive_timeout(Duration::from_secs(10))
         .http2_keep_alive_while_idle(true)
         .build()
-        .map_err(|error| ProviderError::InvalidResponse {
-            message: format!("http client: {error}"),
-        })
+        .map_err(|error| ProviderError::invalid(format!("http client: {error}")))
 }
 
 /// Opens the connection a provider's requests will reuse while the work
@@ -5619,9 +5625,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         let low_effort = self.adapter.compaction_low_effort();
         let disable_thinking = self.adapter.supports_serialized_thinking_disable();
         let removed_prompt_cache_key = std::cell::Cell::new(false);
-        let invalid = || ProviderError::InvalidResponse {
-            message: "ephemeral request body is invalid JSON".into(),
-        };
+        let invalid = || ProviderError::invalid("ephemeral request body is invalid JSON");
         let mut prepared = if !anthropic_wire && !has_explicit_breakpoints {
             // Fast spliced path: edit only small top-level fields without
             // parsing or re-encoding `messages`/`input`.
@@ -5776,9 +5780,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         match request.edited_body(self.adapter(), &edit) {
             Ok(Some(rebuilt)) => Ok(rebuilt),
             Ok(None) => Ok(request),
-            Err(None) => Err(ProviderError::InvalidResponse {
-                message: "keep-alive request body is invalid JSON".into(),
-            }),
+            Err(None) => Err(ProviderError::invalid("keep-alive request body is invalid JSON")),
             Err(Some(error)) => Err(error),
         }
     }
@@ -5837,9 +5839,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         ) {
             return Ok(request);
         }
-        let invalid = || ProviderError::InvalidResponse {
-            message: "in-place compaction request body is invalid JSON".into(),
-        };
+        let invalid = || ProviderError::invalid("in-place compaction request body is invalid JSON");
         let has_tools = request.tools_nonempty().ok_or_else(invalid)?;
         let anthropic_wire = self.adapter.wire_kind() == ProviderKind::Anthropic;
         // On Anthropic wire, changing `tool_choice` or `output_config.effort`
@@ -5960,9 +5960,9 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             Ok(Some(rebuilt)) => rebuilt,
             Ok(None) => return Ok(request),
             Err(None) => {
-                return Err(ProviderError::InvalidResponse {
-                    message: "provider compaction request body is invalid JSON".into(),
-                })
+                return Err(ProviderError::invalid(
+                    "provider compaction request body is invalid JSON",
+                ))
             }
             Err(Some(error)) => return Err(error),
         };
@@ -6025,9 +6025,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             Ok(Some(rebuilt)) => rebuilt,
             Ok(None) => return Ok(request),
             Err(None) => {
-                return Err(ProviderError::InvalidResponse {
-                    message: "recovery request body is invalid JSON".into(),
-                })
+                return Err(ProviderError::invalid("recovery request body is invalid JSON"))
             }
             Err(Some(error)) => return Err(error),
         };
@@ -6164,9 +6162,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         match request.edited_body(adapter, &edit) {
             Ok(Some(rebuilt)) => Ok(rebuilt),
             Ok(None) => Ok(request),
-            Err(None) => Err(ProviderError::InvalidResponse {
-                message: "finalization request body is invalid JSON".into(),
-            }),
+            Err(None) => Err(ProviderError::invalid("finalization request body is invalid JSON")),
             Err(Some(error)) => Err(error),
         }
     }
@@ -6492,7 +6488,8 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                             },
                         ));
                     }
-                    ProviderEvent::UsageBreakdown { usage } => {
+                    ProviderEvent::UsageBreakdown { usage }
+                    | ProviderEvent::CumulativeUsage { usage } => {
                         observed_breakdown =
                             Some(observed_breakdown.map_or(*usage, |previous| {
                                 merge_usage_breakdowns(previous, *usage)
@@ -6591,9 +6588,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             });
         }
         let result = match result {
-            Ok(_) if !saw_stopped => Err(ProviderError::InvalidResponse {
-                message: STREAM_ENDED_EARLY_MESSAGE.into(),
-            }),
+            Ok(_) if !saw_stopped => Err(ProviderError::invalid(STREAM_ENDED_EARLY_MESSAGE)),
             result => result,
         };
         if let Some(routing) = delta_routing.as_ref() {
@@ -7102,11 +7097,8 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                     end_of_stream,
                 )
             } else if end_of_stream {
-                let tail = std::str::from_utf8(&pending[pending_cursor..]).map_err(|_| {
-                    ProviderError::InvalidResponse {
-                        message: "provider SSE line was not valid UTF-8".into(),
-                    }
-                })?;
+                let tail = std::str::from_utf8(&pending[pending_cursor..])
+                    .map_err(|_| ProviderError::invalid("provider SSE line was not valid UTF-8"))?;
                 if accumulate_sse_line(
                     self.adapter.as_ref(),
                     tail.trim_end_matches('\r'),
@@ -7279,6 +7271,8 @@ fn provider_events_have_semantic_output(events: &[ProviderEvent]) -> bool {
         | ProviderEvent::ContentBlockStop { .. }
         | ProviderEvent::UsagePartial { .. }
         | ProviderEvent::UsageBreakdown { .. }
+        | ProviderEvent::ContextUsage { .. }
+        | ProviderEvent::CumulativeUsage { .. }
         | ProviderEvent::CacheWriteTtl { .. }
         | ProviderEvent::Usage { .. }
         | ProviderEvent::ResponseCacheHit
@@ -7322,9 +7316,7 @@ fn checked_provider_stream_bytes(total: usize, chunk: usize) -> Result<usize, Pr
     total
         .checked_add(chunk)
         .filter(|bytes| *bytes <= MAX_PROVIDER_STREAM_BYTES)
-        .ok_or_else(|| ProviderError::InvalidResponse {
-            message: "provider stream exceeded byte limit".into(),
-        })
+        .ok_or_else(|| ProviderError::invalid("provider stream exceeded byte limit"))
 }
 
 /// Connect-protocol envelope overhead: 1 flag byte + 4-byte big-endian length.
@@ -7347,45 +7339,43 @@ fn decompress_connect_frame_payload(
         Some("gzip") => true,
         Some("zstd") => false,
         Some(other) => {
-            return Err(ProviderError::InvalidResponse {
-                message: format!("provider sent an unsupported Connect frame encoding: {other}"),
-            });
+            return Err(ProviderError::invalid(format!(
+                "provider sent an unsupported Connect frame encoding: {other}"
+            )));
         }
         None if payload.len() >= 2 && payload[0] == 0x1f && payload[1] == 0x8b => true,
         None => {
-            return Err(ProviderError::InvalidResponse {
-                message: "provider sent a compressed Connect frame Slim never negotiated".into(),
-            });
+            return Err(ProviderError::invalid(
+                "provider sent a compressed Connect frame Slim never negotiated",
+            ));
         }
     };
     let cap = MAX_CONNECT_FRAME_PAYLOAD + 1;
     let mut out = Vec::new();
     if is_gzip {
         let mut decoder = flate2::read::GzDecoder::new(payload).take(cap as u64);
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|error| ProviderError::InvalidResponse {
-                message: format!("provider sent an invalid gzip Connect frame: {error}"),
+        decoder.read_to_end(&mut out).map_err(|error| {
+            ProviderError::invalid(format!(
+                "provider sent an invalid gzip Connect frame: {error}"
+            ))
             })?;
     } else {
         let mut decoder = zstd::stream::read::Decoder::new(payload).map_err(|error| {
-            ProviderError::InvalidResponse {
-                message: format!("provider sent an invalid zstd Connect frame: {error}"),
-            }
+            ProviderError::invalid(format!(
+                "provider sent an invalid zstd Connect frame: {error}"
+            ))
         })?;
         let mut limited = (&mut decoder).take(cap as u64);
-        limited
-            .read_to_end(&mut out)
-            .map_err(|error| ProviderError::InvalidResponse {
-                message: format!("provider sent an invalid zstd Connect frame: {error}"),
+        limited.read_to_end(&mut out).map_err(|error| {
+            ProviderError::invalid(format!(
+                "provider sent an invalid zstd Connect frame: {error}"
+            ))
             })?;
     }
     if out.len() > MAX_CONNECT_FRAME_PAYLOAD {
-        return Err(ProviderError::InvalidResponse {
-            message: format!(
+        return Err(ProviderError::invalid(format!(
                 "decompressed Connect frame exceeds the {MAX_CONNECT_FRAME_PAYLOAD}-byte cap"
-            ),
-        });
+        )));
     }
     Ok(out)
 }
@@ -7408,9 +7398,7 @@ fn drain_connect_frames<A: ProviderAdapter, F: FnMut(ProviderEvent)>(
         let available = pending.len() - offset;
         if available < CONNECT_HEADER_BYTES {
             if end_of_stream && available > 0 {
-                return Err(ProviderError::InvalidResponse {
-                    message: "provider Connect stream ended mid-frame".into(),
-                });
+                return Err(ProviderError::invalid("provider Connect stream ended mid-frame"));
             }
             break;
         }
@@ -7421,17 +7409,13 @@ fn drain_connect_frames<A: ProviderAdapter, F: FnMut(ProviderEvent)>(
                 .expect("slice is exactly 4 bytes"),
         ) as usize;
         if length > MAX_CONNECT_FRAME_PAYLOAD {
-            return Err(ProviderError::InvalidResponse {
-                message: format!(
+            return Err(ProviderError::invalid(format!(
                     "provider Connect frame length {length} exceeds the {MAX_CONNECT_FRAME_PAYLOAD}-byte cap"
-                ),
-            });
+                )));
         }
         if available < CONNECT_HEADER_BYTES + length {
             if end_of_stream {
-                return Err(ProviderError::InvalidResponse {
-                    message: "provider Connect stream ended mid-frame".into(),
-                });
+                return Err(ProviderError::invalid("provider Connect stream ended mid-frame"));
             }
             break;
         }
@@ -7484,9 +7468,7 @@ fn drain_sse<A: ProviderAdapter, F: FnMut(ProviderEvent)>(
             pending.clear();
             *cursor = 0;
             *scanned = 0;
-            return Err(ProviderError::InvalidResponse {
-                message: "provider SSE line exceeded byte limit".into(),
-            });
+            return Err(ProviderError::invalid("provider SSE line exceeded byte limit"));
         }
         let line = match std::str::from_utf8(line) {
             Ok(line) => line,
@@ -7494,9 +7476,7 @@ fn drain_sse<A: ProviderAdapter, F: FnMut(ProviderEvent)>(
                 pending.clear();
                 *cursor = 0;
                 *scanned = 0;
-                return Err(ProviderError::InvalidResponse {
-                    message: "provider SSE line was not valid UTF-8".into(),
-                });
+                return Err(ProviderError::invalid("provider SSE line was not valid UTF-8"));
             }
         };
         match accumulate_sse_line(adapter, line, data, on_event) {
@@ -7530,9 +7510,7 @@ fn drain_sse<A: ProviderAdapter, F: FnMut(ProviderEvent)>(
         pending.clear();
         *cursor = 0;
         *scanned = 0;
-        return Err(ProviderError::InvalidResponse {
-            message: "provider SSE line exceeded byte limit".into(),
-        });
+        return Err(ProviderError::invalid("provider SSE line exceeded byte limit"));
     }
     Ok(false)
 }
@@ -7544,9 +7522,7 @@ fn accumulate_sse_line<A: ProviderAdapter, F: FnMut(ProviderEvent)>(
     on_event: &mut F,
 ) -> Result<bool, ProviderError> {
     if line.len() > MAX_SSE_LINE_BYTES {
-        return Err(ProviderError::InvalidResponse {
-            message: "provider SSE line exceeded byte limit".into(),
-        });
+        return Err(ProviderError::invalid("provider SSE line exceeded byte limit"));
     }
     if line.is_empty() {
         return dispatch_sse_data(adapter, data, on_event);
@@ -7562,9 +7538,7 @@ fn accumulate_sse_line<A: ProviderAdapter, F: FnMut(ProviderEvent)>(
         return Ok(true);
     }
     if data.len().saturating_add(value.len()).saturating_add(1) > MAX_SSE_LINE_BYTES {
-        return Err(ProviderError::InvalidResponse {
-            message: "provider SSE event exceeded byte limit".into(),
-        });
+        return Err(ProviderError::invalid("provider SSE event exceeded byte limit"));
     }
     data.push_str(value);
     data.push('\n');
@@ -7781,9 +7755,9 @@ fn dispatch_sse_data<A: ProviderAdapter, F: FnMut(ProviderEvent)>(
     let value = match parsed {
         None => return Ok(true),
         Some(None) => return Ok(false),
-        Some(Some(parsed)) => parsed.map_err(|error| ProviderError::InvalidResponse {
-            message: format!("invalid SSE JSON: {error}"),
-        })?,
+        Some(Some(parsed)) => {
+            parsed.map_err(|error| ProviderError::invalid(format!("invalid SSE JSON: {error}")))?
+        }
     };
     for event in adapter.parse_event(&value)? {
         on_event(event);
@@ -8051,9 +8025,10 @@ impl ProviderEventRedactor {
                     &pending,
                     &self.sensitive_values,
                 ) {
-                    self.error = Some(ProviderError::InvalidResponse {
-                        message: "tool call contains registered sensitive material; use a configured credential reference".into(),
-                    });
+                    self.error = Some(ProviderError::invalid(
+                        "tool call contains registered sensitive material; \
+                         use a configured credential reference",
+                    ));
                 } else {
                     output.extend(pending);
                 }
@@ -8066,6 +8041,8 @@ impl ProviderEventRedactor {
             ProviderEvent::Usage { .. }
             | ProviderEvent::UsagePartial { .. }
             | ProviderEvent::UsageBreakdown { .. }
+            | ProviderEvent::ContextUsage { .. }
+            | ProviderEvent::CumulativeUsage { .. }
             | ProviderEvent::CacheWriteTtl { .. }
             | ProviderEvent::ResponseCacheHit
             | ProviderEvent::ToolQueueContinuation
@@ -8201,9 +8178,9 @@ pub(crate) fn redact_provider_error_values(
             retry_after,
             message: redact_message(&message),
         },
-        ProviderError::InvalidResponse { message } => ProviderError::InvalidResponse {
-            message: redact_message(&message),
-        },
+        ProviderError::InvalidResponse { message } => {
+            ProviderError::invalid(redact_message(&message))
+        }
         other => other,
     }
 }
@@ -8825,21 +8802,17 @@ pub(crate) fn validate_tool_call_arguments(
     let value = match serde_json::from_str::<Value>(&call.arguments) {
         Ok(value) => value,
         Err(error) => {
-            return Err(ProviderError::InvalidResponse {
-                message: format!(
+            return Err(ProviderError::invalid(format!(
                     "{} arguments are invalid JSON: {error}",
                     tool_call_identity(call, position)
-                ),
-            })
+            )))
         }
     };
     if !value.is_object() {
-        return Err(ProviderError::InvalidResponse {
-            message: format!(
+        return Err(ProviderError::invalid(format!(
                 "{} arguments must be a JSON object",
                 tool_call_identity(call, position)
-            ),
-        });
+        )));
     }
     Ok(())
 }
@@ -9157,21 +9130,14 @@ fn anthropic_message_content(message: &ProviderMessage) -> Value {
 fn parse_data_uri(uri: &str) -> Result<(String, String), ProviderError> {
     let payload = uri
         .strip_prefix("data:")
-        .ok_or_else(|| ProviderError::InvalidResponse {
-            message: "multimodal content must use a data URI".into(),
-        })?;
-    let (metadata, data) =
-        payload
+        .ok_or_else(|| ProviderError::invalid("multimodal content must use a data URI"))?;
+    let (metadata, data) = payload
             .split_once(',')
-            .ok_or_else(|| ProviderError::InvalidResponse {
-                message: "data URI is missing its payload".into(),
-            })?;
+        .ok_or_else(|| ProviderError::invalid("data URI is missing its payload"))?;
     let mut parts = metadata.split(';');
     let media_type = normalize_media_type(parts.next().unwrap_or_default())?;
     if !parts.any(|part| part.eq_ignore_ascii_case("base64")) {
-        return Err(ProviderError::InvalidResponse {
-            message: "multimodal data URI must be base64".into(),
-        });
+        return Err(ProviderError::invalid("multimodal data URI must be base64"));
     }
     Ok((media_type, normalize_base64(data)?))
 }
@@ -9183,17 +9149,13 @@ fn normalize_media_type(media_type: &str) -> Result<String, ProviderError> {
             .chars()
             .any(|character| character.is_ascii_control() || character.is_ascii_whitespace())
     {
-        return Err(ProviderError::InvalidResponse {
-            message: "invalid multimodal media type".into(),
-        });
+        return Err(ProviderError::invalid("invalid multimodal media type"));
     }
     Ok(media_type)
 }
 
 fn invalid_base64() -> ProviderError {
-    ProviderError::InvalidResponse {
-        message: "invalid base64 multimodal payload".into(),
-    }
+    ProviderError::invalid("invalid base64 multimodal payload")
 }
 
 /// Rejects what [`normalize_base64`] rejects.
@@ -9322,6 +9284,8 @@ fn provider_event_retained_bytes(event: &ProviderEvent) -> usize {
         | ProviderEvent::ReasoningEnded
         | ProviderEvent::ContentBlockStop { .. }
         | ProviderEvent::UsageBreakdown { .. }
+        | ProviderEvent::ContextUsage { .. }
+        | ProviderEvent::CumulativeUsage { .. }
         | ProviderEvent::CacheWriteTtl { .. }
         | ProviderEvent::Usage { .. }
         | ProviderEvent::UsagePartial { .. }
@@ -9526,6 +9490,8 @@ fn compact_provider_event(event: &mut ProviderEvent) {
         | ProviderEvent::ReasoningEnded
         | ProviderEvent::ContentBlockStop { .. }
         | ProviderEvent::UsageBreakdown { .. }
+        | ProviderEvent::ContextUsage { .. }
+        | ProviderEvent::CumulativeUsage { .. }
         | ProviderEvent::CacheWriteTtl { .. }
         | ProviderEvent::UsagePartial { .. }
         | ProviderEvent::Usage { .. }
@@ -9555,9 +9521,10 @@ fn prepare_cached_events(events: Vec<ProviderEvent>) -> Option<Vec<ProviderEvent
                     terminal_usage = Some((input_tokens, output_tokens));
                     continue;
                 }
-                ProviderEvent::UsageBreakdown { .. } | ProviderEvent::CacheWriteTtl { .. } => {
-                    continue
-                }
+                ProviderEvent::UsageBreakdown { .. }
+                | ProviderEvent::ContextUsage { .. }
+                | ProviderEvent::CumulativeUsage { .. }
+                | ProviderEvent::CacheWriteTtl { .. } => continue,
                 _ => return None,
             }
         }
@@ -9568,7 +9535,10 @@ fn prepare_cached_events(events: Vec<ProviderEvent>) -> Option<Vec<ProviderEvent
             | ProviderEvent::ToolQueueContinuation
             | ProviderEvent::ResponseId(_) => {}
             ProviderEvent::ResponseCacheHit => return None,
-            ProviderEvent::UsageBreakdown { .. } | ProviderEvent::CacheWriteTtl { .. } => {}
+            ProviderEvent::UsageBreakdown { .. }
+            | ProviderEvent::ContextUsage { .. }
+            | ProviderEvent::CumulativeUsage { .. }
+            | ProviderEvent::CacheWriteTtl { .. } => {}
             ProviderEvent::Usage {
                 input_tokens,
                 output_tokens,
@@ -10480,44 +10450,7 @@ fn chat_input_fingerprint(adapter: &OpenAiCompatibleAdapter, message: &ProviderM
     let mut h = std::collections::hash_map::DefaultHasher::new();
     u8::from(adapter.tool_result_images).hash(&mut h);
     u8::from(adapter.uses_chat_thinking()).hash(&mut h);
-    message.role.hash(&mut h);
-    message.content.hash(&mut h);
-    message.name.hash(&mut h);
-    message.tool_call_id.hash(&mut h);
-    message.content_blocks.len().hash(&mut h);
-    for block in &message.content_blocks {
-        match block {
-            ProviderContentBlock::Text(t) => {
-                1u8.hash(&mut h);
-                t.hash(&mut h);
-            }
-            ProviderContentBlock::Image { media_type, data } => {
-                2u8.hash(&mut h);
-                media_type.hash(&mut h);
-                data.hash(&mut h);
-            }
-            ProviderContentBlock::Audio { media_type, data } => {
-                3u8.hash(&mut h);
-                media_type.hash(&mut h);
-                data.hash(&mut h);
-            }
-            ProviderContentBlock::File { media_type, data } => {
-                4u8.hash(&mut h);
-                media_type.hash(&mut h);
-                data.hash(&mut h);
-            }
-            ProviderContentBlock::Unsupported { kind } => {
-                5u8.hash(&mut h);
-                kind.hash(&mut h);
-            }
-        }
-    }
-    message.tool_calls.len().hash(&mut h);
-    for call in &message.tool_calls {
-        call.id.hash(&mut h);
-        call.name.hash(&mut h);
-        call.arguments.hash(&mut h);
-    }
+    hash_message_identity(&mut h, message);
     if message.role == "assistant" {
         if let Some(state) = message
             .chat_reasoning
@@ -10537,6 +10470,51 @@ fn chat_input_fingerprint(adapter: &OpenAiCompatibleAdapter, message: &ProviderM
         }
     }
     h.finish()
+}
+
+/// Hashes the wire-visible identity of one message: the text, the content
+/// blocks (tagged per variant, so two kinds never collide) and the tool calls.
+/// Every request cache keys on it, so a change in any visible byte invalidates.
+pub(crate) fn hash_message_identity<H: std::hash::Hasher>(h: &mut H, message: &ProviderMessage) {
+    use std::hash::Hash;
+    message.role.hash(h);
+    message.content.hash(h);
+    message.name.hash(h);
+    message.tool_call_id.hash(h);
+    message.content_blocks.len().hash(h);
+    for block in &message.content_blocks {
+        match block {
+            ProviderContentBlock::Text(text) => {
+                1u8.hash(h);
+                text.hash(h);
+            }
+            ProviderContentBlock::Image { media_type, data } => {
+                2u8.hash(h);
+                media_type.hash(h);
+                data.hash(h);
+            }
+            ProviderContentBlock::Audio { media_type, data } => {
+                3u8.hash(h);
+                media_type.hash(h);
+                data.hash(h);
+            }
+            ProviderContentBlock::File { media_type, data } => {
+                4u8.hash(h);
+                media_type.hash(h);
+                data.hash(h);
+            }
+            ProviderContentBlock::Unsupported { kind } => {
+                5u8.hash(h);
+                kind.hash(h);
+            }
+        }
+    }
+    message.tool_calls.len().hash(h);
+    for call in &message.tool_calls {
+        call.id.hash(h);
+        call.name.hash(h);
+        call.arguments.hash(h);
+    }
 }
 
 pub struct OpenAiCompatibleAdapter {
@@ -10569,9 +10547,7 @@ impl OpenAiCompatibleAdapter {
             config.kind,
             ProviderKind::OpenAiCompatible | ProviderKind::OpenAiCodex
         ) {
-            return Err(ProviderError::InvalidResponse {
-                message: "provider kind mismatch".into(),
-            });
+            return Err(ProviderError::invalid("provider kind mismatch"));
         }
         Ok(Self {
             config,
@@ -11334,15 +11310,11 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
             {
                 let cached_input_tokens = cache_read_tokens
                     .checked_add(cache_write_tokens)
-                    .ok_or_else(|| ProviderError::InvalidResponse {
-                        message: "OpenAI cached input overflowed u64".into(),
-                    })?;
+                    .ok_or_else(|| ProviderError::invalid("OpenAI cached input overflowed u64"))?;
                 let uncached_input_tokens = input_tokens
                     .map(|tokens| {
                         tokens.checked_sub(cached_input_tokens).ok_or_else(|| {
-                            ProviderError::InvalidResponse {
-                                message: "OpenAI cached input exceeded total input".into(),
-                            }
+                            ProviderError::invalid("OpenAI cached input exceeded total input")
                         })
                     })
                     .transpose()?
@@ -11444,43 +11416,7 @@ fn anthropic_tools_fingerprint(tools: &[Value], eager_streaming: bool) -> u64 {
 fn anthropic_input_fingerprint(adapter: &AnthropicAdapter, message: &ProviderMessage) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    message.role.hash(&mut h);
-    message.content.hash(&mut h);
-    message.tool_call_id.hash(&mut h);
-    message.content_blocks.len().hash(&mut h);
-    for block in &message.content_blocks {
-        match block {
-            ProviderContentBlock::Text(t) => {
-                1u8.hash(&mut h);
-                t.hash(&mut h);
-            }
-            ProviderContentBlock::Image { media_type, data } => {
-                2u8.hash(&mut h);
-                media_type.hash(&mut h);
-                data.hash(&mut h);
-            }
-            ProviderContentBlock::Audio { media_type, data } => {
-                3u8.hash(&mut h);
-                media_type.hash(&mut h);
-                data.hash(&mut h);
-            }
-            ProviderContentBlock::File { media_type, data } => {
-                4u8.hash(&mut h);
-                media_type.hash(&mut h);
-                data.hash(&mut h);
-            }
-            ProviderContentBlock::Unsupported { kind } => {
-                5u8.hash(&mut h);
-                kind.hash(&mut h);
-            }
-        }
-    }
-    message.tool_calls.len().hash(&mut h);
-    for call in &message.tool_calls {
-        call.id.hash(&mut h);
-        call.name.hash(&mut h);
-        call.arguments.hash(&mut h);
-    }
+    hash_message_identity(&mut h, message);
     if message.role == "assistant" {
         let mut count = 0u64;
         for state in message
@@ -11512,17 +11448,13 @@ pub struct AnthropicAdapter {
 impl AnthropicAdapter {
     pub fn new(config: ProviderConfig) -> Result<Self, ProviderError> {
         if config.kind != ProviderKind::Anthropic {
-            return Err(ProviderError::InvalidResponse {
-                message: "provider kind mismatch".into(),
-            });
+            return Err(ProviderError::invalid("provider kind mismatch"));
         }
         if config
             .reasoning_effort()
             .is_some_and(|effort| !["low", "medium", "high", "xhigh", "max"].contains(&effort))
         {
-            return Err(ProviderError::InvalidResponse {
-                message: "unsupported Anthropic reasoning effort".into(),
-            });
+            return Err(ProviderError::invalid("unsupported Anthropic reasoning effort"));
         }
         Ok(Self {
             config,
@@ -12278,8 +12210,8 @@ impl ProviderAdapter for AnthropicAdapter {
                             .unwrap_or(0)
                             .checked_add(cache_creation.unwrap_or(0))
                             .and_then(|tokens| tokens.checked_add(cache_read.unwrap_or(0)))
-                            .ok_or_else(|| ProviderError::InvalidResponse {
-                                message: "Anthropic input usage overflowed u64".into(),
+                            .ok_or_else(|| {
+                                ProviderError::invalid("Anthropic input usage overflowed u64")
                             })?;
                         events.push(ProviderEvent::UsageBreakdown {
                             usage: UsageBreakdown {
@@ -12632,9 +12564,7 @@ mod finalization_tests {
                 "remote",
             ),
             (
-                ProviderError::InvalidResponse {
-                    message: "secret-response".into(),
-                },
+                ProviderError::invalid("secret-response"),
                 "invalid_response",
             ),
         ] {
@@ -16291,9 +16221,8 @@ mod prepare_equivalence_tests {
         adapter: &A,
         stable_prefixes: Option<ProviderRequestFingerprints>,
     ) -> Result<PreparedProviderRequest, ProviderError> {
-        let encoded = serde_json::to_string(&body).map_err(|_| ProviderError::InvalidResponse {
-            message: "provider request body could not be encoded".into(),
-        })?;
+        let encoded = serde_json::to_string(&body)
+            .map_err(|_| ProviderError::invalid("provider request body could not be encoded"))?;
         Ok(PreparedProviderRequest::from_http_request_and_value(
             HttpRequest {
                 url,
@@ -16457,11 +16386,8 @@ mod prepare_equivalence_tests {
             ) {
                 return Ok(request);
             }
-            let mut body: Value = serde_json::from_slice(&request.body).map_err(|_| {
-                ProviderError::InvalidResponse {
-                    message: "keep-alive request body is invalid JSON".into(),
-                }
-            })?;
+            let mut body: Value = serde_json::from_slice(&request.body)
+                .map_err(|_| ProviderError::invalid("keep-alive request body is invalid JSON"))?;
             let mut changed =
                 rewrite_output_limits(&mut body, |current| (current > 16).then_some(16));
             let anthropic_wire = self.adapter.wire_kind() == ProviderKind::Anthropic;
@@ -16522,9 +16448,7 @@ mod prepare_equivalence_tests {
                 return Ok(request);
             }
             let mut body: Value = serde_json::from_slice(&request.body).map_err(|_| {
-                ProviderError::InvalidResponse {
-                    message: "in-place compaction request body is invalid JSON".into(),
-                }
+                ProviderError::invalid("in-place compaction request body is invalid JSON")
             })?;
             let mut changed = false;
             if output_cap > 0 {
@@ -16589,9 +16513,7 @@ mod prepare_equivalence_tests {
                 return Ok(request);
             }
             let mut body: Value = serde_json::from_slice(&request.body).map_err(|_| {
-                ProviderError::InvalidResponse {
-                    message: "provider compaction request body is invalid JSON".into(),
-                }
+                ProviderError::invalid("provider compaction request body is invalid JSON")
             })?;
             let mut changed = false;
             if output_tokens > 0 {
@@ -16669,11 +16591,8 @@ mod prepare_equivalence_tests {
             ) {
                 return Ok(request);
             }
-            let mut body: Value = serde_json::from_slice(&request.body).map_err(|_| {
-                ProviderError::InvalidResponse {
-                    message: "recovery request body is invalid JSON".into(),
-                }
-            })?;
+            let mut body: Value = serde_json::from_slice(&request.body)
+                .map_err(|_| ProviderError::invalid("recovery request body is invalid JSON"))?;
             if !rewrite_output_limits(&mut body, |current| {
                 let replace = if raise {
                     current < limit

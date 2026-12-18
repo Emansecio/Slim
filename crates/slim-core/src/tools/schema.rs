@@ -63,12 +63,6 @@ fn deduplicate_descriptions(tools: &mut [Value]) {
                     ctx.insert("description".into(), Value::String("Capped at 3.".into()));
                 }
             }
-            Some("code_intel") => {
-                tool["description"] = Value::String(
-                    "Semantic Rust/JS/TS nav & diagnostics. definition/references/hover need path+line+column (1-based); symbol needs path (outline) or query; optional server/include_info/max_results/offset/revision. Use search for literal text.".into(),
-                );
-                strip_property_descriptions(&mut tool["input_schema"]);
-            }
             Some("patch") => {
                 tool["description"] = Value::String(
                     "Apply ordered edits to path (and optional atomic files:[{path,edits}]). Match unique raw text from read/search (strip `N: `/`N- ` prefixes; never line numbers, headers or [truncated]). Unique search hits need no complete read; LF matches CRLF. Partial batch keeps matched edits and returns rejected ones with recovery text (resend only those; then_run skipped). Success authorizes overwrite; no confirmation read. Independent paths may share a turn. Attach any check/test as then_run on the last edit instead of a separate shell call; it runs after success and reports both results (a failed check keeps the edit unless rollback_on_check_fail:true). Add then_run.final to finish immediately on exit 0.".into(),
@@ -232,14 +226,52 @@ mod tests {
                 .to_owned()
         };
         for (name, rules) in [
-            ("write", &["then_run", "last edit", "instead of a separate shell call", "keeps the edit", "then_run.final"][..]),
-            ("patch", &["then_run", "last edit", "instead of a separate shell call", "keeps the edit", "then_run.final"][..]),
-            ("shell", &["yield_ms", "background=true", "shell_job", "never poll", "detach child processes", "Use file tools for edits", "stdin=true"][..]),
+            (
+                "write",
+                &[
+                    "then_run",
+                    "last edit",
+                    "instead of a separate shell call",
+                    "keeps the edit",
+                    "then_run.final",
+                ][..],
+            ),
+            (
+                "patch",
+                &[
+                    "then_run",
+                    "last edit",
+                    "instead of a separate shell call",
+                    "keeps the edit",
+                    "then_run.final",
+                ][..],
+            ),
+            (
+                "shell",
+                &[
+                    "yield_ms",
+                    "background=true",
+                    "shell_job",
+                    "never poll",
+                    "detach child processes",
+                    "Use file tools for edits",
+                    "stdin=true",
+                ][..],
+            ),
         ] {
             let condensed = description(&provider, name);
-            assert!(!condensed.contains("When a check or test command exists"), "{name} kept the long guidance");
-            assert!(!condensed.contains("TUI jobs survive"), "{name} kept the long guidance");
-            assert!(condensed.len() < description(&native, name).len(), "{name} did not shrink");
+            assert!(
+                !condensed.contains("When a check or test command exists"),
+                "{name} kept the long guidance"
+            );
+            assert!(
+                !condensed.contains("TUI jobs survive"),
+                "{name} kept the long guidance"
+            );
+            assert!(
+                condensed.len() < description(&native, name).len(),
+                "{name} did not shrink"
+            );
             for rule in rules {
                 assert!(condensed.contains(rule), "{name} lost {rule}");
             }

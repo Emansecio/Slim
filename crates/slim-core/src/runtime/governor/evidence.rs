@@ -117,11 +117,7 @@ pub(super) fn evidence_id(
 ) -> String {
     let success = if result.success { "success" } else { "failure" };
     let class = if validation { "validation" } else { "tool" };
-    let normalized = normalize_output(
-        tool_name,
-        evidence_output(result, admission_prefix),
-        validation,
-    );
+    let normalized = normalize_output(evidence_output(result, admission_prefix), validation);
     hash_fields(&[
         b"slim-causal-evidence-v2",
         tool_name.as_bytes(),
@@ -152,16 +148,12 @@ pub(super) fn validation_green(result: &ToolResult, admission_prefix: Option<&st
 
 /// Output with volatile parts (trailing whitespace, elapsed times, outer blank
 /// lines) removed, so equivalent results hash alike.
-pub(super) fn normalize_output(tool_name: &str, output: &str, validation: bool) -> String {
+pub(super) fn normalize_output(output: &str, validation: bool) -> String {
     // `lines` already treats `\r\n` as a line ending; a stray `\r` is
     // whitespace removed by `trim_end`.
     let mut normalized = String::with_capacity(output.len());
     for line in output.lines() {
-        normalized.push_str(strip_volatile_suffix(
-            tool_name,
-            line.trim_end(),
-            validation,
-        ));
+        normalized.push_str(strip_volatile_suffix(line.trim_end(), validation));
         normalized.push('\n');
     }
     normalized.truncate(normalized.trim_end().len());
@@ -170,20 +162,7 @@ pub(super) fn normalize_output(tool_name: &str, output: &str, validation: bool) 
     normalized
 }
 
-pub(super) fn strip_volatile_suffix<'a>(
-    tool_name: &str,
-    line: &'a str,
-    validation: bool,
-) -> &'a str {
-    if tool_name == "code_intel" {
-        if let Some((prefix, elapsed)) = line.rsplit_once(" | ") {
-            if elapsed.strip_suffix("ms").is_some_and(|value| {
-                !value.is_empty() && value.chars().all(|character| character.is_ascii_digit())
-            }) {
-                return prefix;
-            }
-        }
-    }
+pub(super) fn strip_volatile_suffix<'a>(line: &'a str, validation: bool) -> &'a str {
     if validation {
         if let Some((prefix, _)) = line.rsplit_once("; finished in ") {
             return prefix;

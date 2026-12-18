@@ -70,12 +70,13 @@ impl CompactionSummary {
             | ProviderEvent::ToolCallProgress { .. }
             | ProviderEvent::ToolCallComplete { .. }
             | ProviderEvent::ToolCall { .. } => self.saw_tool_call = true,
-            ProviderEvent::UsageBreakdown { usage } => {
+            ProviderEvent::UsageBreakdown { usage } | ProviderEvent::CumulativeUsage { usage } => {
                 self.breakdown_seen = true;
                 self.usage.absorb(usage);
                 self.breakdown_events.push(usage);
             }
-            ProviderEvent::CacheWriteTtl { .. }
+            ProviderEvent::ContextUsage { .. }
+            | ProviderEvent::CacheWriteTtl { .. }
             | ProviderEvent::ResponseCacheHit
             | ProviderEvent::ToolQueueContinuation
             | ProviderEvent::ResponseId(_) => {}
@@ -106,11 +107,8 @@ impl CompactionSummary {
     /// Pi's checks of a summarization response: a terminal stop, no tool
     /// call, not cut short, not filtered, and some text.
     pub(super) fn validate(&self) -> Result<(), ProviderError> {
-        let raw_reason =
-            self.stop_reason
-                .as_deref()
-                .ok_or_else(|| ProviderError::InvalidResponse {
-                    message: "summary provider stream ended without a stop reason".into(),
+        let raw_reason = self.stop_reason.as_deref().ok_or_else(|| {
+            ProviderError::invalid("summary provider stream ended without a stop reason")
                 })?;
         let normalized = raw_reason.trim().to_ascii_lowercase();
         if self.saw_tool_call
@@ -119,33 +117,25 @@ impl CompactionSummary {
                 "tool_calls" | "function_call" | "tool_use"
             )
         {
-            return Err(ProviderError::InvalidResponse {
-                message: "summary provider attempted to call a tool".into(),
-            });
+            return Err(ProviderError::invalid("summary provider attempted to call a tool"));
         }
         let stop = classify_provider_stop_reason(raw_reason, &[]).map_err(|error| match error {
-            ProviderError::InvalidResponse { message } => ProviderError::InvalidResponse {
-                message: format!("summary provider returned an invalid stop reason: {message}"),
-            },
+            ProviderError::InvalidResponse { message } => ProviderError::invalid(format!(
+                "summary provider returned an invalid stop reason: {message}"
+            )),
             other => other,
         })?;
         match stop {
             ProviderTurnStop::Normal => {}
             ProviderTurnStop::Truncated | ProviderTurnStop::ContextWindowExceeded => {
-                return Err(ProviderError::InvalidResponse {
-                    message: SUMMARY_TRUNCATED.into(),
-                });
+                return Err(ProviderError::invalid(SUMMARY_TRUNCATED));
             }
             ProviderTurnStop::Filtered => {
-                return Err(ProviderError::InvalidResponse {
-                    message: "summary provider response was filtered".into(),
-                });
+                return Err(ProviderError::invalid("summary provider response was filtered"));
             }
         }
         if self.text.trim().is_empty() {
-            return Err(ProviderError::InvalidResponse {
-                message: "summary provider returned an empty summary".into(),
-            });
+            return Err(ProviderError::invalid("summary provider returned an empty summary"));
         }
         Ok(())
     }

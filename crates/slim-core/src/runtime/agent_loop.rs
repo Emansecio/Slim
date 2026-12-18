@@ -227,6 +227,11 @@ struct ActiveTurn {
     event_start: usize,
     /// What the provider reported for this response, when it did.
     usage: Option<crate::UsageBreakdown>,
+    /// True when `usage` is cumulative across multiple internal model calls
+    /// (must not anchor single-request context occupancy).
+    usage_cumulative: bool,
+    /// Explicit active context occupancy reported by the provider for this step.
+    context_tokens: Option<u64>,
     /// Another model turn fits under `max_turns` after this one.
     more_turns: bool,
 }
@@ -373,7 +378,9 @@ impl Runtime {
         next_seq: u64,
         closing: Option<Closing<'_>>,
     ) -> Result<ProviderTurnResult, ProviderError> {
-        self.run_provider_messages_with_tools_inner(client, messages, tools, next_seq, closing, None)
+        self.run_provider_messages_with_tools_inner(
+            client, messages, tools, next_seq, closing, None,
+        )
             .await
     }
 
@@ -399,9 +406,7 @@ impl Runtime {
                     .prepare_finalization_messages(messages, tools, closing.forbid_tools)?
                     .with_turn_routing(closing.routing);
                 if closing.adaptive_low_effort {
-                    req = client
-                        .adapter()
-                        .with_adaptive_reasoning_effort(req, "low");
+                    req = client.adapter().with_adaptive_reasoning_effort(req, "low");
                 }
                 req
             }
@@ -493,9 +498,8 @@ impl Runtime {
         let spec_cancel = run_cancellation
             .as_ref()
             .map_or_else(CancellationToken::new, CancellationToken::child);
-        let mut speculator = early_dispatch
-            .filter(|_| speculative_v2_enabled())
-            .map(|(mode, cwd, max_read_calls)| {
+        let mut speculator = early_dispatch.filter(|_| speculative_v2_enabled()).map(
+            |(mode, cwd, max_read_calls)| {
                 let canonical_workspace = crate::tools::canonical_workspace(&cwd).ok();
                 let known_artifact_ids = self.collect_known_artifact_ids();
                 let codemode_ctx = codemode::SpeculativeCodeModeContext {
@@ -509,7 +513,6 @@ impl Runtime {
                     canonical_workspace,
                     max_read_calls,
                     tools: self.tools.clone(),
-                    code_intel: self.code_intel.clone(),
                     mcp: self.mcp.clone(),
                     subagents_enabled: self.subagent_depth == 0 && self.subagents.is_some(),
                     spec_cancel: spec_cancel.clone(),
@@ -517,7 +520,8 @@ impl Runtime {
                     sensitive_values: stream_secrets,
                 })
                 .with_codemode_context(codemode_ctx)
-            });
+            },
+        );
         let stream_result = client
             .stream_prepared_cancellable_with_speculation(
                 request,
@@ -595,9 +599,7 @@ impl Runtime {
                         _ => false,
                     })
             {
-                Err(ProviderError::InvalidResponse {
-                    message: EMPTY_RESPONSE_MESSAGE.into(),
-                })
+                Err(ProviderError::invalid(EMPTY_RESPONSE_MESSAGE))
             } else {
                 Ok(turn)
             }
@@ -760,7 +762,6 @@ impl Runtime {
                 &mut governor,
             )
             .await?;
-        self.drain_pending_lsp_syncs().await;
         self.ensure_not_cancelled()?;
         Ok((next_seq, results))
     }
@@ -933,7 +934,6 @@ impl Runtime {
                 .await
         };
         self.conversation = messages;
-        self.drain_pending_lsp_syncs().await;
         if !self.session_shell_jobs {
             self.shell_jobs.shutdown().await;
         }
@@ -993,9 +993,7 @@ impl Runtime {
             return Ok(AgentLoopResult::empty(next_seq, AgentLoopStop::Cancelled));
         }
         if !config.context_compaction_enabled {
-            return Err(ProviderError::InvalidResponse {
-                message: "compaction is disabled".into(),
-            });
+            return Err(ProviderError::invalid("compaction is disabled"));
         }
         self.prepare_loop_capabilities_async(ctx.cwd).await?;
         // Keep the live prefix untouched so cache-friendly in-place compaction
@@ -1007,11 +1005,8 @@ impl Runtime {
             config.stable_tool_envelope || self.frozen_tools_override.is_some(),
         );
         let mut st = LoopState::new(messages, next_seq, config, anchor, channel);
-        let tools = self.workspace_tool_definitions_for(
-            ctx.mode,
-            ctx.cwd,
-            st.config.stable_tool_envelope,
-        );
+        let tools =
+            self.workspace_tool_definitions_for(ctx.mode, ctx.cwd, st.config.stable_tool_envelope);
         let usage = self.context_usage(ctx.client.adapter(), &st, &tools);
         let trigger = CompactionTrigger {
             reason: CompactionReason::Manual,
@@ -1079,10 +1074,10 @@ impl Runtime {
                 break;
             }
             if let Some(token_limit) = st.config.max_total_tokens {
-                let subagent_spent = self
-                    .subagents
-                    .as_ref()
-                    .map_or(0, super::native_subagent::SubagentRegistry::total_tokens_spent);
+                let subagent_spent = self.subagents.as_ref().map_or(
+                    0,
+                    super::native_subagent::SubagentRegistry::total_tokens_spent,
+                );
                 let total = st
                     .budget_meter
                     .spent(self.app.events(), ctx.loop_event_start)
@@ -1180,8 +1175,13 @@ impl Runtime {
         if self.subagent_depth == 0 {
             if let Some(budget_note) = format_initial_budget_limits(&config) {
                 if let Some(last_user) = seeded.last_mut().filter(|m| m.role == "user") {
-                    if !last_user.content.contains(workspace::RESOURCE_BUDGET_MARKER) {
-                        last_user.content.push_str(workspace::RESOURCE_BUDGET_MARKER);
+                    if !last_user
+                        .content
+                        .contains(workspace::RESOURCE_BUDGET_MARKER)
+                    {
+                        last_user
+                            .content
+                            .push_str(workspace::RESOURCE_BUDGET_MARKER);
                         last_user.content.push(' ');
                         last_user.content.push_str(&budget_note);
                     }
@@ -1200,10 +1200,10 @@ impl Runtime {
                 },
             )?;
         }
-        self.edited = EditedFiles::default();
         self.tuning_closed = false;
         self.run_guards = run_guards::RunGuards::default();
-        let preserve_channel_modes = config.stable_tool_envelope || self.frozen_tools_override.is_some();
+        let preserve_channel_modes =
+            config.stable_tool_envelope || self.frozen_tools_override.is_some();
         if self.subagent_depth == 0 {
             if let Some(reg) = self.subagents.as_ref() {
                 let parent_tools = self.workspace_tool_definitions_for(
@@ -1219,7 +1219,6 @@ impl Runtime {
                         base_config: config.clone(),
                         artifact_store: self.artifact_store.clone(),
                         sensitive_values: self.sensitive_values.clone(),
-                        code_intel: self.code_intel.clone(),
                         mcp: self.mcp.clone(),
                         compaction_policy: self.compaction_policy(),
                         initial_workspace_snapshot: self
@@ -1333,20 +1332,13 @@ impl Runtime {
         if ctx.mode == crate::OperatingMode::Code
             || (ctx.mode == crate::OperatingMode::Auto && codemode::batch_code_enabled())
         {
-            let ci = self
-                .code_intel
-                .as_ref()
-                .is_some_and(|backend| backend.supports_workspace(ctx.cwd));
             let sub = ctx.mode == crate::OperatingMode::Code
                 && self.subagent_depth == 0
                 && self.subagents.is_some();
-            codemode::prewarm_worker_cell_with_flags(ci, sub);
+            codemode::prewarm_worker_cell_with_flags(sub);
         }
-        let tools = self.workspace_tool_definitions_for(
-            ctx.mode,
-            ctx.cwd,
-            st.config.stable_tool_envelope,
-        );
+        let tools =
+            self.workspace_tool_definitions_for(ctx.mode, ctx.cwd, st.config.stable_tool_envelope);
         if !self.prompt_cache_active {
             let dropped = drop_earlier_reasoning(st.messages);
             if dropped.elided > 0 {
@@ -1437,7 +1429,9 @@ impl Runtime {
                         push_runtime_event(
                             &mut self.app,
                             &mut st.next_seq,
-                            crate::EventKind::auto_compaction_failed(&provider_retry_reason(&error)),
+                            crate::EventKind::auto_compaction_failed(&provider_retry_reason(
+                                &error,
+                            )),
                         )?;
                         st.awaiting_response = true;
                     }
@@ -1487,13 +1481,11 @@ impl Runtime {
                 break current_output_limit;
             }
             let Some(stats) = shrink_history_to_fit(st.messages, &mut shrink_step) else {
-                return Err(ProviderError::InvalidResponse {
-                    message: if st.compaction_applied {
-                        "context window still exceeded after compaction".into()
+                return Err(ProviderError::invalid(if st.compaction_applied {
+                    "context window still exceeded after compaction"
                     } else {
-                        "context window exceeded and compaction is unavailable".into()
-                    },
-                }
+                    "context window exceeded and compaction is unavailable"
+                })
                 .into());
             };
             // What the last response's usage described has changed.
@@ -1565,7 +1557,14 @@ impl Runtime {
         ctx: &LoopCtx<'_, A>,
         st: &mut LoopState<'_>,
         tools: &[Value],
-    ) -> Result<(u64, Option<PreparedProviderRequest>, Option<CompactionTrigger>), ProviderError> {
+    ) -> Result<
+        (
+            u64,
+            Option<PreparedProviderRequest>,
+            Option<CompactionTrigger>,
+        ),
+        ProviderError,
+    > {
         let overflow = std::mem::take(&mut st.recovery.overflow_compaction_pending);
         let config = st.config.clone();
         let awaiting_response = st.awaiting_response;
@@ -1623,11 +1622,9 @@ impl Runtime {
         };
 
         let trigger = precheck.and_then(|(manual, usage, policy_triggered)| {
-            let over_gate = tokens.saturating_add(output_reserve_for(
-                &config,
-                has_recovery_limit,
-                tokens,
-            )) > config.context_window_tokens;
+            let over_gate =
+                tokens.saturating_add(output_reserve_for(&config, has_recovery_limit, tokens))
+                    > config.context_window_tokens;
             let (reason, required) = if overflow && policy.enabled {
                 (CompactionReason::Overflow, true)
             } else if manual {
@@ -1712,7 +1709,9 @@ impl Runtime {
             return Ok(false);
         }
         let current_tokens = estimate_context_tokens(st.messages, trigger.usage).tokens;
-        if current_tokens.saturating_sub(saved_tokens) > window.saturating_sub(settings.reserve_tokens) {
+        if current_tokens.saturating_sub(saved_tokens)
+            > window.saturating_sub(settings.reserve_tokens)
+        {
             return Ok(false);
         }
         let stats = super::history_elision::micro_prune_range_with_recall(
@@ -1782,17 +1781,19 @@ impl Runtime {
         } else {
             u64::try_from(self.cache_write_penalty.max(1)).unwrap_or(1)
         };
-        let expected_remaining_turns = if mode == crate::OperatingMode::Code { 5 } else { 6 };
+        let expected_remaining_turns = if mode == crate::OperatingMode::Code {
+            5
+        } else {
+            6
+        };
         let window = st.config.context_window_tokens;
         let effective_fallback_window = window.min(100_000);
         let current_tokens =
             super::presentation::estimate_base_tokens_fast(st.messages, st.usage_anchor);
-        let prune_start = if free_prune
-            || !self.prompt_cache_active
-            || !st.had_warm_cache_hit
-            || penalty <= 1
-        {
-            let (savings_chars, earliest_pruned) = estimate_micro_prune_plan(st.messages, cut_index);
+        let prune_start =
+            if free_prune || !self.prompt_cache_active || !st.had_warm_cache_hit || penalty <= 1 {
+                let (savings_chars, earliest_pruned) =
+                    estimate_micro_prune_plan(st.messages, cut_index);
             if savings_chars / 4 < min_saved_tokens {
                 return Ok(false);
             }
@@ -1808,10 +1809,12 @@ impl Runtime {
         {
             start_idx
         } else {
-            let (savings_chars, earliest_pruned) = estimate_micro_prune_plan(st.messages, cut_index);
+                let (savings_chars, earliest_pruned) =
+                    estimate_micro_prune_plan(st.messages, cut_index);
             let saved_tokens = savings_chars / 4;
             let emergency = effective_fallback_window > 0
-                && current_tokens.saturating_mul(100) >= effective_fallback_window.saturating_mul(75)
+                    && current_tokens.saturating_mul(100)
+                        >= effective_fallback_window.saturating_mul(75)
                 && saved_tokens.saturating_mul(100) >= current_tokens.saturating_mul(20)
                 && saved_tokens >= 4_000;
             if !emergency {
@@ -1912,7 +1915,11 @@ impl Runtime {
             ProviderAttempt::Retry => return Err(TurnExit::Retry),
             ProviderAttempt::NextTurn => return Err(TurnExit::NextTurn),
         };
-        let usage = self.response_usage(event_start);
+        let (usage, usage_cumulative) = match self.response_usage(event_start) {
+            Some((u, cumulative)) => (Some(u), cumulative),
+            None => (None, false),
+        };
+        let context_tokens = self.response_context_tokens(event_start);
         if let Some(u) = usage {
             let total_input = u.total_input_tokens();
             if st.had_warm_cache_hit && !st.compacted_this_turn && total_input >= 8_000 {
@@ -1944,6 +1951,8 @@ impl Runtime {
             current_output_limit,
             event_start,
             usage,
+            usage_cumulative,
+            context_tokens,
             // `max_turns` never changes during a run, so this holds for the
             // rest of the turn.
             more_turns: st.turn + 1 < st.config.max_turns,
@@ -1952,34 +1961,55 @@ impl Runtime {
 
     /// What the provider reported for the response requested since
     /// `event_start`; a cancelled request or a response-cache hit reports
-    /// nothing usable.
-    fn response_usage(&self, event_start: usize) -> Option<crate::UsageBreakdown> {
+    /// nothing usable. The boolean is `true` when the reported usage is
+    /// cumulative across multiple internal model calls.
+    fn response_usage(&self, event_start: usize) -> Option<(crate::UsageBreakdown, bool)> {
         let ledger = UsageTotals::from_events(self.app.events().get(event_start..)?, false);
         let request = ledger.requests.first()?;
-        (!request.cancelled && !request.response_cache_hit).then_some(crate::UsageBreakdown {
+        (!request.cancelled && !request.response_cache_hit).then_some((
+            crate::UsageBreakdown {
             uncached_input_tokens: request.uncached_input_tokens,
             cache_write_tokens: request.cache_write_tokens,
             cache_read_tokens: request.cache_read_tokens,
             output_tokens: request.output_tokens,
             reasoning_tokens: request.reasoning_tokens,
             usage_unknown: request.usage_unknown,
+            },
+            request.cumulative_usage,
+        ))
+    }
+
+    /// Latest explicit context-window occupancy reported by the provider since
+    /// `event_start` (e.g. ACP `usage_update` `used`).
+    fn response_context_tokens(&self, event_start: usize) -> Option<u64> {
+        self.app
+            .events()
+            .get(event_start..)?
+            .iter()
+            .rev()
+            .find_map(|event| match event.kind {
+                crate::EventKind::ContextUsage { used_tokens, .. } if used_tokens > 0 => {
+                    Some(used_tokens)
+                }
+                _ => None,
         })
     }
 
     /// Anchors the context estimate on the response just appended to the
-    /// history. A response without usable usage leaves the previous anchor, as
-    /// Pi keeps using the last response that had some.
-    /// The anchor also goes to the compaction handle, which carries it into
-    /// the next run.
+    /// history. Explicit `ContextUsage` wins; otherwise a single-request
+    /// `UsageBreakdown` is used, while cumulative multi-step totals never
+    /// overwrite the context occupancy anchor.
     fn anchor_usage<A: ProviderAdapter>(
         &self,
         ctx: &LoopCtx<'_, A>,
         st: &mut LoopState<'_>,
         usage: Option<crate::UsageBreakdown>,
+        usage_cumulative: bool,
+        context_tokens: Option<u64>,
     ) {
         st.awaiting_response = false;
         let index = st.messages.len().saturating_sub(1);
-        if let Some(anchor) = usage.and_then(|usage| UsageAnchor::from_breakdown(index, &usage)) {
+        if let Some(anchor) = resolve_usage_anchor(index, usage, usage_cumulative, context_tokens) {
             st.usage_anchor = Some(anchor);
             if let Some(handle) = &self.compaction_handle {
                 handle.record_usage_anchor(
@@ -2048,7 +2078,13 @@ impl Runtime {
                 .provider_turn
                 .take_assistant_message(assistant_text, Vec::new());
             self.append_conversation_message(st.messages, assistant)?;
-            self.anchor_usage(ctx, st, active.usage);
+            self.anchor_usage(
+                ctx,
+                st,
+                active.usage,
+                active.usage_cumulative,
+                active.context_tokens,
+            );
         }
         self.uncommitted_event_start = None;
         // An idle agent waits on local job events, not more model calls.
@@ -2370,11 +2406,6 @@ impl Runtime {
                 return Err(err.into());
             }
         }
-        if !self.pending_lsp_syncs.is_empty()
-            && calls.iter().any(|call| call.name == "code_intel")
-        {
-            self.drain_pending_lsp_syncs().await;
-        }
         let (mut results, following_seq) = self
             .execute_provider_tool_batch(
                 ctx.mode,
@@ -2426,7 +2457,13 @@ impl Runtime {
             .provider_turn
             .take_assistant_message(assistant_text, calls.clone());
         self.append_conversation_message(st.messages, assistant)?;
-        self.anchor_usage(ctx, st, active.usage);
+        self.anchor_usage(
+            ctx,
+            st,
+            active.usage,
+            active.usage_cumulative,
+            active.context_tokens,
+        );
         let mut presentations = self.plan_tool_presentations(
             ctx,
             st,
@@ -2451,10 +2488,8 @@ impl Runtime {
                     st.next_seq,
                 )
                 .await?;
-            for ((presentation, result), &forced) in presentations
-                .iter_mut()
-                .zip(&results)
-                .zip(&force_artifacts)
+            for ((presentation, result), &forced) in
+                presentations.iter_mut().zip(&results).zip(&force_artifacts)
             {
                 if forced {
                     if let Some(reference) = Self::artifact_reference(result, ctx.cwd) {
@@ -2465,7 +2500,11 @@ impl Runtime {
                 }
             }
         }
-        let allow_elision = !(ctx.client.adapter().capabilities().supports_previous_response_id
+        let allow_elision = !(ctx
+            .client
+            .adapter()
+            .capabilities()
+            .supports_previous_response_id
             && st.routing.has_active_delta_chain());
         let outcome = self
             .record_batch_results(
@@ -2517,10 +2556,9 @@ impl Runtime {
             && batch_all_ok
             && results.iter().any(|result| {
                 result.success
-                    && result
-                        .media
-                        .iter()
-                        .any(|block| matches!(block, crate::provider::ProviderContentBlock::Image { .. }))
+                    && result.media.iter().any(|block| {
+                        matches!(block, crate::provider::ProviderContentBlock::Image { .. })
+                    })
             });
         let verified_this_batch = inspected_image_this_batch
             || calls.iter().any(|call| {
@@ -2586,10 +2624,7 @@ impl Runtime {
                 self.append_conversation_message(st.messages, ProviderMessage::user(steer))?;
             }
             if let Some(budget_steer) = self.budget_progress_steer(ctx, st) {
-                self.append_conversation_message(
-                    st.messages,
-                    ProviderMessage::user(budget_steer),
-                )?;
+                self.append_conversation_message(st.messages, ProviderMessage::user(budget_steer))?;
             }
         }
         if report.concluded.is_none()
@@ -2617,16 +2652,7 @@ impl Runtime {
             self.append_conversation_message(st.messages, ProviderMessage::user(steer))?;
         }
         if active.more_turns && !self.is_cancelled() {
-            if !self.pending_lsp_syncs.is_empty() {
-                self.drain_pending_lsp_syncs().await;
-            }
-            let concluded_green = st.clean_check_passed;
-            if let Some(note) = self
-                .post_edit_diagnostics_note_for(ctx.cwd, concluded_green)
-                .await
-            {
-                self.append_conversation_message(st.messages, ProviderMessage::user(note))?;
-            }
+            let _concluded_green = st.clean_check_passed;
         }
         // Conclusion on success: the model already wrote its closing answer
         // into `then_run.final` or `finish(answer)`, so a passing check ends
@@ -2687,9 +2713,7 @@ impl Runtime {
             tools.execute_with_cancellation(mode, &cwd, "shell", &args_json, cancel.as_ref())
         })
         .await
-        .map_err(|err| ProviderError::InvalidResponse {
-            message: format!("verification command join error: {err}"),
-        })?;
+        .map_err(|err| ProviderError::invalid(format!("verification command join error: {err}")))?;
         if self.is_cancelled() {
             return Ok(Some(TurnEnd::Stop(AgentLoopStop::Cancelled)));
         }
@@ -2761,10 +2785,10 @@ impl Runtime {
         }
 
         if let Some(limit) = st.config.max_total_tokens.filter(|limit| *limit > 0) {
-            let subagent_spent = self
-                .subagents
-                .as_ref()
-                .map_or(0, super::native_subagent::SubagentRegistry::total_tokens_spent);
+            let subagent_spent = self.subagents.as_ref().map_or(
+                0,
+                super::native_subagent::SubagentRegistry::total_tokens_spent,
+            );
             let spent = st
                 .budget_meter
                 .spent(self.app.events(), ctx.loop_event_start)
@@ -2942,11 +2966,8 @@ impl Runtime {
         if !st.config.context_compaction_enabled || !policy.enabled || !policy.speculative {
             return;
         }
-        let tools = self.workspace_tool_definitions_for(
-            ctx.mode,
-            ctx.cwd,
-            st.config.stable_tool_envelope,
-        );
+        let tools =
+            self.workspace_tool_definitions_for(ctx.mode, ctx.cwd, st.config.stable_tool_envelope);
         let usage = self.context_usage(ctx.client.adapter(), st, &tools);
         let current_tokens = estimate_context_tokens(st.messages, usage).tokens;
         let window = st.config.context_window_tokens;
@@ -2958,11 +2979,7 @@ impl Runtime {
         let effective_settings = policy.effective_settings_for_window(effective_window);
         if effective_window == 0
             || current_tokens.saturating_mul(100) < effective_window.saturating_mul(65)
-            || crate::context::should_compact(
-                current_tokens,
-                effective_window,
-                &effective_settings,
-            )
+            || crate::context::should_compact(current_tokens, effective_window, &effective_settings)
         {
             return;
         }
@@ -2982,7 +2999,6 @@ impl Runtime {
         let config = st.config.clone();
         let sensitive_values = self.sensitive_values.clone();
         let mcp = self.mcp.clone();
-        let code_intel = self.code_intel.clone();
         let skill_discovery = self.skill_discovery_cache.clone();
         let workspace_snapshot = handle.initial_workspace_snapshot();
         let scratchpad = self.scratchpad.clone();
@@ -2990,7 +3006,6 @@ impl Runtime {
             let mut spec_runtime = Runtime::new();
             spec_runtime.sensitive_values = sensitive_values;
             spec_runtime.mcp = mcp;
-            spec_runtime.code_intel = code_intel;
             spec_runtime.preseeded_skill_discovery = skill_discovery;
             spec_runtime.preseeded_workspace_snapshot = workspace_snapshot;
             spec_runtime.scratchpad = scratchpad;
@@ -3060,11 +3075,8 @@ impl Runtime {
             }
             _ => BUDGET_FINALIZE_PROMPT,
         };
-        let turn_tools = self.workspace_tool_definitions_for(
-            ctx.mode,
-            ctx.cwd,
-            st.config.stable_tool_envelope,
-        );
+        let turn_tools =
+            self.workspace_tool_definitions_for(ctx.mode, ctx.cwd, st.config.stable_tool_envelope);
         let mut final_messages = st.messages.clone();
         final_messages.push(ProviderMessage::user(closing_prompt));
         // The closing call obeys the same context budget as loop turns:
@@ -3099,9 +3111,9 @@ impl Runtime {
             }
         }
         if !self.finalization_fits_budget(ctx.client, &final_messages, &turn_tools, &st.config) {
-            self.finalization_error = Some(ProviderError::InvalidResponse {
-                message: "final response request exceeds the context window".into(),
-            });
+            self.finalization_error = Some(ProviderError::invalid(
+                "final response request exceeds the context window",
+            ));
             st.next_seq = self.observed_next_seq(st.next_seq);
             return Ok(());
         }
@@ -3195,9 +3207,9 @@ impl Runtime {
             return Ok(true);
         }
         if turn.stop != ProviderTurnStop::Normal || text.trim().is_empty() {
-            self.finalization_error = Some(ProviderError::InvalidResponse {
-                message: "final response was truncated, filtered, or empty".into(),
-            });
+            self.finalization_error = Some(ProviderError::invalid(
+                "final response was truncated, filtered, or empty",
+            ));
         }
         if !text.trim().is_empty() {
             let text = if turn.stop == ProviderTurnStop::Normal {
@@ -3234,9 +3246,9 @@ impl Runtime {
             return;
         };
         let raw_user_prompt = messages[0].content.clone();
-        let snapshot_fitted = match self.apply_initial_workspace_snapshot(
-            adapter, messages, mode, cwd, config, &snapshot,
-        ) {
+        let snapshot_fitted = match self
+            .apply_initial_workspace_snapshot(adapter, messages, mode, cwd, config, &snapshot)
+        {
             SnapshotApply::Fitted => true,
             SnapshotApply::Skipped => false,
             SnapshotApply::NeedPathsFallback => {
@@ -3287,9 +3299,9 @@ impl Runtime {
             return;
         };
         let raw_user_prompt = messages[0].content.clone();
-        let snapshot_fitted = match self.apply_initial_workspace_snapshot(
-            adapter, messages, mode, cwd, config, &snapshot,
-        ) {
+        let snapshot_fitted = match self
+            .apply_initial_workspace_snapshot(adapter, messages, mode, cwd, config, &snapshot)
+        {
             SnapshotApply::Fitted => true,
             SnapshotApply::Skipped => false,
             SnapshotApply::NeedPathsFallback => {
@@ -3379,9 +3391,10 @@ impl Runtime {
         if self.subagent_depth > 0 {
             let trimmed = redacted_snapshot.trim_start_matches('\n');
             messages[0].content = trimmed.to_owned();
-            messages[0]
-                .content_blocks
-                .insert(0, crate::provider::ProviderContentBlock::Text(original_content.clone()));
+            messages[0].content_blocks.insert(
+                0,
+                crate::provider::ProviderContentBlock::Text(original_content.clone()),
+            );
         } else {
             messages[0].content.push_str(&redacted_snapshot);
         }
@@ -3723,7 +3736,13 @@ fn is_docs_only_path(path: &str) -> bool {
     let file_name = lower.rsplit(['/', '\\']).next().unwrap_or(lower.as_str());
     if matches!(
         file_name,
-        "license" | "license.md" | "license.txt" | "changelog" | "changelog.md" | "readme" | "readme.md"
+        "license"
+            | "license.md"
+            | "license.txt"
+            | "changelog"
+            | "changelog.md"
+            | "readme"
+            | "readme.md"
     ) {
         return true;
     }
@@ -3882,4 +3901,68 @@ pub(super) fn is_verification_check_call(call: &ProviderToolCall) -> bool {
     ]
     .iter()
     .any(|pattern| lower.contains(pattern))
+}
+
+fn resolve_usage_anchor(
+    message_index: usize,
+    usage: Option<crate::UsageBreakdown>,
+    usage_cumulative: bool,
+    context_tokens: Option<u64>,
+) -> Option<UsageAnchor> {
+    context_tokens
+        .filter(|&tokens| tokens > 0)
+        .map(|tokens| UsageAnchor {
+            message_index,
+            context_tokens: tokens,
+        })
+        .or_else(|| {
+            (!usage_cumulative)
+                .then_some(usage)
+                .flatten()
+                .and_then(|usage| UsageAnchor::from_breakdown(message_index, &usage))
+        })
+}
+
+#[cfg(test)]
+mod usage_anchor_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_usage_anchor_prefers_context_usage_and_ignores_cumulative_breakdown() {
+        let cumulative = crate::UsageBreakdown {
+            uncached_input_tokens: 61_837,
+            cache_write_tokens: 0,
+            cache_read_tokens: 402_830,
+            output_tokens: 15_080,
+            reasoning_tokens: 3_107,
+            usage_unknown: false,
+        };
+        // Multi-step ACP with explicit `ContextUsage`: anchors on real occupancy (58_160),
+        // never on cumulative 479_747.
+        assert_eq!(
+            resolve_usage_anchor(59, Some(cumulative), true, Some(58_160)),
+            Some(UsageAnchor {
+                message_index: 59,
+                context_tokens: 58_160,
+            })
+        );
+        // Multi-step ACP without `ContextUsage`: never anchors on cumulative breakdown.
+        assert_eq!(resolve_usage_anchor(59, Some(cumulative), true, None), None);
+        // Single-step request (`cumulative == false`): anchors on breakdown total normally.
+        let single = crate::UsageBreakdown {
+            uncached_input_tokens: 2_195,
+            cache_write_tokens: 0,
+            cache_read_tokens: 53_480,
+            output_tokens: 853,
+            reasoning_tokens: 39,
+            usage_unknown: false,
+        };
+        assert_eq!(
+            resolve_usage_anchor(59, Some(single), false, None),
+            Some(UsageAnchor {
+                message_index: 59,
+                context_tokens: 56_528,
+            })
+        );
+    }
 }

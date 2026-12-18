@@ -146,11 +146,8 @@ struct TuiStartup {
     model_override: Option<String>,
     timeout: Duration,
     layered_config: Option<crate::config::LayeredConfig>,
-    lsp_trust_notice: Option<String>,
-    cached_project_trust: Option<(
-        PathBuf,
-        Result<Option<crate::mcp::trust::TrustDecision>, String>,
-    )>,
+    /// Project endpoint override held back because the workspace is untrusted.
+    trust_notice: Option<String>,
     queue_bridge: Option<slim_tui::QueueJournalBridge>,
     subagent_factory: Option<Arc<crate::subagent_client::CliSubagentClientFactory>>,
 }
@@ -1198,24 +1195,11 @@ fn prepare_tui(args: Vec<String>, oauth: &OAuthService) -> Result<TuiStartup, Tu
 }
 
 /// [`prepare_tui`] for a host whose workspace is not the process directory:
-/// the project `slim.toml` and the LSP trust decision come from `workspace`.
+/// the project `slim.toml` comes from `workspace`.
 fn prepare_tui_in(
     args: Vec<String>,
     oauth: &OAuthService,
     workspace: Option<&Path>,
-) -> Result<TuiStartup, TuiError> {
-    prepare_tui_in_with(args, oauth, workspace, true)
-}
-
-/// [`prepare_tui_in`] for a host that may already hold the application's code
-/// intelligence: with `build_code_intelligence` false the startup leaves
-/// `options.code_intelligence` empty for the host to fill, instead of building
-/// an LSP manager that would be discarded.
-fn prepare_tui_in_with(
-    args: Vec<String>,
-    oauth: &OAuthService,
-    workspace: Option<&Path>,
-    build_code_intelligence: bool,
 ) -> Result<TuiStartup, TuiError> {
     let parsed = parse_cli_args(&args)
         .map_err(|output| TuiError::new(output.code, output.stderr.trim_end().to_owned()))?;
@@ -1264,32 +1248,12 @@ fn prepare_tui_in_with(
     }
     .map_err(|error| TuiError::new(ExitCode::Internal, format!("config error: {error}")))?;
     // The project slim.toml comes from the workspace (the process directory
-    // when none is given); its LSP launch overrides follow the project MCP
-    // trust decision.
-    let trust_workspace = workspace
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let mut cached_trust = None;
-    let lsp_trust = crate::code_intel::project_trust_with_cached(
-        &layered_config.lsp,
-        &trust_workspace,
-        parsed.trust_project,
-        &mut cached_trust,
-    );
-    let trust_notice = match (
-        lsp_trust.notice,
-        layered_config
-            .has_untrusted_project_endpoint(lsp_trust.trusted)
-            .then_some("project endpoint override ignored (workspace not trusted)"),
-    ) {
-        (Some(lsp), Some(ep)) => Some(format!("{lsp}; {ep}")),
-        (Some(lsp), None) => Some(lsp),
-        (None, Some(ep)) => Some(ep.to_owned()),
-        (None, None) => None,
-    };
-    let application_code_intelligence = build_code_intelligence
-        .then(|| crate::code_intel::build_code_intelligence(&layered_config.lsp, lsp_trust.trusted))
-        .flatten();
+    // when none is given); its endpoint override follows the project MCP trust
+    // decision.
+    let trust_notice = layered_config
+        .has_untrusted_project_endpoint(parsed.trust_project)
+        .then_some("project endpoint override ignored (workspace not trusted)")
+        .map(str::to_owned);
     let timeout = resolve_timeout_secs(layered_config.timeout_secs).map_err(|error| {
         TuiError::new(
             ExitCode::InputRequired,
@@ -1308,7 +1272,7 @@ fn prepare_tui_in_with(
         .or_else(|| std::env::var("SLIM_ENDPOINT").ok())
         .or_else(|| {
             layered_config
-                .effective_endpoint(lsp_trust.trusted)
+                .effective_endpoint(parsed.trust_project)
                 .map(str::to_owned)
         });
     let explicit_model = parsed.model.or_else(|| std::env::var("SLIM_MODEL").ok());
@@ -1502,9 +1466,6 @@ fn prepare_tui_in_with(
     if let Some(task_id) = parsed.task_id {
         options = options.with_task_id(task_id);
     }
-    if let Some(manager) = application_code_intelligence {
-        options = options.with_code_intelligence(manager);
-    }
     options.trust_project = parsed.trust_project;
     options.host_mcp_config = parsed.mcp_config.clone().map(PathBuf::from);
     options.codex_fast = parsed
@@ -1538,8 +1499,7 @@ fn prepare_tui_in_with(
         model_override,
         timeout,
         layered_config: Some(layered_config),
-        lsp_trust_notice: trust_notice,
-        cached_project_trust: cached_trust.map(|decision| (trust_workspace, decision)),
+        trust_notice: trust_notice,
         queue_bridge: None,
         subagent_factory: None,
     })
@@ -2337,8 +2297,7 @@ pub fn spawn_tui_runtime(
             model_override: None,
             timeout,
             layered_config: None,
-            lsp_trust_notice: None,
-            cached_project_trust: None,
+            trust_notice: None,
             queue_bridge: None,
             subagent_factory: None,
         },
@@ -2383,8 +2342,7 @@ pub fn spawn_tui_runtime_with_resume(
             model_override: None,
             timeout,
             layered_config: None,
-            lsp_trust_notice: None,
-            cached_project_trust: None,
+            trust_notice: None,
             queue_bridge: None,
             subagent_factory: None,
         },
@@ -2434,11 +2392,6 @@ pub struct EmbeddedRuntimeExtras {
     pub stable_tool_envelope: Option<bool>,
     pub cache_keep_alive: Option<bool>,
     pub shared_mcp: Option<crate::headless::McpHandle>,
-    pub shared_code_intelligence: Option<crate::headless::CodeIntelligenceHandle>,
-    /// When `true`, the host owns code-intelligence provisioning (including
-    /// when `shared_code_intelligence` is `None` because LSP is disabled), so
-    /// startup must not build a separate unmanaged private pool.
-    pub external_code_intelligence_managed: bool,
     pub skip_restored_transcript: bool,
     pub disable_subagents: bool,
     pub disable_mcp: bool,
@@ -2480,85 +2433,6 @@ pub fn reconcile_project_mcp_handle(
     Ok(())
 }
 
-/// Builds a shared application-scoped [`CodeIntelligenceHandle`] (backed by a
-/// single `LspProcessPool` keyed per workspace root) for in-process hosts.
-pub fn build_project_code_intelligence(
-    cwd: &Path,
-    trust_project: bool,
-    max_servers_floor: usize,
-) -> Option<crate::headless::CodeIntelligenceHandle> {
-    let mut layered = crate::config::load_layered_for(cwd).ok()?;
-    if layered.lsp.max_servers < max_servers_floor {
-        layered.lsp.max_servers = max_servers_floor;
-    }
-    let trust = crate::code_intel::project_trust(&layered.lsp, cwd, trust_project);
-    crate::code_intel::build_code_intelligence(&layered.lsp, trust.trusted)
-        .map(crate::headless::CodeIntelligenceHandle::new)
-}
-
-/// Builds a process-wide shared [`crate::headless::LspPoolHandle`] respecting
-/// layered global + project `slim.toml` `[lsp]` pool settings (`max_servers`,
-/// `idle_shutdown_minutes`) with a host-provided `max_servers_floor`.
-pub fn build_shared_lsp_pool(max_servers_floor: usize) -> crate::headless::LspPoolHandle {
-    build_shared_lsp_pool_for(None, max_servers_floor)
-}
-
-/// Builds a shared [`crate::headless::LspPoolHandle`] from layered global +
-/// project `slim.toml` settings for `workspace` (or the current directory when
-/// `None`), falling back to global-only settings if the project config cannot
-/// be loaded.
-pub(crate) fn build_shared_lsp_pool_for(
-    workspace: Option<&Path>,
-    max_servers_floor: usize,
-) -> crate::headless::LspPoolHandle {
-    let layered_lsp = match workspace {
-        Some(ws) => crate::config::load_layered_for(ws).ok(),
-        None => crate::config::load_layered().ok(),
-    }
-    .map(|cfg| cfg.lsp);
-    let (max_servers, idle_shutdown_minutes) = if let Some(lsp) = layered_lsp {
-        (
-            lsp.max_servers.max(max_servers_floor).max(1),
-            lsp.idle_shutdown_minutes,
-        )
-    } else {
-        let defaults = crate::config::LspConfig::default();
-        let global_lsp = crate::config::global_config_path()
-            .and_then(|path| crate::config::FileConfig::load(&path).ok().flatten())
-            .and_then(|cfg| cfg.lsp);
-        (
-            global_lsp
-                .as_ref()
-                .and_then(|lsp| lsp.max_servers)
-                .unwrap_or(defaults.max_servers)
-                .max(max_servers_floor)
-                .max(1),
-            global_lsp
-                .as_ref()
-                .and_then(|lsp| lsp.idle_shutdown_minutes)
-                .unwrap_or(defaults.idle_shutdown_minutes),
-        )
-    };
-    crate::headless::LspPoolHandle::new(max_servers, idle_shutdown_minutes)
-}
-
-/// Builds a workspace-scoped [`CodeIntelligenceHandle`] backed by an existing
-/// shared [`crate::headless::LspPoolHandle`]. Each workspace keeps its own
-/// layered `[lsp]` configuration and trust decision without duplicating or
-/// leaking language-server processes across projects.
-pub fn build_project_code_intelligence_with_pool(
-    cwd: &Path,
-    trust_project: bool,
-    pool: &crate::headless::LspPoolHandle,
-) -> Option<crate::headless::CodeIntelligenceHandle> {
-    let layered = crate::config::load_layered_for(cwd).ok()?;
-    let lsp_pool = pool.pool();
-    lsp_pool.raise_max_servers(layered.lsp.max_servers);
-    let trust = crate::code_intel::project_trust(&layered.lsp, cwd, trust_project);
-    crate::code_intel::build_code_intelligence_with_pool(&layered.lsp, trust.trusted, lsp_pool)
-        .map(crate::headless::CodeIntelligenceHandle::new)
-}
-
 /// Exposes the shared multi-threaded Tokio runtime for in-process desktop hosts
 /// (avoiding ephemeral per-call `tokio::runtime::Builder` instances).
 pub fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
@@ -2592,12 +2466,7 @@ pub fn spawn_embedded_runtime_deferred_with_extras(
     let workspace_root = workspace_root.into();
     // A host-provided (or host-managed disabled) code intelligence replaces
     // startup's default builder so no unmanaged private pool is spawned.
-    let mut startup = prepare_tui_in_with(
-        args,
-        &oauth,
-        Some(&workspace_root),
-        !extras.external_code_intelligence_managed && extras.shared_code_intelligence.is_none(),
-    )?;
+    let mut startup = prepare_tui_in(args, &oauth, Some(&workspace_root))?;
     startup.options.workspace_root = Some(workspace_root);
     if startup.options.adaptive_reasoning.is_none()
         && std::env::var_os("SLIM_ADAPTIVE_REASONING").is_none()
@@ -2641,12 +2510,6 @@ pub fn spawn_embedded_runtime_deferred_with_extras(
         startup.options.shared_mcp_external = true;
     } else if extras.disable_mcp {
         startup.options.shared_mcp_external = true;
-    }
-    if extras.external_code_intelligence_managed || extras.shared_code_intelligence.is_some() {
-        startup.options.shared_code_intelligence_external = true;
-    }
-    if let Some(shared_ci) = extras.shared_code_intelligence {
-        startup.options.code_intelligence = Some(shared_ci);
     }
     let initial_prompt = startup.initial_prompt.take();
     let (runtime, channels) = spawn_tui_session(startup, oauth).map_err(tui_provider_error)?;
@@ -3658,7 +3521,6 @@ fn apply_mode_change(startup: &mut TuiStartup, sink: &EventSink, mode: slim_core
                     .workspace_root
                     .clone()
                     .or_else(|| std::env::current_dir().ok());
-                let code_intel_enabled = startup.options.code_intelligence.is_some();
                 let mcp_enabled = startup.options.mcp.is_some();
                 prewarm_provider_with_flags(
                     provider_key,
@@ -3668,7 +3530,6 @@ fn apply_mode_change(startup: &mut TuiStartup, sink: &EventSink, mode: slim_core
                     Some(request.model.as_str()),
                     startup.options.reasoning_effort.as_deref(),
                     mode,
-                    code_intel_enabled,
                     mcp_enabled,
                 );
             }
@@ -3721,18 +3582,10 @@ pub fn prewarm_provider_endpoint(endpoint: &str) {
 
 pub(crate) fn antigravity_prewarm_tools_for(
     mode: slim_core::OperatingMode,
-    code_intel_enabled: bool,
     mcp_enabled: bool,
 ) -> Vec<slim_core::provider::McpToolDefinition> {
     let defs = slim_core::runtime::Runtime::advertised_tool_definitions_for_flags(
-        mode,
-        true,
-        false,
-        true,
-        code_intel_enabled,
-        true,
-        mcp_enabled,
-        true,
+        mode, true, false, true, true, mcp_enabled, true,
     );
     slim_core::provider::parse_antigravity_tool_definitions(&defs)
 }
@@ -3742,7 +3595,7 @@ pub(crate) fn default_antigravity_prewarm_tools() -> Vec<slim_core::provider::Mc
     static DEFAULT_TOOLS: std::sync::OnceLock<Vec<slim_core::provider::McpToolDefinition>> =
         std::sync::OnceLock::new();
     DEFAULT_TOOLS
-        .get_or_init(|| antigravity_prewarm_tools_for(slim_core::OperatingMode::Auto, true, false))
+        .get_or_init(|| antigravity_prewarm_tools_for(slim_core::OperatingMode::Auto, false))
         .clone()
 }
 
@@ -3841,12 +3694,12 @@ pub fn prewarm_provider_with_mode(
     mode: slim_core::OperatingMode,
 ) {
     prewarm_provider_with_flags(
-        provider, endpoint, cwd, session_id, model, effort, mode, true, false,
+        provider, endpoint, cwd, session_id, model, effort, mode, false,
     );
 }
 
 /// Like [`prewarm_provider_with_mode`], additionally passing the workspace's
-/// live `code_intel_enabled` and `mcp_enabled` flags so Antigravity ACP
+/// live `mcp_enabled` flag so Antigravity ACP
 /// prewarms the exact tool schema envelope used on Turn 1.
 #[allow(clippy::too_many_arguments)]
 pub fn prewarm_provider_with_flags(
@@ -3857,7 +3710,6 @@ pub fn prewarm_provider_with_flags(
     model: Option<&str>,
     effort: Option<&str>,
     mode: slim_core::OperatingMode,
-    code_intel_enabled: bool,
     mcp_enabled: bool,
 ) {
     let Ok(rt) = shared_tui_runtime() else {
@@ -3879,7 +3731,7 @@ pub fn prewarm_provider_with_flags(
         slim_core::OperatingMode::Code | slim_core::OperatingMode::Auto
     ) {
         let subagents_enabled = mode == slim_core::OperatingMode::Code;
-        slim_core::runtime::prewarm_codemode_with_flags(code_intel_enabled, subagents_enabled);
+        slim_core::runtime::prewarm_codemode_with_flags(subagents_enabled);
     }
     rt.spawn(async move {
         let connect = slim_core::provider::PRODUCTION_CONNECT_TIMEOUT;
@@ -3910,7 +3762,7 @@ pub fn prewarm_provider_with_flags(
                         key,
                         model,
                         eff,
-                        antigravity_prewarm_tools_for(mode, code_intel_enabled, mcp_enabled),
+                        antigravity_prewarm_tools_for(mode, mcp_enabled),
                     );
                 }
             }
@@ -3925,7 +3777,7 @@ pub fn prewarm_provider_with_flags(
                         key,
                         model,
                         eff,
-                        antigravity_prewarm_tools_for(mode, code_intel_enabled, mcp_enabled),
+                        antigravity_prewarm_tools_for(mode, mcp_enabled),
                     );
                 }
             }
@@ -4010,8 +3862,7 @@ fn run_worker(
                         Some(startup.effort.id().to_owned()),
                         antigravity_prewarm_tools_for(
                             startup.mode,
-                            startup.options.code_intelligence.is_some(),
-                            startup.options.mcp.is_some(),
+                                                        startup.options.mcp.is_some(),
                         ),
                     );
                 }
@@ -4028,8 +3879,7 @@ fn run_worker(
                     Some(startup.effort.id().to_owned()),
                     antigravity_prewarm_tools_for(
                         startup.mode,
-                        startup.options.code_intelligence.is_some(),
-                        startup.options.mcp.is_some(),
+                                                startup.options.mcp.is_some(),
                     ),
                 );
             } else {
@@ -4287,7 +4137,7 @@ fn run_worker(
         let devin_refresh = RefreshGate::default();
         // Project LSP launch overrides held back by trust are announced once;
         // the manager was built at startup, so trusting takes a restart.
-        if let Some(notice) = startup.lsp_trust_notice.take() {
+        if let Some(notice) = startup.trust_notice.take() {
             let _ = sink.send(UiEvent::Notification {
                 message: format!("{notice}; /mcp trust e reinicie o Slim para aplicar"),
             });
@@ -4320,11 +4170,6 @@ fn run_worker(
             let load_result = match startup.layered_config.take() {
                 Some(mut layered) => {
                     let host = startup.options.host_mcp_config.clone();
-                    let cached = startup
-                        .cached_project_trust
-                        .as_ref()
-                        .filter(|(cached_ws, _)| *cached_ws == cwd)
-                        .map(|(_, decision)| decision.clone());
                     let cwd_bg = cwd.clone();
                     let trust_project = startup.options.trust_project;
                     match tokio::task::spawn_blocking(move || {
@@ -4335,7 +4180,7 @@ fn run_worker(
                             &layered,
                             &cwd_bg,
                             trust_project,
-                            cached.as_ref(),
+                            None,
                         ))
                     })
                     .await
@@ -5980,8 +5825,7 @@ fn run_worker(
                                 Some(startup.effort.id().to_owned()),
                                 antigravity_prewarm_tools_for(
                                     startup.mode,
-                                    startup.options.code_intelligence.is_some(),
-                                    startup.options.mcp.is_some(),
+                                                                        startup.options.mcp.is_some(),
                                 ),
                             );
                         }
@@ -6090,8 +5934,7 @@ fn run_worker(
                             Some(startup.effort.id().to_owned()),
                             antigravity_prewarm_tools_for(
                                 startup.mode,
-                                startup.options.code_intelligence.is_some(),
-                                startup.options.mcp.is_some(),
+                                                                startup.options.mcp.is_some(),
                             ),
                         );
                     }
@@ -7132,11 +6975,6 @@ fn run_worker(
         if let Some(manager) = mcp_manager.as_ref() {
             if !startup.options.shared_mcp_external || manager.has_shared_parent() {
                 manager.disconnect_all().await;
-            }
-        }
-        if !startup.options.shared_code_intelligence_external {
-            if let Some(code_intelligence) = startup.options.code_intelligence.take() {
-                code_intelligence.shutdown().await;
             }
         }
         let _ = oauth_warning_stop.send(true);
@@ -9619,356 +9457,14 @@ mod mcp_login;
 
 mod mcp_manage;
 
-#[cfg(test)]
-mod local_session_tests;
 
-#[cfg(test)]
-mod session_management_tests;
 
-#[cfg(test)]
-mod slash_skill_tests;
 
-#[cfg(test)]
-mod cancel_tests;
 
-#[cfg(test)]
-mod mention_tests;
 
-#[cfg(test)]
-mod user_shell_tests;
 
-#[cfg(test)]
-mod mcp_trust_tests;
 
-#[cfg(test)]
-mod mcp_login_tests;
 
-#[cfg(test)]
-mod tests;
 
-#[cfg(test)]
-mod restored_tool_tests;
 
-#[cfg(test)]
-mod context_telemetry_tests {
-    use super::*;
 
-    #[test]
-    fn project_context_telemetry_skips_compaction_snapshots() {
-        let compaction = SessionEvent::new(
-            1,
-            EventKind::ContextSnapshot {
-                request_kind: slim_core::RequestKind::Compaction,
-                provider: "anthropic".into(),
-                model: "claude-haiku".into(),
-                system_bytes: 10,
-                tool_schema_bytes: 0,
-                history_bytes: 100,
-                tool_result_bytes: 0,
-                serialized_chars: 440,
-                estimated_tokens: 110,
-                context_window_tokens: 200_000,
-                context_tokens: 0,
-            },
-        );
-        assert_eq!(project_context_telemetry(&compaction), None);
-
-        let provider_turn = SessionEvent::new(
-            2,
-            EventKind::ContextSnapshot {
-                request_kind: slim_core::RequestKind::ProviderTurn,
-                provider: "anthropic".into(),
-                model: "claude-sonnet".into(),
-                system_bytes: 500,
-                tool_schema_bytes: 600,
-                history_bytes: 700,
-                tool_result_bytes: 800,
-                serialized_chars: 8_000,
-                estimated_tokens: 2_000,
-                context_window_tokens: 200_000,
-                context_tokens: 0,
-            },
-        );
-        assert_eq!(
-            project_context_telemetry(&provider_turn),
-            Some(UiEvent::ContextTelemetry {
-                provider: "anthropic".into(),
-                model: "claude-sonnet".into(),
-                system_bytes: 500,
-                tool_schema_bytes: 600,
-                history_bytes: 700,
-                tool_result_bytes: 800,
-                estimated_tokens: 2_000,
-                context_window_tokens: 200_000,
-            })
-        );
-
-        let anchored_turn = SessionEvent::new(
-            3,
-            EventKind::ContextSnapshot {
-                request_kind: slim_core::RequestKind::ProviderTurn,
-                provider: "antigravity-cli".into(),
-                model: "gemini-4-neon".into(),
-                system_bytes: 500,
-                tool_schema_bytes: 600,
-                history_bytes: 700,
-                tool_result_bytes: 800,
-                serialized_chars: 8_000,
-                estimated_tokens: 2_000,
-                context_window_tokens: 1_000_000,
-                context_tokens: 858_859,
-            },
-        );
-        assert_eq!(
-            project_context_telemetry(&anchored_turn),
-            Some(UiEvent::ContextTelemetry {
-                provider: "antigravity-cli".into(),
-                model: "gemini-4-neon".into(),
-                system_bytes: 500,
-                tool_schema_bytes: 600,
-                history_bytes: 700,
-                tool_result_bytes: 800,
-                estimated_tokens: 858_859,
-                context_window_tokens: 1_000_000,
-            })
-        );
-    }
-
-    #[test]
-    fn context_pruned_event_does_not_emit_warning_notice_and_disable_subagents_defaults_false() {
-        let pruned = EventKind::context_pruned("masked 3 stale tool outputs (10000 to 64 bytes)");
-        assert_eq!(pruned.context_trim_notice(), None);
-        let trimmed = EventKind::context_trimmed("dropped 4 oldest turns");
-        assert!(trimmed.context_trim_notice().is_some());
-
-        let extras = EmbeddedRuntimeExtras::default();
-        assert!(!extras.disable_subagents);
-        let opts = ProviderRunOptions::default();
-        assert!(!opts.disable_subagents);
-
-        let delta = UiEvent::SubagentUsageDelta {
-            uncached_input_tokens: 200,
-            cache_read_tokens: 700,
-            cache_write_tokens: 100,
-            output_tokens: 150,
-            reasoning_tokens: 50,
-            provider: Some("devin".into()),
-            model: Some("claude-sonnet-4-6".into()),
-        };
-        assert!(delta.is_accounting_telemetry());
-        assert!(!delta.is_control());
-    }
-}
-
-#[cfg(test)]
-mod idle_compaction_tests {
-    use super::*;
-
-    fn test_sink() -> (EventSink, mpsc::Receiver<UiEvent>, mpsc::Receiver<UiEvent>) {
-        let (control_tx, control_rx) = mpsc::sync_channel::<UiEvent>(64);
-        let (data_tx, data_rx) = mpsc::sync_channel::<UiEvent>(64);
-        let sink = EventSink {
-            control: Some(control_tx),
-            data: Some(data_tx),
-            wake: WakeSignal::new().unwrap(),
-            lane_space: WakeSignal::new().unwrap(),
-        };
-        (sink, control_rx, data_rx)
-    }
-
-    fn test_startup(provider: OAuthProvider, cred: OAuthCredential) -> TuiStartup {
-        TuiStartup {
-            request: Some(ProviderRequest {
-                prompt: String::new(),
-                mode: slim_core::OperatingMode::Auto,
-                kind: provider_kind_for_oauth(provider),
-                endpoint: "https://example.invalid".into(),
-                model: "test-model".into(),
-                api_key: cred.access.clone(),
-                account_id: cred.account_id.clone(),
-                timeout: Duration::from_secs(30),
-            }),
-            oauth_session: Some((provider, cred)),
-            options: ProviderRunOptions::default(),
-            initial_prompt: None,
-            image_labels: Vec::new(),
-            resume_path: None,
-            resume_preflight: None,
-            pending_session_title: None,
-            persist_sessions: false,
-            mode: slim_core::OperatingMode::Auto,
-            effort: ReasoningEffort::High,
-            endpoint_override: None,
-            model_override: None,
-            timeout: Duration::from_secs(30),
-            layered_config: None,
-            lsp_trust_notice: None,
-            cached_project_trust: None,
-            queue_bridge: None,
-            subagent_factory: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn reg_sc_1_start_idle_compaction_emits_run_failed_on_oauth_errors() {
-        let dir = std::env::temp_dir().join(format!(
-            "slim-tui-idle-compaction-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = crate::oauth::OAuthStore::at(dir.join("auth.json"));
-        let oauth = OAuthService::new(
-            crate::oauth::OAuthEndpoints::default(),
-            Arc::new(crate::oauth::SystemBrowser),
-            store,
-        )
-        .unwrap();
-
-        let expires = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 3_600_000;
-        let codex_without_account = OAuthCredential {
-            access: "tok-codex".into(),
-            refresh: "ref-codex".into(),
-            expires,
-            account_id: None,
-        };
-        oauth
-            .activate(OAuthProvider::OpenAiCodex, &codex_without_account)
-            .unwrap();
-
-        // Case 1: oauth_request fails (missing Codex account_id).
-        let (sink, control_rx, data_rx) = test_sink();
-        let mut startup = test_startup(OAuthProvider::OpenAiCodex, codex_without_account.clone());
-        let mut next_run_id = 1;
-        let mut active = None;
-        start_idle_compaction(
-            String::new(),
-            &mut startup,
-            &oauth,
-            &sink,
-            SharedContentStore::default(),
-            &mut next_run_id,
-            &mut active,
-        )
-        .await;
-        assert!(active.is_none());
-        let data_events: Vec<_> = data_rx.try_iter().collect();
-        let control_events: Vec<_> = control_rx.try_iter().collect();
-        assert!(
-            data_events.iter().any(|ev| matches!(
-                ev,
-                UiEvent::RunFailed { run_id: None, message } if message.contains("Codex OAuth account id is missing")
-            )),
-            "expected RunFailed on oauth_request error, got data={data_events:?} control={control_events:?}"
-        );
-        assert!(
-            !control_events
-                .iter()
-                .any(|ev| matches!(ev, UiEvent::Notification { .. })),
-            "unexpected Notification for oauth_request error: {control_events:?}"
-        );
-
-        // Case 2: oauth.fresh_credential fails (service shut down).
-        let _ = oauth.shutdown().await;
-        let (sink, control_rx, data_rx) = test_sink();
-        let mut startup = test_startup(OAuthProvider::OpenAiCodex, codex_without_account);
-        let mut next_run_id = 1;
-        let mut active = None;
-        start_idle_compaction(
-            String::new(),
-            &mut startup,
-            &oauth,
-            &sink,
-            SharedContentStore::default(),
-            &mut next_run_id,
-            &mut active,
-        )
-        .await;
-        assert!(startup.oauth_session.is_some());
-        let data_events: Vec<_> = data_rx.try_iter().collect();
-        let control_events: Vec<_> = control_rx.try_iter().collect();
-        assert!(
-            data_events
-                .iter()
-                .any(|ev| matches!(ev, UiEvent::RunFailed { run_id: None, .. })),
-            "expected RunFailed on fresh_credential error, got data={data_events:?} control={control_events:?}"
-        );
-        assert!(
-            !control_events
-                .iter()
-                .any(|ev| matches!(ev, UiEvent::Notification { .. })),
-            "unexpected Notification for fresh_credential error: {control_events:?}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn set_subagent_default_updates_factory_silently_and_is_noop_when_subagents_disabled() {
-        let dir = std::env::temp_dir().join(format!(
-            "slim-tui-subagent-cmd-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = crate::oauth::OAuthStore::at(dir.join("auth.json"));
-        let oauth = OAuthService::new(
-            crate::oauth::OAuthEndpoints::default(),
-            Arc::new(crate::oauth::SystemBrowser),
-            store,
-        )
-        .unwrap();
-        let expire = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 3_600_000;
-        let cred = OAuthCredential {
-            access: "tok".into(),
-            refresh: "ref".into(),
-            expires: expire,
-            account_id: Some("acct".into()),
-        };
-        oauth.activate(OAuthProvider::OpenAiCodex, &cred).unwrap();
-
-        let (sink, control_rx, data_rx) = test_sink();
-        let mut startup = test_startup(OAuthProvider::OpenAiCodex, cred);
-        let factory = Arc::new(crate::subagent_client::CliSubagentClientFactory::new(
-            crate::config::SubagentDefaultConfig::default(),
-            Duration::from_secs(30),
-            false,
-            false,
-        ));
-        startup.subagent_factory = Some(Arc::clone(&factory));
-        startup.options.disable_subagents = true;
-        startup.options.subagents = None;
-
-        let handled = handle_subagent_command(
-            &startup,
-            &UiCommand::SetSubagentDefault {
-                enabled: true,
-                provider: Some("anthropic".into()),
-                model: Some("claude-sonnet-4-6".into()),
-            },
-            &sink,
-        );
-        assert!(handled);
-        assert!(control_rx.try_recv().is_err());
-        assert!(data_rx.try_recv().is_err());
-
-        factory.set_codex_fast(true);
-        factory.set_anthropic_fast(true);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}

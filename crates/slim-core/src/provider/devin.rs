@@ -1490,9 +1490,7 @@ struct DevinCatalogEntrySerde {
 
 /// Parse a cached `~/.slim/devin-models.json` snapshot.
 pub fn parse_devin_models_json(bytes: &[u8]) -> Result<Vec<DevinCatalogEntry>, ProviderError> {
-    let invalid = |message: &str| ProviderError::InvalidResponse {
-        message: format!("Devin catalog {message}"),
-    };
+    let invalid = |message: &str| ProviderError::invalid(format!("Devin catalog {message}"));
     if bytes.len() > MAX_CATALOG_BYTES {
         return Err(invalid("exceeds its bound"));
     }
@@ -1961,17 +1959,13 @@ pub async fn fetch_devin_model_configs(
             ),
         })?;
     if payload.len() > MAX_MODEL_CONFIGS_BYTES {
-        return Err(ProviderError::InvalidResponse {
-            message: "Devin catalog exceeds its bound".into(),
-        });
+        return Err(ProviderError::invalid("Devin catalog exceeds its bound"));
     }
     let entries = normalize_model_configs(&payload);
     if entries.is_empty() {
         // The backend gates the catalog on the pinned client identity; an
         // empty 200 is the failure signature of a stale pin.
-        return Err(ProviderError::InvalidResponse {
-            message: "Devin catalog returned no usable models".into(),
-        });
+        return Err(ProviderError::invalid("Devin catalog returned no usable models"));
     }
     Ok(entries)
 }
@@ -2573,9 +2567,7 @@ impl DevinAdapter {
         reasoning_effort: Option<&str>,
     ) -> Result<Self, ProviderError> {
         if !is_devin_model_id(model) {
-            return Err(ProviderError::InvalidResponse {
-                message: format!("unsupported Devin model: {model}"),
-            });
+            return Err(ProviderError::invalid(format!("unsupported Devin model: {model}")));
         }
         let model_spec = devin_model(model);
         let model_router =
@@ -2620,12 +2612,10 @@ impl DevinAdapter {
             if !entry.effort_routes.is_empty()
                 && !entry.effort_routes.iter().any(|(route, _)| route == effort)
             {
-                return Err(ProviderError::InvalidResponse {
-                    message: format!(
+                return Err(ProviderError::invalid(format!(
                         "unsupported reasoning effort for Devin model {}: {effort}",
                         entry.id
-                    ),
-                });
+                    )));
             }
         }
         self.chat_model_uid = entry
@@ -3323,9 +3313,7 @@ impl ProviderAdapter for DevinAdapter {
                     None => map.keys().next().copied().and_then(|id| map.remove(&id)),
                 }
             }
-            .ok_or_else(|| ProviderError::InvalidResponse {
-                message: "devin: prepared request carried no pending body".into(),
-            })?;
+            .ok_or_else(|| ProviderError::invalid("devin: prepared request carried no pending body"))?;
             if let Some(id) = request.connect_request_id {
                 let mut hist = self
                     .stream_history_bytes
@@ -3470,9 +3458,7 @@ impl ProviderAdapter for DevinAdapter {
     }
 
     fn parse_event(&self, _value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
-        Err(ProviderError::InvalidResponse {
-            message: "devin: SSE events are not part of the Connect wire".into(),
-        })
+        Err(ProviderError::invalid("devin: SSE events are not part of the Connect wire"))
     }
 }
 
@@ -3918,9 +3904,7 @@ impl DevinAdapter {
         )
         .await?;
         let jwt = decode_unary(&jwt_payload, decode_get_user_jwt).ok_or_else(|| {
-            ProviderError::InvalidResponse {
-                message: "Devin auth error: GetUserJwt returned an empty user JWT".into(),
-            }
+            ProviderError::invalid("Devin auth error: GetUserJwt returned an empty user JWT")
         })?;
         let base_url = if jwt.custom_api_server_url.trim().is_empty() {
             self.endpoint.clone()
@@ -4006,9 +3990,7 @@ impl DevinAdapter {
         )
         .await?;
         let assignment = decode_unary(&assign_payload, decode_assign_model).ok_or_else(|| {
-            ProviderError::InvalidResponse {
-                message: "Devin AssignModel returned no assignment JWT and model uid".into(),
-            }
+            ProviderError::invalid("Devin AssignModel returned no assignment JWT and model uid")
         })?;
         Ok((assignment.model_uid, assignment.assignment_jwt))
     }

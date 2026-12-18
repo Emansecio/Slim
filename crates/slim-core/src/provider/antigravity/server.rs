@@ -165,6 +165,21 @@ impl AgyServer {
                     .into(),
             );
         }
+        let home_dir = gemini_dir.join("home");
+        let mk_home = home_dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            std::fs::create_dir_all(&mk_home)
+                .map_err(|e| format!("Failed to create isolated agy HOME: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&mk_home, std::fs::Permissions::from_mode(0o700));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("agy isolated HOME task failed: {e}"))??;
+
         let advertised_tools = tool_schema_map(&tools);
         let (call_tx, call_rx) = mpsc::unbounded_channel();
         let bridge = McpBridge::start(tools, call_tx).await?;
@@ -175,6 +190,8 @@ impl AgyServer {
             AGENT_NAME,
             "--gemini-dir",
             &gemini_dir.display().to_string(),
+            "--app-data-dir",
+            "antigravity-cli",
             "--ide-mcp-port",
             &bridge.port().to_string(),
             "--dangerously-skip-permissions",
@@ -184,10 +201,15 @@ impl AgyServer {
         #[cfg(unix)]
         cmd.args(["--log-file", "/dev/null"]);
         cmd.current_dir(cwd)
+            .env("HOME", &home_dir)
+            .env("XDG_CONFIG_HOME", home_dir.join(".config"))
+            .env("XDG_DATA_HOME", home_dir.join(".local/share"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.env("USERPROFILE", &home_dir);
         for (k, v) in agy_credential_env() {
             cmd.env(k, v);
         }
@@ -486,7 +508,9 @@ impl AgyServer {
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 async fn write_loop(mut stdin: ChildStdin, mut outbox: mpsc::UnboundedReceiver<String>) {
@@ -688,7 +712,8 @@ async fn route_tool_calls(
 }
 
 /// The session a tool call belongs to. A call `agy` did not stamp is only
-/// unambiguous while the process hosts a single session.
+/// unambiguous while the process hosts a single session, or a single prompted
+/// tool-enabled session alongside unprompted spares/probes.
 fn session_route<'a>(
     sessions: &'a HashMap<String, SessionRoute>,
     session_id: Option<&str>,
@@ -696,7 +721,15 @@ fn session_route<'a>(
     match session_id {
         Some(id) => sessions.get(id),
         None if sessions.len() == 1 => sessions.values().next(),
-        None => None,
+        None => {
+            let mut active = sessions
+                .values()
+                .filter(|route| route.prompted && !route.tools_disabled);
+            match (active.next(), active.next()) {
+                (Some(sole), None) => Some(sole),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -812,8 +845,12 @@ mod tests {
             response_result(&mut ok),
             Ok(json!({ "stopReason": "end_turn" }))
         );
-        let mut failed = json!({ "id": 2, "error": { "code": -32602, "message": "Session not found" } });
-        assert_eq!(response_result(&mut failed), Err("Session not found".into()));
+        let mut failed =
+            json!({ "id": 2, "error": { "code": -32602, "message": "Session not found" } });
+        assert_eq!(
+            response_result(&mut failed),
+            Err("Session not found".into())
+        );
     }
 
     #[test]
@@ -831,7 +868,8 @@ mod tests {
                 allowed_tools: None,
             },
         );
-        let mut other = json!({ "params": { "sessionId": "b", "update": { "sessionUpdate": "x" } } });
+        let mut other =
+            json!({ "params": { "sessionId": "b", "update": { "sessionUpdate": "x" } } });
         route_update(&routes, &mut other);
         assert!(updates_rx.try_recv().is_err());
         let mut own = json!({ "params": { "sessionId": "a", "update": { "sessionUpdate": "y" } } });
@@ -861,7 +899,9 @@ mod tests {
         assert!(try_route_hot_update(&routes, msg_line));
         assert_eq!(
             updates_rx.try_recv().ok(),
-            Some(SessionUpdateEvent::AgentMessageChunk("hello\n\"world\"".into()))
+            Some(SessionUpdateEvent::AgentMessageChunk(
+                "hello\n\"world\"".into()
+            ))
         );
 
         let thought_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_thought_chunk","text":"thinking..."}}}"#;
@@ -979,5 +1019,49 @@ mod tests {
         server.close_session("sess-1");
         assert!(lock(routes).responses.is_empty());
         assert!(outbox_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn unstamped_session_route_ignores_unprompted_spares_and_fails_closed_when_ambiguous() {
+        let mut sessions = HashMap::new();
+        let (u1, _) = mpsc::unbounded_channel();
+        let (c1, _) = mpsc::unbounded_channel();
+        let (u2, _) = mpsc::unbounded_channel();
+        let (c2, _) = mpsc::unbounded_channel();
+        sessions.insert(
+            "active-chat".into(),
+            SessionRoute {
+                updates: u1,
+                calls: c1,
+                prompted: true,
+                tools_disabled: false,
+                allowed_tools: None,
+            },
+        );
+        sessions.insert(
+            "warm-spare".into(),
+            SessionRoute {
+                updates: u2,
+                calls: c2,
+                prompted: false,
+                tools_disabled: false,
+                allowed_tools: None,
+            },
+        );
+        assert!(session_route(&sessions, None).is_some());
+
+        let (u3, _) = mpsc::unbounded_channel();
+        let (c3, _) = mpsc::unbounded_channel();
+        sessions.insert(
+            "second-chat".into(),
+            SessionRoute {
+                updates: u3,
+                calls: c3,
+                prompted: true,
+                tools_disabled: false,
+                allowed_tools: None,
+            },
+        );
+        assert!(session_route(&sessions, None).is_none());
     }
 }

@@ -33,12 +33,8 @@ impl Runtime {
                         Ok::<_, std::io::Error>((index, output, handle))
                     })
                     .await
-                    .map_err(|error| ProviderError::InvalidResponse {
-                        message: format!("artifact worker: {error}"),
-                    })?
-                    .map_err(|error| ProviderError::InvalidResponse {
-                        message: format!("artifact: {error}"),
-                    })
+                    .map_err(|error| ProviderError::invalid(format!("artifact worker: {error}")))?
+                    .map_err(|error| ProviderError::invalid(format!("artifact: {error}")))
                 }
             })
             .collect::<Vec<_>>();

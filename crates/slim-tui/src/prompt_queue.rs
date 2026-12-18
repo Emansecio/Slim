@@ -257,6 +257,8 @@ impl PersistentQueue {
                         | UiEvent::UsagePartial { .. }
                         | UiEvent::Usage { .. }
                         | UiEvent::UsageBreakdown { .. }
+                        | UiEvent::ContextUsage { .. }
+                        | UiEvent::CumulativeUsage { .. }
                         | UiEvent::UsageEstimate { .. }
                         | UiEvent::UsageEstimateForRun { .. }
                         | UiEvent::ContextTelemetry { .. }

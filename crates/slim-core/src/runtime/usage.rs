@@ -45,6 +45,8 @@ pub struct RequestUsage {
     pub failed: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub queued_tool_continuation: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cumulative_usage: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -68,6 +70,7 @@ impl RequestUsage {
             && !self.cancelled
             && !self.failed
             && !self.queued_tool_continuation
+            && !self.cumulative_usage
     }
 
     fn input_tokens_overflowed(&self) -> bool {
@@ -138,6 +141,19 @@ impl OpenRequest {
         match kind {
             EventKind::UsageBreakdown { usage } => {
                 self.saw_breakdown = true;
+                sum!(
+                    self.usage, usage, overflowed;
+                    uncached_input_tokens, cache_write_tokens, cache_read_tokens,
+                    output_tokens, reasoning_tokens
+                );
+                self.usage.usage_unknown |= usage.usage_unknown;
+            }
+            EventKind::CumulativeUsage { usage } => {
+                self.saw_breakdown = true;
+                self.saw_terminal_usage = true;
+                self.input_usage_known |= !usage.usage_unknown;
+                self.output_usage_known |= !usage.usage_unknown;
+                self.usage.cumulative_usage = true;
                 sum!(
                     self.usage, usage, overflowed;
                     uncached_input_tokens, cache_write_tokens, cache_read_tokens,
@@ -216,7 +232,10 @@ impl OpenRequest {
         if !pure_queued_drain {
             self.usage.usage_unknown |=
                 !self.saw_terminal_usage || !self.input_usage_known || !self.output_usage_known;
-            if !self.usage.usage_unknown && !self.usage.response_cache_hit {
+            if !self.usage.usage_unknown
+                && !self.usage.response_cache_hit
+                && !self.usage.cumulative_usage
+            {
                 self.usage.estimation_error_tokens = signed_difference(
                     self.usage.estimated_input_tokens,
                     self.usage.total_input_tokens(),
@@ -270,6 +289,7 @@ impl LedgerBuilder {
                 ..RequestUsage::default()
             }),
             EventKind::UsageBreakdown { .. }
+            | EventKind::CumulativeUsage { .. }
             | EventKind::UsagePartial { .. }
             | EventKind::Usage { .. }
             | EventKind::ResponseCacheHit
@@ -655,7 +675,8 @@ mod budget_meter_tests {
     }
 
     #[test]
-    fn queued_tool_continuation_skips_provider_turn_and_calibration_without_tainting_usage_unknown() {
+    fn queued_tool_continuation_skips_provider_turn_and_calibration_without_tainting_usage_unknown()
+    {
         let kinds = vec![
             snapshot(RequestKind::ProviderTurn),
             breakdown(100, 0, 50, 20),
@@ -702,5 +723,46 @@ mod budget_meter_tests {
         assert_eq!(totals.requests[1].estimation_error_tokens, 0);
         assert!(!totals.requests[1].usable_for_calibration());
         assert!(totals.requests[2].usable_for_calibration());
+    }
+
+    #[test]
+    fn cumulative_usage_preserves_billing_totals_without_skewing_estimation_error_or_calibration() {
+        let kinds = vec![
+            snapshot(RequestKind::ProviderTurn),
+            EventKind::ContextUsage {
+                used_tokens: 56_528,
+                window_tokens: Some(1_000_000),
+            },
+            EventKind::CumulativeUsage {
+                usage: crate::UsageBreakdown {
+                    uncached_input_tokens: 61_837,
+                    cache_write_tokens: 0,
+                    cache_read_tokens: 402_830,
+                    output_tokens: 15_080,
+                    reasoning_tokens: 3_107,
+                    usage_unknown: false,
+                },
+            },
+            EventKind::RequestCompleted {
+                provider_latency_ms: 8_185,
+                cancelled: false,
+                failed: false,
+            },
+        ];
+        let events: Vec<SessionEvent> = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(seq, kind)| SessionEvent::new(seq as u64, kind))
+            .collect();
+        let totals = UsageTotals::from_events(&events, false);
+        assert!(!totals.usage_unknown);
+        assert_eq!(totals.uncached_input_tokens, 61_837);
+        assert_eq!(totals.cache_read_tokens, 402_830);
+        assert_eq!(totals.output_tokens, 15_080);
+        assert_eq!(totals.reasoning_tokens, 3_107);
+        assert_eq!(totals.requests.len(), 1);
+        assert!(totals.requests[0].cumulative_usage);
+        assert!(!totals.requests[0].usable_for_calibration());
+        assert_eq!(totals.requests[0].estimation_error_tokens, 0);
     }
 }

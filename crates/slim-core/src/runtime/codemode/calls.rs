@@ -304,10 +304,7 @@ impl Runtime {
         }
         let display_root = scope.workspace.as_ref().map_or(scope.cwd, PathBuf::as_path);
         let daemon = scope.daemon.as_ref();
-        let local_writes = self
-            .codemode
-            .session_read_cache
-            .sync_local_writes(daemon);
+        let local_writes = self.codemode.session_read_cache.sync_local_writes(daemon);
         let daemon_epochs = daemon.map_or((0, 0, 0, None), |d| {
             (
                 d.fs_epoch(),
@@ -427,7 +424,11 @@ impl Runtime {
                         .read_cache
                         .get(fingerprint)
                         .and_then(|(_, v)| v.clone_for_cache())
-                        .or_else(|| self.codemode.session_read_cache.get(fingerprint, rev, path_rev))
+                        .or_else(|| {
+                            self.codemode
+                                .session_read_cache
+                                .get(fingerprint, rev, path_rev)
+                        })
                     {
                         cache_hit = Some((cached, true));
                     } else if can_use_unstat_slab {
@@ -456,7 +457,11 @@ impl Runtime {
                         .read_cache
                         .get(fingerprint)
                         .and_then(|(_, v)| v.clone_for_cache())
-                        .or_else(|| self.codemode.session_read_cache.get(fingerprint, rev, path_rev))
+                        .or_else(|| {
+                            self.codemode
+                                .session_read_cache
+                                .get(fingerprint, rev, path_rev)
+                        })
                     {
                         cache_hit = Some((cached, true));
                     }
@@ -474,7 +479,11 @@ impl Runtime {
                         .read_cache
                         .get(fingerprint)
                         .and_then(|(_, v)| v.clone_for_cache())
-                        .or_else(|| self.codemode.session_read_cache.get(fingerprint, rev, path_rev))
+                        .or_else(|| {
+                            self.codemode
+                                .session_read_cache
+                                .get(fingerprint, rev, path_rev)
+                        })
                     {
                         cache_hit = Some((cached, true));
                     } else if can_use_unstat_slab {
@@ -504,7 +513,11 @@ impl Runtime {
                         .read_cache
                         .get(fingerprint)
                         .and_then(|(_, v)| v.clone_for_cache())
-                        .or_else(|| self.codemode.session_read_cache.get(fingerprint, rev, path_rev))
+                        .or_else(|| {
+                            self.codemode
+                                .session_read_cache
+                                .get(fingerprint, rev, path_rev)
+                        })
                     {
                         cache_hit = Some((cached, true));
                     } else if can_use_unstat_slab {
@@ -537,7 +550,11 @@ impl Runtime {
                         .read_cache
                         .get(fingerprint)
                         .and_then(|(_, v)| v.clone_for_cache())
-                        .or_else(|| self.codemode.session_read_cache.get(fingerprint, rev, path_rev))
+                        .or_else(|| {
+                            self.codemode
+                                .session_read_cache
+                                .get(fingerprint, rev, path_rev)
+                        })
                     {
                         cache_hit = Some((cached, true));
                     } else if can_use_unstat_slab {
@@ -573,7 +590,11 @@ impl Runtime {
                         .read_cache
                         .get(fingerprint)
                         .and_then(|(_, v)| v.clone_for_cache())
-                        .or_else(|| self.codemode.session_read_cache.get(fingerprint, rev, path_rev))
+                        .or_else(|| {
+                            self.codemode
+                                .session_read_cache
+                                .get(fingerprint, rev, path_rev)
+                        })
                     {
                         cache_hit = Some((cached, true));
                     } else if let Some(d) = daemon.map(Arc::as_ref) {
@@ -602,7 +623,11 @@ impl Runtime {
                         .read_cache
                         .get(fingerprint)
                         .and_then(|(_, v)| v.clone_for_cache())
-                        .or_else(|| self.codemode.session_read_cache.get(fingerprint, rev, path_rev))
+                        .or_else(|| {
+                            self.codemode
+                                .session_read_cache
+                                .get(fingerprint, rev, path_rev)
+                        })
                     {
                         cache_hit = Some((cached, true));
                     } else if can_use_unstat_slab {
@@ -653,7 +678,9 @@ impl Runtime {
                                                     AtomicBackup::Missing
                                                 }
                                                 Err(_) => AtomicBackup::TooLarge,
-                                                Ok(meta) if meta.len() > MAX_ATOMIC_BACKUP_BYTES => {
+                                                Ok(meta)
+                                                    if meta.len() > MAX_ATOMIC_BACKUP_BYTES =>
+                                                {
                                                     AtomicBackup::TooLarge
                                                 }
                                                 Ok(_) => match std::fs::read(&path) {
@@ -684,10 +711,9 @@ impl Runtime {
                         if let Concurrency::Shared { coalesce_key, .. } = concurrency {
                             *coalesce_key = None;
                         }
-                        if prepared.name != "code_intel" {
-                            let outcome = self
-                                .tools
-                                .execute_prepared_with_cancellation_and_progress(
+                        {
+                            let outcome =
+                                self.tools.execute_prepared_with_cancellation_and_progress(
                                     prepared,
                                     None,
                                     |_| {},
@@ -729,7 +755,11 @@ impl Runtime {
                                             prepared,
                                         )
                                     } else {
-                                        dispatch::try_read_text_inline_slab(&self.tools, d, prepared)
+                                        dispatch::try_read_text_inline_slab(
+                                            &self.tools,
+                                            d,
+                                            prepared,
+                                        )
                                     };
                                     if let Some(inline) = inline {
                                         cache_hit = Some((inline, false));
@@ -764,11 +794,6 @@ impl Runtime {
                 arguments: step_arguments,
             };
             let job_name_for_journal = has_journal.then(|| job.name.clone());
-            if let Target::Native { prepared, .. } = &job.target {
-                if prepared.name == "code_intel" && !self.pending_lsp_syncs.is_empty() {
-                    self.drain_pending_lsp_syncs().await;
-                }
-            }
             if let Some((finished, from_cache)) = cache_hit {
                 let prepared = match &job.target {
                     Target::Native { prepared, .. } => Some(Arc::clone(prepared)),
@@ -870,7 +895,8 @@ impl Runtime {
                                 "is_error": status == "failed",
                             });
                             if status == "failed" {
-                                fact["error"] = json!(prefix(&step_preview, MAX_JOURNALED_ERROR_BYTES));
+                                fact["error"] =
+                                    json!(prefix(&step_preview, MAX_JOURNALED_ERROR_BYTES));
                                 fact["error_bytes"] = json!(result_bytes);
                             }
                         }
@@ -1236,7 +1262,12 @@ impl Runtime {
                             }
                             Some(raw_len) => {
                                 let preview = format!("<{} bytes JSON>", raw_len);
-                                ("completed", Ok(Payload::JsonValue(payload_val)), raw_len, preview)
+                                (
+                                    "completed",
+                                    Ok(Payload::JsonValue(payload_val)),
+                                    raw_len,
+                                    preview,
+                                )
                             }
                         }
                     }
@@ -1320,7 +1351,12 @@ impl Runtime {
                                 payload.matches.len(),
                                 approx_bytes
                             );
-                            ("completed", Ok(Payload::GrepIndex(payload)), approx_bytes, preview)
+                            (
+                                "completed",
+                                Ok(Payload::GrepIndex(payload)),
+                                approx_bytes,
+                                preview,
+                            )
                         }
                     }
                     Err(error) => {
@@ -1372,7 +1408,9 @@ impl Runtime {
                                     + syms
                                         .iter()
                                         .take(*max_s)
-                                        .map(|s| s.kind.len() + s.name.len() + s.signature.len() + 48)
+                                        .map(|s| {
+                                            s.kind.len() + s.name.len() + s.signature.len() + 48
+                                        })
                                         .sum::<usize>()
                             })
                             .sum::<usize>()
@@ -1387,7 +1425,12 @@ impl Runtime {
                         } else if self.sensitive_values.0.is_empty() {
                             let preview =
                                 format!("<{} outlined, ~{} bytes>", entries.len(), approx_bytes);
-                            ("completed", Ok(Payload::OutlineMany(entries)), approx_bytes, preview)
+                            (
+                                "completed",
+                                Ok(Payload::OutlineMany(entries)),
+                                approx_bytes,
+                                preview,
+                            )
                         } else {
                             let mut out = serde_json::Map::with_capacity(entries.len());
                             for (rel, syms, max_s) in entries.iter() {
@@ -1573,7 +1616,9 @@ impl Runtime {
         }
         if state.read_cache.len() < MAX_CELL_READ_CACHE && !state.read_cache.contains_key(key) {
             if let Some(cloned) = value.clone_for_cache() {
-                state.read_cache.insert(key.to_owned(), (deps.clone(), cloned));
+                state
+                    .read_cache
+                    .insert(key.to_owned(), (deps.clone(), cloned));
             }
         }
         if path_scoped
@@ -1646,7 +1691,12 @@ impl Runtime {
                         if !is_error {
                             record_applied_effect(state, running);
                         }
-                        (status, Ok(Payload::McpValue(Arc::new(value))), bytes, preview)
+                        (
+                            status,
+                            Ok(Payload::McpValue(Arc::new(value))),
+                            bytes,
+                            preview,
+                        )
                     }
                 }
             }
@@ -1699,14 +1749,11 @@ impl Runtime {
                     self.cache_read_result(state, running, fingerprint, &cached);
                 }
                 if self.sensitive_values.0.is_empty() {
-                    let output_bytes: usize = listing
-                        .files
-                        .iter()
-                        .map(|f| f.len() + 3)
-                        .sum::<usize>()
-                        + 48;
+                    let output_bytes: usize =
+                        listing.files.iter().map(|f| f.len() + 3).sum::<usize>() + 48;
                     if output_bytes <= MAX_JSON_BYTES {
-                        let preview = format!("<{} files, ~{} bytes>", listing.files.len(), output_bytes);
+                        let preview =
+                            format!("<{} files, ~{} bytes>", listing.files.len(), output_bytes);
                         let mut parts: Vec<&[u8]> = Vec::with_capacity(listing.files.len() + 2);
                         parts.push(b"slim-glob-evidence-v1");
                         for f in &listing.files {
@@ -1743,11 +1790,16 @@ impl Runtime {
                         "timed_out": listing.timed_out,
                     });
                     redact_value(&mut value, &self.sensitive_values.0);
-                    if let Some(output_bytes) = json_serialized_len_bounded(&value, MAX_JSON_BYTES) {
+                    if let Some(output_bytes) = json_serialized_len_bounded(&value, MAX_JSON_BYTES)
+                    {
                         let preview = if output_bytes <= MAX_STEP_OUTPUT_BYTES {
                             value.to_string()
                         } else {
-                            format!("<{} files, {} bytes JSON>", listing.files.len(), output_bytes)
+                            format!(
+                                "<{} files, {} bytes JSON>",
+                                listing.files.len(),
+                                output_bytes
+                            )
                         };
                         let gov_evidence = if output_bytes <= MAX_STEP_OUTPUT_BYTES {
                             preview.clone()
@@ -1800,8 +1852,12 @@ impl Runtime {
                 result: Box::new(tool_result.clone()),
             });
         }
-        let observations =
-            governor.observe_codemode_glob(scope.parent.batch_id, &running.id, fingerprint, &tool_result);
+        let observations = governor.observe_codemode_glob(
+            scope.parent.batch_id,
+            &running.id,
+            fingerprint,
+            &tool_result,
+        );
         self.emit_governor_observations(observations, seq)?;
         Ok((status, response, output_bytes, step_preview))
     }
@@ -1887,19 +1943,22 @@ impl Runtime {
                             .sum::<usize>()
                     }
                     engine::GitPayload::Branch { current, branches } => {
-                        current.len()
-                            + 40
-                            + branches.iter().map(|b| b.len() + 4).sum::<usize>()
+                        current.len() + 40 + branches.iter().map(|b| b.len() + 4).sum::<usize>()
                     }
-                    engine::GitPayload::Show { rev, output, .. } => {
-                        rev.len() + output.len() + 48
-                    }
+                    engine::GitPayload::Show { rev, output, .. } => rev.len() + output.len() + 48,
                 };
                 if approx_bytes <= MAX_JSON_BYTES {
                     let preview = format!("<git ~{approx_bytes} bytes>");
-                    ("completed", Ok(Payload::Git(payload)), approx_bytes, preview)
+                    (
+                        "completed",
+                        Ok(Payload::Git(payload)),
+                        approx_bytes,
+                        preview,
+                    )
                 } else {
-                    let msg = "slim.git output exceeds the 1 MiB bridge limit; narrow the path or limit".to_owned();
+                    let msg =
+                        "slim.git output exceeds the 1 MiB bridge limit; narrow the path or limit"
+                            .to_owned();
                     let preview = prefix(&msg, MAX_STEP_OUTPUT_BYTES).to_owned();
                     ("failed", Err(msg.clone()), msg.len(), preview)
                 }
@@ -1935,7 +1994,8 @@ impl Runtime {
                     payload
                 } else {
                     let mut redacted = (*payload).clone();
-                    let redact_edges = |rt: &Self, edges: &mut [crate::project_index::GraphEdgeHit]| {
+                    let redact_edges =
+                        |rt: &Self, edges: &mut [crate::project_index::GraphEdgeHit]| {
                         for e in edges {
                             e.rel_path = rt.redact_sensitive(&e.rel_path);
                             e.symbol = rt.redact_sensitive(&e.symbol);
@@ -2029,7 +2089,12 @@ impl Runtime {
                 };
                 if approx_bytes <= MAX_JSON_BYTES {
                     let preview = format!("<graph ~{approx_bytes} bytes>");
-                    ("completed", Ok(Payload::Graph(payload)), approx_bytes, preview)
+                    (
+                        "completed",
+                        Ok(Payload::Graph(payload)),
+                        approx_bytes,
+                        preview,
+                    )
                 } else {
                     let msg = format!(
                         "{} output exceeds the 1 MiB bridge limit; narrow the request",
@@ -2082,9 +2147,15 @@ impl Runtime {
                     entries.iter().map(|(p, _)| p.len() + 96).sum::<usize>() + 16;
                 if approx_bytes <= MAX_JSON_BYTES {
                     let preview = format!("<{} stat(s)>", entries.len());
-                    ("completed", Ok(Payload::Stat(entries)), approx_bytes, preview)
+                    (
+                        "completed",
+                        Ok(Payload::Stat(entries)),
+                        approx_bytes,
+                        preview,
+                    )
                 } else {
-                    let msg = "slim.stat output exceeds the 1 MiB bridge limit; narrow paths".to_owned();
+                    let msg =
+                        "slim.stat output exceeds the 1 MiB bridge limit; narrow paths".to_owned();
                     let preview = prefix(&msg, MAX_STEP_OUTPUT_BYTES).to_owned();
                     ("failed", Err(msg.clone()), msg.len(), preview)
                 }
@@ -2152,8 +2223,12 @@ impl Runtime {
             state.guard_notes.push(note);
         }
         let display_root = scope.workspace.as_ref().map_or(scope.cwd, PathBuf::as_path);
-        self.scratchpad
-            .record_codemode_step("list", std::slice::from_ref(&path), display_root, None);
+        self.scratchpad.record_codemode_step(
+            "list",
+            std::slice::from_ref(&path),
+            display_root,
+            None,
+        );
         if !running.from_cache {
             let cached = Finished::ListInline {
                 fingerprint: fingerprint.to_owned(),
@@ -2230,8 +2305,12 @@ impl Runtime {
             state.guard_notes.push(note);
         }
         let display_root = scope.workspace.as_ref().map_or(scope.cwd, PathBuf::as_path);
-        self.scratchpad
-            .record_codemode_step("read", std::slice::from_ref(&path), display_root, None);
+        self.scratchpad.record_codemode_step(
+            "read",
+            std::slice::from_ref(&path),
+            display_root,
+            None,
+        );
         if !running.from_cache {
             let cached = Finished::ReadStructured {
                 fingerprint: fingerprint.to_owned(),
@@ -2245,7 +2324,8 @@ impl Runtime {
         let payload_slice = if self.sensitive_values.0.is_empty() {
             slice
         } else {
-            let redacted = self.redact_sensitive(slice.text.get(slice.start..slice.end).unwrap_or(""));
+            let redacted =
+                self.redact_sensitive(slice.text.get(slice.start..slice.end).unwrap_or(""));
             let len = redacted.len();
             Arc::new(engine::StructuredReadSlice {
                 path: self.redact_sensitive(&slice.path),
@@ -2313,8 +2393,12 @@ impl Runtime {
             state.guard_notes.push(note);
         }
         let display_root = scope.workspace.as_ref().map_or(scope.cwd, PathBuf::as_path);
-        self.scratchpad
-            .record_codemode_step("read", std::slice::from_ref(&path), display_root, None);
+        self.scratchpad.record_codemode_step(
+            "read",
+            std::slice::from_ref(&path),
+            display_root,
+            None,
+        );
         if !running.from_cache {
             let cached = Finished::ReadText {
                 fingerprint: fingerprint.to_owned(),
@@ -2441,11 +2525,7 @@ impl Runtime {
         let outcome = outcome_arc.as_ref();
         let allow_non_zero_exit = running.allow_non_zero
             && !outcome.result.success
-            && outcome
-                .receipt
-                .process
-                .as_ref()
-                .is_some_and(|process| {
+            && outcome.receipt.process.as_ref().is_some_and(|process| {
                     process.exit_code.is_some() && !process.timed_out && !process.cancelled
                 })
             && !outcome.receipt.effects_uncertain;
@@ -2461,14 +2541,6 @@ impl Runtime {
         let artifact_ref = Self::artifact_reference(&outcome.result, scope.cwd);
         let display_root = scope.workspace.as_ref().map_or(scope.cwd, PathBuf::as_path);
         if let Some(prepared) = &running.prepared {
-            if let Some(sync_fut) = self.prepare_code_intel_sync_task(
-                scope.cwd,
-                &prepared.name,
-                prepared,
-                outcome,
-            ) {
-                self.pending_lsp_syncs.spawn(sync_fut);
-            }
             if matches!(prepared.name.as_str(), "write" | "patch")
                 && (outcome.result.success
                     || outcome
@@ -2569,8 +2641,9 @@ impl Runtime {
             output.push_str(reference);
         }
         let output_bytes = output.len();
-        let (response, reported_bytes, step_preview) =
-            if let Some((payload, payload_bytes)) = structured_payload {
+        let (response, reported_bytes, step_preview) = if let Some((payload, payload_bytes)) =
+            structured_payload
+        {
                 if payload_bytes > MAX_JSON_BYTES {
                     let message = format!(
                         "{} finished ({status}), but its structured output exceeds the 1 MiB bridge limit; narrow the call",
@@ -2621,7 +2694,11 @@ impl Runtime {
                 ..
             } => {
                 let raw_path = path_hint
-                    .map(|p| crate::tools::display_path(cwd, p).to_string_lossy().replace('\\', "/"))
+                    .map(|p| {
+                        crate::tools::display_path(cwd, p)
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                    })
                     .unwrap_or_default();
                 let (path, content) = if has_sensitive {
                     (
@@ -2739,7 +2816,6 @@ impl Runtime {
                     est,
                 ))
             }
-            _ => None,
         }
     }
 }
@@ -2759,7 +2835,11 @@ fn job_effect_target(target: &Target, cwd: &Path) -> Option<String> {
         Target::Native { prepared, .. } => prepared
             .target_paths
             .first()
-            .map(|p| crate::tools::display_path(cwd, p).to_string_lossy().replace('\\', "/"))
+            .map(|p| {
+                crate::tools::display_path(cwd, p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
             .or_else(|| {
                 if prepared.name == "shell" {
                     if let PreparedToolArguments::Shell { command, .. } = &prepared.arguments {
@@ -2770,7 +2850,9 @@ fn job_effect_target(target: &Target, cwd: &Path) -> Option<String> {
             }),
         Target::Mcp { server, tool, .. } => Some(format!("mcp.{server}.{tool}")),
         Target::Subagent { req, .. } => Some(req.role.clone()),
-        Target::SubagentControl { input, .. } => input.id.clone().or_else(|| Some(input.action.clone())),
+        Target::SubagentControl { input, .. } => {
+            input.id.clone().or_else(|| Some(input.action.clone()))
+        }
         Target::Glob { path, .. } | Target::Git { path, .. } => path.clone(),
         Target::ReadMany { specs, .. } => Some(format!("{} file(s)", specs.len())),
         Target::OutlineMany { input, .. } => match input {
@@ -2788,9 +2870,7 @@ fn value_contains_sensitive(value: &Value, sensitive: &[String]) -> bool {
     match value {
         Value::String(s) => super::stream_normalizer::sensitive_tool_arguments(s, sensitive),
         Value::Array(items) => items.iter().any(|v| value_contains_sensitive(v, sensitive)),
-        Value::Object(map) => map
-            .iter()
-            .any(|(k, v)| {
+        Value::Object(map) => map.iter().any(|(k, v)| {
                 super::stream_normalizer::sensitive_tool_arguments(k, sensitive)
                     || value_contains_sensitive(v, sensitive)
             }),
@@ -3014,10 +3094,7 @@ fn compact_journal_arguments(name: &str, arguments: &Value, serialized: Option<&
     for key in ["path", "command", "query", "pattern", "glob", "action"] {
         if let Some(val) = map.get(key) {
             if let Some(text) = val.as_str() {
-                compact.insert(
-                    key.to_owned(),
-                    Value::String(prefix(text, 256).to_owned()),
-                );
+                compact.insert(key.to_owned(), Value::String(prefix(text, 256).to_owned()));
             } else {
                 compact.insert(key.to_owned(), val.clone());
             }
@@ -3314,7 +3391,8 @@ fn prepare_read_many_target(
                 && !next_spec.outline
                 && existing.symbols.is_empty()
                 && next_spec.symbols.is_empty()
-                && (existing.offset != next_spec.offset || existing.max_lines != next_spec.max_lines)
+                && (existing.offset != next_spec.offset
+                    || existing.max_lines != next_spec.max_lines)
             {
                 if let (Some(ml1), Some(ml2)) = (existing.max_lines, next_spec.max_lines) {
                     let s1 = existing.offset.max(1);
@@ -3338,7 +3416,10 @@ fn prepare_read_many_target(
                 }
             } else if !merged_ranges {
                 // Full-file entry subsumes narrower slice; keep existing if already full.
-                if existing.max_lines.is_some() && next_spec.max_lines.is_none() && next_spec.offset <= 1 {
+                if existing.max_lines.is_some()
+                    && next_spec.max_lines.is_none()
+                    && next_spec.offset <= 1
+                {
                     existing.offset = 1;
                     existing.max_lines = None;
                 }
@@ -3368,7 +3449,8 @@ fn prepare_read_many_target(
     if !all_resolved {
         read_paths.clear();
     }
-    let fingerprint = canonical_json_hash(b"slim-read-many-v1", &[u8::from(structured)], &arguments);
+    let fingerprint =
+        canonical_json_hash(b"slim-read-many-v1", &[u8::from(structured)], &arguments);
 
     Ok(Target::ReadMany {
         specs,
@@ -3380,10 +3462,7 @@ fn prepare_read_many_target(
     })
 }
 
-fn prepare_outline_many_target(
-    scope: &CellScope<'_>,
-    arguments: Value,
-) -> Result<Target, String> {
+fn prepare_outline_many_target(scope: &CellScope<'_>, arguments: Value) -> Result<Target, String> {
     let workspace = scope.workspace.clone()?;
     let Some(obj) = arguments.as_object() else {
         return Err("outlineMany arguments must be an object".into());
@@ -3430,10 +3509,7 @@ fn prepare_outline_many_target(
     })
 }
 
-fn prepare_grep_index_target(
-    scope: &CellScope<'_>,
-    arguments: Value,
-) -> Result<Target, String> {
+fn prepare_grep_index_target(scope: &CellScope<'_>, arguments: Value) -> Result<Target, String> {
     let workspace = scope.workspace.clone()?;
     let Some(obj) = arguments.as_object() else {
         return Err("grepIndex arguments must be an object".into());
@@ -3458,10 +3534,7 @@ fn prepare_grep_index_target(
         .get("case_insensitive")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let path = obj
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let path = obj.get("path").and_then(Value::as_str).map(str::to_owned);
     let max_hits = obj
         .get("max_hits")
         .and_then(Value::as_u64)
@@ -3521,7 +3594,10 @@ fn prepare_graph_target(scope: &CellScope<'_>, arguments: Value) -> Result<Targe
         return Err("graph arguments must be an object".into());
     };
     let Some(op) = obj.get("op").and_then(Value::as_str) else {
-        return Err("graph requires `op` (definitions, callers, callees, imports, tests, impact, symbols)".into());
+        return Err(
+            "graph requires `op` (definitions, callers, callees, imports, tests, impact, symbols)"
+                .into(),
+        );
     };
     if !matches!(
         op,

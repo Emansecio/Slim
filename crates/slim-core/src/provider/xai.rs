@@ -93,13 +93,9 @@ impl XaiAdapter {
         api_key: &str,
         reasoning_effort: Option<&str>,
     ) -> Result<Self, ProviderError> {
-        let model = xai_model(model).ok_or_else(|| ProviderError::InvalidResponse {
-            message: format!("unsupported xAI model: {model}"),
-        })?;
+        let model = xai_model(model).ok_or_else(|| ProviderError::invalid(format!("unsupported xAI model: {model}")))?;
         if reasoning_effort.is_some_and(|effort| !model.reasoning_levels.contains(&effort)) {
-            return Err(ProviderError::InvalidResponse {
-                message: "unsupported xAI reasoning effort".into(),
-            });
+            return Err(ProviderError::invalid("unsupported xAI reasoning effort"));
         }
         let mut wire = ResponsesWire::new(
             protocol_url(endpoint, "responses"),

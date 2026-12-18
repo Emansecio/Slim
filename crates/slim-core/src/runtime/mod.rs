@@ -28,7 +28,7 @@
 //! - `compaction_foreground`, `compaction_types`, `overflow`: Pi's compaction run
 //!   before a request, its shared types, and context-overflow detection by text.
 //! - `governor`: causal progress ledger; `loop_guard`: repeated failed-call detector.
-//! - `native_*`: runtime-executed tools (artifact, ask, code_intel, mcp, skill, todo);
+//! - `native_*`: runtime-executed tools (artifact, ask, mcp, skill, todo);
 //!   `shell_jobs`: run-scoped background shell jobs.
 //! - `codemode`: MCP composition and durable values; `codemode::engine`: isolated JS worker.
 //! - `cancellation`: token and native-work barrier; `capability_bridge`: durable
@@ -51,14 +51,12 @@ mod manual_retry;
 mod mode;
 mod native_artifact;
 mod native_ask;
-mod native_code_intel;
 mod native_history;
 mod native_mcp;
 mod native_mcp_direct;
 mod native_skill;
 mod native_subagent;
 mod native_todo;
-pub(crate) mod speculative;
 mod overflow;
 #[cfg(test)]
 mod performance;
@@ -70,6 +68,7 @@ mod run_guards;
 pub(crate) mod scratchpad;
 pub(crate) mod shell_fold;
 mod shell_jobs;
+pub(crate) mod speculative;
 mod steer;
 mod stream_normalizer;
 #[cfg(test)]
@@ -97,11 +96,10 @@ pub(crate) use events::{persist_provider_call, persist_provider_validation_failu
 use history_elision::ElisionStats;
 use history_elision::{
     drop_earlier_reasoning, duplicate_pointer, elide_superseded_tool_outputs,
-    elide_superseded_tool_outputs_with_penalty, estimate_micro_prune_plan,
-    shrink_history_to_fit, tool_output_already_in_context, truncate_result,
+    elide_superseded_tool_outputs_with_penalty, estimate_micro_prune_plan, shrink_history_to_fit,
+    tool_output_already_in_context, truncate_result,
 };
 use native_artifact::artifact_read_definition;
-use native_code_intel::{prepared_code_intel_request, run_code_intel_request, EditedFiles};
 use native_history::history_recall_definition;
 use native_mcp::mcp_tool_definition;
 use native_skill::skill_tool_definition;
@@ -128,12 +126,12 @@ use request_estimate::{
 };
 #[cfg(test)]
 use stream_normalizer::sensitive_tool_arguments;
+#[cfg(test)]
+pub(crate) use stream_normalizer::take_redacted_stream_chunk;
 pub(crate) use stream_normalizer::{
     take_redacted_stream_chunk_filtered, tool_events_contain_sensitive_values,
     ProviderStreamNormalizer, SecretStreamFilter,
 };
-#[cfg(test)]
-pub(crate) use stream_normalizer::take_redacted_stream_chunk;
 use tool_arguments::{
     assign_missing_call_ids, object_arguments, validate_tool_arguments, ArgumentShape,
 };
@@ -143,8 +141,8 @@ use tool_schedule::{
     is_file_mutation, is_serial_barrier, mark_cancelled_tool_outcome, phase1_snapshot_indices,
     phase1_snapshot_indices_ready, should_stop_after_tool_budget_cut, split_calls_for_budget,
     suppressed_calls_steer, tool_call_slots, PoolOutcome, ToolInvocation, ToolStartedNotice,
-    BATCH_CONCURRENCY, BUDGET_FINALIZE_PROMPT, NO_PROGRESS_FINALIZE_PROMPT,
-    TUNING_CLOSED_ERROR, TUNING_FINALIZE_PROMPT,
+    BATCH_CONCURRENCY, BUDGET_FINALIZE_PROMPT, NO_PROGRESS_FINALIZE_PROMPT, TUNING_CLOSED_ERROR,
+    TUNING_FINALIZE_PROMPT,
 };
 pub use usage::{RequestUsage, UsageTotals};
 
@@ -157,12 +155,11 @@ pub fn prewarm_codemode() {
 }
 
 /// Pre-warms the dedicated QuickJS worker pool with the exact native tool set
-/// matching `(code_intel_enabled, subagents_enabled)` so Turn 1 hits a warm cell.
-pub fn prewarm_codemode_with_flags(code_intel_enabled: bool, subagents_enabled: bool) {
-    codemode::prewarm_worker_cell_with_flags(code_intel_enabled, subagents_enabled);
+/// matching `subagents_enabled` so Turn 1 hits a warm cell.
+pub fn prewarm_codemode_with_flags(subagents_enabled: bool) {
+    codemode::prewarm_worker_cell_with_flags(subagents_enabled);
 }
 
-use crate::codeintel::CodeIntelligence;
 use crate::context::{
     apply_compaction, estimate_context_tokens, estimate_system_and_tools_tokens,
     fit_summary_for_persistence, prepare_compaction, should_compact, usable_anchor,
@@ -186,9 +183,9 @@ use crate::session::{
 };
 use crate::skills::{discover_workspace, DiscoveryResult};
 use crate::tools::{
-    lock_mutex, present_unstructured, CodeIntelRequest, PreparedToolArguments,
-    PreparedToolInvocation, PresentationBudget, ToolEffectClass, ToolExecutionOutcome,
-    ToolExecutionReceipt, ToolPresentation, ToolPresentationSource, ToolRegistry, ToolResult,
+    lock_mutex, present_unstructured, PreparedToolArguments, PreparedToolInvocation,
+    PresentationBudget, ToolEffectClass, ToolExecutionOutcome, ToolExecutionReceipt,
+    ToolPresentation, ToolPresentationSource, ToolRegistry, ToolResult,
 };
 use futures_util::StreamExt;
 use governor::{CausalGovernor, GovernorObservation};
@@ -205,7 +202,6 @@ pub use capability_bridge::RuntimeCapabilityBridge;
 pub use loop_guard::LoopGuard;
 pub use manual_retry::ManualRetryHandle;
 pub use mode::mode_name;
-pub use shell_jobs::{ShellJobInfo, ShellJobLimits, ShellJobOutput, ShellJobScope, ShellJobs};
 pub use native_subagent::{
     canonical_subagent_provider_key, prepare_subagent_worktree, run_subagent_with_client,
     PauseGate, SubagentClientFactory, SubagentClientRunOutcome, SubagentDelivery, SubagentInfo,
@@ -213,6 +209,7 @@ pub use native_subagent::{
     SubagentResumeOutcome, SubagentRunArgs, SubagentRuntimeContext, SubagentSpawnRequest,
     SubagentStatus, SubagentStep, SubagentUsageDelta, MAX_CONCURRENT_SUBAGENTS,
 };
+pub use shell_jobs::{ShellJobInfo, ShellJobLimits, ShellJobOutput, ShellJobScope, ShellJobs};
 pub use steer::SteerInbox;
 
 pub struct Runtime {
@@ -241,8 +238,6 @@ pub struct Runtime {
     shell_ends_batch: bool,
     read_presentation_bytes: usize,
     write_projection_cache: Mutex<mode::WriteProjectionCache>,
-    code_intel: Option<Arc<dyn CodeIntelligence>>,
-    edited: EditedFiles,
     /// The run is in its time budget's finalize phase: tuning-only patches
     /// are refused.
     tuning_closed: bool,
@@ -325,11 +320,6 @@ pub struct Runtime {
     /// Optional deterministic verification command executed on mutated runs
     /// before concluding; only concrete failures are returned to the model.
     verify_command: Option<String>,
-    /// In-flight async LSP `didChange`/`didSave` notifications fired after
-    /// CodeMode `write`/`patch`; drained lazily before `code_intel`, post-edit
-    /// diagnostics, `rollback_atomic`, or run teardown.
-    pending_lsp_syncs: tokio::task::JoinSet<()>,
-    pending_lsp_sync_tails: std::collections::HashMap<PathBuf, tokio::sync::oneshot::Receiver<()>>,
 }
 
 pub(super) use speculative::{
@@ -340,7 +330,6 @@ pub(super) use speculative::{
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct ToolDefinitionSetKey {
     mode: crate::OperatingMode,
-    code_intel_enabled: bool,
     artifact_enabled: bool,
     history_recall_enabled: bool,
     interaction_enabled: bool,
@@ -394,8 +383,6 @@ impl Runtime {
             shell_ends_batch: false,
             read_presentation_bytes: 24 * 1024,
             write_projection_cache: Mutex::new(mode::WriteProjectionCache::default()),
-            code_intel: None,
-            edited: EditedFiles::default(),
             tuning_closed: false,
             run_guards: run_guards::RunGuards::default(),
             mcp: None,
@@ -434,14 +421,7 @@ impl Runtime {
             index_workspace_root: None,
             accepts_tool_result_images: true,
             verify_command: None,
-            pending_lsp_syncs: tokio::task::JoinSet::new(),
-            pending_lsp_sync_tails: std::collections::HashMap::new(),
-        }
     }
-
-    pub(super) async fn drain_pending_lsp_syncs(&mut self) {
-        self.pending_lsp_sync_tails.clear();
-        while self.pending_lsp_syncs.join_next().await.is_some() {}
     }
 
     pub(super) fn clear_speculative_reads(&mut self) {
@@ -698,13 +678,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// Installs the semantic code intelligence facade used by the code_intel
-    /// tool. Optional: without it the tool reports "unavailable" with a clear
-    /// message instead of failing hard.
-    pub fn set_code_intelligence(&mut self, code_intel: Arc<dyn CodeIntelligence>) {
-        self.code_intel = Some(code_intel);
-    }
-
     /// Installs the shared MCP manager. The `mcp` meta-tool is advertised in
     /// Auto mode only when a manager with enabled servers is installed.
     pub fn set_mcp_manager(&mut self, mcp: Option<Arc<McpManager>>) {
@@ -734,7 +707,6 @@ impl Runtime {
         artifact_enabled: bool,
         history_recall_enabled: bool,
         skills_enabled: bool,
-        code_intel_enabled: bool,
         interaction_enabled: bool,
         mcp_enabled: bool,
         subagents_enabled: bool,
@@ -744,7 +716,6 @@ impl Runtime {
             artifact_enabled,
             history_recall_enabled,
             skills_enabled,
-            code_intel_enabled,
             interaction_enabled,
             mcp_enabled,
             subagents_enabled,
@@ -756,7 +727,6 @@ impl Runtime {
         if mode == crate::OperatingMode::Code {
             let mut tools = vec![codemode::definition_for_with_subagents(
                 mode,
-                code_intel_enabled,
                 key.mcp_enabled,
                 key.subagents_enabled,
             )];
@@ -782,14 +752,6 @@ impl Runtime {
             .as_ref()
             .to_vec();
         crate::tools::compact_provider_definitions(&mut tools);
-        if !code_intel_enabled {
-            tools.retain(|definition| {
-                definition
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .is_none_or(|name| name != "code_intel")
-            });
-        }
         if key.artifact_enabled {
             tools.push(artifact_read_definition());
         }
@@ -811,22 +773,18 @@ impl Runtime {
             }
             if key.mcp_enabled {
                 tools.push(mcp_tool_definition());
-                tools.push(codemode::definition(mode, code_intel_enabled));
+                tools.push(codemode::definition(mode));
             }
         }
         if mode == crate::OperatingMode::Auto && codemode::batch_code_enabled() {
-            tools.push(codemode::batch_code_definition(code_intel_enabled));
+            tools.push(codemode::batch_code_definition());
         }
         let definitions: Arc<[Value]> = tools.into();
         sets.insert(key, Arc::clone(&definitions));
         definitions
     }
 
-    fn base_tool_definition_set(
-        &self,
-        mode: crate::OperatingMode,
-        code_intel_enabled: bool,
-    ) -> Arc<[Value]> {
+    fn base_tool_definition_set(&self, mode: crate::OperatingMode) -> Arc<[Value]> {
         Self::advertised_tool_definitions_for_flags(
             mode,
             self.artifact_store.is_some(),
@@ -837,7 +795,6 @@ impl Runtime {
                 .is_none_or(|discovery| {
                     !discovery.active_entries().is_empty() || !discovery.warnings.is_empty()
                 }),
-            code_intel_enabled,
             self.can_ask(mode),
             self.mcp
                 .as_ref()
@@ -847,7 +804,7 @@ impl Runtime {
     }
 
     fn provider_tool_definitions(&self, mode: crate::OperatingMode) -> Arc<[Value]> {
-        self.tool_definition_set(mode, self.code_intel.is_some())
+        self.tool_definition_set(mode)
     }
 
     /// Tool schemas advertised to the provider for a loop in `mode`.
@@ -873,11 +830,8 @@ impl Runtime {
         } else {
             mode
         };
-        let code_intel_enabled = self
-            .code_intel
-            .as_ref()
-            .is_some_and(|backend| backend.supports_workspace(cwd));
-        self.tool_definition_set(advertised_mode, code_intel_enabled)
+        let _ = cwd;
+        self.tool_definition_set(advertised_mode)
     }
 
     pub fn tools_for_mode(&self, mode: crate::OperatingMode) -> Vec<&'static str> {

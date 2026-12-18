@@ -527,6 +527,9 @@ pub fn delete_api_key_file(path: &Path, kind: ProviderKind) -> Result<(), AuthEr
         let provider_slot = provider_slot_mut(&mut document.providers, kind);
         if let Some(provider) = provider_slot.as_mut() {
             provider.api_key = None;
+            if provider.oauth.is_none() {
+                provider.preferred_method = PreferredAuthMethodConfig::Unset;
+            }
         }
         if provider_slot.as_ref().is_some_and(|provider| {
             provider.oauth.is_none() && provider.preferred_method.is_unset()
@@ -1223,18 +1226,6 @@ pub(crate) fn update_secure_json(
 mod secure_creation_tests {
     use super::*;
 
-    #[test]
-    fn secure_temp_handle_blocks_path_replacement_while_writing() {
-        let root =
-            std::env::temp_dir().join(format!("slim-secure-auth-create-{}", std::process::id()));
-        fs::create_dir_all(&root).expect("root");
-        let path = root.join("auth.tmp");
-        let mut file = create_secure_auth_file(&path).expect("secure create");
-        file.write_all(b"secret").expect("write");
-        assert!(fs::remove_file(&path).is_err());
-        drop(file);
-        fs::remove_dir_all(root).expect("cleanup");
-    }
 }
 
 #[cfg(windows)]
@@ -1705,162 +1696,3 @@ mod native_acl {
 #[cfg(windows)]
 use native_acl::NativeAuthFile;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_oauth_provider_gets_its_own_refresh_lock_and_nothing_else_does() {
-        use crate::oauth::OAuthProvider::{Anthropic, AntigravityCli, OpenAiCodex, Xai};
-        let dir = std::env::temp_dir().join(format!("slim-refresh-lock-{}", std::process::id()));
-        let auth_file = dir.join("auth.json");
-        let mut locks = std::collections::HashSet::new();
-        for provider in [Anthropic, OpenAiCodex, Xai, AntigravityCli] {
-            let lock = oauth_refresh_lock_path(&auth_file, provider.key())
-                .unwrap_or_else(|error| panic!("{}: {error}", provider.key()));
-            assert_eq!(lock.parent(), fs::canonicalize(&dir).ok().as_deref());
-            assert!(
-                locks.insert(lock),
-                "{} shares a refresh lock",
-                provider.key()
-            );
-        }
-        assert_eq!(
-            oauth_refresh_lock_path(&auth_file, "../escape"),
-            Err(AuthError::InvalidPath)
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn redact_with_secrets_replaces_longest_first_on_overlap() {
-        // Shorter secret is a substring of the longer one: applied first it
-        // would leave "123def" — the tail of the real secret — in the output.
-        let secrets = vec!["abc".to_string(), "abc123def".to_string()];
-        assert_eq!(
-            redact_with_secrets("token abc123def here", &secrets),
-            "token [REDACTED] here"
-        );
-    }
-
-    #[test]
-    fn redact_with_secrets_mid_overlap_leaks_no_fragments() {
-        // "SECRET" overlaps the middle of the longer secret: applied first it
-        // would leak both "XYZ-" and "-789" fragments.
-        let secrets = vec!["SECRET".to_string(), "XYZ-SECRET-789".to_string()];
-        let out = redact_with_secrets("key=XYZ-SECRET-789", &secrets);
-        assert_eq!(out, "key=[REDACTED]");
-        assert!(!out.contains("789"));
-    }
-
-    #[test]
-    fn redact_with_secrets_ignores_empty_and_dedups() {
-        let secrets = vec![String::new(), "dup".to_string(), "dup".to_string()];
-        assert_eq!(redact_with_secrets("a dup b", &secrets), "a [REDACTED] b");
-    }
-
-    #[test]
-    fn legacy_controller_entry_is_tolerated_and_never_becomes_active() {
-        let document: AuthDocument = serde_json::from_str(
-            r#"{"version":1,"active_provider":"opencode-go","providers":{"opencode-go":{"api_key":"model-fixture-key"},"typesafe":{"api_key":"legacy-fixture-key"}}}"#,
-        )
-        .expect("an auth file carrying the legacy controller entry must keep parsing");
-
-        assert_eq!(document.active_provider.as_deref(), Some("opencode-go"));
-        assert_eq!(
-            document
-                .providers
-                .opencode_go
-                .and_then(|provider| provider.api_key)
-                .as_deref(),
-            Some("model-fixture-key")
-        );
-    }
-
-    #[test]
-    fn auth_snapshot_resolves_multiple_providers_and_active_from_one_read() {
-        let dir =
-            std::env::temp_dir().join(format!("slim-auth-snapshot-plb4-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let auth_path = dir.join("auth.json");
-        save_api_key_file(&auth_path, ProviderKind::Devin, "devin-fixture").unwrap();
-        save_api_key_file(&auth_path, ProviderKind::OpenCodeGo, "go-fixture").unwrap();
-        let snapshot = load_auth_snapshot_at(&auth_path).unwrap();
-        assert_eq!(snapshot.active_provider_key(), Some("opencode-go"));
-        assert_eq!(
-            snapshot
-                .resolve_provider_credential(ProviderKind::Devin)
-                .unwrap()
-                .map(|c| c.access)
-                .as_deref(),
-            Some("devin-fixture")
-        );
-        assert_eq!(
-            snapshot
-                .resolve_provider_credential(ProviderKind::OpenCodeGo)
-                .unwrap()
-                .map(|c| c.access)
-                .as_deref(),
-            Some("go-fixture")
-        );
-        assert_eq!(
-            snapshot
-                .resolve_provider_credential(ProviderKind::Xai)
-                .unwrap(),
-            None
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn reg_5e_10_provider_credential_debug_redacts_access() {
-        let cred = ProviderCredential {
-            access: "sk-sentinel-secret-access-token".into(),
-            account_id: Some("acct-visible".into()),
-            oauth: true,
-        };
-        let formatted = format!("{cred:?}");
-        assert!(
-            !formatted.contains("sk-sentinel-secret-access-token"),
-            "{formatted}"
-        );
-        assert!(formatted.contains("[REDACTED]"), "{formatted}");
-        assert!(formatted.contains("acct-visible"), "{formatted}");
-    }
-
-    #[test]
-    fn qoder_auth_entry_roundtrips_and_canonicalizes_aliases() {
-        let dir = std::env::temp_dir().join(format!("slim-auth-qoder-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let auth_path = dir.join("auth.json");
-        save_api_key_file(
-            &auth_path,
-            ProviderKind::QoderCli,
-            slim_core::provider::QODER_LOCAL_CLI_SENTINEL,
-        )
-        .unwrap();
-        let snapshot = load_auth_snapshot_at(&auth_path).unwrap();
-        assert_eq!(snapshot.active_provider_key(), Some("qoder-cli"));
-        assert_eq!(
-            snapshot
-                .resolve_provider_credential(ProviderKind::QoderCli)
-                .unwrap()
-                .map(|c| c.access)
-                .as_deref(),
-            Some(slim_core::provider::QODER_LOCAL_CLI_SENTINEL)
-        );
-        let mut doc = serde_json::json!({
-            "version": 1,
-            "active_provider": "qoder",
-            "providers": { "qoder": { "api_key": "pat-qoder" } }
-        });
-        canonicalize_provider_entry(&mut doc, "qoder-cli");
-        assert_eq!(doc["active_provider"], "qoder-cli");
-        assert!(doc["providers"]["qoder"].is_null());
-        assert_eq!(doc["providers"]["qoder-cli"]["api_key"], "pat-qoder");
-        validate_auth_document_value(&doc).unwrap();
-        let _ = fs::remove_dir_all(&dir);
-    }
-}

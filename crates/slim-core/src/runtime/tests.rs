@@ -908,7 +908,14 @@ fn object_arguments_normalizes_valid_objects_and_rejects_non_objects_or_invalid_
         assert!(validate_tool_arguments("read", raw).is_ok(), "{raw}");
         assert!(validate_tool_arguments(" ", raw).is_err(), "{raw}");
     }
-    for non_object in [r#""not json""#, r#""[1,2]""#, r#"["a"]"#, "42", "null", "true"] {
+    for non_object in [
+        r#""not json""#,
+        r#""[1,2]""#,
+        r#"["a"]"#,
+        "42",
+        "null",
+        "true",
+    ] {
         let (_, shape) = object_arguments(non_object);
         assert!(!shape.is_object(), "{non_object}");
         assert_eq!(
@@ -916,7 +923,10 @@ fn object_arguments_normalizes_valid_objects_and_rejects_non_objects_or_invalid_
             Some("arguments must be a JSON object"),
             "{non_object}"
         );
-        assert!(validate_tool_arguments("read", non_object).is_err(), "{non_object}");
+        assert!(
+            validate_tool_arguments("read", non_object).is_err(),
+            "{non_object}"
+        );
     }
     for malformed in [
         "```\n{\"path\":\"a.txt\"}",
@@ -931,7 +941,10 @@ fn object_arguments_normalizes_valid_objects_and_rejects_non_objects_or_invalid_
         let (_, shape) = object_arguments(malformed);
         assert!(!shape.is_object(), "{malformed}");
         assert!(shape.issue().is_some(), "{malformed}");
-        assert!(validate_tool_arguments("read", malformed).is_err(), "{malformed}");
+        assert!(
+            validate_tool_arguments("read", malformed).is_err(),
+            "{malformed}"
+        );
     }
 }
 
@@ -1493,7 +1506,10 @@ fn recovery_backoff_doubles_from_the_configured_base_and_caps_at_sixteen_times()
         message: "rate limited".into(),
     };
     let rl_delay = requested_provider_recovery_delay(&rate_limit, 1, DEFAULT_BACKOFF);
-    assert!(rl_delay >= DEFAULT_BACKOFF && rl_delay <= DEFAULT_BACKOFF + std::time::Duration::from_millis(100));
+    assert!(
+        rl_delay >= DEFAULT_BACKOFF
+            && rl_delay <= DEFAULT_BACKOFF + std::time::Duration::from_millis(100)
+    );
 }
 
 #[test]
@@ -2113,490 +2129,6 @@ fn codex_completion_rejects_conflicting_identity_or_arguments() {
     }
 }
 
-#[derive(Default)]
-struct FixtureCodeIntel {
-    fail: bool,
-    failure_reason: Option<&'static str>,
-    rejects_workspace: bool,
-    scoped_queries: std::sync::Mutex<Vec<Option<std::path::PathBuf>>>,
-    updates: std::sync::Mutex<Vec<crate::codeintel::CodeIntelFileUpdate>>,
-    changes: std::sync::Mutex<Vec<Option<String>>>,
-    sync_blocked: bool,
-    sync_started: tokio::sync::Notify,
-}
-
-#[async_trait::async_trait]
-impl crate::codeintel::CodeIntelligence for FixtureCodeIntel {
-    fn supports_workspace(&self, _workspace: &Path) -> bool {
-        !self.rejects_workspace
-    }
-
-    async fn status(&self, _workspace: &Path) -> crate::codeintel::CodeIntelOutcome {
-        if self.fail {
-            return crate::codeintel::CodeIntelOutcome::unavailable(
-                "fixture",
-                self.failure_reason.unwrap_or("request timed out"),
-            );
-        }
-        crate::codeintel::CodeIntelOutcome {
-            meta: crate::codeintel::CodeIntelMeta {
-                server: "fixture".into(),
-                state: crate::codeintel::CodeIntelServerState::Ready,
-                completeness: crate::codeintel::CodeIntelCompleteness::Complete,
-                document_version: None,
-                stale: false,
-                elapsed_ms: 0,
-            },
-            payload: json!({ "servers": [], "summary": "ok" }),
-        }
-    }
-
-    async fn definition(
-        &self,
-        _query: &crate::codeintel::CodeIntelPositionQuery,
-    ) -> crate::codeintel::CodeIntelOutcome {
-        if self.fail {
-            return crate::codeintel::CodeIntelOutcome::unavailable(
-                "fixture",
-                self.failure_reason.unwrap_or("request timed out"),
-            );
-        }
-        crate::codeintel::CodeIntelOutcome {
-            meta: crate::codeintel::CodeIntelMeta {
-                server: "fixture".into(),
-                state: crate::codeintel::CodeIntelServerState::Ready,
-                completeness: crate::codeintel::CodeIntelCompleteness::Complete,
-                document_version: Some(1),
-                stale: false,
-                elapsed_ms: 0,
-            },
-            payload: json!({ "found": false, "file": "", "line": 0, "column": 0 }),
-        }
-    }
-
-    async fn references(
-        &self,
-        _query: &crate::codeintel::CodeIntelPositionQuery,
-    ) -> crate::codeintel::CodeIntelOutcome {
-        crate::codeintel::CodeIntelOutcome::unavailable("fixture", "unused")
-    }
-
-    async fn hover(
-        &self,
-        _query: &crate::codeintel::CodeIntelPositionQuery,
-    ) -> crate::codeintel::CodeIntelOutcome {
-        crate::codeintel::CodeIntelOutcome::unavailable("fixture", "unused")
-    }
-
-    async fn symbols(
-        &self,
-        query: &crate::codeintel::CodeIntelSymbolQuery,
-    ) -> crate::codeintel::CodeIntelOutcome {
-        self.scoped_queries.lock().unwrap().push(query.path.clone());
-        crate::codeintel::CodeIntelOutcome::unavailable("fixture", "unused")
-    }
-
-    async fn diagnostics(
-        &self,
-        query: &crate::codeintel::CodeIntelDiagnosticsQuery,
-    ) -> crate::codeintel::CodeIntelOutcome {
-        self.scoped_queries.lock().unwrap().push(query.path.clone());
-        crate::codeintel::CodeIntelOutcome::unavailable("fixture", "unused")
-    }
-
-    async fn notify_file_changed(&self, _workspace: &Path, _path: &Path, text: Option<String>) {
-        self.changes.lock().unwrap().push(text);
-    }
-    async fn notify_file_updated(
-        &self,
-        _workspace: &Path,
-        _path: &Path,
-        update: crate::codeintel::CodeIntelFileUpdate,
-    ) {
-        self.updates.lock().unwrap().push(update);
-        if self.sync_blocked {
-            self.sync_started.notify_one();
-            std::future::pending::<()>().await;
-        }
-    }
-}
-
-#[tokio::test]
-async fn native_patch_passes_sequential_ranges_through_runtime() {
-    let root = TempRoot::new("runtime-patch-sync");
-    let original = "fn \u{e9}\u{1f680}e\u{301}first() {}\r\nfn second() {}\r\n";
-    std::fs::write(root.join("main.rs"), original).unwrap();
-    let backend = Arc::new(FixtureCodeIntel::default());
-    let mut runtime = Runtime::new();
-    runtime.set_code_intelligence(backend.clone());
-    let calls = vec![provider_call(
-        "patch",
-        "patch",
-        json!({"path":"main.rs", "edits":[
-            {"expected":"first", "replacement":"first_longer() {}\nfn inserted"},
-            {"expected":"second", "replacement":"updated"}
-        ]}),
-    )];
-    let (results, _) = runtime
-        .execute_provider_tool_batch(
-            crate::OperatingMode::Auto,
-            &root,
-            "batch",
-            &calls,
-            1,
-            &mut CausalGovernor::default(),
-        )
-        .await
-        .unwrap();
-    assert!(results[0].success, "{}", results[0].output);
-    let updates = backend.updates.lock().unwrap();
-    assert_eq!(updates.len(), 1);
-    let update = &updates[0];
-    assert_eq!(
-        update.text,
-        std::fs::read_to_string(root.join("main.rs")).unwrap()
-    );
-    let patch = update.patch.as_ref().unwrap();
-    assert!(patch.matches_before(original));
-    assert_eq!(patch.edits.len(), 2);
-    assert_eq!(patch.edits[0].start.line, 0);
-    assert_eq!(patch.edits[0].start.prefix, "fn \u{e9}\u{1f680}e\u{301}");
-    assert_eq!(patch.edits[0].end.prefix, "fn \u{e9}\u{1f680}e\u{301}first");
-    assert_eq!(patch.edits[0].text, "first_longer() {}\r\nfn inserted");
-    assert_eq!(
-        patch.edits[1].start.line, 2,
-        "second range uses the new line layout"
-    );
-    assert_eq!(patch.edits[1].start.prefix, "fn ");
-    drop(updates);
-    drop(runtime);
-}
-
-#[cfg(windows)]
-#[tokio::test]
-async fn fused_shell_syncs_the_file_after_the_shell_runs() {
-    let root = TempRoot::new("fused-sync");
-    std::fs::write(root.join("source.rs"), "before").unwrap();
-    let backend = Arc::new(FixtureCodeIntel::default());
-    let mut runtime = Runtime::new();
-    runtime.set_code_intelligence(backend.clone());
-    let calls = vec![provider_call(
-        "write",
-        "write",
-        json!({
-            "path": "source.rs",
-            "content": "edited",
-            "expected": "before",
-            "then_run": {"command": "Set-Content -LiteralPath source.rs -Value shell"}
-        }),
-    )];
-    let (results, _) = runtime
-        .execute_provider_tool_batch(
-            crate::OperatingMode::Auto,
-            &root,
-            "batch",
-            &calls,
-            1,
-            &mut CausalGovernor::default(),
-        )
-        .await
-        .unwrap();
-    assert!(results[0].success, "{}", results[0].output);
-    assert_eq!(
-        std::fs::read_to_string(root.join("source.rs"))
-            .unwrap()
-            .trim(),
-        "shell"
-    );
-    assert!(backend.updates.lock().unwrap().is_empty());
-    assert_eq!(backend.changes.lock().unwrap().as_slice(), &[None]);
-    drop(runtime);
-}
-
-#[tokio::test]
-async fn cancellation_interrupts_post_patch_synchronization() {
-    let root = TempRoot::new("runtime-sync-cancel");
-    std::fs::write(root.join("main.rs"), "old").unwrap();
-    let backend = Arc::new(FixtureCodeIntel {
-        sync_blocked: true,
-        ..Default::default()
-    });
-    let cancellation = CancellationToken::new();
-    let mut runtime = Runtime::new();
-    runtime.set_code_intelligence(backend.clone());
-    runtime.set_cancellation_token(cancellation.clone());
-    let calls = vec![provider_call(
-        "patch",
-        "patch",
-        json!({"path":"main.rs", "edits":[{"expected":"old", "replacement":"new"}]}),
-    )];
-    let mut governor = CausalGovernor::default();
-    let execute = runtime.execute_provider_tool_batch(
-        crate::OperatingMode::Auto,
-        &root,
-        "batch",
-        &calls,
-        1,
-        &mut governor,
-    );
-    tokio::pin!(execute);
-    tokio::select! {
-        _ = &mut execute => panic!("sync should be blocked"),
-        _ = backend.sync_started.notified() => {},
-    }
-    cancellation.cancel();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), execute)
-        .await
-        .expect("cancel unblocks runtime sync");
-    assert_eq!(
-        std::fs::read_to_string(root.join("main.rs")).unwrap(),
-        "new"
-    );
-}
-
-#[tokio::test]
-async fn code_intel_error_payload_reports_failure() {
-    let request = Ok(CodeIntelRequest::Status {
-        workspace: std::path::PathBuf::from("D:/demo"),
-    });
-    let (result, _) = run_code_intel_request(
-        Some(Arc::new(FixtureCodeIntel {
-            fail: true,
-            ..Default::default()
-        })),
-        request,
-        None,
-    )
-    .await;
-    assert!(!result.success);
-    assert!(result.output.contains("request timed out"));
-}
-
-#[tokio::test]
-async fn code_intel_completed_negative_answer_stays_successful() {
-    let request = Ok(CodeIntelRequest::Definition(
-        crate::codeintel::CodeIntelPositionQuery {
-            workspace: std::path::PathBuf::from("D:/demo"),
-            path: std::path::PathBuf::from("D:/demo/main.rs"),
-            line: 1,
-            column: 1,
-            symbol: None,
-            max_results: 20,
-            offset: 0,
-            revision: None,
-            cancellation: None,
-        },
-    ));
-    let (result, _) =
-        run_code_intel_request(Some(Arc::new(FixtureCodeIntel::default())), request, None).await;
-    assert!(result.success);
-    assert!(result.output.contains("not found"));
-}
-
-#[tokio::test]
-async fn code_intel_invalid_path_never_reaches_backend_and_valid_scope_is_preserved() {
-    let root = TempRoot::new("code-intel-path-types");
-    let path = root.join("ação com espaço.rs");
-    std::fs::write(&path, "fn target() {}\n").unwrap();
-    let backend = Arc::new(FixtureCodeIntel::default());
-    let mut runtime = Runtime::new();
-    runtime.set_code_intelligence(backend.clone());
-    let mut calls = Vec::new();
-    for action in ["symbol", "diagnostics"] {
-        for (index, invalid) in [json!(42), json!(true), json!([]), json!({})]
-            .into_iter()
-            .enumerate()
-        {
-            calls.push(provider_call(
-                &format!("{action}-{index}"),
-                "code_intel",
-                json!({"action":action,"path":invalid,"query":"target"}),
-            ));
-        }
-    }
-    let (results, next) = runtime
-        .execute_provider_tool_batch(
-            crate::OperatingMode::Auto,
-            &root,
-            "invalid-paths",
-            &calls,
-            1,
-            &mut CausalGovernor::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(results.len(), calls.len());
-    assert!(results
-        .iter()
-        .all(|result| !result.success && result.output.contains("path must be a string")));
-    assert!(backend.scoped_queries.lock().unwrap().is_empty());
-
-    let mut valid_calls = Vec::new();
-    for action in ["symbol", "diagnostics"] {
-        valid_calls.push(provider_call(
-            &format!("valid-{action}"),
-            "code_intel",
-            json!({"action":action,"path":"ação com espaço.rs","query":"target"}),
-        ));
-    }
-    runtime
-        .execute_provider_tool_batch(
-            crate::OperatingMode::Auto,
-            &root,
-            "valid-paths",
-            &valid_calls,
-            next,
-            &mut CausalGovernor::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        *backend.scoped_queries.lock().unwrap(),
-        vec![Some(std::fs::canonicalize(&path).unwrap()); 2]
-    );
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "fn target() {}\n");
-}
-
-#[tokio::test]
-async fn code_intel_startup_diagnostic_is_redacted_in_results_and_events() {
-    let root = TempRoot::new("code-intel-stderr-redaction");
-    std::fs::write(root.join("main.rs"), "fn target() {}\n").unwrap();
-    let mut runtime = Runtime::new();
-    runtime.register_sensitive_value("private-lsp-token");
-    runtime.set_code_intelligence(Arc::new(FixtureCodeIntel {
-        fail: true,
-        failure_reason: Some(
-            "initialization failed: eof\nserver stderr:\nsysroot unavailable: private-lsp-token",
-        ),
-        ..Default::default()
-    }));
-    let calls = vec![provider_call(
-        "code-intel",
-        "code_intel",
-        json!({
-            "action":"definition", "path":"main.rs", "line":1, "column":4,
-        }),
-    )];
-    let (results, _) = runtime
-        .execute_provider_tool_batch(
-            crate::OperatingMode::Auto,
-            &root,
-            "startup-diagnostic",
-            &calls,
-            1,
-            &mut CausalGovernor::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(results.len(), 1);
-    assert!(!results[0].success);
-    assert!(results[0].output.contains("sysroot unavailable"));
-    assert!(results[0].output.contains("[REDACTED]"));
-    assert!(!results[0].output.contains("private-lsp-token"));
-    let event_output = runtime
-        .app
-        .events()
-        .iter()
-        .find_map(|event| match &event.kind {
-            crate::EventKind::ToolOutput { output, .. } => Some(output),
-            _ => None,
-        })
-        .expect("diagnostic event");
-    assert!(event_output.contains("sysroot unavailable"));
-    assert!(event_output.contains("[REDACTED]"));
-    assert!(!serde_json::to_string(runtime.app.events())
-        .unwrap()
-        .contains("private-lsp-token"));
-    drop(runtime);
-}
-
-const SEQUENTIAL_LSP_SECRET: &str = "sequential-lsp-secret";
-
-/// Runs a `code_intel` call whose backend echoes the secret in its diagnostic,
-/// straight through the sequential executor (not the batch scheduler).
-async fn sequential_code_intel_with_secret(
-    runtime: &mut Runtime,
-    root: &std::path::Path,
-) -> ToolResult {
-    runtime.register_sensitive_value(SEQUENTIAL_LSP_SECRET);
-    runtime.set_code_intelligence(Arc::new(FixtureCodeIntel {
-        fail: true,
-        failure_reason: Some(
-            "initialization failed: eof\nserver stderr:\nsysroot unavailable: sequential-lsp-secret",
-        ),
-        ..Default::default()
-    }));
-    let arguments = json!({
-        "action":"definition", "path":"main.rs", "line":1, "column":4,
-    })
-    .to_string();
-    let prepared = runtime.tools.prepare_invocation(
-        crate::OperatingMode::Auto,
-        root,
-        "code_intel",
-        &arguments,
-    );
-    let (result, _) = runtime
-        .execute_code_intel(
-            ToolInvocation {
-                batch_id: "sequential-redaction",
-                call_id: "code-intel",
-                name: "code_intel",
-                arguments: &arguments,
-            },
-            &prepared,
-            1,
-        )
-        .await
-        .unwrap();
-    result
-}
-
-#[tokio::test]
-async fn sequential_code_intel_returns_redacted_output_and_matching_event() {
-    let root = TempRoot::new("code-intel-sequential-redaction");
-    std::fs::write(root.join("main.rs"), "fn target() {}\n").unwrap();
-    let mut runtime = Runtime::new();
-    let result = sequential_code_intel_with_secret(&mut runtime, &root).await;
-    assert!(!result.success);
-    assert!(result.output.contains("sysroot unavailable"));
-    assert!(result.output.contains("[REDACTED]"));
-    assert!(!result.output.contains(SEQUENTIAL_LSP_SECRET));
-    let event_output = runtime
-        .app
-        .events()
-        .iter()
-        .find_map(|event| match &event.kind {
-            crate::EventKind::ToolOutput { output, .. } => Some(output.clone()),
-            _ => None,
-        })
-        .expect("ToolOutput event");
-    assert_eq!(event_output, result.output);
-    assert!(!serde_json::to_string(runtime.app.events())
-        .unwrap()
-        .contains(SEQUENTIAL_LSP_SECRET));
-}
-
-#[tokio::test]
-async fn sequential_result_redacted_before_it_reaches_the_artifact_store() {
-    let root = TempRoot::new("code-intel-artifact-redaction");
-    std::fs::write(root.join("main.rs"), "fn target() {}\n").unwrap();
-    let mut runtime = Runtime::with_artifact_store(root.join(".slim/artifacts")).unwrap();
-    let result = sequential_code_intel_with_secret(&mut runtime, &root).await;
-    let mut results = [result];
-    // A one-byte cap forces the redacted output into the artifact store.
-    runtime
-        .materialize_results(&mut results, 1, None, 100)
-        .await
-        .unwrap();
-    let handle = results[0].artifact.clone().expect("output stored");
-    let stored = std::fs::read_to_string(&handle.path).unwrap();
-    assert!(stored.contains("sysroot unavailable"));
-    assert!(stored.contains("[REDACTED]"));
-    assert!(!stored.contains(SEQUENTIAL_LSP_SECRET));
-    assert!(!results[0].output.contains(SEQUENTIAL_LSP_SECRET));
-}
-
 #[test]
 fn todo_tool_returns_redacted_output_and_matching_event() {
     let cwd = std::env::temp_dir();
@@ -2633,60 +2165,6 @@ fn todo_tool_returns_redacted_output_and_matching_event() {
     assert_eq!(event_output, result.output);
 }
 
-#[tokio::test]
-async fn code_intel_batch_preserves_admission_feedback_in_output_event() {
-    let root = TempRoot::new("code-intel-admission");
-    std::fs::write(root.join("main.rs"), "fn target() {}\n").unwrap();
-    let mut runtime = Runtime::new();
-    runtime.set_code_intelligence(Arc::new(FixtureCodeIntel::default()));
-    let calls = vec![provider_call(
-        "code-intel",
-        "code_intel",
-        serde_json::json!({
-            "action":"definition",
-            "path":"main.rs",
-            "line":1,
-            "column":4,
-            "max_results":0
-        }),
-    )];
-    let prepared = runtime
-        .prepare_provider_tool_invocations(crate::OperatingMode::Auto, &root, &calls)
-        .await
-        .expect("code_intel preparation");
-    let prefix = crate::tools::admission_output_prefix(&prepared[0].admission_notes)
-        .expect("saturated max_results should be visible");
-    assert!(prefix.contains("code_intel max_results 0 -> 1"));
-    let (results, _) = runtime
-        .execute_provider_tool_batch(
-            crate::OperatingMode::Auto,
-            &root,
-            "code-intel-batch",
-            &calls,
-            1,
-            &mut CausalGovernor::default(),
-        )
-        .await
-        .expect("code_intel batch");
-    assert_eq!(results.len(), 1);
-    assert!(
-        results[0].output.starts_with(&prefix),
-        "{}",
-        results[0].output
-    );
-    let event_output = runtime
-        .app
-        .events()
-        .iter()
-        .find_map(|event| match &event.kind {
-            crate::EventKind::ToolOutput {
-                call_id, output, ..
-            } if call_id == "code-intel" => Some(output),
-            _ => None,
-        });
-    assert_eq!(event_output, Some(&results[0].output));
-}
-
 // PowerShell's non-terminating error semantics.
 #[cfg(windows)]
 #[test]
@@ -2719,62 +2197,6 @@ fn native_shell_process_facts_keep_nonterminating_error_boundary() {
     assert!(process.stderr_bytes > 0, "{process:?}");
     assert!(!process.timed_out, "{process:?}");
     assert!(!process.cancelled, "{process:?}");
-}
-
-#[test]
-fn tool_definition_sets_are_shared_per_semantic_key() {
-    let cwd = std::env::temp_dir();
-    let runtime = Runtime::new();
-    let first = runtime.workspace_tool_definitions(crate::OperatingMode::Auto, &cwd);
-    let second = runtime.workspace_tool_definitions(crate::OperatingMode::Auto, &cwd);
-    assert!(Arc::ptr_eq(&first, &second));
-    assert_eq!(
-        runtime.advertised_tool_definitions(crate::OperatingMode::Auto),
-        first.as_ref()
-    );
-
-    let read_only = runtime.workspace_tool_definitions(crate::OperatingMode::ReadOnly, &cwd);
-    assert!(!Arc::ptr_eq(&first, &read_only));
-    assert!(Arc::ptr_eq(
-        &read_only,
-        &runtime.workspace_tool_definitions(crate::OperatingMode::ReadOnly, &cwd)
-    ));
-
-    let mut with_intel = Runtime::new();
-    with_intel.set_code_intelligence(Arc::new(FixtureCodeIntel::default()));
-    let enabled = with_intel.workspace_tool_definitions(crate::OperatingMode::Auto, &cwd);
-    assert!(!Arc::ptr_eq(&first, &enabled));
-    assert!(enabled.iter().any(|tool| tool["name"] == "code_intel"));
-
-    with_intel.set_code_intelligence(Arc::new(FixtureCodeIntel {
-        rejects_workspace: true,
-        ..Default::default()
-    }));
-    let rejected = with_intel.workspace_tool_definitions(crate::OperatingMode::Auto, &cwd);
-    assert!(Arc::ptr_eq(&first, &rejected));
-    assert!(!rejected.iter().any(|tool| tool["name"] == "code_intel"));
-
-    let mut interactive = Runtime::new();
-    let (route, _responder) = crate::interaction_route();
-    interactive.set_interaction_route(route);
-    let asked = interactive.workspace_tool_definitions(crate::OperatingMode::Auto, &cwd);
-    assert!(!Arc::ptr_eq(&first, &asked));
-    assert!(asked.iter().any(|tool| tool["name"] == "ask_question"));
-    assert!(Arc::ptr_eq(
-        &asked,
-        &interactive.workspace_tool_definitions(crate::OperatingMode::Auto, &cwd)
-    ));
-    let interactive_readonly =
-        interactive.workspace_tool_definitions(crate::OperatingMode::ReadOnly, &cwd);
-    assert!(interactive_readonly
-        .iter()
-        .any(|tool| tool["name"] == "ask_question"));
-    assert!(!Arc::ptr_eq(&interactive_readonly, &read_only));
-    let plan = interactive.workspace_tool_definitions(crate::OperatingMode::Plan, &cwd);
-    assert!(Arc::ptr_eq(
-        &plan,
-        &runtime.workspace_tool_definitions(crate::OperatingMode::Plan, &cwd),
-    ));
 }
 
 #[test]
@@ -2869,7 +2291,11 @@ fn format_initial_budget_limits_and_without_workspace_snapshot_strip_marker() {
     assert!(line.contains("5.0 min wall time"), "{line}");
     assert!(line.contains("50000 total tokens"), "{line}");
 
-    let prompt = format!("fix auth{}{}", workspace::RESOURCE_BUDGET_MARKER, format!(" {line}"));
+    let prompt = format!(
+        "fix auth{}{}",
+        workspace::RESOURCE_BUDGET_MARKER,
+        format!(" {line}")
+    );
     assert_eq!(workspace::without_workspace_snapshot(&prompt), "fix auth");
 }
 
@@ -3082,19 +2508,25 @@ fn anthropic_refusal_and_context_window_stops_are_filtered_and_truncated() {
     // R5: shrink_history_to_fit elides earlier tool images in a single-prompt multi-turn tool loop.
     let mut single_prompt = vec![
         ProviderMessage::user("inspect screenshots"),
-        ProviderMessage::assistant("", vec![crate::provider::ProviderToolCall {
+        ProviderMessage::assistant(
+            "",
+            vec![crate::provider::ProviderToolCall {
             id: "c1".into(),
             name: "screenshot".into(),
             arguments: "{}".into(),
-        }]),
+            }],
+        ),
         ProviderMessage::tool("screenshot", "c1", "captured").with_content_blocks(vec![
             crate::provider::ProviderContentBlock::image("image/png", "A".repeat(2048)),
         ]),
-        ProviderMessage::assistant("", vec![crate::provider::ProviderToolCall {
+        ProviderMessage::assistant(
+            "",
+            vec![crate::provider::ProviderToolCall {
             id: "c2".into(),
             name: "screenshot".into(),
             arguments: "{}".into(),
-        }]),
+            }],
+        ),
         ProviderMessage::tool("screenshot", "c2", "captured2").with_content_blocks(vec![
             crate::provider::ProviderContentBlock::image("image/png", "B".repeat(2048)),
         ]),
@@ -4228,45 +3660,6 @@ fn phase1_excludes_reads_after_a_same_file_write_or_shell() {
     );
 }
 
-#[test]
-fn phase1_excludes_code_intel_after_any_workspace_mutation() {
-    let root = TempRoot::new("phase1-code-intel");
-    std::fs::write(root.join("a.rs"), "fn target() {}\n").unwrap();
-    std::fs::write(root.join("b.rs"), "fn caller() { target(); }\n").unwrap();
-    let tools = ToolRegistry::default();
-    // A mutation on b.rs must block a semantic query on a.rs: editing the
-    // caller changes the references of the symbol being queried. The
-    // plain read of a.rs stays lifted: file bytes are path-scoped.
-    let prepared = prepared_calls(
-        &root,
-        &[
-            ("write", r#"{"path":"b.rs","content":"fn caller() {}\n"}"#),
-            (
-                "code_intel",
-                r#"{"action":"references","path":"a.rs","line":1,"column":4}"#,
-            ),
-            ("read", r#"{"path":"a.rs"}"#),
-        ],
-    );
-    assert_eq!(phase1_snapshot_indices(&tools, &prepared), vec![2]);
-
-    // With no prior mutation, independent code_intel calls stay parallel.
-    let prepared = prepared_calls(
-        &root,
-        &[
-            (
-                "code_intel",
-                r#"{"action":"definition","path":"a.rs","line":1,"column":4}"#,
-            ),
-            (
-                "code_intel",
-                r#"{"action":"references","path":"b.rs","line":1,"column":14}"#,
-            ),
-        ],
-    );
-    assert_eq!(phase1_snapshot_indices(&tools, &prepared), vec![0, 1]);
-}
-
 fn write_call(path: &str) -> (&'static str, String) {
     (
         "write",
@@ -4675,9 +4068,7 @@ fn recovery_budget_gates_retries_on_both_limits() {
 #[test]
 fn terminal_recovery_reason_keeps_its_precedence() {
     use super::recovery::terminal_recovery_reason;
-    let empty = ProviderError::InvalidResponse {
-        message: EMPTY_RESPONSE_MESSAGE.into(),
-    };
+    let empty = ProviderError::invalid(EMPTY_RESPONSE_MESSAGE);
     let transport = ProviderError::Transport {
         message: "reset".into(),
         safe_to_retry: true,

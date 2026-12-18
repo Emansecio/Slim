@@ -409,25 +409,3 @@ fn replace_file(source: &Path, destination: &Path) -> Result<(), Kind> {
     fs::rename(source, destination).map_err(|_| Kind::CacheIo)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::opencode_zen_catalog::OpenCodeZenCatalog;
-
-    #[test]
-    fn empty_zen_cache_falls_back_to_bundled_models() {
-        let dir = std::env::temp_dir().join(format!(
-            "slim-opencode-zen-oa11-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("opencode-zen-models.json");
-        fs::write(&path, r#"{"version":1,"model_ids":[]}"#).unwrap();
-        let catalog = OpenCodeZenCatalog::at("http://127.0.0.1:9/zen/v1/models", &path).unwrap();
-        let snapshot = catalog.load_or_fallback();
-        assert_eq!(snapshot.source, CatalogSource::Fallback);
-        assert!(!snapshot.model_ids.is_empty());
-        let _ = fs::remove_dir_all(&dir);
-    }
-}

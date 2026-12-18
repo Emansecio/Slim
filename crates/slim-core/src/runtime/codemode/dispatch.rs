@@ -1,5 +1,5 @@
 //! Concurrent dispatch of a cell's tool calls. Snapshot reads, glob,
-//! code_intel and MCP calls run in parallel, up to the scheduler's limit
+//! MCP and native calls run in parallel, up to the scheduler's limit
 //! ([`MAX_PARALLEL_CALLS`] in Code mode; Auto runs read-only MCP calls up to
 //! its own limit and every other MCP call alone); native
 //! file mutations on distinct paths run in parallel waves once prior reads
@@ -45,7 +45,9 @@ pub(super) enum Concurrency {
         coalesce_key: Option<String>,
         read_paths: Vec<String>,
     },
-    FileMutation { path_key: String },
+    FileMutation {
+        path_key: String,
+    },
     Exclusive,
 }
 
@@ -311,7 +313,8 @@ pub(super) enum Finished {
     },
     OutlineMany {
         fingerprint: String,
-        entries: Result<Arc<Vec<(String, Arc<[crate::tools::outline::OutlineSymbol]>, usize)>>, String>,
+        entries:
+            Result<Arc<Vec<(String, Arc<[crate::tools::outline::OutlineSymbol]>, usize)>>, String>,
         deps: Vec<PathBuf>,
         cacheable: bool,
     },
@@ -468,7 +471,6 @@ pub(super) struct Done {
 /// Handles the call tasks share.
 pub(super) struct CallEnv {
     pub tools: ToolRegistry,
-    pub code_intel: Option<Arc<dyn CodeIntelligence>>,
     pub daemon: Option<Arc<crate::project_index::ProjectIndexDaemon>>,
     /// The cell's token: cancels native work and, through its MCP handle,
     /// MCP calls.
@@ -559,7 +561,8 @@ impl Scheduler {
                         }
                         skipped_shared_paths.extend(read_paths);
                     } else {
-                        let blocked = !self.mutating_paths.is_empty() || !skipped_mutations.is_empty();
+                        let blocked =
+                            !self.mutating_paths.is_empty() || !skipped_mutations.is_empty();
                         if !blocked && (active < self.limit || can_coalesce) {
                             return self.queue.remove(idx);
                         }
@@ -656,7 +659,6 @@ impl Scheduler {
             Target::Native { prepared, .. } => {
                 let call = Box::pin(run_native(
                     self.env.tools.clone(),
-                    self.env.code_intel.clone(),
                     self.env.cell.clone(),
                     self.env.run.clone(),
                     Arc::clone(&prepared),
@@ -754,9 +756,7 @@ impl Scheduler {
                         )
                     })
                     .await
-                    .unwrap_or_else(|e| {
-                        (Err(format!("readMany task failed: {e}")), Vec::new(), 0)
-                    });
+                    .unwrap_or_else(|e| (Err(format!("readMany task failed: {e}")), Vec::new(), 0));
                     Finished::ReadMany {
                         fingerprint,
                         cacheable: entries.is_ok(),
@@ -1052,10 +1052,7 @@ impl Scheduler {
         Some(self.complete_task(joined))
     }
 
-    fn complete_task(
-        &mut self,
-        joined: Result<(tokio::task::Id, Finished), JoinError>,
-    ) -> Done {
+    fn complete_task(&mut self, joined: Result<(tokio::task::Id, Finished), JoinError>) -> Done {
         let (id, finished) = match joined {
             Ok((id, finished)) => (id, Ok(finished)),
             Err(error) => (error.id(), Err(error)),
@@ -1079,8 +1076,7 @@ impl Scheduler {
                         }
                     }
                 } else {
-                    self.shared_unbounded_running =
-                        self.shared_unbounded_running.saturating_sub(1);
+                    self.shared_unbounded_running = self.shared_unbounded_running.saturating_sub(1);
                 }
                 if let Some(key) = coalesce_key {
                     if let Some(followers) = self.in_flight_coalesced.remove(key) {
@@ -1120,10 +1116,7 @@ impl Scheduler {
     }
 }
 
-fn clone_coalesced_finished(
-    follower: &Running,
-    leader: &Result<Finished, JoinError>,
-) -> Finished {
+fn clone_coalesced_finished(follower: &Running, leader: &Result<Finished, JoinError>) -> Finished {
     match leader {
         Ok(finished) => {
             if let Some(cloned) = finished.clone_for_cache() {
@@ -1250,12 +1243,7 @@ async fn run_git_structured(
         }
         "log" => {
             let count = limit.clamp(1, 50).to_string();
-            let mut args = vec![
-                "log",
-                "-n",
-                &count,
-                "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s",
-            ];
+            let mut args = vec!["log", "-n", &count, "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s"];
             if let Some(p) = path {
                 args.push("--");
                 args.push(p);
@@ -1326,11 +1314,9 @@ async fn run_git_structured(
     }
 }
 
-/// Runs a native tool: code_intel on its async backend, the rest on the
-/// blocking pool with the cell's token.
+/// Runs a native tool on the blocking pool with the cell's token.
 async fn run_native(
     tools: ToolRegistry,
-    code_intel: Option<Arc<dyn CodeIntelligence>>,
     cell: CancellationToken,
     run: CancellationToken,
     prepared: Arc<PreparedToolInvocation>,
@@ -1339,27 +1325,7 @@ async fn run_native(
 ) -> Finished {
     let started = Instant::now();
     let revision_before = tools.workspace_revision();
-    let mut outcome = if prepared.name == "code_intel" {
-        let (mut result, presentation) = run_code_intel_request(
-            code_intel,
-            prepared_code_intel_request(&prepared),
-            Some(cell.clone()),
-        )
-        .await;
-        super::super::native_code_intel::admit_code_intel_output(
-            &mut result,
-            &prepared,
-            presentation,
-        );
-        ToolExecutionOutcome {
-            result,
-            receipt: ToolExecutionReceipt::unobserved(
-                revision_before,
-                tools.workspace_revision(),
-                elapsed_micros(started),
-            ),
-        }
-    } else {
+    let mut outcome = {
         let work = run.track_native_work();
         let blocking_tools = tools.clone();
         let blocking_cell = cell.clone();
@@ -1509,7 +1475,12 @@ fn read_one_spec(
         let est = outcome.result.output.len() + spec.raw_path.len() + 8;
         (engine::ReadManyItem::Text(outcome.result.output), est)
     };
-    Ok((spec.raw_path.clone(), item, prepared.target_paths, est_bytes))
+    Ok((
+        spec.raw_path.clone(),
+        item,
+        prepared.target_paths,
+        est_bytes,
+    ))
 }
 
 /// Builds a slab read item and returns `complete_read = true` when the caller
@@ -2052,9 +2023,12 @@ fn build_shared_ac(queries: &[PreparedGrepQuery]) -> Option<aho_corasick::AhoCor
     if queries.is_empty() {
         return None;
     }
-    let all_exact_or_ascii_ci = queries
-        .iter()
-        .all(|q| matches!(q, PreparedGrepQuery::Exact(_) | PreparedGrepQuery::AsciiCi { .. }));
+    let all_exact_or_ascii_ci = queries.iter().all(|q| {
+        matches!(
+            q,
+            PreparedGrepQuery::Exact(_) | PreparedGrepQuery::AsciiCi { .. }
+        )
+    });
     if !all_exact_or_ascii_ci {
         return None;
     }
@@ -2102,7 +2076,10 @@ fn build_context_from_starts(
     let mut out = Vec::with_capacity(end.saturating_sub(start));
     for j in start..=end {
         if j != line_idx {
-            out.push((j + 1, line_slice_from_starts(text, line_starts, j).to_owned()));
+            out.push((
+                j + 1,
+                line_slice_from_starts(text, line_starts, j).to_owned(),
+            ));
         }
     }
     Some(out)
@@ -2144,7 +2121,12 @@ fn scan_with_line_starts(
                     let context = if context_lines > 0 {
                         ctx_cache
                             .get_or_insert_with(|| {
-                                build_context_from_starts(text, line_starts, line_idx, context_lines)
+                                build_context_from_starts(
+                                    text,
+                                    line_starts,
+                                    line_idx,
+                                    context_lines,
+                                )
                             })
                             .clone()
                     } else {
@@ -2268,7 +2250,10 @@ pub(super) fn try_grep_index_inline_slab(
         // bypass trigram pruning to avoid silent false negatives (`PI-10`).
         return None;
     }
-    let raw_queries: Vec<&str> = prepared_queries.iter().map(PreparedGrepQuery::raw).collect();
+    let raw_queries: Vec<&str> = prepared_queries
+        .iter()
+        .map(PreparedGrepQuery::raw)
+        .collect();
     let candidates = daemon.search_candidates_multi(&raw_queries, scope_prefix.as_deref())?;
     const MAX_INLINE_GREP_CANDIDATES: usize = 16;
     const MAX_INLINE_GREP_BYTES: usize = 256 * 1024;
@@ -2321,14 +2306,8 @@ pub(super) fn try_glob_inline_slab(
     if !daemon.is_tree_clean() {
         return None;
     }
-    let result = glob_workspace_files_with_daemon(
-        workspace,
-        path,
-        pattern,
-        max_entries,
-        None,
-        Some(daemon),
-    );
+    let result =
+        glob_workspace_files_with_daemon(workspace, path, pattern, max_entries, None, Some(daemon));
     Some(Finished::Glob {
         fingerprint: fingerprint.to_owned(),
         result: result.map(Arc::new),
@@ -2429,7 +2408,11 @@ fn run_read_many_batch(
     specs: &[ReadManySpec],
     default_structured: bool,
     cell: Option<&CancellationToken>,
-) -> (Result<Vec<(String, engine::ReadManyItem)>, String>, Vec<PathBuf>, usize) {
+) -> (
+    Result<Vec<(String, engine::ReadManyItem)>, String>,
+    Vec<PathBuf>,
+    usize,
+) {
     let mut entries = Vec::with_capacity(specs.len());
     let mut deps = Vec::with_capacity(specs.len());
     let mut total_bytes = 2usize;
@@ -2502,9 +2485,8 @@ fn outline_one_path_typed(
     let rel = crate::tools::display_path(workspace, abs)
         .to_string_lossy()
         .replace('\\', "/");
-    let syms: Arc<[crate::tools::outline::OutlineSymbol]> = if let Some(cached) =
-        daemon.and_then(|d| d.read_file_cached(abs).ok().flatten())
-    {
+    let syms: Arc<[crate::tools::outline::OutlineSymbol]> =
+        if let Some(cached) = daemon.and_then(|d| d.read_file_cached(abs).ok().flatten()) {
         cached.outline()
     } else if let Ok(text) = std::fs::read_to_string(abs) {
         Arc::from(crate::tools::outline::extract_outline(abs, &text))
@@ -2561,16 +2543,20 @@ fn run_outline_many_batch(
             };
             let mut resolved_list = Vec::with_capacity(listing.files.len());
             for rel in listing.files.into_iter().take(*max_files) {
-                if let Ok(resolved) =
-                    crate::tools::resolve_workspace_path_from_root_with_daemon(workspace, &rel, daemon)
-                {
+                if let Ok(resolved) = crate::tools::resolve_workspace_path_from_root_with_daemon(
+                    workspace, &rel, daemon,
+                ) {
                     resolved_list.push(resolved);
                 }
             }
             (resolved_list, false)
         }
     };
-    let deps = if track_deps { paths.clone() } else { Vec::new() };
+    let deps = if track_deps {
+        paths.clone()
+    } else {
+        Vec::new()
+    };
     let mut out = Vec::with_capacity(paths.len());
     for abs in &paths {
         if cell.is_some_and(CancellationToken::is_cancelled) {
@@ -2686,7 +2672,10 @@ fn run_grep_index_batch(
     let scope_slash = scope_prefix.as_ref().map(|p| format!("{p}/"));
     let in_scope = |rel: &str| {
         scope_prefix.as_ref().is_none_or(|prefix| {
-            rel == *prefix || scope_slash.as_ref().is_some_and(|s| rel.starts_with(s.as_str()))
+            rel == *prefix
+                || scope_slash
+                    .as_ref()
+                    .is_some_and(|s| rel.starts_with(s.as_str()))
         })
     };
 
@@ -2716,9 +2705,14 @@ fn run_grep_index_batch(
     let has_unicode_ci = prepared_queries
         .iter()
         .any(|pq| matches!(pq, PreparedGrepQuery::UnicodeCi { .. }));
-    let raw_queries: Vec<&str> = prepared_queries.iter().map(PreparedGrepQuery::raw).collect();
+    let raw_queries: Vec<&str> = prepared_queries
+        .iter()
+        .map(PreparedGrepQuery::raw)
+        .collect();
     if let Some(candidates) = (!has_unicode_ci)
-        .then(|| daemon.and_then(|d| d.search_candidates_multi(&raw_queries, scope_prefix.as_deref())))
+        .then(|| {
+            daemon.and_then(|d| d.search_candidates_multi(&raw_queries, scope_prefix.as_deref()))
+        })
         .flatten()
     {
         for cand in candidates {

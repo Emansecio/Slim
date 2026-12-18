@@ -474,43 +474,13 @@ fn validation_finishing_after_a_mutation_does_not_certify_the_new_state() {
     assert!(rig.governor.validations_satisfied());
 }
 
-#[test]
-fn code_intel_elapsed_suffix_needs_digits_to_be_stripped() {
-    use super::evidence::normalize_output;
-    assert_eq!(
-        normalize_output("code_intel", "symbol foo | 12ms\n", false),
-        "symbol foo"
-    );
-    assert_eq!(
-        normalize_output("code_intel", "symbol foo | ms\n", false),
-        "symbol foo | ms"
-    );
-    assert_eq!(
-        normalize_output("code_intel", "symbol foo | 1x2ms", false),
-        "symbol foo | 1x2ms"
-    );
-    assert_eq!(
-        normalize_output("read", "symbol foo | 12ms", false),
-        "symbol foo | 12ms"
-    );
-}
-
 /// The line-by-line normalization the allocation-free version replaced.
-fn reference_normalize_output(tool_name: &str, output: &str, validation: bool) -> String {
+fn reference_normalize_output(output: &str, validation: bool) -> String {
     output
         .replace("\r\n", "\n")
         .lines()
         .map(str::trim_end)
         .map(|line| {
-            if tool_name == "code_intel" {
-                if let Some((prefix, elapsed)) = line.rsplit_once(" | ") {
-                    if elapsed.strip_suffix("ms").is_some_and(|value| {
-                        !value.is_empty() && value.chars().all(|c| c.is_ascii_digit())
-                    }) {
-                        return prefix;
-                    }
-                }
-            }
             if validation {
                 if let Some((prefix, _)) = line.rsplit_once("; finished in ") {
                     return prefix;
@@ -550,10 +520,11 @@ fn normalize_output_matches_the_reference_on_line_ending_edge_cases() {
     for tool in ["read", "code_intel", "shell"] {
         for validation in [false, true] {
             for input in inputs {
+                let _ = tool;
                 assert_eq!(
-                    super::evidence::normalize_output(tool, input, validation),
-                    reference_normalize_output(tool, input, validation),
-                    "{tool} validation={validation} {input:?}"
+                    super::evidence::normalize_output(input, validation),
+                    reference_normalize_output(input, validation),
+                    "validation={validation} {input:?}"
                 );
             }
         }

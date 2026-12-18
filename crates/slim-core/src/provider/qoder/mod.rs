@@ -18,13 +18,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub use binary::{
-    invalidate_qoder_cli_status_cache, probe_qoder_cli_status_cached,
+    cached_qoder_cli_status, invalidate_qoder_cli_status_cache, probe_qoder_cli_status_cached,
     probe_qoder_cli_status_sync, resolve_qoder_cli_binary, run_qoder_cli_login, QoderCliStatus,
     QODER_LOCAL_CLI_SENTINEL,
 };
 pub use host::{
-    prewarm_qoder_host, prewarm_qoder_host_with_tools, probe_qoder_models,
-    shutdown_qoder_cli_pool,
+    prewarm_qoder_host, prewarm_qoder_host_with_tools, probe_qoder_models, shutdown_qoder_cli_pool,
 };
 
 use crate::provider::antigravity::host::tools_fingerprint;
@@ -414,7 +413,8 @@ impl QoderCliAdapter {
 
     fn cached_tools_with_key(&self, tools: &[Value]) -> (String, Arc<Vec<McpToolDefinition>>) {
         type GlobalToolsEntry = (usize, String, Arc<Vec<McpToolDefinition>>);
-        static GLOBAL_TOOLS_CACHE: OnceLock<Mutex<HashMap<u64, GlobalToolsEntry>>> = OnceLock::new();
+        static GLOBAL_TOOLS_CACHE: OnceLock<Mutex<HashMap<u64, GlobalToolsEntry>>> =
+            OnceLock::new();
         let fp = tools_value_fingerprint(tools);
         if let Ok(guard) = self.tools_cache.lock() {
             if let Some((cached_fp, cached_key, cached)) = guard.as_ref() {
@@ -549,16 +549,15 @@ impl ProviderAdapter for QoderCliAdapter {
     }
 
     fn fork_conversation(&self) -> Option<Self> {
-        Some(Self::new(
-            self.config.clone(),
-            self.pat_token.clone(),
-        ))
+        Some(Self::new(self.config.clone(), self.pat_token.clone()))
     }
 
     fn fast_compaction_model(&self) -> Option<(&'static str, u64)> {
         let lower = self.config.model.to_ascii_lowercase();
-        if matches!(lower.as_str(), "fast" | "efficient" | "qfmodel" | "gfmodel" | "dfmodel" | "mmodel")
-            || lower.contains("flash")
+        if matches!(
+            lower.as_str(),
+            "fast" | "efficient" | "qfmodel" | "gfmodel" | "dfmodel" | "mmodel"
+        ) || lower.contains("flash")
         {
             return None;
         }
@@ -628,7 +627,7 @@ impl ProviderAdapter for QoderCliAdapter {
         Box::pin(async move {
             let pending = request
                 .connect_request_id
-                .and_then(|id| self.pending.lock().ok()?.remove(&id));
+                .and_then(|id| self.pending.lock().ok()?.get(&id).cloned());
             let payload = match pending {
                 Some(payload) => payload,
                 None => parse_qoder_acp_body(&request.body, &self.config.model)?,
@@ -645,7 +644,26 @@ impl ProviderAdapter for QoderCliAdapter {
                 session_key: self.session.session_key.clone(),
                 ephemeral: payload.ephemeral,
             };
-            host::run_qoder_acp_step(step, events_tx).await
+            let result = host::run_qoder_acp_step(step, events_tx).await;
+            let keep_for_retry = result.as_ref().is_err_and(|err| {
+                err.is_retryable()
+                    || matches!(
+                        err,
+                        ProviderError::TransientRemote { .. }
+                            | ProviderError::Http {
+                                status: 429 | 500..=599,
+                                ..
+                            }
+                    )
+            });
+            if !keep_for_retry {
+                if let Some(id) = request.connect_request_id {
+                    if let Ok(mut map) = self.pending.lock() {
+                        map.remove(&id);
+                    }
+                }
+            }
+            result
         })
     }
 }
@@ -660,14 +678,16 @@ fn unique_wire_body(request_id: u64) -> Vec<u8> {
     format!("qoder-{}-{run}-{request_id}", std::process::id()).into_bytes()
 }
 
-fn parse_qoder_acp_body(body: &[u8], default_model: &str) -> Result<PendingAcpPayload, ProviderError> {
-    let body: Value = serde_json::from_slice(body).map_err(|_| ProviderError::InvalidResponse {
-        message: "Qoder ACP request body is invalid JSON".into(),
-    })?;
+fn parse_qoder_acp_body(
+    body: &[u8],
+    default_model: &str,
+) -> Result<PendingAcpPayload, ProviderError> {
+    let body: Value = serde_json::from_slice(body)
+        .map_err(|_| ProviderError::invalid("Qoder ACP request body is invalid JSON"))?;
     let text = |field: &str| body.get(field).and_then(Value::as_str);
     let list = |field: &str| body.get(field).and_then(Value::as_array);
-    let parsed_tools = list("tools")
-        .map_or_else(Vec::new, |tools| parse_antigravity_tool_definitions(tools));
+    let parsed_tools =
+        list("tools").map_or_else(Vec::new, |tools| parse_antigravity_tool_definitions(tools));
     let tools_key = tools_fingerprint(&parsed_tools);
     Ok(PendingAcpPayload {
         model: text("model").unwrap_or(default_model).to_owned(),
@@ -846,7 +866,10 @@ for line in sys.stdin:
         let catalog = probe_qoder_models(None).await.expect("probe models");
         assert_eq!(catalog.len(), 2);
         assert!(catalog[0].reasoning_levels.is_empty());
-        assert_eq!(catalog[1].reasoning_levels, vec!["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(
+            catalog[1].reasoning_levels,
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
 
         let cfg = ProviderConfig::openai(QODER_DEFAULT_BASE_URL, "ultimate", "")
             .with_reasoning_effort("high");
@@ -1023,7 +1046,10 @@ for line in sys.stdin:
             if rpcs.matches(r#""method": "session/new""#).count() >= 2 {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "prewarm timed out: {rpcs}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "prewarm timed out: {rpcs}"
+            );
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
 
@@ -1065,7 +1091,11 @@ for line in sys.stdin:
         assert_eq!(out2, "ok:q-shared-3");
 
         let spawns = std::fs::read_to_string(&spawn_log).unwrap();
-        assert_eq!(spawns.lines().count(), 1, "expected 1 shared spawn, got:\n{spawns}");
+        assert_eq!(
+            spawns.lines().count(),
+            1,
+            "expected 1 shared spawn, got:\n{spawns}"
+        );
 
         let rpcs = std::fs::read_to_string(&rpc_log).unwrap();
         assert!(
@@ -1241,7 +1271,11 @@ for line in sys.stdin:
             .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("ping")], &[])
             .unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        assert!(client.adapter().stream_acp(&client.client, prep, tx).await.unwrap());
+        assert!(client
+            .adapter()
+            .stream_acp(&client.client, prep, tx)
+            .await
+            .unwrap());
 
         let pid_str = std::fs::read_to_string(&pid_file).expect("pid written");
         let pid_str = pid_str.trim().to_owned();

@@ -1,4 +1,3 @@
-mod code_intel;
 mod execution;
 mod list;
 pub mod outline;
@@ -29,32 +28,27 @@ use std::time::Instant;
 
 pub(crate) use execution::{
     canonical_workspace, dependency_key, digest_bytes, hash_fields, path_identity,
-    present_unstructured, CodeIntelPresentation, DEFAULT_SHELL_YIELD_MS, DependencyKind, DependencyObservation, FastStamp,
-    MutationObservation, PreparedToolArguments, PreparedToolInvocation, ToolExecutionError,
-    ToolExecutionOutcome, ToolExecutionReceipt, ToolPresentationSource,
+    present_unstructured, DependencyKind, DependencyObservation, FastStamp, MutationObservation,
+    PreparedToolArguments, PreparedToolInvocation, ToolExecutionError, ToolExecutionOutcome,
+    ToolExecutionReceipt, ToolPresentationSource, DEFAULT_SHELL_YIELD_MS,
 };
 
-pub(crate) use code_intel::presentation_for_code_intel;
-pub use code_intel::{
-    code_intel_definition, parse_code_intel_request, render_code_intel, CodeIntelRequest,
-    CODE_INTEL_ACTIONS,
-};
 pub use list::{list_directory, DEFAULT_MAX_ENTRIES, MAX_ENTRIES_CAP};
 pub use patch::apply_exact_patch;
 pub(crate) use read::page_lines as read_page_lines;
 pub use read::{read_file, read_file_range, DEFAULT_MAX_READ_LINES, MAX_READ_LINES_CAP};
 pub(crate) use schema::compact_provider_definitions;
+pub(crate) use search::{display_path, is_macos_metadata_file, SKIP_DIR_NAMES};
 pub use search::{
     format_search_page, search_bounded, search_literal, SearchHit, SearchOptions, SearchPage,
     DEFAULT_MAX_HITS, MAX_HITS_CAP,
 };
-pub(crate) use search::{display_path, is_macos_metadata_file, SKIP_DIR_NAMES};
 pub use shell::{
     run_shell, run_shell_timeout, run_shell_timeout_cancellable,
     run_shell_timeout_cancellable_with_progress, ShellProgress, TimedShellOutput,
 };
-pub use write::{write_file, FilePrecondition, MAX_MUTATING_FILE_BYTES};
 pub(crate) use write::link_or_rename_into_gap;
+pub use write::{write_file, FilePrecondition, MAX_MUTATING_FILE_BYTES};
 
 // Bounds the stored summary; tool rows still fit it to the terminal width,
 // so this only needs to cover a wide row's command or path.
@@ -543,7 +537,10 @@ struct CachedEvidence {
 /// kind) across observed directories and non-skipped subdirectories (capped at
 /// 256 entries) so `ObservedWorkspace` cache lookups detect external edits inside
 /// subdirectories immediately without waiting for async FSEvents callbacks.
-fn observed_workspace_snapshot_hash(workspace: &Path, outcome: &ToolExecutionOutcome) -> Option<u64> {
+fn observed_workspace_snapshot_hash(
+    workspace: &Path,
+    outcome: &ToolExecutionOutcome,
+) -> Option<u64> {
     use std::collections::{HashSet, VecDeque};
     use std::hash::{Hash, Hasher};
     const MAX_SNAPSHOT_ENTRIES: usize = 256;
@@ -582,9 +579,7 @@ fn observed_workspace_snapshot_hash(workspace: &Path, outcome: &ToolExecutionOut
             }
             let entry = item.ok()?;
             let name = entry.file_name();
-            let is_skipped = name
-                .to_str()
-                .is_some_and(|s| SKIP_DIR_NAMES.contains(&s));
+            let is_skipped = name.to_str().is_some_and(|s| SKIP_DIR_NAMES.contains(&s));
             let file_type = entry.file_type().ok();
             let is_symlink = file_type.is_some_and(|ft| ft.is_symlink());
             let is_sub_dir = file_type.is_some_and(|ft| ft.is_dir() && !ft.is_symlink());
@@ -682,7 +677,10 @@ impl EvidenceLruCache {
         let fp = entry.fingerprint.clone();
         self.lru.push_back((fp.clone(), self.clock));
         for id in &entry.dep_identities {
-            self.by_path.entry(id.clone()).or_default().insert(fp.clone());
+            self.by_path
+                .entry(id.clone())
+                .or_default()
+                .insert(fp.clone());
         }
         self.entries.insert(fp, entry);
     }
@@ -751,7 +749,9 @@ impl ToolServices {
 
 pub(crate) use crate::sync::lock_mutex;
 
-pub(super) fn check_cancellation(cancellation: Option<&CancellationToken>) -> Result<(), ToolError> {
+pub(super) fn check_cancellation(
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), ToolError> {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         Err(ToolError::Cancelled)
     } else {
@@ -947,7 +947,6 @@ struct ExecutedTool {
     dependencies: Vec<DependencyObservation>,
     mutations: Vec<MutationObservation>,
     bytes_read: u64,
-    synced_text: Option<crate::codeintel::CodeIntelFileUpdate>,
     edit_diff: Option<crate::ToolEditDiff>,
     process: Option<ProcessExecutionFacts>,
     presentation: Option<ToolPresentationSource>,
@@ -969,7 +968,6 @@ impl ExecutedTool {
             dependencies: Vec::new(),
             mutations: Vec::new(),
             bytes_read: 0,
-            synced_text: None,
             edit_diff: None,
             process: None,
             presentation: None,
@@ -1031,14 +1029,6 @@ impl Default for ToolRegistry {
                 },
                 ToolSpec {
                     name: "shell",
-                    effect_class: ToolEffectClass::PotentiallyVolatile,
-                    cacheability: ToolCacheability::None,
-                    volatility: ToolVolatility::Volatile,
-                    dependency_scope: ToolDependencyScope::Unknown,
-                    replay_policy: ToolReplayPolicy::Never,
-                },
-                ToolSpec {
-                    name: "code_intel",
                     effect_class: ToolEffectClass::PotentiallyVolatile,
                     cacheability: ToolCacheability::None,
                     volatility: ToolVolatility::Volatile,
@@ -1343,12 +1333,6 @@ impl ToolRegistry {
                 "write" => self.execute_write(prepared, cancellation, &mut on_progress),
                 "patch" => self.execute_patch(prepared, cancellation, &mut on_progress),
                 "shell" => self.execute_shell(prepared, cancellation, &mut on_progress),
-                // code_intel is executed by the agent loop (async, server-backed).
-                "code_intel" => Err(ToolExecutionError::from(ToolError::InvalidInput {
-                    message:
-                        "code_intel runs through the agent loop; not available on this sync path"
-                            .into(),
-                })),
                 name => Err(ToolExecutionError::from(ToolError::InvalidInput {
                     message: format!("unknown tool: {name}"),
                 })),
@@ -1376,20 +1360,19 @@ impl ToolRegistry {
                 // Flush the written path(s) to ProjectIndexDaemon BEFORE running
                 // `then_run` so `validation_cache` / `workspace_tree_digest` and
                 // slab readers see the post-edit workspace state immediately.
-                let pre_run_paths: Vec<PathBuf> = edited
-                    .mutations
-                    .iter()
-                    .map(|m| m.path.clone())
-                    .collect();
+                let pre_run_paths: Vec<PathBuf> =
+                    edited.mutations.iter().map(|m| m.path.clone()).collect();
                 if !pre_run_paths.is_empty() {
-                    let pre_run_entries: Vec<(&Path, &[u8], [u8; 32])> = if pre_run_paths.is_empty() {
+                    let pre_run_entries: Vec<(&Path, &[u8], [u8; 32])> = if pre_run_paths.is_empty()
+                    {
                         Vec::new()
                     } else {
                         edited
                             .written_files
                             .iter()
                             .filter_map(|(path, owned_text, sha256)| {
-                                let bytes: Option<&[u8]> = if let Some(text) = owned_text.as_deref() {
+                                let bytes: Option<&[u8]> = if let Some(text) = owned_text.as_deref()
+                                {
                                     Some(text.as_bytes())
                                 } else if prepared.name == "write" {
                                     match &prepared.arguments {
@@ -1399,10 +1382,7 @@ impl ToolRegistry {
                                         _ => None,
                                     }
                                 } else {
-                                    edited
-                                        .synced_text
-                                        .as_ref()
-                                        .map(|update| update.text.as_bytes())
+                                    None
                                 };
                                 bytes.map(|b| (path.as_path(), b, *sha256))
                             })
@@ -1442,7 +1422,6 @@ impl ToolRegistry {
                             for path in &restored {
                                 self.services.read.invalidate(path);
                             }
-                            edited.synced_text = None;
                             edited.edit_diff = None;
                             edited.mutations.clear();
                             edited.written_files.clear();
@@ -1508,7 +1487,6 @@ impl ToolRegistry {
             dependencies,
             mutations,
             bytes_read,
-            synced_text,
             edit_diff,
             process,
             presentation,
@@ -1525,7 +1503,6 @@ impl ToolRegistry {
                 executed.dependencies,
                 executed.mutations,
                 executed.bytes_read,
-                executed.synced_text,
                 executed.edit_diff,
                 executed.process,
                 executed.presentation,
@@ -1573,7 +1550,6 @@ impl ToolRegistry {
                     failure.dependencies,
                     failure.mutations,
                     failure.bytes_read,
-                    None,
                     None,
                     None,
                     None,
@@ -1630,7 +1606,6 @@ impl ToolRegistry {
                 bytes_read,
                 execution_us,
                 finalization_us,
-                synced_text,
                 edit_diff,
                 process,
                 fused_shell,
@@ -1683,7 +1658,8 @@ impl ToolRegistry {
             // daemon skips re-reading from disk and skips redundant SHA-256
             // hashing (`notify_local_write_with_digest` still verifies byte len
             // against on-disk metadata).
-            let written_entries: Vec<(&Path, &[u8], [u8; 32])> = if outcome.receipt.fused_shell.is_none()
+            let written_entries: Vec<(&Path, &[u8], [u8; 32])> =
+                if outcome.receipt.fused_shell.is_none()
                 && !effects_uncertain
                 && !written_files.is_empty()
             {
@@ -1700,11 +1676,7 @@ impl ToolRegistry {
                                 _ => None,
                             }
                         } else {
-                            outcome
-                                .receipt
-                                .synced_text
-                                .as_ref()
-                                .map(|update| update.text.as_bytes())
+                                None
                         };
                         bytes.map(|b| (path.as_path(), b, *sha256))
                     })
@@ -1779,7 +1751,9 @@ impl ToolRegistry {
         }
         let (watcher_active, fs_epoch_matches) = if observed_workspace {
             let daemon = crate::project_index::existing_for_path(&prepared.canonical_workspace)
-                .or_else(|| crate::project_index::for_workspace(&prepared.canonical_workspace).ok());
+                .or_else(|| {
+                    crate::project_index::for_workspace(&prepared.canonical_workspace).ok()
+                });
             let current_fs_epoch = daemon.as_ref().map(|d| d.fs_epoch());
             let active = daemon.as_ref().is_some_and(|d| d.watcher_active());
             let epoch_ok = entry_fs_epoch == current_fs_epoch;
@@ -1795,8 +1769,8 @@ impl ToolRegistry {
             .dependencies
             .iter()
             .all(|dep| dep.path.starts_with(&prepared.canonical_workspace));
-        let use_fast_stamp = !observed_workspace
-            || (watcher_active && fs_epoch_matches && all_deps_in_workspace);
+        let use_fast_stamp =
+            !observed_workspace || (watcher_active && fs_epoch_matches && all_deps_in_workspace);
         if !outcome.receipt.dependencies.iter().all(|dep| {
             if current_revision.is_some()
                 && dep.stamp.kind == DependencyKind::Directory
@@ -1899,8 +1873,8 @@ impl ToolRegistry {
         } else {
             None
         };
-        let read_complete_digest = if prepared.name == "read" && outcome.receipt.dependencies.len() == 1
-        {
+        let read_complete_digest =
+            if prepared.name == "read" && outcome.receipt.dependencies.len() == 1 {
             let dep = &outcome.receipt.dependencies[0];
             (dep.stamp.kind == DependencyKind::File)
                 .then(|| {
@@ -2109,9 +2083,13 @@ impl ToolRegistry {
                         .is_none()
                 });
         if !skip_image_probe {
-            if let Some(image_result) =
-                self.try_read_image(&path, &prepared.canonical_workspace, *outline, ranges, symbols)?
-            {
+            if let Some(image_result) = self.try_read_image(
+                &path,
+                &prepared.canonical_workspace,
+                *outline,
+                ranges,
+                symbols,
+            )? {
                 return Ok(image_result);
             }
         }
@@ -2121,9 +2099,9 @@ impl ToolRegistry {
             }));
         }
         let map_read_err = |mut failure: ToolExecutionError| {
-            failure.context = failure.context.map(|context| {
-                workspace_relative_text(&context, &prepared.canonical_workspace)
-            });
+            failure.context = failure
+                .context
+                .map(|context| workspace_relative_text(&context, &prepared.canonical_workspace));
             failure
         };
         struct LoadedOutlineFile {
@@ -2195,7 +2173,8 @@ impl ToolRegistry {
             combined.extend(ranges.iter().copied());
             let merged = outline::merge_line_ranges(combined);
             if merged.is_empty() {
-                let sample: Vec<&str> = extracted.iter().take(20).map(|s| s.name.as_str()).collect();
+                let sample: Vec<&str> =
+                    extracted.iter().take(20).map(|s| s.name.as_str()).collect();
                 let hint = if sample.is_empty() {
                     "no symbols extracted from this file".to_owned()
                 } else {
@@ -2500,13 +2479,11 @@ impl ToolRegistry {
             self.services.read.invalidate(&path);
         }
         let display = workspace_display(&path, &prepared.canonical_workspace);
-        let synced_text = written.written_content.as_ref().map(|text| {
-            crate::codeintel::CodeIntelFileUpdate {
-                text: text.clone(),
-                patch: None,
-            }
-        });
-        let written_files = vec![(path.clone(), written.written_content, written.written_digest)];
+        let written_files = vec![(
+            path.clone(),
+            written.written_content,
+            written.written_digest,
+        )];
         Ok(ExecutedTool {
             success: true,
             output: format!(
@@ -2538,7 +2515,6 @@ impl ToolRegistry {
                 after: written.after,
             }],
             bytes_read: written.bytes_read,
-            synced_text,
             edit_diff: None,
             process: None,
             presentation: None,
@@ -2601,7 +2577,9 @@ impl ToolRegistry {
                 .map(|orig| vec![(path.clone(), orig)])
                 .unwrap_or_default();
             if content.partial && then_run.is_some() {
-                content.summary.push_str("\nthen_run: not executed (edits were rejected)");
+                content
+                    .summary
+                    .push_str("\nthen_run: not executed (edits were rejected)");
             }
             return Ok(ExecutedTool {
                 edit_diff,
@@ -2617,13 +2595,6 @@ impl ToolRegistry {
                     after: content.stamp,
                 }],
                 bytes_read: content.bytes_read,
-                synced_text: Some(crate::codeintel::CodeIntelFileUpdate {
-                    text: content.text,
-                    patch: content.edits.map(|edits| crate::codeintel::CodeIntelPatch {
-                        before_digest,
-                        edits,
-                    }),
-                }),
                 process: None,
                 presentation: None,
                 rollback_snapshots,
@@ -2639,8 +2610,7 @@ impl ToolRegistry {
             edits.clone(),
         ));
         for (extra_path, extra_edits) in extra_files {
-            let resolved_extra =
-                prepared_target_path(&prepared.canonical_workspace, extra_path)?;
+            let resolved_extra = prepared_target_path(&prepared.canonical_workspace, extra_path)?;
             targets.push((
                 resolved_extra.clone(),
                 workspace_display(&resolved_extra, &prepared.canonical_workspace).to_path_buf(),
@@ -2706,13 +2676,6 @@ impl ToolRegistry {
             hunks: std::mem::take(&mut first.content.hunks),
             truncated: first.content.hunks_truncated,
         });
-        let synced_text = Some(crate::codeintel::CodeIntelFileUpdate {
-            text: std::mem::take(&mut first.content.text),
-            patch: first.content.edits.take().map(|edits| crate::codeintel::CodeIntelPatch {
-                before_digest: std::mem::take(&mut first.content.before_digest),
-                edits,
-            }),
-        });
         Ok(ExecutedTool {
             edit_diff,
             success: true,
@@ -2725,7 +2688,6 @@ impl ToolRegistry {
             dependencies,
             mutations,
             bytes_read,
-            synced_text,
             process: None,
             presentation: None,
             rollback_snapshots,
@@ -2994,8 +2956,7 @@ impl ToolRegistry {
             SHELL_STREAM_CAP_BYTES
         };
         let mut output = if safe_output.is_none()
-            && (result.output.stdout.len() > stream_cap
-                || result.output.stderr.len() > stream_cap)
+            && (result.output.stdout.len() > stream_cap || result.output.stderr.len() > stream_cap)
         {
             let full_out = normalize_shell_text(&String::from_utf8_lossy(&result.output.stdout));
             let full_err = normalize_shell_text(&String::from_utf8_lossy(&result.output.stderr));
@@ -3008,8 +2969,11 @@ impl ToolRegistry {
             }
             combined.push_str("stderr:\n");
             combined.push_str(&full_err);
-            if let Some(folded) =
-                crate::runtime::shell_fold::fold_shell_output(&effective_command, &combined, success)
+            if let Some(folded) = crate::runtime::shell_fold::fold_shell_output(
+                &effective_command,
+                &combined,
+                success,
+            )
                     .filter(|folded| folded.len() <= stream_cap * 2)
             {
                 folded
@@ -3242,16 +3206,16 @@ fn prepared_target_path_inner(
     target: &Path,
     allow_slab_cache: bool,
 ) -> Result<PathBuf, ToolError> {
-    let relative = target
+    let relative =
+        target
         .strip_prefix(canonical_workspace)
         .map_err(|_| ToolError::InvalidInput {
             message: "path escapes the workspace".into(),
         })?;
     if relative.as_os_str().is_empty() {
-        let resolved = fs::canonicalize(canonical_workspace).map_err(|error| {
-            ToolError::InvalidInput {
+        let resolved =
+            fs::canonicalize(canonical_workspace).map_err(|error| ToolError::InvalidInput {
                 message: format!("workspace root cannot be resolved: {error}"),
-            }
         })?;
         return ensure_workspace_containment(canonical_workspace, resolved)
             .map_err(|message| ToolError::InvalidInput { message });
@@ -3505,15 +3469,6 @@ fn tool_definition(name: &str) -> Value {
             }),
             json!([]),
         ),
-        "code_intel" => {
-            let definition = code_intel_definition();
-            let name = definition.get("name").and_then(Value::as_str).unwrap_or(name);
-            return json!({
-                "name": name,
-                "description": definition.get("description").cloned().unwrap_or_default(),
-                "input_schema": definition.get("input_schema").cloned().unwrap_or_default()
-            });
-        }
         "write" => (
             "Write a complete UTF-8 file, creating parents. See expected for overwrite requirements; stale content is rejected. Prefer patch for local edits. Failure may return recovery text. Success needs no confirmation read; independent paths may share a turn. When a check or test command exists, attach it as then_run on the last edit instead of a separate shell call: it runs only after the write succeeds, waits, and reports both results; a failed command leaves the edit applied. Add then_run.final when a pass completes the task.",
             json!({
@@ -3624,20 +3579,6 @@ fn tool_definition(name: &str) -> Value {
         "description": description,
         "input_schema": input_schema
     })
-}
-
-pub(crate) fn resolve_workspace_path(cwd: &Path, path: &str) -> Result<PathBuf, String> {
-    let raw = Path::new(path);
-    if raw.as_os_str().is_empty() {
-        return Err("path must not be empty".into());
-    }
-    if raw.is_absolute() {
-        return Err("absolute paths are not allowed; use a workspace-relative path".into());
-    }
-
-    let root = fs::canonicalize(cwd)
-        .map_err(|error| format!("workspace root cannot be resolved: {error}"))?;
-    resolve_workspace_path_from_root(&root, path)
 }
 
 pub(crate) fn resolve_workspace_path_from_root(root: &Path, path: &str) -> Result<PathBuf, String> {
@@ -3884,10 +3825,7 @@ mod argument_summary_tests {
             "role=Auditar auth"
         );
         assert_eq!(
-            summarize_tool_arguments_for(
-                "subagent_control",
-                r#"{"action":"pause","id":"sub-2"}"#
-            ),
+            summarize_tool_arguments_for("subagent_control", r#"{"action":"pause","id":"sub-2"}"#),
             "action=pause · id=sub-2"
         );
         assert_eq!(
@@ -4371,10 +4309,7 @@ mod evidence_cache_tests {
 
     #[test]
     fn read_outline_ranges_symbols_work_and_do_not_authorize_overwrite() {
-        let root = std::env::temp_dir().join(format!(
-            "slim-tools-read-ext-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("slim-tools-read-ext-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let src = "pub struct Alpha {\n    pub x: usize,\n}\n\npub fn beta() -> usize {\n    1\n}\n\npub fn gamma() -> usize {\n    2\n}\n";
@@ -4398,7 +4333,9 @@ mod evidence_cache_tests {
             r#"{"path":"lib.rs","symbols":["beta"]}"#,
         );
         assert!(syms.success, "{}", syms.output);
-        assert!(syms.output.contains("[lines 5-7]\npub fn beta() -> usize {\n    1\n}"));
+        assert!(syms
+            .output
+            .contains("[lines 5-7]\npub fn beta() -> usize {\n    1\n}"));
 
         let ranges = registry.execute(
             OperatingMode::ReadOnly,
@@ -4418,7 +4355,11 @@ mod evidence_cache_tests {
             r#"{"path":"lib.rs","content":"replaced"}"#,
         );
         assert!(!overwrite.success);
-        assert!(overwrite.output.contains("precondition required"), "{}", overwrite.output);
+        assert!(
+            overwrite.output.contains("precondition required"),
+            "{}",
+            overwrite.output
+        );
 
         let conflict = registry.execute(
             OperatingMode::ReadOnly,
@@ -4434,21 +4375,14 @@ mod evidence_cache_tests {
 
     #[test]
     fn list_and_search_reuse_cached_evidence_until_mutation() {
-        let root = std::env::temp_dir().join(format!(
-            "slim-evidence-ws-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("slim-evidence-ws-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("a.txt"), "needle\n").unwrap();
 
         let registry = ToolRegistry::default();
-        let list_prep = registry.prepare_invocation(
-            OperatingMode::Auto,
-            &root,
-            "list",
-            r#"{"path":"."}"#,
-        );
+        let list_prep =
+            registry.prepare_invocation(OperatingMode::Auto, &root, "list", r#"{"path":"."}"#);
         let search_prep = registry.prepare_invocation(
             OperatingMode::Auto,
             &root,
@@ -4462,9 +4396,11 @@ mod evidence_cache_tests {
         assert_eq!(l2.result.output, l1.result.output);
         assert_eq!(l2.receipt.execution_us, 0);
 
-        let s1 = registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
+        let s1 =
+            registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
         assert!(s1.result.success && s1.receipt.execution_us > 0);
-        let s2 = registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
+        let s2 =
+            registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
         assert_eq!(s2.result.output, s1.result.output);
         assert_eq!(s2.receipt.execution_us, 0);
 
@@ -4480,7 +4416,8 @@ mod evidence_cache_tests {
         let l3 = registry.execute_prepared_with_cancellation_and_progress(&list_prep, None, |_| {});
         assert!(l3.receipt.execution_us > 0);
         assert!(l3.result.output.contains("b.txt"));
-        let s3 = registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
+        let s3 =
+            registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
         assert!(s3.receipt.execution_us > 0);
         assert!(s3.result.output.contains("b.txt"));
 
@@ -4489,10 +4426,7 @@ mod evidence_cache_tests {
 
     #[test]
     fn patch_keeps_the_index_warm_and_subdirectory_search_sees_it_without_a_new_daemon() {
-        let root = std::env::temp_dir().join(format!(
-            "slim-subdir-search-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("slim-subdir-search-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("sub")).unwrap();
         fs::write(root.join("sub/a.rs"), "pub fn old_name_xyz() {}\n").unwrap();
@@ -4515,7 +4449,10 @@ mod evidence_cache_tests {
         );
         assert!(patched.success, "{}", patched.output);
         // The edit does not flush other files out of the shared slab.
-        let still_warm = daemon.read_file_cached(&other).unwrap().expect("still cached");
+        let still_warm = daemon
+            .read_file_cached(&other)
+            .unwrap()
+            .expect("still cached");
         assert!(Arc::ptr_eq(&warm, &still_warm));
 
         let found = registry.execute(
@@ -4550,25 +4487,19 @@ mod evidence_cache_tests {
         fs::write(root.join("huge.png"), &huge_png).unwrap();
 
         let registry = ToolRegistry::default();
-        let ok = registry.execute(
-            OperatingMode::Auto,
-            &root,
-            "read",
-            r#"{"path":"shot.png"}"#,
-        );
+        let ok = registry.execute(OperatingMode::Auto, &root, "read", r#"{"path":"shot.png"}"#);
         assert!(ok.success, "{}", ok.output);
         assert!(ok.output.contains("image/png"), "{}", ok.output);
         assert_eq!(ok.media.len(), 1);
 
-        let huge = registry.execute(
-            OperatingMode::Auto,
-            &root,
-            "read",
-            r#"{"path":"huge.png"}"#,
-        );
+        let huge = registry.execute(OperatingMode::Auto, &root, "read", r#"{"path":"huge.png"}"#);
         assert!(huge.success, "{}", huge.output);
         assert!(huge.media.is_empty());
-        assert!(huge.output.contains("exceeds the 3 MiB inline limit"), "{}", huge.output);
+        assert!(
+            huge.output.contains("exceeds the 3 MiB inline limit"),
+            "{}",
+            huge.output
+        );
         assert!(!huge.output.contains("WINDOWS-1252"), "{}", huge.output);
 
         let outlined = registry.execute(
@@ -4578,7 +4509,11 @@ mod evidence_cache_tests {
             r#"{"path":"shot.png","outline":true}"#,
         );
         assert!(!outlined.success);
-        assert!(outlined.output.contains("image (image/png)"), "{}", outlined.output);
+        assert!(
+            outlined.output.contains("image (image/png)"),
+            "{}",
+            outlined.output
+        );
 
         // C4 fail-fast when the active provider does not accept tool-result images.
         let mut no_img_registry = registry.clone();
@@ -4745,10 +4680,7 @@ mod evidence_cache_tests {
 
     #[test]
     fn resolve_workspace_path_with_daemon_uses_slab_and_preserves_confinement() {
-        let root = std::env::temp_dir().join(format!(
-            "slim-resolve-daemon-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("slim-resolve-daemon-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("src")).unwrap();
         let file = root.join("src/a.rs");
@@ -4756,7 +4688,10 @@ mod evidence_cache_tests {
         let canonical = fs::canonicalize(&root).unwrap();
         let canon_file = fs::canonicalize(&file).unwrap();
         let daemon = crate::project_index::for_workspace(&canonical).unwrap();
-        let _ = daemon.read_file_cached(&canon_file).unwrap().expect("cached");
+        let _ = daemon
+            .read_file_cached(&canon_file)
+            .unwrap()
+            .expect("cached");
 
         let resolved =
             resolve_workspace_path_from_root_with_daemon(&canonical, "src/a.rs", Some(&daemon))
@@ -4767,24 +4702,26 @@ mod evidence_cache_tests {
                 .expect("resolved without daemon"),
             canon_file
         );
-        assert!(
-            resolve_workspace_path_from_root_with_daemon(&canonical, "../escape", Some(&daemon))
-                .is_err()
-        );
-        assert!(
-            resolve_workspace_path_from_root_with_daemon(&canonical, "/etc/passwd", Some(&daemon))
-                .is_err()
-        );
+        assert!(resolve_workspace_path_from_root_with_daemon(
+            &canonical,
+            "../escape",
+            Some(&daemon)
+        )
+        .is_err());
+        assert!(resolve_workspace_path_from_root_with_daemon(
+            &canonical,
+            "/etc/passwd",
+            Some(&daemon)
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn write_and_multi_file_patch_keep_slab_warm_and_authorize_follow_up_write() {
-        let root = std::env::temp_dir().join(format!(
-            "slim-write-patch-slab-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("slim-write-patch-slab-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let canonical = fs::canonicalize(&root).unwrap();
@@ -4873,10 +4810,8 @@ mod evidence_cache_tests {
 
     #[test]
     fn search_evidence_cache_reuses_when_clean_and_detects_sync_external_write() {
-        let root = std::env::temp_dir().join(format!(
-            "slim-search-watcher-cache-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("slim-search-watcher-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let file = root.join("alpha.rs");
@@ -5073,7 +5008,11 @@ mod action_fusion_tests {
         for i in 0..70 {
             fs::write(
                 root.join(format!("f{i:02}.txt")),
-                if i == 0 { "unique_needle_70\n" } else { "filler\n" },
+                if i == 0 {
+                    "unique_needle_70\n"
+                } else {
+                    "filler\n"
+                },
             )
             .unwrap();
         }
@@ -5120,7 +5059,8 @@ mod regression_l2_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("slim-pt1-escape-{}-{nanos}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("slim-pt1-escape-{}-{nanos}", std::process::id()));
         let ws = base.join("ws");
         let outside = base.join("outside");
         fs::create_dir_all(&ws).unwrap();
@@ -5155,18 +5095,48 @@ mod regression_l2_tests {
         std::os::unix::fs::symlink(&outside, canon_ws.join("escape")).unwrap();
         let _ = daemon.fs_epoch();
 
-        let write_out = registry.execute_prepared_with_cancellation_and_progress(&write_prep, None, |_| {});
-        assert!(!write_out.result.success, "write via symlink must fail: {}", write_out.result.output);
-        assert!(write_out.result.output.contains("escapes"), "{}", write_out.result.output);
-        assert!(!outside.join("sub/pwn.txt").exists(), "must not create files outside workspace");
+        let write_out =
+            registry.execute_prepared_with_cancellation_and_progress(&write_prep, None, |_| {});
+        assert!(
+            !write_out.result.success,
+            "write via symlink must fail: {}",
+            write_out.result.output
+        );
+        assert!(
+            write_out.result.output.contains("escapes"),
+            "{}",
+            write_out.result.output
+        );
+        assert!(
+            !outside.join("sub/pwn.txt").exists(),
+            "must not create files outside workspace"
+        );
 
-        let read_out = registry.execute_prepared_with_cancellation_and_progress(&read_prep, None, |_| {});
-        assert!(!read_out.result.success, "read via symlink must fail: {}", read_out.result.output);
-        assert!(read_out.result.output.contains("escapes"), "{}", read_out.result.output);
+        let read_out =
+            registry.execute_prepared_with_cancellation_and_progress(&read_prep, None, |_| {});
+        assert!(
+            !read_out.result.success,
+            "read via symlink must fail: {}",
+            read_out.result.output
+        );
+        assert!(
+            read_out.result.output.contains("escapes"),
+            "{}",
+            read_out.result.output
+        );
 
-        let outline_out = registry.execute_prepared_with_cancellation_and_progress(&outline_prep, None, |_| {});
-        assert!(!outline_out.result.success, "outline read via symlink must fail: {}", outline_out.result.output);
-        assert!(outline_out.result.output.contains("escapes"), "{}", outline_out.result.output);
+        let outline_out =
+            registry.execute_prepared_with_cancellation_and_progress(&outline_prep, None, |_| {});
+        assert!(
+            !outline_out.result.success,
+            "outline read via symlink must fail: {}",
+            outline_out.result.output
+        );
+        assert!(
+            outline_out.result.output.contains("escapes"),
+            "{}",
+            outline_out.result.output
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -5177,7 +5147,8 @@ mod regression_l2_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("slim-tb4-tb5-{}-{nanos}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("slim-tb4-tb5-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("a.txt"), "hello world\n").unwrap();
         let canon = fs::canonicalize(&root).unwrap();
@@ -5191,7 +5162,8 @@ mod regression_l2_tests {
             r#"{"query":"needle_later"}"#,
         );
         let rev_before = registry.workspace_revision();
-        let s1 = registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
+        let s1 =
+            registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
         assert!(s1.result.success);
         assert!(registry.try_lookup_cached_evidence(&search_prep).is_some());
 
@@ -5202,9 +5174,13 @@ mod regression_l2_tests {
             "shell",
             r#"{"command":"echo needle_later"}"#,
         );
-        let sh = registry.execute_prepared_with_cancellation_and_progress(&shell_prep, None, |_| {});
+        let sh =
+            registry.execute_prepared_with_cancellation_and_progress(&shell_prep, None, |_| {});
         assert!(sh.result.success);
-        assert!(registry.workspace_revision() > rev_before, "opaque shell must bump workspace_revision");
+        assert!(
+            registry.workspace_revision() > rev_before,
+            "opaque shell must bump workspace_revision"
+        );
         assert!(
             registry.try_lookup_cached_evidence(&search_prep).is_none(),
             "opaque shell must invalidate ObservedWorkspace search cache"
@@ -5222,7 +5198,8 @@ mod regression_l2_tests {
     }
 
     #[test]
-    fn evidence_cache_skips_dead_cursors_detects_subdir_edits_invalidates_then_run_and_restores_digest() {
+    fn evidence_cache_skips_dead_cursors_detects_subdir_edits_invalidates_then_run_and_restores_digest(
+    ) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
@@ -5247,7 +5224,8 @@ mod regression_l2_tests {
             "search",
             r#"{"query":"before_edit"}"#,
         );
-        let s1 = registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
+        let s1 =
+            registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
         assert!(s1.result.output.contains("before_edit"));
         assert!(registry.try_lookup_cached_evidence(&search_prep).is_some());
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -5265,7 +5243,8 @@ mod regression_l2_tests {
             "search",
             r#"{"query":"unrelated_marker"}"#,
         );
-        let s2 = registry.execute_prepared_with_cancellation_and_progress(&other_prep, None, |_| {});
+        let s2 =
+            registry.execute_prepared_with_cancellation_and_progress(&other_prep, None, |_| {});
         assert!(s2.result.output.contains("unrelated_marker"));
         assert!(registry.try_lookup_cached_evidence(&other_prep).is_some());
         let rev_before = registry.workspace_revision();
@@ -5281,26 +5260,47 @@ mod regression_l2_tests {
             })
             .to_string(),
         );
-        let p_out = registry.execute_prepared_with_cancellation_and_progress(&patch_prep, None, |_| {});
+        let p_out =
+            registry.execute_prepared_with_cancellation_and_progress(&patch_prep, None, |_| {});
         assert!(p_out.result.success, "{}", p_out.result.output);
-        assert!(registry.workspace_revision() > rev_before, "NT-2: then_run must bump revision");
+        assert!(
+            registry.workspace_revision() > rev_before,
+            "NT-2: then_run must bump revision"
+        );
         assert!(
             registry.try_lookup_cached_evidence(&other_prep).is_none(),
             "NT-2: opaque then_run must invalidate ObservedWorkspace search evidence"
         );
 
         // NT-8: If ReadCache entry is evicted while EvidenceLruCache survives, cached read hit restores complete_digest.
-        let read_prep = registry.prepare_invocation(OperatingMode::Auto, &canon, "read", r#"{"path":"main.rs"}"#);
+        let read_prep = registry.prepare_invocation(
+            OperatingMode::Auto,
+            &canon,
+            "read",
+            r#"{"path":"main.rs"}"#,
+        );
         let r1 = registry.execute_prepared_with_cancellation_and_progress(&read_prep, None, |_| {});
         assert!(r1.result.success);
         let canon_main = fs::canonicalize(&main_file).unwrap();
-        assert!(registry.services.read.complete_digest(&canon_main).is_some());
+        assert!(registry
+            .services
+            .read
+            .complete_digest(&canon_main)
+            .is_some());
         registry.services.read.invalidate(&canon_main);
-        assert!(registry.services.read.complete_digest(&canon_main).is_none());
+        assert!(registry
+            .services
+            .read
+            .complete_digest(&canon_main)
+            .is_none());
         let r2 = registry.execute_prepared_with_cancellation_and_progress(&read_prep, None, |_| {});
         assert!(r2.result.success);
         assert!(
-            registry.services.read.complete_digest(&canon_main).is_some(),
+            registry
+                .services
+                .read
+                .complete_digest(&canon_main)
+                .is_some(),
             "NT-8: EvidenceLruCache read hit must restore ReadCache complete_digest"
         );
 
@@ -5316,8 +5316,13 @@ mod regression_l2_tests {
             r#"{"path":"nested","max_entries":5}"#,
         );
         let l1 = registry.execute_prepared_with_cancellation_and_progress(&list_prep, None, |_| {});
-        assert!(l1.result.output.contains("\"cursor\":"), "{}", l1.result.output);
-        let Some(ToolPresentationSource::List { page, .. }) = l1.receipt.presentation.as_ref() else {
+        assert!(
+            l1.result.output.contains("\"cursor\":"),
+            "{}",
+            l1.result.output
+        );
+        let Some(ToolPresentationSource::List { page, .. }) = l1.receipt.presentation.as_ref()
+        else {
             panic!("expected list presentation");
         };
         assert!(registry.services.list.has_live_snapshot(&page.snapshot_id));
@@ -5361,14 +5366,21 @@ mod regression_l2_tests {
             "search",
             r#"{"query":"needle_evict_tok","max_hits":2}"#,
         );
-        let first = registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
+        let first =
+            registry.execute_prepared_with_cancellation_and_progress(&search_prep, None, |_| {});
         assert!(first.result.success, "{}", first.result.output);
         let Some(ToolPresentationSource::Search { page, .. }) = first.receipt.presentation.as_ref()
         else {
             panic!("expected search presentation");
         };
-        let cursor = page.next_cursor.clone().expect("first page must return next_cursor");
-        assert!(registry.services.search.has_live_snapshot(&page.snapshot_id));
+        let cursor = page
+            .next_cursor
+            .clone()
+            .expect("first page must return next_cursor");
+        assert!(registry
+            .services
+            .search
+            .has_live_snapshot(&page.snapshot_id));
         assert!(registry.try_lookup_cached_evidence(&search_prep).is_some());
 
         // Create 8 distinct search snapshots (`MAX_SEARCH_SNAPSHOTS = 8`) to evict the first.
@@ -5388,7 +5400,10 @@ mod regression_l2_tests {
         }
 
         assert!(
-            !registry.services.search.has_live_snapshot(&page.snapshot_id),
+            !registry
+                .services
+                .search
+                .has_live_snapshot(&page.snapshot_id),
             "oldest search snapshot must be evicted after MAX_SEARCH_SNAPSHOTS newer snapshots"
         );
         assert!(

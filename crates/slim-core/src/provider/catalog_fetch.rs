@@ -40,9 +40,7 @@ pub(super) async fn fetch_bounded_catalog(
             message: format!("{label} catalog failed ({})", response.status().as_u16()),
         });
     }
-    let over_bound = || ProviderError::InvalidResponse {
-        message: format!("{label} catalog exceeds its bound"),
-    };
+    let over_bound = || ProviderError::invalid(format!("{label} catalog exceeds its bound"));
     if response
         .content_length()
         .is_some_and(|length| length > MAX_CATALOG_BYTES as u64)

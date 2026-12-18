@@ -210,9 +210,7 @@ pub(super) fn todo_status_from_name(name: &str) -> Option<TaskTodoStatus> {
 }
 
 pub(super) fn capability_error(error: CapabilityLedgerError) -> ProviderError {
-    ProviderError::InvalidResponse {
-        message: format!("capability: {error}"),
-    }
+    ProviderError::invalid(format!("capability: {error}"))
 }
 
 impl Runtime {
@@ -408,17 +406,13 @@ impl Runtime {
         let mut repo = MemoryRepo::new(header);
         for (index, fact) in facts.iter().enumerate() {
             if fact.namespace != "task.v1" {
-                return Err(ProviderError::InvalidResponse {
-                    message: "invalid task state namespace".into(),
-                });
+                return Err(ProviderError::invalid("invalid task state namespace"));
             }
             repo.append(DurableRecord::Fact {
                 seq: index as u64,
                 fact: fact.clone(),
             })
-            .map_err(|error| ProviderError::InvalidResponse {
-                message: format!("task state: {error}"),
-            })?;
+            .map_err(|error| ProviderError::invalid(format!("task state: {error}")))?;
         }
         let bridge = RuntimeCapabilityBridge::new(repo, catalog).map_err(capability_error)?;
         self.capability_bridge = Some(bridge);

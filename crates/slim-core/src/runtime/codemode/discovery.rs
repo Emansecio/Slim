@@ -170,9 +170,8 @@ pub(super) fn describe_native_for_worker(
     if !active_natives.contains(&native) {
         return Some(None);
     }
-    let has_code_intel = active_natives.contains(&"code_intel");
     let has_subagents = active_natives.contains(&"subagent");
-    let defs = super::native_definitions_for(has_code_intel, has_subagents);
+    let defs = super::native_definitions_for(has_subagents);
     let def = defs
         .iter()
         .find(|d| d.get("name").and_then(Value::as_str) == Some(native));

@@ -1394,9 +1394,7 @@ mod tests {
         journal
             .record_provider_validation_failure(
                 &first,
-                &ProviderError::InvalidResponse {
-                    message: "private-response-payload".into(),
-                },
+                &ProviderError::invalid("private-response-payload"),
             )
             .unwrap();
         drop(journal);

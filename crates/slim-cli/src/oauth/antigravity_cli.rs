@@ -1,7 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,7 +19,71 @@ use super::{OAuthCredential, OAuthError, OAuthProgress};
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_DIAG_BYTES: usize = 2048;
+const MAX_DIAG_SUMMARY_CHARS: usize = 240;
 static LOGIN_NONCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct DiagBuffer {
+    raw: String,
+}
+
+impl DiagBuffer {
+    fn push(&mut self, chunk: &str) {
+        if self.raw.len() >= MAX_DIAG_BYTES || chunk.is_empty() {
+            return;
+        }
+        let remaining = MAX_DIAG_BYTES - self.raw.len();
+        if chunk.len() <= remaining {
+            self.raw.push_str(chunk);
+        } else {
+            let mut end = remaining;
+            while end > 0 && !chunk.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.raw.push_str(&chunk[..end]);
+        }
+    }
+
+    fn summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        for line in self.raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || is_boilerplate_or_sensitive(trimmed) {
+                continue;
+            }
+            parts.push(trimmed);
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let joined = parts.join(" | ");
+        Some(truncate_chars(&joined, MAX_DIAG_SUMMARY_CHARS))
+    }
+}
+
+fn is_boilerplate_or_sensitive(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("open this link in a browser")
+        || lower.contains("then paste the authorization code")
+        || lower.contains("https://accounts.google.com/")
+        || lower.contains("code=")
+        || lower.contains("access_token")
+        || lower.contains("refresh_token")
+        || lower.contains("id_token")
+        || lower.contains("ya29.")
+        || lower.contains("bearer ")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
 
 struct LoginCleanup {
     temp_dir: Option<PathBuf>,
@@ -104,14 +168,31 @@ pub async fn login(
 }
 
 async fn run_agy_login(
-    binary: &PathBuf,
-    temp_dir: &PathBuf,
+    binary: &Path,
+    temp_dir: &Path,
     browser: Arc<dyn BrowserLauncher>,
     progress: &mpsc::UnboundedSender<OAuthProgress>,
     cancel: &mut watch::Receiver<bool>,
     manual_code_rx: oneshot::Receiver<String>,
     readers: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<OAuthCredential, OAuthError> {
+    // Isolate HOME/XDG state so an active desktop unified Google session or OS
+    // keychain does not cause `agy acp --login` to abort without printing a URL.
+    let home_dir = temp_dir.join("home");
+    let mk_home = home_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&mk_home)
+            .map_err(|e| OAuthError::Store(format!("Failed to create isolated agy HOME: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&mk_home, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok::<_, OAuthError>(())
+    })
+    .await
+    .map_err(|e| OAuthError::Store(format!("agy isolated HOME task failed: {e}")))??;
+
     let mut cmd = Command::new(binary);
     cmd.args([
         "acp",
@@ -121,10 +202,15 @@ async fn run_agy_login(
         "--app-data-dir",
         "antigravity-cli",
     ])
+    .env("HOME", &home_dir)
+    .env("XDG_CONFIG_HOME", home_dir.join(".config"))
+    .env("XDG_DATA_HOME", home_dir.join(".local/share"))
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.env("USERPROFILE", &home_dir);
     for (k, v) in agy_credential_env() {
         cmd.env(k, v);
     }
@@ -146,8 +232,15 @@ async fn run_agy_login(
 
     let (url_tx, url_rx) = oneshot::channel::<Result<String, String>>();
     let url_tx = Arc::new(tokio::sync::Mutex::new(Some(url_tx)));
-    readers.push(spawn_url_reader(stdout, Arc::clone(&url_tx)));
-    readers.push(spawn_url_reader(stderr, Arc::clone(&url_tx)));
+    let diag = Arc::new(Mutex::new(DiagBuffer::default()));
+    readers.push(spawn_url_reader(
+        stdout,
+        Arc::clone(&url_tx),
+        Arc::clone(&diag),
+    ));
+    // Move the last `url_tx` handle into the second reader so `url_rx` closes
+    // immediately on EOF instead of hanging until START_TIMEOUT.
+    readers.push(spawn_url_reader(stderr, url_tx, Arc::clone(&diag)));
 
     let url = tokio::select! {
         res = tokio::time::timeout(START_TIMEOUT, url_rx) => {
@@ -158,10 +251,14 @@ async fn run_agy_login(
                     return Err(OAuthError::InvalidResponse(msg));
                 }
                 Ok(Err(_)) => {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
                     let _ = child.kill().await;
-                    return Err(OAuthError::InvalidResponse(
-                        "Antigravity CLI did not produce an authorization URL".into(),
-                    ));
+                    let detail = diag.lock().unwrap_or_else(|e| e.into_inner()).summary();
+                    let message = match detail {
+                        Some(d) => format!("Antigravity CLI did not produce an authorization URL: {d}"),
+                        None => "Antigravity CLI did not produce an authorization URL".into(),
+                    };
+                    return Err(OAuthError::InvalidResponse(message));
                 }
                 Err(_) => {
                     let _ = child.kill().await;
@@ -232,12 +329,18 @@ async fn run_agy_login(
         }
     };
     if !status.success() {
-        return Err(OAuthError::InvalidResponse(
-            "Antigravity CLI sign-in failed; tente entrar novamente".into(),
-        ));
+        for reader in readers.drain(..) {
+            let _ = tokio::time::timeout(Duration::from_millis(50), reader).await;
+        }
+        let detail = diag.lock().unwrap_or_else(|e| e.into_inner()).summary();
+        let message = match detail {
+            Some(d) => format!("Antigravity CLI sign-in failed ({d}); tente entrar novamente"),
+            None => "Antigravity CLI sign-in failed; tente entrar novamente".into(),
+        };
+        return Err(OAuthError::InvalidResponse(message));
     }
 
-    let export_dir = temp_dir.clone();
+    let export_dir = temp_dir.to_path_buf();
     let exported = tokio::task::spawn_blocking(move || export_agy_credentials(&export_dir))
         .await
         .map_err(|e| OAuthError::InvalidResponse(format!("Antigravity credential export task failed: {e}")))?
@@ -253,6 +356,7 @@ async fn run_agy_login(
 fn spawn_url_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     tx: Arc<tokio::sync::Mutex<Option<oneshot::Sender<Result<String, String>>>>>,
+    diag: Arc<Mutex<DiagBuffer>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut parser = AgyAuthUrlParser::default();
@@ -269,6 +373,7 @@ fn spawn_url_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
                 }
                 Ok(n) => {
                     let chunk = String::from_utf8_lossy(&buf[..n]);
+                    diag.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk);
                     match parser.push(&chunk, false) {
                         Ok(Some(url)) => {
                             if let Some(sender) = tx.lock().await.take() {
@@ -303,17 +408,21 @@ pub async fn refresh_with_dispatch(
     credential: &OAuthCredential,
     on_dispatch: impl FnOnce() -> Result<(), OAuthError> + Send,
 ) -> Result<OAuthCredential, OAuthError> {
+    let is_email = credential
+        .account_id
+        .as_deref()
+        .is_some_and(|s| s.contains('@'));
     let agy = AgyCredential {
         access: credential.access.clone(),
         refresh: credential.refresh.clone(),
         expires_ms: credential.expires,
-        email: credential.account_id.clone(),
-        account_id: credential.account_id.clone(),
+        email: is_email.then(|| credential.account_id.clone()).flatten(),
+        account_id: (!is_email).then(|| credential.account_id.clone()).flatten(),
     };
     on_dispatch()?;
     let refreshed = refresh_agy_credentials(client, &agy)
         .await
-        .map_err(OAuthError::InvalidResponse)?;
+        .map_err(map_agy_refresh_error)?;
     Ok(OAuthCredential {
         access: refreshed.access,
         refresh: refreshed.refresh,
@@ -324,3 +433,19 @@ pub async fn refresh_with_dispatch(
             .or_else(|| credential.account_id.clone()),
     })
 }
+
+fn map_agy_refresh_error(err: String) -> OAuthError {
+    if err.contains("timed out") {
+        OAuthError::Timeout
+    } else if err.contains("Failed to start")
+        || err.contains("Failed to resolve")
+        || err.contains("HTTP 5")
+        || err.contains("error sending request")
+        || err.contains("connect")
+    {
+        OAuthError::Transport(err)
+    } else {
+        OAuthError::InvalidResponse(err)
+    }
+}
+

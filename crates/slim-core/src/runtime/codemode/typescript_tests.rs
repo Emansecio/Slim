@@ -327,8 +327,8 @@ fn declarations_skip_unnamed_entries_and_are_deterministic() {
 
 #[test]
 fn native_tool_declarations_snapshot() {
-    // The block Code mode advertises: compacted definitions, code_intel on.
-    let definitions = super::native_definitions(true);
+    // The block Code mode advertises: compacted native definitions.
+    let definitions = super::native_definitions(false);
     let rendered = declarations("slim", definitions);
     assert_eq!(rendered, declarations("slim", definitions));
     let expected = concat!(
@@ -345,8 +345,6 @@ fn native_tool_declarations_snapshot() {
         "  patch(args: { edits: { expected: string; replace_all?: boolean; replacement: string }[]; files?: { edits: { expected: string; replace_all?: boolean; replacement: string }[]; path: string }[]; path: string }): Promise<string>;\n",
         "  /** Run in workspace; rejects on non-zero exit unless allow_non_zero: true. */\n",
         "  shell(args: { allow_non_zero?: boolean; args?: string[] | null; command: string; no_cache?: boolean; readonly?: boolean; timeout_ms?: number }): Promise<string>;\n",
-        "  /** Semantic Rust/JS/TS nav & diagnostics. */\n",
-        "  code_intel(args: { action: \"symbol\" | \"definition\" | \"references\" | \"hover\" | \"diagnostics\" | \"status\"; column?: number; include_info?: boolean; line?: number; max_results?: number; offset?: number; path?: string; query?: string; revision?: number; server?: string; symbol?: string }): Promise<string>;\n",
         "  /** Find workspace files matching a glob pattern. */\n",
         "  glob(args?: { max_entries?: number; path?: string; pattern?: string }): Promise<{ files: string[]; truncated: boolean; timed_out: boolean }>;\n",
         "  /** Read-only structured git status, diff, log, branch, or show. */\n",

@@ -29,9 +29,7 @@ impl ProviderTurnStop {
         if self == Self::Normal {
             Ok(())
         } else {
-            Err(ProviderError::InvalidResponse {
-                message: self.error_message().into(),
-            })
+            Err(ProviderError::invalid(self.error_message()))
         }
     }
 }
@@ -63,9 +61,7 @@ pub(super) fn classify_provider_stop_reason(
                 .chars()
                 .take(128)
                 .collect();
-            Err(ProviderError::InvalidResponse {
-                message: format!("unsupported stop reason: {reason}"),
-            })
+            Err(ProviderError::invalid(format!("unsupported stop reason: {reason}")))
         }
     }
 }
@@ -609,10 +605,10 @@ impl Runtime {
         if st.recovery.argument_repairs >= MAX_ARGUMENT_REPAIRS
             || st.turn + 1 >= st.config.max_turns
         {
-            return Err(ProviderError::InvalidResponse { message: format!(
+            return Err(ProviderError::invalid(format!(
                 "tool arguments remain invalid after {argument_repairs} repair retries or the configured turn limit; rejected batch was not executed; task remains pending: {note}",
                 argument_repairs = st.recovery.argument_repairs,
-            ) });
+            )));
         }
         st.recovery.argument_repairs += 1;
         push_runtime_event(

@@ -1,10 +1,7 @@
 use serde::Deserialize;
-use serde_json::Value;
 
-use super::{
-    OpenAiCompatibleAdapter, PreparedProviderRequest, ProviderAdapter, ProviderCapabilities,
-    ProviderConfig, ProviderError, ProviderEvent, ProviderKind, ProviderMessage,
-};
+use super::hosted_chat::{HostedChatAdapter, HostedChatFlavor, HostedModel};
+use super::{ProviderError, ProviderKind};
 
 pub const CLINEPASS_BASE_URL: &str = "https://api.cline.bot/api/v1/chat/completions";
 pub const CLINEPASS_MODELS_URL: &str = "https://api.cline.bot/api/v1/models";
@@ -152,22 +149,16 @@ struct CatalogEntry {
 
 pub fn parse_clinepass_catalog(bytes: &[u8]) -> Result<Vec<ClinePassCatalogEntry>, ProviderError> {
     if bytes.len() > MAX_CATALOG_BYTES {
-        return Err(ProviderError::InvalidResponse {
-            message: "ClinePass catalog exceeds its bound".into(),
-        });
+        return Err(ProviderError::invalid("ClinePass catalog exceeds its bound"));
     }
     let document: CatalogDocument =
-        serde_json::from_slice(bytes).map_err(|_| ProviderError::InvalidResponse {
-            message: "ClinePass catalog schema is invalid".into(),
-        })?;
+        serde_json::from_slice(bytes).map_err(|_| ProviderError::invalid("ClinePass catalog schema is invalid"))?;
     if document
         .object
         .as_deref()
         .is_some_and(|object| object != "list")
     {
-        return Err(ProviderError::InvalidResponse {
-            message: "ClinePass catalog schema is invalid".into(),
-        });
+        return Err(ProviderError::invalid("ClinePass catalog schema is invalid"));
     }
     let mut models = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -178,14 +169,10 @@ pub fn parse_clinepass_catalog(bytes: &[u8]) -> Result<Vec<ClinePassCatalogEntry
         // The endpoint also lists the general Cline catalog; bound the
         // eligible ClinePass subset, while MAX_CATALOG_BYTES bounds the input.
         if models.len() >= MAX_CATALOG_ENTRIES {
-            return Err(ProviderError::InvalidResponse {
-                message: "ClinePass catalog exceeds its model bound".into(),
-            });
+            return Err(ProviderError::invalid("ClinePass catalog exceeds its model bound"));
         }
         if !seen.insert(entry.id.clone()) {
-            return Err(ProviderError::InvalidResponse {
-                message: "ClinePass catalog contains a duplicate model id".into(),
-            });
+            return Err(ProviderError::invalid("ClinePass catalog contains a duplicate model id"));
         }
         let name = entry
             .name
@@ -204,9 +191,7 @@ pub fn parse_clinepass_catalog(bytes: &[u8]) -> Result<Vec<ClinePassCatalogEntry
         });
     }
     if models.is_empty() {
-        return Err(ProviderError::InvalidResponse {
-            message: "ClinePass catalog has no cline-pass models".into(),
-        });
+        return Err(ProviderError::invalid("ClinePass catalog has no cline-pass models"));
     }
     Ok(models)
 }
@@ -229,187 +214,26 @@ fn validate_model_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'))
 }
 
-pub struct ClinePassAdapter {
-    inner: OpenAiCompatibleAdapter,
-    model_id: String,
-    accepts_images: bool,
-}
+/// ClinePass routes bare `cline-pass/` ids through one Chat Completions
+/// endpoint; see [`super::hosted_chat`] for the shared adapter.
+pub struct ClinePassFlavor;
 
-impl ClinePassAdapter {
-    pub fn new(
-        endpoint: &str,
-        model: &str,
-        api_key: &str,
-        reasoning_effort: Option<&str>,
-    ) -> Result<Self, ProviderError> {
-        if !is_clinepass_model_id(model) {
-            return Err(ProviderError::InvalidResponse {
-                message: format!("unsupported ClinePass model: {model}"),
-            });
-        }
-        let accepts_images = clinepass_model(model).is_some_and(|m| m.accepts_images);
-        let mut config = ProviderConfig::openai(endpoint, model, api_key);
-        if let Some(effort) = reasoning_effort.filter(|e| !e.is_empty()) {
-            config = config.with_reasoning_effort(effort);
-        }
-        let inner = OpenAiCompatibleAdapter::new(config)?
-            .with_tool_result_images(accepts_images)
-            .with_closing_tool_choice(true)
-            .with_chat_cache_breakpoints(super::is_chat_cache_breakpoint_model(model));
-        Ok(Self {
-            inner,
-            model_id: model.into(),
-            accepts_images,
-        })
-    }
+impl HostedChatFlavor for ClinePassFlavor {
+    const KIND: ProviderKind = ProviderKind::ClinePass;
+    const LABEL: &'static str = "ClinePass";
+    const PROMPT_CACHE_KEY_FOR_GPT: bool = false;
+    const FAST_COMPACTION_EXCLUDED: &'static [&'static str] = &["flash", "fast", "mini"];
+    const FAST_COMPACTION_MODEL: (&'static str, u64) = ("cline-pass/deepseek-v4-flash", 1_000_000);
+    const SKIPS_ADAPTIVE_FOR_CLAUDE: bool = false;
 
-    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
-        self.inner.set_system_prompt(prompt);
-        self
-    }
-
-    pub fn with_response_cache_scope_id(mut self, id: u64) -> Self {
-        self.inner.set_response_cache_scope_id(id);
-        self
-    }
-
-    pub fn with_max_output_tokens(mut self, tokens: u32) -> Self {
-        self.inner.config.max_output_tokens = tokens.max(1);
-        self
-    }
-
-    pub fn with_session_id(mut self, session_id: &str) -> Self {
-        self.inner = self.inner.with_session_id(session_id);
-        self
-    }
-}
-
-impl ProviderAdapter for ClinePassAdapter {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::ClinePass
-    }
-
-    fn wire_kind(&self) -> ProviderKind {
-        ProviderKind::OpenAiCompatible
-    }
-
-    fn fork_conversation(&self) -> Option<Self> {
-        Some(Self {
-            inner: self.inner.fork_conversation()?,
-            model_id: self.model_id.clone(),
-            accepts_images: self.accepts_images,
-        })
-    }
-
-    fn model(&self) -> &str {
-        &self.model_id
-    }
-
-    fn accepts_tool_result_images(&self) -> bool {
-        self.accepts_images
-    }
-
-    fn capabilities(&self) -> ProviderCapabilities {
-        self.inner.capabilities()
-    }
-
-    fn closing_tool_choice(&self) -> Option<Value> {
-        self.inner.closing_tool_choice()
-    }
-
-    fn compaction_low_effort(&self) -> Option<&'static str> {
-        super::gateway_reasoning_levels(self.kind(), &self.model_id)
-            .contains(&"low")
-            .then_some("low")
-    }
-
-    fn with_adaptive_reasoning_effort(
-        &self,
-        request: PreparedProviderRequest,
-        effort: &str,
-    ) -> PreparedProviderRequest {
-        if super::gateway_reasoning_levels(self.kind(), &self.model_id).contains(&effort) {
-            super::lower_request_reasoning_effort(self, request, effort)
-        } else {
-            request
-        }
-    }
-
-    fn fast_compaction_model(&self) -> Option<(&'static str, u64)> {
-        let lower = self.model_id.to_ascii_lowercase();
-        if lower.contains("flash") || lower.contains("fast") || lower.contains("mini") {
+    fn lookup(model_id: &str) -> Option<HostedModel> {
+        if !is_clinepass_model_id(model_id) {
             return None;
         }
-        Some(("cline-pass/deepseek-v4-flash", 1_000_000))
-    }
-
-    fn materialize_prompt_cache_intent(&self, body: &mut Value) {
-        self.inner.materialize_prompt_cache_intent(body);
-    }
-
-    fn response_cache_scope_id(&self) -> Option<u64> {
-        self.inner.response_cache_scope_id()
-    }
-
-    fn reasoning_scope_fingerprint(&self) -> u64 {
-        self.inner.reasoning_scope_fingerprint()
-    }
-
-    fn system_prompt_for_budget(&self) -> Option<&str> {
-        self.inner.system_prompt_for_budget()
-    }
-
-    fn request_envelope_upper_bound_chars(&self) -> Option<u64> {
-        self.inner.request_envelope_upper_bound_chars()
-    }
-
-    fn sensitive_values(&self) -> Vec<String> {
-        self.inner.sensitive_values()
-    }
-
-    fn build_request(&self, prompt: &str) -> super::HttpRequest {
-        self.inner.build_request(prompt)
-    }
-
-    fn build_messages_request(&self, messages: &[ProviderMessage]) -> super::HttpRequest {
-        self.inner.build_messages_request(messages)
-    }
-
-    fn build_messages_request_with_tools(
-        &self,
-        messages: &[ProviderMessage],
-        tools: &[Value],
-    ) -> super::HttpRequest {
-        self.inner
-            .build_messages_request_with_tools(messages, tools)
-    }
-
-    fn prepare_messages_request_with_tools_checked(
-        &self,
-        messages: &[ProviderMessage],
-        tools: &[Value],
-    ) -> Result<PreparedProviderRequest, ProviderError> {
-        Ok(self
-            .inner
-            .prepare_messages_request_with_tools_checked(messages, tools)?
-            .with_routing_identity(self.kind(), self.wire_kind(), self.model()))
-    }
-
-    fn prepare_compaction_request_checked(
-        &self,
-        messages: &[ProviderMessage],
-    ) -> Result<PreparedProviderRequest, ProviderError> {
-        Ok(self
-            .inner
-            .prepare_compaction_request_checked(messages)?
-            .with_routing_identity(self.kind(), self.wire_kind(), self.model()))
-    }
-
-    fn parse_event(&self, value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
-        self.inner.parse_event(value)
-    }
-
-    fn parse_hot_event(&self, payload: &str) -> Option<Vec<ProviderEvent>> {
-        self.inner.parse_hot_event(payload)
+        Some(HostedModel {
+            accepts_images: clinepass_model(model_id).is_some_and(|model| model.accepts_images),
+        })
     }
 }
+
+pub type ClinePassAdapter = HostedChatAdapter<ClinePassFlavor>;

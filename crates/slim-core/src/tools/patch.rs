@@ -131,7 +131,6 @@ pub(crate) struct PatchContent {
     pub(crate) written_digest: [u8; 32],
     pub(crate) text: String,
     pub(crate) original_content: Option<String>,
-    pub(crate) edits: Option<Vec<crate::codeintel::CodeIntelTextEdit>>,
     /// Display-only line view of the applied edits, in final-file positions.
     pub(crate) hunks: Vec<crate::ToolEditHunk>,
     pub(crate) hunks_truncated: bool,
@@ -157,7 +156,6 @@ struct StagedFilePatch {
     updated: String,
     before_digest: String,
     summary: String,
-    resolved_edits: Option<Vec<crate::codeintel::CodeIntelTextEdit>>,
     hunks: Vec<crate::ToolEditHunk>,
     hunks_truncated: bool,
     original_backup: Option<String>,
@@ -167,7 +165,6 @@ struct InMemoryEditsResult {
     updated: String,
     before_digest: String,
     summary: String,
-    resolved_edits: Option<Vec<crate::codeintel::CodeIntelTextEdit>>,
     hunks: Vec<crate::ToolEditHunk>,
     hunks_truncated: bool,
     /// The edits that did not match, when the others were kept.
@@ -237,7 +234,10 @@ pub(crate) fn apply_atomic_multi_file_patches(
         let id = path_identity(path);
         if !seen_slots.insert(id) {
             return Err(ToolError::InvalidInput {
-                message: format!("duplicate target path in patch files: {}", display.display()),
+                message: format!(
+                    "duplicate target path in patch files: {}",
+                    display.display()
+                ),
             }
             .into());
         }
@@ -283,7 +283,6 @@ pub(crate) fn apply_atomic_multi_file_patches(
             updated: applied.updated,
             before_digest: applied.before_digest,
             summary: applied.summary,
-            resolved_edits: applied.resolved_edits,
             hunks: applied.hunks,
             hunks_truncated: applied.hunks_truncated,
             original_backup,
@@ -301,7 +300,6 @@ pub(crate) fn apply_atomic_multi_file_patches(
             updated,
             before_digest,
             summary,
-            resolved_edits,
             hunks,
             hunks_truncated,
             original_backup,
@@ -311,7 +309,6 @@ pub(crate) fn apply_atomic_multi_file_patches(
             updated,
             before_digest,
             summary,
-            resolved_edits,
             hunks,
             hunks_truncated,
             rejected: None,
@@ -364,8 +361,9 @@ pub(crate) fn restore_patched_files_atomic(
     let mut _guards = Vec::with_capacity(slots.len());
     for slot in &slots {
         _guards.push(
-            lock_mutations(slot, None)
-                .map_err(|err| format!("rollback lock failed: {}", super::tool_error_message(err)))?,
+            lock_mutations(slot, None).map_err(|err| {
+                format!("rollback lock failed: {}", super::tool_error_message(err))
+            })?,
         );
     }
     let mut errors = Vec::new();
@@ -408,13 +406,23 @@ fn restore_file_under_lock(
         };
         return Ok((Some(mutation), written.recovery_note));
     }
-    let observed = read_existing_file_observed(path, None, &mut || {})
-        .map_err(|err| format!("{}: {}", path.display(), super::tool_error_message(err.error)))?;
+    let observed = read_existing_file_observed(path, None, &mut || {}).map_err(|err| {
+        format!(
+            "{}: {}",
+            path.display(),
+            super::tool_error_message(err.error)
+        )
+    })?;
     if observed.content == original {
         return Ok((None, None));
     }
-    let written = replace_observed_file(path, observed, original, None)
-        .map_err(|err| format!("{}: {}", path.display(), super::tool_error_message(err.error)))?;
+    let written = replace_observed_file(path, observed, original, None).map_err(|err| {
+        format!(
+            "{}: {}",
+            path.display(),
+            super::tool_error_message(err.error)
+        )
+    })?;
     let mutation = MutationObservation {
         path: path.to_path_buf(),
         before_content_digest: None,
@@ -455,7 +463,6 @@ fn finalize_patch_write(
         updated,
         before_digest,
         mut summary,
-        resolved_edits,
         hunks,
         hunks_truncated,
         rejected,
@@ -493,7 +500,6 @@ fn finalize_patch_write(
         written_digest: written.written_digest,
         text: updated,
         original_content,
-        edits: resolved_edits,
         hunks,
         hunks_truncated,
         partial: rejected.is_some(),
@@ -514,8 +520,6 @@ fn apply_edits_in_memory(
     let mut updated = observed.content.clone();
     let before_digest = digest_bytes(b"slim-written-content-v1", observed.content.as_bytes());
     let mut summary = String::new();
-    let mut resolved_edits = Some(Vec::with_capacity(edits.len()));
-    let mut sync_bytes = 0usize;
     let mut diff = EditDiffBuilder::default();
     let mut stage_b_budget = RecoveryBudget::for_stage_b();
     let mut recovery_budget = RecoveryBudget::new();
@@ -550,8 +554,7 @@ fn apply_edits_in_memory(
         }
 
         let mut tolerance = ToleranceKind::Exact;
-        let mut match_range: Option<std::ops::Range<usize>> =
-            (found.seen == 1).then(|| {
+        let mut match_range: Option<std::ops::Range<usize>> = (found.seen == 1).then(|| {
                 let offset = found.first.expect("one match was counted");
                 offset..offset + expected.len()
             });
@@ -560,15 +563,15 @@ fn apply_edits_in_memory(
         // when stripping yields an exact unique match starting at a line boundary.
         if found.seen == 0 {
             if let Some(stripped_expected) = strip_line_number_prefixes(expected.as_ref()) {
-                let stripped_matches =
-                    first_two_line_start_matches(&updated, &stripped_expected);
+                let stripped_matches = first_two_line_start_matches(&updated, &stripped_expected);
                 if stripped_matches.seen == 1 {
                     let offset = stripped_matches.first.expect("unique stripped match");
                     if let Some(stripped_rep) = strip_line_number_prefixes(replacement.as_ref()) {
                         replacement = Cow::Owned(stripped_rep);
                     }
                     if contains_bare_lf(&replacement) && has_only_crlf_newlines(&updated) {
-                        replacement = Cow::Owned(super::write::with_crlf_line_endings(&replacement));
+                        replacement =
+                            Cow::Owned(super::write::with_crlf_line_endings(&replacement));
                         normalized_crlf = true;
                     }
                     expected = Cow::Owned(stripped_expected);
@@ -672,7 +675,9 @@ fn apply_edits_in_memory(
                     return Err(ToolError::Cancelled.into());
                 }
                 let recovery = whitespace_blind_excerpt(&updated, &expected, &mut recovery_budget)
-                    .or_else(|| whitespace_insensitive_excerpt(&updated, &expected, &mut recovery_budget))
+                    .or_else(|| {
+                        whitespace_insensitive_excerpt(&updated, &expected, &mut recovery_budget)
+                    })
                     .or_else(|| nearest_text_excerpt(&updated, &expected, &mut recovery_budget))
                     .or_else(|| search_prefix_hint(&expected))
                     .unwrap_or_else(|| patch_file_recovery_context(&observed.content));
@@ -733,7 +738,6 @@ fn apply_edits_in_memory(
             let delta_per_match = rep_nls as isize - exp_nls as isize;
             let expected_ends_nl = expected.ends_with('\n');
             let rep_last_nl = replacement.rfind('\n');
-            let expected_tail_after_nl = expected.rsplit('\n').next().unwrap_or("");
             let changed_bytes = expected.as_ref() != replacement.as_ref();
 
             let mut out = String::with_capacity(final_len);
@@ -741,8 +745,7 @@ fn apply_edits_in_memory(
             let mut out_line = 1usize;
             let mut out_line_start = 0usize;
             for (match_idx, offset) in offsets.into_iter().enumerate() {
-                if match_idx & 63 == 0
-                    && cancellation.is_some_and(CancellationToken::is_cancelled)
+                if match_idx & 63 == 0 && cancellation.is_some_and(CancellationToken::is_cancelled)
                 {
                     return Err(ToolError::Cancelled.into());
                 }
@@ -756,33 +759,6 @@ fn apply_edits_in_memory(
                 }
                 let start_line = out_line;
                 let start_prefix = &out[out_line_start..];
-                if let Some(edits_vec) = resolved_edits.as_mut() {
-                    let end_prefix = if exp_nls == 0 {
-                        format!("{start_prefix}{expected}")
-                    } else {
-                        expected_tail_after_nl.to_owned()
-                    };
-                    sync_bytes = sync_bytes
-                        .saturating_add(start_prefix.len())
-                        .saturating_add(end_prefix.len())
-                        .saturating_add(replacement.len());
-                    if sync_bytes > super::MAX_MUTATING_FILE_BYTES {
-                        resolved_edits = None;
-                    } else {
-                        let start_line_0 = (start_line - 1) as u32;
-                        edits_vec.push(crate::codeintel::CodeIntelTextEdit {
-                            start: crate::codeintel::CodeIntelEditPosition {
-                                line: start_line_0,
-                                prefix: start_prefix.to_owned(),
-                            },
-                            end: crate::codeintel::CodeIntelEditPosition {
-                                line: start_line_0 + exp_nls as u32,
-                                prefix: end_prefix,
-                            },
-                            text: replacement.as_ref().to_owned(),
-                        });
-                    }
-                }
                 let match_end = offset + expected.len();
                 let ends_on_nl = !expected.is_empty() && expected_ends_nl;
                 let old_end = start_line + exp_nls + usize::from(!ends_on_nl);
@@ -862,20 +838,7 @@ fn apply_edits_in_memory(
                     }
                 )
             };
-            record_sync_edit(
-                &mut resolved_edits,
-                &mut sync_bytes,
-                &updated,
-                range.clone(),
-                &replacement,
-                (start_line - 1) as u32,
-            );
-            diff.record(
-                &updated,
-                range.clone(),
-                &replacement,
-                start_line,
-            );
+            diff.record(&updated, range.clone(), &replacement, start_line);
             updated.replace_range(range, replacement.as_ref());
         }
     }
@@ -910,7 +873,6 @@ fn apply_edits_in_memory(
     // An edit that spelled the BOM must not drop it from the file.
     if observed.content.starts_with(UTF8_BOM) && !updated.starts_with(UTF8_BOM) {
         updated.insert(0, UTF8_BOM);
-        resolved_edits = None;
     }
     let (hunks, hunks_truncated) = diff.finish();
     if edits.len() > 1 {
@@ -920,7 +882,11 @@ fn apply_edits_in_memory(
             if rejected.is_empty() {
                 format!("{} edits applied atomically", edits.len())
             } else {
-                format!("{} of {} edits applied", edits.len() - rejected.len(), edits.len())
+                format!(
+                    "{} of {} edits applied",
+                    edits.len() - rejected.len(),
+                    edits.len()
+                )
             },
             if used_prefix_strip {
                 "; line-number prefixes stripped"
@@ -938,7 +904,6 @@ fn apply_edits_in_memory(
         updated,
         before_digest,
         summary,
-        resolved_edits,
         hunks,
         hunks_truncated,
         rejected: rejected_note,
@@ -1096,45 +1061,6 @@ fn bounded_diff_line(line: &str) -> String {
         kept.push('…');
     }
     kept
-}
-
-/// Record positions already resolved by patch, without diffing or indexing the
-/// full document again. Keep prefixes for the backend's negotiated codec.
-fn record_sync_edit(
-    resolved: &mut Option<Vec<crate::codeintel::CodeIntelTextEdit>>,
-    retained_bytes: &mut usize,
-    text: &str,
-    range: std::ops::Range<usize>,
-    replacement: &str,
-    start_line: u32,
-) {
-    let Some(edits) = resolved else {
-        return;
-    };
-    let start_prefix = text[..range.start].rsplit('\n').next().unwrap_or("");
-    let end_prefix = text[..range.end].rsplit('\n').next().unwrap_or("");
-    *retained_bytes = retained_bytes
-        .saturating_add(start_prefix.len())
-        .saturating_add(end_prefix.len())
-        .saturating_add(replacement.len());
-    // A batch on huge single lines must not multiply retained memory by the
-    // edit count. Reuse the mutation bound and fall back to complete changes.
-    if *retained_bytes > super::MAX_MUTATING_FILE_BYTES {
-        *resolved = None;
-        return;
-    }
-    let end_line = start_line + text[range].bytes().filter(|b| *b == b'\n').count() as u32;
-    edits.push(crate::codeintel::CodeIntelTextEdit {
-        start: crate::codeintel::CodeIntelEditPosition {
-            line: start_line,
-            prefix: start_prefix.to_owned(),
-        },
-        end: crate::codeintel::CodeIntelEditPosition {
-            line: end_line,
-            prefix: end_prefix.to_owned(),
-        },
-        text: replacement.to_owned(),
-    });
 }
 
 const MAX_UNIQUE_CONTEXT_LINES: usize = 8;
@@ -1374,7 +1300,10 @@ fn strip_line_number_prefixes(text: &str) -> Option<String> {
             out.push_str(ending);
             continue;
         }
-        let ws_len = body.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+        let ws_len = body
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
         let after_ws = &body[ws_len..];
         let digits = after_ws.bytes().take_while(u8::is_ascii_digit).count();
         if digits == 0 {
@@ -1383,9 +1312,15 @@ fn strip_line_number_prefixes(text: &str) -> Option<String> {
         let rest = &after_ws[digits..];
         let content = if let Some(after_tab) = rest.strip_prefix('\t') {
             after_tab
-        } else if let Some(sep) = rest.as_bytes().first().copied().filter(|b| matches!(b, b':' | b'|' | b'-')) {
+        } else if let Some(sep) = rest
+            .as_bytes()
+            .first()
+            .copied()
+            .filter(|b| matches!(b, b':' | b'|' | b'-'))
+        {
             let after_sep = &rest[1..];
-            if !after_sep.is_empty() && !after_sep.starts_with(' ') && !after_sep.starts_with('\t') {
+            if !after_sep.is_empty() && !after_sep.starts_with(' ') && !after_sep.starts_with('\t')
+            {
                 return None;
             }
             if sep == b'-' {
@@ -1619,7 +1554,9 @@ mod diff_tests {
         let path = path.canonicalize().expect("canonical");
         let edits = edits
             .iter()
-            .map(|(expected, replacement)| ((*expected).to_owned(), (*replacement).to_owned(), false))
+            .map(|(expected, replacement)| {
+                ((*expected).to_owned(), (*replacement).to_owned(), false)
+            })
             .collect::<Vec<_>>();
         let content = apply_exact_patches_with_content(
             &path,
@@ -1748,7 +1685,9 @@ mod tolerant_and_atomic_tests {
 
     #[test]
     fn stage_a_strips_read_and_search_line_prefixes() {
-        let stripped = strip_line_number_prefixes("10: fn a() {\n11-     let x = 1;\n12|\treturn x;\n13\t}").unwrap();
+        let stripped =
+            strip_line_number_prefixes("10: fn a() {\n11-     let x = 1;\n12|\treturn x;\n13\t}")
+                .unwrap();
         assert_eq!(stripped, "fn a() {\n    let x = 1;\n\treturn x;\n}");
         assert!(strip_line_number_prefixes("10: ok\nplain line").is_none());
 
@@ -1767,7 +1706,11 @@ mod tolerant_and_atomic_tests {
             &mut || {},
         )
         .unwrap();
-        assert!(outcome.summary.contains("line-number prefixes stripped"), "{}", outcome.summary);
+        assert!(
+            outcome.summary.contains("line-number prefixes stripped"),
+            "{}",
+            outcome.summary
+        );
         assert!(outcome.text.contains("let x = 2;"));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1793,8 +1736,15 @@ mod tolerant_and_atomic_tests {
             &mut || {},
         )
         .unwrap();
-        assert_eq!(all.text, "let a = old_new;\nlet b = old_new;\nlet c = old_new;\n");
-        assert!(all.summary.contains("replaced 3 matches"), "{}", all.summary);
+        assert_eq!(
+            all.text,
+            "let a = old_new;\nlet b = old_new;\nlet c = old_new;\n"
+        );
+        assert!(
+            all.summary.contains("replaced 3 matches"),
+            "{}",
+            all.summary
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1817,7 +1767,11 @@ mod tolerant_and_atomic_tests {
             &mut || {},
         )
         .unwrap();
-        assert!(ok.summary.contains("indentation normalized"), "{}", ok.summary);
+        assert!(
+            ok.summary.contains("indentation normalized"),
+            "{}",
+            ok.summary
+        );
         assert!(ok.text.contains("\tif true {\n\t    let v = 99;\n\t}"));
 
         // Two matches for `let z = 1;` -> Stage B must refuse.
@@ -1830,7 +1784,10 @@ mod tolerant_and_atomic_tests {
         )
         .err()
         .expect("ambiguous indent match must fail");
-        assert!(matches!(err.error, crate::tools::ToolError::MatchCount { count: 0 }));
+        assert!(matches!(
+            err.error,
+            crate::tools::ToolError::MatchCount { count: 0 }
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1845,8 +1802,16 @@ mod tolerant_and_atomic_tests {
         // File 2 fails -> file 1 MUST remain untouched on disk!
         let err = apply_atomic_multi_file_patches(
             &[
-                (f1.clone(), PathBuf::from("one.rs"), vec![("1".into(), "10".into(), false)]),
-                (f2.clone(), PathBuf::from("two.rs"), vec![("missing".into(), "20".into(), false)]),
+                (
+                    f1.clone(),
+                    PathBuf::from("one.rs"),
+                    vec![("1".into(), "10".into(), false)],
+                ),
+                (
+                    f2.clone(),
+                    PathBuf::from("two.rs"),
+                    vec![("missing".into(), "20".into(), false)],
+                ),
             ],
             false,
             None,
@@ -1855,8 +1820,14 @@ mod tolerant_and_atomic_tests {
         .err()
         .expect("missing edit in file 2 should abort entire transaction");
         let _ = err;
-        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "pub fn one() -> i32 { 1 }\n");
-        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "pub fn two() -> i32 { 2 }\n");
+        assert_eq!(
+            std::fs::read_to_string(&f1).unwrap(),
+            "pub fn one() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&f2).unwrap(),
+            "pub fn two() -> i32 { 2 }\n"
+        );
 
         // Multi-file patch via ToolRegistry with rollback_on_check_fail: true when then_run fails.
         let registry = ToolRegistry::default();
@@ -1876,9 +1847,19 @@ mod tolerant_and_atomic_tests {
             .to_string(),
         );
         assert!(!res.success, "{}", res.output);
-        assert!(res.output.contains("[rollback] reverted patched file(s)"), "{}", res.output);
-        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "pub fn one() -> i32 { 1 }\n");
-        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "pub fn two() -> i32 { 2 }\n");
+        assert!(
+            res.output.contains("[rollback] reverted patched file(s)"),
+            "{}",
+            res.output
+        );
+        assert_eq!(
+            std::fs::read_to_string(&f1).unwrap(),
+            "pub fn one() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&f2).unwrap(),
+            "pub fn two() -> i32 { 2 }\n"
+        );
 
         // Multi-file patch via standalone `files` without top-level `path`/`edits` succeeds.
         let ok = registry.execute(
@@ -1894,8 +1875,14 @@ mod tolerant_and_atomic_tests {
             .to_string(),
         );
         assert!(ok.success, "{}", ok.output);
-        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "pub fn one() -> i32 { 101 }\n");
-        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "pub fn two() -> i32 { 202 }\n");
+        assert_eq!(
+            std::fs::read_to_string(&f1).unwrap(),
+            "pub fn one() -> i32 { 101 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&f2).unwrap(),
+            "pub fn two() -> i32 { 202 }\n"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1915,7 +1902,10 @@ mod tolerant_and_atomic_tests {
         )
         .err()
         .expect("ISO date must not be stripped by Stage A");
-        assert!(matches!(err.error, crate::tools::ToolError::MatchCount { count: 0 }));
+        assert!(matches!(
+            err.error,
+            crate::tools::ToolError::MatchCount { count: 0 }
+        ));
 
         let path2 = dir.join("mid.rs");
         std::fs::write(&path2, "let val = \"hello\";\n").unwrap();
@@ -1928,7 +1918,10 @@ mod tolerant_and_atomic_tests {
         )
         .err()
         .expect("Stage A must not match mid-line");
-        assert!(matches!(err2.error, crate::tools::ToolError::MatchCount { count: 0 }));
+        assert!(matches!(
+            err2.error,
+            crate::tools::ToolError::MatchCount { count: 0 }
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1962,8 +1955,16 @@ mod tolerant_and_atomic_tests {
 
         let alias_err = apply_atomic_multi_file_patches(
             &[
-                (a.clone(), PathBuf::from("a.txt"), vec![("alpha".into(), "ALPHA".into(), false)]),
-                (b_link.clone(), PathBuf::from("b.txt"), vec![("alpha".into(), "BETA".into(), false)]),
+                (
+                    a.clone(),
+                    PathBuf::from("a.txt"),
+                    vec![("alpha".into(), "ALPHA".into(), false)],
+                ),
+                (
+                    b_link.clone(),
+                    PathBuf::from("b.txt"),
+                    vec![("alpha".into(), "BETA".into(), false)],
+                ),
             ],
             false,
             None,
@@ -1971,7 +1972,10 @@ mod tolerant_and_atomic_tests {
         )
         .err()
         .expect("hard-link aliases must fail immediately");
-        assert!(matches!(alias_err.error, crate::tools::ToolError::InvalidInput { .. }));
+        assert!(matches!(
+            alias_err.error,
+            crate::tools::ToolError::InvalidInput { .. }
+        ));
 
         // Test restore_patched_files_atomic across 3 files where middle file was deleted.
         let b_plain = dir.join("b_plain.txt");
@@ -1982,7 +1986,8 @@ mod tolerant_and_atomic_tests {
             (b_plain.clone(), "b_orig\n".to_owned()),
             (c.clone(), "c_orig\n".to_owned()),
         ];
-        super::restore_patched_files_atomic(&snapshots).expect("rollback should recreate missing b_plain");
+        super::restore_patched_files_atomic(&snapshots)
+            .expect("rollback should recreate missing b_plain");
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "a_orig\n");
         assert_eq!(std::fs::read_to_string(&b_plain).unwrap(), "b_orig\n");
         assert_eq!(std::fs::read_to_string(&c).unwrap(), "c_orig\n");
@@ -2021,7 +2026,10 @@ mod tolerant_and_atomic_tests {
         )
         .err()
         .expect("cancelled patch must abort");
-        assert!(matches!(cancelled.error, crate::tools::ToolError::Cancelled));
+        assert!(matches!(
+            cancelled.error,
+            crate::tools::ToolError::Cancelled
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -1,7 +1,8 @@
 # Proposta: LSP nativo e automático para JavaScript e TypeScript
 
-Status: implementação nativa com gates reais Rust e JS/TS validados em
-**01/10/2026**. Publicação vigente, versões testadas, comandos, resultados e
+Status: **histórico**. A camada LSP, a tool `code_intel` e o crate
+`crates/slim-lsp` foram removidos do Slim; este documento registra a proposta e
+a implementação que existiram até essa remoção (01/10/2026). Publicação vigente, versões testadas, comandos, resultados e
 limites ficam em [release/README.md](../release/README.md).
 As decisões abaixo registram a revisão anterior à implementação; Python e os
 protocolos explicitamente condicionados continuam fora desta primeira entrega.

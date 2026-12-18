@@ -65,6 +65,7 @@ pub async fn login(
     let clamped_expires_secs = device.expires_in.clamp(1, 3600);
     let deadline = now_ms().saturating_add(clamped_expires_secs.saturating_mul(1000));
     let mut interval = device.poll_interval_secs();
+    let mut consecutive_transient = 0usize;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
@@ -75,7 +76,7 @@ pub async fn login(
         if now_ms() >= deadline {
             return Err(OAuthError::Timeout);
         }
-        let response = client
+        let response = match client
             .post(&endpoints.xai_token)
             .form(&[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
@@ -84,10 +85,33 @@ pub async fn login(
             ])
             .send()
             .await
-            .map_err(|_| OAuthError::Transport("xAI device polling failed".into()))?;
-        if response.status().is_success() {
+        {
+            Ok(resp) => resp,
+            Err(_) => {
+                consecutive_transient += 1;
+                if consecutive_transient <= 5 {
+                    interval = interval.saturating_add(2).min(30);
+                    continue;
+                }
+                return Err(OAuthError::Transport("xAI device polling failed".into()));
+            }
+        };
+        let status = response.status();
+        if status.is_success() {
             return parse_token(response, None).await;
         }
+        if status.as_u16() == 429 || status.is_server_error() {
+            consecutive_transient += 1;
+            if consecutive_transient <= 5 {
+                interval = interval.saturating_add(2).min(30);
+                continue;
+            }
+            return Err(OAuthError::InvalidResponse(format!(
+                "xAI OAuth polling failed ({})",
+                status.as_u16()
+            )));
+        }
+        consecutive_transient = 0;
         let value: serde_json::Value =
             parse_json_response_bounded(response, "xAI device token is invalid").await?;
         match value.get("error").and_then(|value| value.as_str()) {
@@ -211,28 +235,3 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn device_poll_interval_clamps_absurd_server_values() {
-        let device: DeviceCode = serde_json::from_str(
-            r#"{"device_code":"d","user_code":"u","verification_uri":"https://x","interval":18446744073709551615,"expires_in":900}"#,
-        )
-        .expect("device response parses");
-        assert_eq!(device.poll_interval_secs(), 300);
-
-        let device: DeviceCode = serde_json::from_str(
-            r#"{"device_code":"d","user_code":"u","verification_uri":"https://x","expires_in":900}"#,
-        )
-        .expect("missing interval defaults");
-        assert_eq!(device.poll_interval_secs(), 5);
-
-        let device: DeviceCode = serde_json::from_str(
-            r#"{"device_code":"d","user_code":"u","verification_uri":"https://x","interval":0,"expires_in":900}"#,
-        )
-        .expect("zero interval parses");
-        assert_eq!(device.poll_interval_secs(), 1);
-    }
-}

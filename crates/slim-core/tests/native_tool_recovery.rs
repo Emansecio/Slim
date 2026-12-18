@@ -3,11 +3,6 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use slim_core::provider::{
-    AnthropicAdapter, ClinePassAdapter, CommandCodeAdapter, OpenAiCodexAdapter,
-    OpenAiCompatibleAdapter, OpenCodeGoAdapter, ProviderAdapter, ProviderConfig, ProviderMessage,
-    XaiAdapter,
-};
 use slim_core::tools::ToolRegistry;
 use slim_core::OperatingMode;
 
@@ -947,7 +942,7 @@ fn write_rejects_expected_above_the_mutation_budget() {
 
 #[test]
 fn shared_native_contracts_reach_chat_messages_and_responses() {
-    let mut tools = slim_core::Runtime::new().advertised_tool_definitions(OperatingMode::Auto);
+    let tools = slim_core::Runtime::new().advertised_tool_definitions(OperatingMode::Auto);
     let advertised = &tools;
     let read = advertised
         .iter()
@@ -1002,142 +997,6 @@ fn shared_native_contracts_reach_chat_messages_and_responses() {
         slim_core::provider::NATIVE_SYSTEM_PROMPT.len(),
         serde_json::to_vec(&advertised).unwrap().len(),
     );
-    // Runtime only advertises semantic navigation with an available backend;
-    // serialize its shared contract here without starting one.
-    let intel = slim_core::tools::code_intel_definition();
-    let branches = &intel["input_schema"]["oneOf"];
-    assert_eq!(
-        branches[0]["properties"]["action"]["enum"],
-        json!(["definition", "references", "hover"])
-    );
-    assert_eq!(branches[0]["required"], json!(["path", "line", "column"]));
-    assert_eq!(
-        branches[1]["anyOf"],
-        json!([{"required":["path"]}, {"required":["query"]}])
-    );
-    assert_eq!(
-        branches[2]["properties"]["action"]["enum"],
-        json!(["diagnostics"])
-    );
-    assert_eq!(
-        branches[3]["properties"]["action"]["enum"],
-        json!(["status"])
-    );
-    assert_eq!(branches[0]["not"], json!({"required":["server"]}));
-    assert_eq!(branches[3]["not"], json!({"required":["server"]}));
-    assert_eq!(
-        intel["input_schema"]["properties"]["server"]["type"],
-        "string"
-    );
-    tools.push(intel);
-    let mut adapters: Vec<Box<dyn ProviderAdapter>> = vec![
-        Box::new(
-            OpenAiCompatibleAdapter::new(ProviderConfig::openai(
-                "https://example.invalid/v1/chat/completions",
-                "model",
-                "fixture",
-            ))
-            .unwrap(),
-        ),
-        Box::new(
-            AnthropicAdapter::new(ProviderConfig::anthropic(
-                "https://example.invalid/v1/messages",
-                "claude-test",
-                "fixture",
-            ))
-            .unwrap(),
-        ),
-        Box::new(
-            OpenAiCodexAdapter::new(ProviderConfig::openai_codex(
-                "https://chatgpt.com/backend-api",
-                "gpt-5.6-luna",
-                "fixture",
-                "fixture-account",
-            ))
-            .unwrap(),
-        ),
-    ];
-    let endpoint = "https://example.invalid/v1";
-    adapters.push(Box::new(
-        XaiAdapter::new(endpoint, "grok-4.5", "fixture", None).unwrap(),
-    ));
-    adapters.push(Box::new(
-        ClinePassAdapter::new(endpoint, "cline-pass/qwen3.7-max", "fixture", None).unwrap(),
-    ));
-    for model in ["deepseek-v4-flash", "gpt-5.6-luna", "minimax-m3"] {
-        adapters.push(Box::new(
-            OpenCodeGoAdapter::new(endpoint, model, "fixture", None).unwrap(),
-        ));
-    }
-    for model in ["gpt-5.6-sol", "claude-sonnet-4-6"] {
-        adapters.push(Box::new(
-            CommandCodeAdapter::new(endpoint, model, "fixture", None).unwrap(),
-        ));
-    }
-    for adapter in adapters {
-        let request = adapter
-            .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("work")], &tools)
-            .unwrap();
-        let body: Value = serde_json::from_slice(request.body()).unwrap();
-        let wire_tools = body["tools"].as_array().unwrap();
-        for name in ["read", "patch", "write", "shell", "search", "code_intel"] {
-            let original = tools.iter().find(|tool| tool["name"] == name).unwrap();
-            let wire = wire_tools
-                .iter()
-                .map(|tool| tool.get("function").unwrap_or(tool))
-                .find(|tool| tool["name"] == name)
-                .unwrap();
-            assert_eq!(wire["description"], original["description"]);
-            if wire["type"] == "function" {
-                assert_eq!(
-                    wire["strict"], false,
-                    "optional fields must remain optional on Responses"
-                );
-            }
-            // The Messages wire and Claude reject top-level unions; native
-            // admission still enforces them.
-            let mut expected = original["input_schema"].clone();
-            if wire.get("input_schema").is_some() || adapter.model().contains("claude") {
-                slim_core::provider::strip_top_level_combinators(&mut expected);
-                assert!(expected.get("oneOf").is_none() && expected.get("anyOf").is_none());
-            }
-            assert_eq!(
-                wire.get("parameters")
-                    .or_else(|| wire.get("input_schema"))
-                    .unwrap(),
-                &expected,
-                "{} {name}",
-                adapter.model()
-            );
-        }
-        let write = tools.iter().find(|tool| tool["name"] == "write").unwrap();
-        let patch = tools.iter().find(|tool| tool["name"] == "patch").unwrap();
-        assert_eq!(patch["input_schema"]["required"], json!(["path", "edits"]));
-        assert_eq!(patch["input_schema"]["properties"]["edits"]["minItems"], 1);
-        assert_eq!(
-            patch["input_schema"]["properties"]["edits"]["items"]["required"],
-            json!(["expected", "replacement"])
-        );
-        if body.get("input").is_some() {
-            if adapter.model() == "gpt-5.6-luna" {
-                assert_eq!(body["text"]["verbosity"], "low");
-            } else {
-                assert!(
-                    body.get("text").is_none(),
-                    "do not send GPT verbosity controls to other models"
-                );
-            }
-        }
-        assert_eq!(
-            write["input_schema"]["properties"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            vec!["content", "expected", "path", "then_run"]
-        );
-    }
 }
 
 #[test]

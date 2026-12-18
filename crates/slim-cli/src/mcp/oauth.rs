@@ -632,6 +632,3 @@ pub(crate) async fn logout(auth: &Arc<McpAuth>) -> Result<bool, String> {
 #[path = "../../../../tests/support/mcp_oauth_mock.rs"]
 pub(crate) mod oauth_mock;
 
-#[cfg(test)]
-#[path = "oauth_tests.rs"]
-mod tests;

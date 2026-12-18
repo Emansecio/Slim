@@ -153,7 +153,9 @@ impl QoderServer {
             }
             if let Some(s) = servers
                 .iter()
-                .find(|(k, s)| k.account_key == account_key && k.bin_path == bin_path && s.is_alive())
+                .find(|(k, s)| {
+                    k.account_key == account_key && k.bin_path == bin_path && s.is_alive()
+                })
                 .map(|(_, s)| Arc::clone(s))
             {
                 s.touch();
@@ -398,6 +400,9 @@ struct QoderConversation {
     parked: HashMap<String, oneshot::Sender<McpToolOutput>>,
     delivered: Vec<u64>,
     last_completed_cleanly: bool,
+    /// Number of runtime steps served within the currently open `session/prompt`
+    /// (`1` on the initial prompt, incremented on each parked-tool resume).
+    prompt_steps: u32,
     config_payload: Value,
     configured_mode: Option<String>,
     configured_model: Option<String>,
@@ -489,6 +494,7 @@ impl QoderConversation {
             parked: HashMap::new(),
             delivered: Vec::new(),
             last_completed_cleanly: false,
+            prompt_steps: 0,
             config_payload: new_res,
             configured_mode,
             configured_model,
@@ -554,8 +560,12 @@ impl QoderConversation {
             return true;
         };
         self.last_completed_cleanly = false;
+        self.prompt_steps = 0;
         self.skip_parked_calls();
-        let settled = !matches!(response.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        let settled = !matches!(
+            response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
         if !settled {
             self.server.cancel_session(&self.session_id);
             let waited = tokio::time::timeout(ABANDON_TIMEOUT, &mut response).await;
@@ -566,7 +576,9 @@ impl QoderConversation {
         while self.updates.try_recv().is_ok() {}
         if let Some(calls) = self.calls.as_mut() {
             while let Ok(call) = calls.try_recv() {
-                let _ = call.reply.send(McpToolOutput::text("Turn interrupted.", true));
+                let _ = call
+                    .reply
+                    .send(McpToolOutput::text("Turn interrupted.", true));
             }
         }
         true
@@ -637,10 +649,7 @@ fn max_procs() -> usize {
 
 fn find_live_server(key: &ServerKey) -> Option<Arc<QoderServer>> {
     let servers = lock_std(server_pool());
-    servers
-        .get(key)
-        .filter(|s| s.is_alive())
-        .map(Arc::clone)
+    servers.get(key).filter(|s| s.is_alive()).map(Arc::clone)
 }
 
 fn evict_server_if_same(key: &ServerKey, server: &Arc<QoderServer>) {
@@ -680,14 +689,14 @@ async fn evict_servers_if_needed(keep_key: &ServerKey) {
             }
         }
         if servers.len() >= cap {
-            let mut candidates: Vec<(ServerKey, usize, Instant)> = servers
+            let mut candidates: Vec<(ServerKey, Instant)> = servers
                 .iter()
-                .filter(|(k, _)| *k != keep_key)
-                .map(|(k, s)| (k.clone(), s.active_session_count(), s.last_used_at()))
+                .filter(|(k, s)| *k != keep_key && s.active_session_count() == 0)
+                .map(|(k, s)| (k.clone(), s.last_used_at()))
                 .collect();
-            candidates.sort_by_key(|(_, active, ts)| (*active, *ts));
+            candidates.sort_by_key(|(_, ts)| *ts);
             let excess = servers.len() + 1 - cap;
-            for (k, _, _) in candidates.into_iter().take(excess) {
+            for (k, _) in candidates.into_iter().take(excess) {
                 if let Some(s) = servers.remove(&k) {
                     to_shutdown.push(s);
                 }
@@ -832,7 +841,9 @@ async fn evict_idle_or_excess_conversations(keep_key: &str) {
         if let Ok(guard) = slot.mutex.try_lock() {
             match guard.as_ref() {
                 None => to_drop.push(k),
-                Some(conv) if !conv.server.is_alive() || conv.last_used.elapsed() >= IDLE_RETIRE => {
+                Some(conv)
+                    if !conv.server.is_alive() || conv.last_used.elapsed() >= IDLE_RETIRE =>
+                {
                     to_drop.push(k);
                 }
                 Some(conv) if conv.prompt.is_none() => {
@@ -947,11 +958,7 @@ pub fn prewarm_qoder_host_with_tools(
                 && conv.tools_key == tools_key
                 && conv.last_used.elapsed() < IDLE_RETIRE
             {
-                let _ = configure_session(
-                    conv,
-                    model.as_deref().unwrap_or(""),
-                    effort.as_deref(),
-                )
+                let _ = configure_session(conv, model.as_deref().unwrap_or(""), effort.as_deref())
                 .await;
                 conv.last_used = Instant::now();
                 return;
@@ -1053,6 +1060,7 @@ async fn run_step(
             let prev_delivered = conv.delivered.len();
             let dev_notes = collect_trailing_developer_notes(&input.messages, prev_delivered);
             conv.deliver_parked_results(&input.messages, &dev_notes);
+            conv.prompt_steps = conv.prompt_steps.saturating_add(1);
             resumed = true;
         } else if !conv.parked.is_empty() || !conv.abandon_prompt().await {
             drop_slot = true;
@@ -1090,8 +1098,11 @@ async fn run_step(
             if !input.ephemeral {
                 evict_idle_or_excess_conversations(slot_key).await;
             }
-            let server =
-                QoderServer::acquire(account_key, input.pat_token.as_deref(), &input.system_prompt)
+            let server = QoderServer::acquire(
+                account_key,
+                input.pat_token.as_deref(),
+                &input.system_prompt,
+            )
                     .await
                     .map_err(transport_error)?;
 
@@ -1138,6 +1149,7 @@ async fn run_step(
         let delta = live_session_delta(raw_delta, !first_prompt && conv.last_completed_cleanly);
         let text = format_transcript(delta);
         conv.last_completed_cleanly = false;
+        conv.prompt_steps = 1;
 
         let response = conv
             .server
@@ -1168,6 +1180,7 @@ async fn run_step(
     cancel.armed = false;
     if result.is_ok() && conv.prompt.is_none() {
         conv.last_completed_cleanly = true;
+        conv.prompt_steps = 0;
     }
     result
 }
@@ -1429,8 +1442,23 @@ async fn drive_turn(
                     .or_else(|| update.get("type"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if matches!(kind, "usage_update" | "agent_thought_chunk" | "agent_message_chunk") {
+                if matches!(
+                    kind,
+                    "usage_update" | "agent_thought_chunk" | "agent_message_chunk"
+                ) {
                     saw_inference_activity = true;
+                }
+                if kind == "usage_update" {
+                    if let Some((used_tokens, window_tokens)) =
+                        crate::provider::antigravity::host::extract_acp_context_usage(&update)
+                    {
+                        let _ = events_tx.send(ProviderEvent::ContextUsage {
+                            used_tokens,
+                            window_tokens,
+                        });
+                    }
+                    let _ = events_tx.send(ProviderEvent::Heartbeat);
+                    continue;
                 }
                 if kind == "tool_call" || kind == "tool_call_update" {
                     if in_reasoning {
@@ -1482,11 +1510,15 @@ async fn drive_turn(
                 }
                 if let Some((breakdown, input_tokens, output_tokens)) = extract_qoder_usage(&result)
                 {
+                    if conv.prompt_steps > 1 {
+                        let _ = events_tx.send(ProviderEvent::CumulativeUsage { usage: breakdown });
+                    } else {
                     let _ = events_tx.send(ProviderEvent::UsageBreakdown { usage: breakdown });
                     let _ = events_tx.send(ProviderEvent::Usage {
                         input_tokens,
                         output_tokens,
                     });
+                }
                 }
                 let _ = events_tx.send(ProviderEvent::Stopped {
                     reason: "stop".into(),
@@ -1643,7 +1675,14 @@ fn sort_canonical_efforts(raw: &[String]) -> Vec<String> {
 
 fn map_qoder_rpc_error(message: String) -> ProviderError {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("not logged in") || lower.contains("unauthorized") || lower.contains("auth") {
+    if lower.contains("not logged in")
+        || lower.contains("unauthorized")
+        || lower.contains("authentication required")
+        || lower.contains("unauthenticated")
+        || lower.contains("invalid token")
+        || lower.contains("token expired")
+        || lower.contains("401")
+    {
         return ProviderError::Http {
             status: 401,
             retry_after: None,
@@ -1675,8 +1714,14 @@ fn map_qoder_rpc_error(message: String) -> ProviderError {
 ///   because Qoder's `_meta.quota.token_count.input_tokens` excludes cached tokens.
 pub(crate) fn extract_qoder_usage(result: &Value) -> Option<(UsageBreakdown, u64, u64)> {
     if let Some(usage) = result.get("usage").and_then(Value::as_object) {
-        let raw_in = usage.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
-        let out = usage.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
+        let raw_in = usage
+            .get("inputTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let out = usage
+            .get("outputTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let cache_read = usage
             .get("cachedReadTokens")
             .and_then(Value::as_u64)
@@ -1749,7 +1794,10 @@ fn extract_update_text(update: &Value) -> Option<String> {
     {
         return Some(text.to_owned());
     }
-    update.get("text").and_then(Value::as_str).map(str::to_owned)
+    update
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 async fn write_loop(mut stdin: ChildStdin, mut outbox: mpsc::UnboundedReceiver<String>) {
@@ -1828,12 +1876,8 @@ async fn read_loop(
                                 None => None,
                             }
                         };
-                        let reply = server_request_reply(
-                            &id,
-                            method,
-                            params,
-                            allowed_tools.as_deref(),
-                        );
+                        let reply =
+                            server_request_reply(&id, method, params, allowed_tools.as_deref());
                         let _ = outbox.send(reply);
                     }
                     (Some("session/update"), None) => {
@@ -1920,8 +1964,8 @@ fn server_request_reply(
     allowed_mcp_tools: Option<&HashSet<String>>,
 ) -> String {
     let payload = if method == "session/request_permission" {
-        if let Some(opt_id) = allowed_mcp_tools
-            .and_then(|allowed| approve_slim_mcp_permission(params, allowed))
+        if let Some(opt_id) =
+            allowed_mcp_tools.and_then(|allowed| approve_slim_mcp_permission(params, allowed))
         {
             json!({
                 "jsonrpc": "2.0",
@@ -2038,4 +2082,23 @@ fn transport_error(message: String) -> ProviderError {
 
 fn lock_std<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_qoder_rpc_error_does_not_misclassify_author_substring_as_401() {
+        let non_auth = map_qoder_rpc_error("invalid author field in payload".into());
+        assert!(
+            matches!(non_auth, ProviderError::Remote { .. }),
+            "expected Remote, got {non_auth:?}"
+        );
+        let auth = map_qoder_rpc_error("Authentication required".into());
+        assert!(
+            matches!(auth, ProviderError::Http { status: 401, .. }),
+            "expected HTTP 401, got {auth:?}"
+        );
+    }
 }

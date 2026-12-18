@@ -83,7 +83,6 @@ impl SegmentKind {
 /// Handles the pool futures of one segment share.
 struct PoolEnv {
     tools: ToolRegistry,
-    code_intel: Option<Arc<dyn CodeIntelligence>>,
     cancellation: Option<CancellationToken>,
     mode: crate::OperatingMode,
     cwd: PathBuf,
@@ -214,101 +213,13 @@ async fn run_pool_job(
         .send(ToolStartedNotice { index, arguments })
         .await;
     let mut extra_artifacts = Vec::new();
-    let mut outcome = if name == "code_intel" {
-        let daemon = crate::project_index::existing_for_workspace(&prepared.canonical_workspace);
-        let current_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
-        if let Some(entry) = speculative {
-            let valid_pre = prepared.error.is_none()
-                && entry.revision_before == revision_before
-                && speculative_fs_epoch_matches(entry.fs_epoch_before, current_fs_epoch)
-                && (entry.fingerprint.is_empty() || entry.fingerprint == prepared.canonical_fingerprint);
-            if valid_pre {
-                let mut handle = entry.handle;
-                let awaited = tokio::select! {
-                    res = &mut handle => Some(res),
-                    _ = CancellationToken::cancelled_or_pending(env.cancellation.clone()) => {
-                        handle.abort();
-                        None
-                    }
-                };
-                if let Some(Ok(Some(SpeculativeOutcome::CodeIntel {
-                    fingerprint,
-                    mut result,
-                    presentation,
-                }))) = awaited
-                {
-                    let post_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
-                    if fingerprint == prepared.canonical_fingerprint
-                        && env.tools.workspace_revision() == revision_before
-                        && speculative_fs_epoch_matches(entry.fs_epoch_before, post_fs_epoch)
-                        && result.success
-                        && !env
-                            .cancellation
-                            .as_ref()
-                            .is_some_and(CancellationToken::is_cancelled)
-                    {
-                        let admitted = super::native_code_intel::admit_code_intel_output(
-                            &mut result,
-                            &prepared,
-                            presentation,
-                        );
-                        ToolExecutionOutcome {
-                            result,
-                            receipt: ToolExecutionReceipt {
-                                presentation: admitted,
-                                ..ToolExecutionReceipt::unobserved(
-                                    revision_before,
-                                    env.tools.workspace_revision(),
-                                    elapsed_micros(started_at),
-                                )
-                            },
-                        }
-                    } else if env
-                        .cancellation
-                        .as_ref()
-                        .is_some_and(CancellationToken::is_cancelled)
-                    {
-                        ToolExecutionOutcome {
-                            result: ToolResult::fail(name.clone(), "cancelled"),
-                            receipt: ToolExecutionReceipt::unobserved(
-                                revision_before,
-                                env.tools.workspace_revision(),
-                                elapsed_micros(started_at),
-                            ),
-                        }
-                    } else {
-                        code_intel_outcome(env, &prepared, started_at, revision_before).await
-                    }
-                } else if awaited.is_none()
-                    || env
-                        .cancellation
-                        .as_ref()
-                        .is_some_and(CancellationToken::is_cancelled)
-                {
-                    ToolExecutionOutcome {
-                        result: ToolResult::fail(name.clone(), "cancelled"),
-                        receipt: ToolExecutionReceipt::unobserved(
-                            revision_before,
-                            env.tools.workspace_revision(),
-                            elapsed_micros(started_at),
-                        ),
-                    }
-                } else {
-                    code_intel_outcome(env, &prepared, started_at, revision_before).await
-                }
-            } else {
-                entry.handle.abort();
-                code_intel_outcome(env, &prepared, started_at, revision_before).await
-            }
-        } else {
-            code_intel_outcome(env, &prepared, started_at, revision_before).await
-        }
-    } else if name == "skill" {
+    let mut outcome = if name == "skill" {
         skill_pool_outcome(env, &prepared, raw_arguments, started_at, revision_before).await
     } else if name == "artifact_read" {
         artifact_read_pool_outcome(env, &prepared, raw_arguments, started_at, revision_before).await
     } else if name == "history_recall" {
-        history_recall_pool_outcome(env, &prepared, raw_arguments, started_at, revision_before).await
+        history_recall_pool_outcome(env, &prepared, raw_arguments, started_at, revision_before)
+            .await
     } else if name == "mcp" || super::native_mcp_direct::is_direct_mcp_call(&name) {
         let (mcp_outcome, blobs) = mcp_pool_outcome(
             env,
@@ -375,7 +286,8 @@ async fn run_pool_job(
                             ),
                         }
                     } else {
-                        native_outcome(env, kind, &name, &prepared, started_at, revision_before).await
+                        native_outcome(env, kind, &name, &prepared, started_at, revision_before)
+                            .await
                     }
                 }
                 Some(Ok(Some(SpeculativeOutcome::ReadOnlyShell {
@@ -413,7 +325,8 @@ async fn run_pool_job(
                             ),
                         }
                     } else {
-                        native_outcome(env, kind, &name, &prepared, started_at, revision_before).await
+                        native_outcome(env, kind, &name, &prepared, started_at, revision_before)
+                            .await
                     }
                 }
                 None => ToolExecutionOutcome {
@@ -439,7 +352,8 @@ async fn run_pool_job(
                             ),
                         }
                     } else {
-                        native_outcome(env, kind, &name, &prepared, started_at, revision_before).await
+                        native_outcome(env, kind, &name, &prepared, started_at, revision_before)
+                            .await
                     }
                 }
             }
@@ -552,7 +466,10 @@ async fn artifact_read_pool_outcome(
                 media,
             },
             Ok(Err(error)) => ToolResult::fail("artifact_read", error),
-            Err(error) => ToolResult::fail("artifact_read", format!("artifact_read task failed: {error}")),
+            Err(error) => ToolResult::fail(
+                "artifact_read",
+                format!("artifact_read task failed: {error}"),
+            ),
         }
     };
     ToolExecutionOutcome {
@@ -588,13 +505,19 @@ async fn history_recall_pool_outcome(
             .map(CancellationToken::track_native_work);
         match tokio::task::spawn_blocking(move || {
             let _work = native_work;
-            super::native_history::run_history_recall_from_archive(archive.as_deref(), &raw_arguments)
+            super::native_history::run_history_recall_from_archive(
+                archive.as_deref(),
+                &raw_arguments,
+            )
         })
         .await
         {
             Ok(Ok(output)) => ToolResult::ok("history_recall", output),
             Ok(Err(error)) => ToolResult::fail("history_recall", error),
-            Err(error) => ToolResult::fail("history_recall", format!("history_recall task failed: {error}")),
+            Err(error) => ToolResult::fail(
+                "history_recall",
+                format!("history_recall task failed: {error}"),
+            ),
         }
     };
     ToolExecutionOutcome {
@@ -690,10 +613,8 @@ async fn mcp_pool_outcome(
         env.tools
             .invalidate_after_opaque_shell(&prepared.canonical_workspace);
     }
-    let effective_secrets = super::native_mcp::render::merge_mcp_secrets(
-        &env.sensitive_values,
-        env.mcp.as_deref(),
-    );
+    let effective_secrets =
+        super::native_mcp::render::merge_mcp_secrets(&env.sensitive_values, env.mcp.as_deref());
     blobs.extend(
         super::native_mcp::bound_mcp_output_with_store(
             &effective_secrets,
@@ -717,35 +638,6 @@ async fn mcp_pool_outcome(
 }
 
 /// Code-intel runs outside the registry's synchronous executor.
-async fn code_intel_outcome(
-    env: &PoolEnv,
-    prepared: &PreparedToolInvocation,
-    started_at: Instant,
-    revision_before: u64,
-) -> ToolExecutionOutcome {
-    let request = prepared_code_intel_request(prepared);
-    let (mut result, semantic_presentation) =
-        run_code_intel_request(env.code_intel.clone(), request, env.cancellation.clone()).await;
-    // Keep the same admission feedback contract as native tools, including
-    // batch calls, cache aliases, and the model-facing prompt copy.
-    let presentation = super::native_code_intel::admit_code_intel_output(
-        &mut result,
-        prepared,
-        semantic_presentation,
-    );
-    ToolExecutionOutcome {
-        result,
-        receipt: ToolExecutionReceipt {
-            presentation,
-            ..ToolExecutionReceipt::unobserved(
-                revision_before,
-                env.tools.workspace_revision(),
-                elapsed_micros(started_at),
-            )
-        },
-    }
-}
-
 /// Executes a prepared native tool directly on the async worker without
 /// hopping to `tokio::task::spawn_blocking` (and without allocating an unused
 /// progress channel) when served from the evidence cache or from a hot
@@ -758,9 +650,9 @@ fn try_execute_native_inline(
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return None;
     }
-    let observed_workspace = prepared
-        .spec
-        .is_some_and(|spec| spec.dependency_scope == crate::tools::ToolDependencyScope::ObservedWorkspace);
+    let observed_workspace = prepared.spec.is_some_and(|spec| {
+        spec.dependency_scope == crate::tools::ToolDependencyScope::ObservedWorkspace
+    });
     if !observed_workspace {
         if let Some(outcome) = tools.try_lookup_cached_evidence(prepared) {
             return Some(outcome);
@@ -823,7 +715,8 @@ async fn native_outcome(
     started_at: Instant,
     revision_before: u64,
 ) -> ToolExecutionOutcome {
-    if let Some(outcome) = try_execute_native_inline(&env.tools, prepared, env.cancellation.as_ref())
+    if let Some(outcome) =
+        try_execute_native_inline(&env.tools, prepared, env.cancellation.as_ref())
     {
         return outcome;
     }
@@ -903,8 +796,11 @@ impl Runtime {
         let mut mutation_succeeded = false;
         let batch_advisory = self.run_guards.observe_batch_health(calls, results);
         let call_count = calls.len();
-        for (call_index, ((call, result), presentation)) in
-            calls.iter().zip(results.iter()).zip(presentations.iter()).enumerate()
+        for (call_index, ((call, result), presentation)) in calls
+            .iter()
+            .zip(results.iter())
+            .zip(presentations.iter())
+            .enumerate()
         {
             let is_mutation = matches!(call.name.as_str(), "write" | "patch");
             let codemode_effects = matches!(call.name.as_str(), "codemode" | "batch_code")
@@ -1053,8 +949,7 @@ impl Runtime {
         let mut elided = false;
         if (mutation_succeeded || !self.prompt_cache_active) && allow_elision {
             let write_penalty = self.cache_write_penalty.max(1);
-            let elision =
-                elide_superseded_tool_outputs_with_penalty(messages, write_penalty);
+            let elision = elide_superseded_tool_outputs_with_penalty(messages, write_penalty);
             if elision.elided > 0 {
                 elided = true;
                 push_runtime_event(
@@ -1087,12 +982,9 @@ impl Runtime {
             .iter()
             .all(|call| is_inline_preparable_meta_tool(&call.name));
         if all_inline && calls.len() == 1 {
-            let mut prepared = self.tools.prepare_invocation(
-                mode,
-                cwd,
-                &calls[0].name,
-                &calls[0].arguments,
-            );
+            let mut prepared =
+                self.tools
+                    .prepare_invocation(mode, cwd, &calls[0].name, &calls[0].arguments);
             finalize_prepared_invocation(
                 mode,
                 self.mcp.as_deref(),
@@ -1150,18 +1042,16 @@ impl Runtime {
             let cwd = cwd.to_path_buf();
             tokio::task::spawn_blocking(move || tools.prepare_invocations(mode, cwd, &distinct))
                 .await
-                .map_err(|error| ProviderError::InvalidResponse {
-                    message: format!("tool preparation task failed: {error}"),
+                .map_err(|error| {
+                    ProviderError::invalid(format!("tool preparation task failed: {error}"))
                 })?
         };
         let shell_may_run = self.shell_jobs.running()
             || prepared.iter().any(|p| {
-                p.name == "shell"
-                    && !super::speculative::is_allowlisted_readonly_shell_prepared(p)
+                p.name == "shell" && !super::speculative::is_allowlisted_readonly_shell_prepared(p)
             })
             || reused.iter().flatten().any(|p| {
-                p.name == "shell"
-                    && !super::speculative::is_allowlisted_readonly_shell_prepared(p)
+                p.name == "shell" && !super::speculative::is_allowlisted_readonly_shell_prepared(p)
             });
         Ok(reused
             .into_iter()
@@ -1212,11 +1102,9 @@ impl Runtime {
         if result.is_err() || cancellation.is_cancelled() {
             cancellation.cancel();
             self.clear_speculative_reads();
-            self.drain_pending_lsp_syncs().await;
             cancellation.wait_for_native_work().await;
         } else {
             self.clear_speculative_reads();
-            self.drain_pending_lsp_syncs().await;
             // Managed jobs outlive a batch, but remain owned by the run.
             cancellation.wait_for_foreground_work().await;
         }
@@ -1307,10 +1195,14 @@ impl Runtime {
                     probe += 1;
                 }
                 if cluster.len() >= 2 {
-                    let pending =
-                        self.admit_cluster(&ctx, &cluster, governor, &mut st.next_seq)?;
+                    let pending = self.admit_cluster(&ctx, &cluster, governor, &mut st.next_seq)?;
                     let outcomes = self
-                        .execute_subagent_cluster(ctx.batch_id, ctx.calls, &cluster, &mut st.next_seq)
+                        .execute_subagent_cluster(
+                            ctx.batch_id,
+                            ctx.calls,
+                            &cluster,
+                            &mut st.next_seq,
+                        )
                         .await?;
                     self.settle_cluster(
                         pending,
@@ -1352,8 +1244,7 @@ impl Runtime {
                     }
                 }
                 if cluster.len() >= 2 {
-                    let pending =
-                        self.admit_cluster(&ctx, &cluster, governor, &mut st.next_seq)?;
+                    let pending = self.admit_cluster(&ctx, &cluster, governor, &mut st.next_seq)?;
                     let outcomes = self
                         .execute_direct_mcp_cluster(
                             ctx.mode,
@@ -1485,8 +1376,7 @@ impl Runtime {
                 .cancellation
                 .as_ref()
                 .map(CancellationToken::track_native_work);
-            let (returned_guards, returned_prepared) =
-                tokio::task::spawn_blocking(move || {
+            let (returned_guards, returned_prepared) = tokio::task::spawn_blocking(move || {
                     let _work = work;
                     guards.begin_batch();
                     for (call_id, p) in call_ids.iter().zip(prepared.iter_mut()) {
@@ -1495,9 +1385,7 @@ impl Runtime {
                     (guards, prepared)
                 })
                 .await
-                .map_err(|error| ProviderError::InvalidResponse {
-                    message: format!("run guards task failed: {error}"),
-                })?;
+            .map_err(|error| ProviderError::invalid(format!("run guards task failed: {error}")))?;
             self.run_guards = returned_guards;
             prepared = returned_prepared;
         } else {
@@ -1632,11 +1520,6 @@ impl Runtime {
         else {
             return Ok(());
         };
-        if !self.pending_lsp_syncs.is_empty()
-            && indices.iter().any(|&index| ctx.calls[index].name == "code_intel")
-        {
-            self.drain_pending_lsp_syncs().await;
-        }
         let PoolRun { mut completed, .. } = self
             .drive_pool(
                 ctx,
@@ -1695,11 +1578,6 @@ impl Runtime {
         else {
             return Ok(());
         };
-        if !self.pending_lsp_syncs.is_empty()
-            && indices.iter().any(|&index| ctx.calls[index].name == "code_intel")
-        {
-            self.drain_pending_lsp_syncs().await;
-        }
         let PoolRun {
             mut completed,
             first_error,
@@ -1726,7 +1604,6 @@ impl Runtime {
                 }
             })
             .collect::<Vec<_>>();
-        let mut code_intel_sync_tasks = Vec::new();
         for (&index, outcome) in indices.iter().zip(&completed) {
             if let Some(presentation) = outcome.receipt.presentation.clone() {
                 self.presentation_sources.insert(
@@ -1734,19 +1611,7 @@ impl Runtime {
                     presentation,
                 );
             }
-            if mutation_indices.contains(&index) {
-                if let Some(task) = self.prepare_code_intel_sync_task(
-                    ctx.cwd,
-                    &ctx.calls[index].name,
-                    &ctx.prepared[index],
-                    outcome,
-                ) {
-                    code_intel_sync_tasks.push(task);
-                }
-            }
-        }
-        for task in code_intel_sync_tasks {
-            self.pending_lsp_syncs.spawn(task);
+            let _ = mutation_indices.contains(&index);
         }
         if let Some(error) = first_error {
             return Err(error);
@@ -1755,7 +1620,10 @@ impl Runtime {
             let observations = governor.observe_after(pending, &outcome.result, &outcome.receipt);
             self.emit_governor_observations(observations, &mut st.next_seq)?;
         }
-        st.store(&indices, completed.into_iter().map(|outcome| outcome.result));
+        st.store(
+            &indices,
+            completed.into_iter().map(|outcome| outcome.result),
+        );
         Ok(())
     }
 
@@ -1871,7 +1739,6 @@ impl Runtime {
         };
         let env = PoolEnv {
             tools: self.tools.clone(),
-            code_intel: self.code_intel.clone(),
             cancellation: self.cancellation.clone(),
             mode: ctx.mode,
             cwd: ctx.cwd.to_path_buf(),
@@ -1908,8 +1775,8 @@ impl Runtime {
             .filter(|&(slot, _)| alias_of[slot] == slot)
             .map(|(slot, &index)| {
                 let call = &ctx.calls[index];
-                let is_mcp = call.name == "mcp"
-                    || super::native_mcp_direct::is_direct_mcp_call(&call.name);
+                let is_mcp =
+                    call.name == "mcp" || super::native_mcp_direct::is_direct_mcp_call(&call.name);
                 let is_external = is_mcp
                     || matches!(
                         call.name.as_str(),
@@ -2365,12 +2232,6 @@ impl Runtime {
             self.execute_todo(mode, invocation, next_seq)?
         } else if invocation.name == "skill" {
             self.execute_skill(mode, cwd, invocation, next_seq).await?
-        } else if invocation.name == "code_intel" {
-            if !self.pending_lsp_syncs.is_empty() {
-                self.drain_pending_lsp_syncs().await;
-            }
-            self.execute_code_intel(invocation, prepared, next_seq)
-                .await?
         } else if invocation.name == "mcp"
             || super::native_mcp_direct::is_direct_mcp_call(invocation.name)
         {
@@ -2386,13 +2247,6 @@ impl Runtime {
             let (outcome, following) = self
                 .execute_tool_call_async(invocation, prepared, next_seq)
                 .await?;
-            // Queue async LSP didChange/didSave sync into `pending_lsp_syncs`;
-            // drained before `code_intel` or at batch teardown.
-            if let Some(task) =
-                self.prepare_code_intel_sync_task(cwd, invocation.name, prepared, &outcome)
-            {
-                self.pending_lsp_syncs.spawn(task);
-            }
             return Ok((outcome, following));
         };
         Ok((
@@ -2476,7 +2330,8 @@ impl Runtime {
                 && speculative_fs_epoch_matches(spec.fs_epoch_before, current_fs_epoch)
                 && (invocation.name != "shell"
                     || speculative_fs_epoch_matches(spec.git_dirty_epoch_before, current_git_epoch))
-                && (spec.fingerprint.is_empty() || spec.fingerprint == prepared.canonical_fingerprint)
+                && (spec.fingerprint.is_empty()
+                    || spec.fingerprint == prepared.canonical_fingerprint)
             {
                 let mut handle = spec.handle;
                 let awaited = tokio::select! {
@@ -2848,7 +2703,8 @@ mod tests {
             ProviderToolCall {
                 id: "t1".into(),
                 name: "todo".into(),
-                arguments: r#"{"todos":[{"title":"split the work","status":"in_progress"}]}"#.into(),
+                arguments: r#"{"todos":[{"title":"split the work","status":"in_progress"}]}"#
+                    .into(),
             },
             ProviderToolCall {
                 id: "s3".into(),
@@ -3057,7 +2913,6 @@ mod tests {
 
         let env = PoolEnv {
             tools: rt.tools.clone(),
-            code_intel: None,
             cancellation: None,
             mode: crate::OperatingMode::Auto,
             cwd: root.to_path_buf(),
@@ -3096,8 +2951,8 @@ mod tests {
         let mut rt = Runtime::new();
         let args = r#"{"path":"a.txt"}"#;
         let rev = rt.tools.workspace_revision();
-        let mut pre = rt
-            .tools
+        let mut pre =
+            rt.tools
             .prepare_invocation(crate::OperatingMode::ReadOnly, &root, "read", args);
         pre.admission_notes.push("from-speculative-prepared".into());
         rt.speculative_prepared.insert(
@@ -3148,7 +3003,9 @@ mod tests {
                 self.peak.fetch_max(cur, Ordering::SeqCst);
                 tokio::time::timeout(Duration::from_secs(2), self.barrier.wait())
                     .await
-                    .map_err(|_| McpError::Protocol("readonly MCP calls did not overlap in Phase 1".into()))?;
+                    .map_err(|_| {
+                        McpError::Protocol("readonly MCP calls did not overlap in Phase 1".into())
+                    })?;
                 self.in_flight.fetch_sub(1, Ordering::SeqCst);
                 let tag = params["arguments"]["tag"].as_str().unwrap_or("ok");
                 Ok(json!({"content": [{"type": "text", "text": format!("mcp:{tag}")}]}))

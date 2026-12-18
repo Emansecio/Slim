@@ -309,13 +309,12 @@ fn accepted_connection_waits_for_headers_within_first_semantic_budget() {
 }
 
 #[test]
-fn heartbeat_stream_cannot_extend_first_semantic_deadline() {
-    heartbeat_deadline(false);
-}
-
-#[test]
-fn heartbeat_stream_cannot_extend_semantic_idle_deadline() {
-    heartbeat_deadline(true);
+fn heartbeat_stream_cannot_extend_a_semantic_deadline() {
+    // Before any content the first-event deadline applies; after content the
+    // idle deadline does. Keep-alive comments must not extend either one.
+    for after_content in [false, true] {
+        heartbeat_deadline(after_content);
+    }
 }
 
 fn heartbeat_deadline(after_content: bool) {
@@ -946,21 +945,10 @@ fn http_stream_preserves_whitespace_deltas_in_output_and_chat_history() {
 
 #[test]
 fn runtime_redacts_a_registered_secret_split_across_text_deltas() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 64 * 1024];
-        let _ = stream.read(&mut request);
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"fixture-\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"split-secret\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-            )
-            .expect("response");
-    });
+    let (endpoint, server) = serve_once(sse_http("data: {\"choices\":[{\"delta\":{\"content\":\"fixture-\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"split-secret\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
 
     let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
-        format!("http://{address}"),
+        endpoint,
         "fixture-model",
         "fixture-split-secret",
     ))
@@ -1075,20 +1063,9 @@ fn query_credential_is_redacted_and_error_body_read_is_bounded() {
 
 #[test]
 fn query_credential_echo_is_redacted_from_success_events() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 64 * 1024];
-        let _ = stream.read(&mut request);
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"query-\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"event-secret\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-            )
-            .expect("response");
-    });
+    let (endpoint, server) = serve_once(sse_http("data: {\"choices\":[{\"delta\":{\"content\":\"query-\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"event-secret\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
     let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
-        format!("http://{address}?api_key=query-event-secret"),
+        format!("{endpoint}?api_key=query-event-secret"),
         "fixture-model",
         "query",
     ))
@@ -1119,21 +1096,10 @@ fn query_credential_echo_is_redacted_from_success_events() {
 
 #[test]
 fn runtime_redacts_a_registered_secret_split_across_tool_arguments() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 64 * 1024];
-        let _ = stream.read(&mut request);
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-secret\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"fixture-\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"tool-secret\\\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
-            )
-            .expect("response");
-    });
+    let (endpoint, server) = serve_once(sse_http("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-secret\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"fixture-\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"tool-secret\\\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"));
 
     let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
-        format!("http://{address}"),
+        endpoint,
         "fixture-model",
         "fixture-tool-secret",
     ))
@@ -1227,20 +1193,9 @@ fn runtime_observer_receives_first_delta_before_provider_completion() {
 
 #[test]
 fn runtime_accepts_terminal_usage_after_finish_reason_but_before_done() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 16 * 1024];
-        let _ = stream.read(&mut request).expect("request");
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n",
-            )
-            .expect("response");
-    });
+    let (endpoint, server) = serve_once(sse_http("data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n"));
     let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
-        format!("http://{address}"),
+        endpoint,
         "fixture-model",
         "fixture-key",
     ))
@@ -1270,20 +1225,9 @@ fn runtime_accepts_terminal_usage_after_finish_reason_but_before_done() {
 
 #[test]
 fn opencode_go_identical_terminal_usage_after_stop_is_idempotent() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 16 * 1024];
-        let _ = stream.read(&mut request).expect("request");
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n",
-            )
-            .expect("response");
-    });
+    let (endpoint, server) = serve_once(sse_http("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n"));
     let adapter = OpenCodeGoAdapter::new(
-        &format!("http://{address}"),
+        &endpoint,
         "deepseek-v4-flash",
         "fixture-key",
         Some("max"),
@@ -1314,20 +1258,9 @@ fn opencode_go_identical_terminal_usage_after_stop_is_idempotent() {
 
 #[test]
 fn opencode_go_progressive_terminal_usage_keeps_the_largest_snapshot() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 16 * 1024];
-        let _ = stream.read(&mut request).expect("request");
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"Ola\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1750,\"completion_tokens\":1}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1750,\"completion_tokens\":9}}\n\ndata: [DONE]\n\n",
-            )
-            .expect("response");
-    });
+    let (endpoint, server) = serve_once(sse_http("data: {\"choices\":[{\"delta\":{\"content\":\"Ola\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1750,\"completion_tokens\":1}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1750,\"completion_tokens\":9}}\n\ndata: [DONE]\n\n"));
     let adapter = OpenCodeGoAdapter::new(
-        &format!("http://{address}"),
+        &endpoint,
         "deepseek-v4-flash",
         "fixture-key",
         Some("max"),
@@ -1520,16 +1453,9 @@ fn provider_call_fact_records_per_request_usage_with_its_cache_split() {
         preflight_session, DurableRecord, DurableSessionHeader, JsonlRepo, ManualRunJournal,
         ManualRunSpec,
     };
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        read_http_request(&mut stream);
-        write_fixture_response(&mut stream,
-            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":1024}}}\n\ndata: [DONE]\n\n", 200);
-    });
+    let (endpoint, server) = serve_once(sse_http("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":1024}}}\n\ndata: [DONE]\n\n"));
     let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
-        format!("http://{address}"),
+        endpoint,
         "fixture-model",
         "fixture-secret",
     ))
@@ -1711,20 +1637,9 @@ fn durable_validation_failure_is_linked_to_http_success_without_counting_cache_r
 
 #[test]
 fn repeated_incomplete_post_stop_usage_component_is_rejected() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 16 * 1024];
-        let _ = stream.read(&mut request).expect("request");
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":8}}\n\ndata: [DONE]\n\n",
-            )
-            .expect("response");
-    });
+    let (endpoint, server) = serve_once(sse_http("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":8}}\n\ndata: [DONE]\n\n"));
     let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
-        format!("http://{address}"),
+        endpoint,
         "fixture-model",
         "fixture-key",
     ))
@@ -1745,20 +1660,9 @@ fn repeated_incomplete_post_stop_usage_component_is_rejected() {
 
 #[test]
 fn anthropic_exactness_requires_base_input_and_terminal_output_components() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 16 * 1024];
-        let _ = stream.read(&mut request).expect("request");
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":5}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
-            )
-            .expect("response");
-    });
+    let (endpoint, server) = serve_once(sse_http("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":5}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n"));
     let adapter = AnthropicAdapter::new(ProviderConfig::anthropic(
-        format!("http://{address}"),
+        endpoint,
         "claude-fixture",
         "fixture-key",
     ))
@@ -1812,99 +1716,55 @@ fn anthropic_exactness_requires_base_input_and_terminal_output_components() {
 }
 
 #[test]
-fn free_provider_bridge_rejects_non_success_stop_reason() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 16 * 1024];
-        let _ = stream.read(&mut request).expect("request");
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
-            )
-            .expect("response");
-    });
-    let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
-        format!("http://{address}"),
-        "fixture-model",
-        "fixture-key",
-    ))
-    .expect("adapter");
-    let client = HttpProviderClient::new(adapter, Duration::from_secs(2)).expect("client");
-    let tokio_runtime = tokio::runtime::Runtime::new().expect("runtime");
-    let mut app = AppHandle::fake();
-    let error = tokio_runtime
-        .block_on(run_http_provider_messages(
-            &client,
-            &mut app,
-            &[ProviderMessage::user("hello")],
-            1,
+fn free_provider_bridge_rejects_unsuccessful_terminations_without_ending_the_assistant() {
+    for (label, sse) in [
+        (
+            "length is not successful completion",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+        ),
+        (
+            "a tool-required stop without a call is not successful completion",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+        ),
+    ] {
+        let (endpoint, server) = serve_once(sse_http(sse));
+        let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
+            endpoint,
+            "fixture-model",
+            "fixture-key",
         ))
-        .expect_err("length is not successful completion");
-    server.join().expect("server");
-    assert!(matches!(error, ProviderError::InvalidResponse { .. }));
-    assert!(!app
-        .events()
-        .iter()
-        .any(|event| matches!(event.kind, EventKind::AssistantEnded { .. })));
-}
-
-#[test]
-fn free_provider_bridge_rejects_tool_required_stop_without_call() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 64 * 1024];
-        let _ = stream.read(&mut request);
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
-            )
-            .expect("response");
-    });
-    let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
-        format!("http://{address}"),
-        "fixture-model",
-        "fixture-key",
-    ))
-    .expect("adapter");
-    let client = HttpProviderClient::new(adapter, Duration::from_secs(2)).expect("client");
-    let mut app = AppHandle::fake();
-    let error = tokio::runtime::Runtime::new()
-        .expect("runtime")
-        .block_on(run_http_provider_messages(
-            &client,
-            &mut app,
-            &[ProviderMessage::user("hello")],
-            1,
-        ))
-        .expect_err("tool-required stop without call");
-    server.join().expect("server");
-    assert!(matches!(error, ProviderError::InvalidResponse { .. }));
-    assert!(!app
-        .events()
-        .iter()
-        .any(|event| matches!(event.kind, EventKind::AssistantEnded { .. })));
+        .expect("adapter");
+        let client = HttpProviderClient::new(adapter, Duration::from_secs(2)).expect("client");
+        let mut app = AppHandle::fake();
+        let error = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(run_http_provider_messages(
+                &client,
+                &mut app,
+                &[ProviderMessage::user("hello")],
+                1,
+            ))
+            .expect_err(label);
+        server.join().expect("server");
+        assert!(
+            matches!(error, ProviderError::InvalidResponse { .. }),
+            "{label}"
+        );
+        assert!(
+            !app
+                .events()
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::AssistantEnded { .. })),
+            "{label}"
+        );
+    }
 }
 
 #[test]
 fn free_provider_bridge_preserves_parallel_fragmented_tool_calls() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 64 * 1024];
-        let _ = stream.read(&mut request);
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\"}},{\"index\":1,\"id\":\"call-b\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"b\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":null,\"type\":\"function\",\"function\":{\"name\":null,\"arguments\":\".txt\\\"}\"}},{\"index\":1,\"function\":{\"arguments\":\".txt\\\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
-            )
-            .expect("response");
-    });
+    let (endpoint, server) = serve_once(sse_http("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\"}},{\"index\":1,\"id\":\"call-b\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"b\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":null,\"type\":\"function\",\"function\":{\"name\":null,\"arguments\":\".txt\\\"}\"}},{\"index\":1,\"function\":{\"arguments\":\".txt\\\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"));
     let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
-        format!("http://{address}"),
+        endpoint,
         "fixture-model",
         "fixture-key",
     ))
@@ -2079,20 +1939,9 @@ fn codex_completed_calls_keep_identity_when_names_and_arguments_repeat() {
 
 #[test]
 fn free_provider_bridge_accepts_null_initial_tool_arguments() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 64 * 1024];
-        let _ = stream.read(&mut request);
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":null}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
-            )
-            .expect("response");
-    });
+    let (endpoint, server) = serve_once(sse_http("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":null}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"));
     let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
-        format!("http://{address}"),
+        endpoint,
         "fixture-model",
         "fixture-key",
     ))
@@ -2117,169 +1966,67 @@ fn free_provider_bridge_accepts_null_initial_tool_arguments() {
 }
 
 #[test]
-fn free_provider_bridge_discards_null_tool_placeholder_on_normal_stop() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 64 * 1024];
-        let _ = stream.read(&mut request);
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-placeholder\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":null}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-            )
-            .expect("response");
-    });
-    let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
-        format!("http://{address}"),
-        "fixture-model",
-        "fixture-key",
-    ))
-    .expect("adapter");
-    let client = HttpProviderClient::new(adapter, Duration::from_secs(2)).expect("client");
-    let mut app = AppHandle::fake();
-    tokio::runtime::Runtime::new()
-        .expect("runtime")
-        .block_on(run_http_provider_messages(
-            &client,
-            &mut app,
-            &[ProviderMessage::user("hello")],
-            1,
-        ))
-        .expect("normal text completion must ignore a non-executable placeholder");
-    server.join().expect("server");
-
-    assert!(app.events().iter().any(|event| matches!(
-        &event.kind,
-        EventKind::AssistantTextDelta { text } if text == "answer"
-    )));
-    assert!(app.events().iter().any(|event| matches!(
-        &event.kind,
-        EventKind::AssistantEnded { reason } if reason == "stop"
-    )));
-    assert!(!app
-        .events()
-        .iter()
-        .any(|event| matches!(event.kind, EventKind::ProviderToolCall { .. })));
+fn free_provider_bridge_discards_placeholder_tool_calls_on_normal_stop() {
+    // Every non-executable `tool_calls` shape is padding: on a normal `stop`
+    // the bridge publishes no tool call, keeps the answer, and counts only the
+    // user message in the context snapshot.
+    let placeholders = [
+        json!({"tool_calls": [{"index": 0, "id": "call-placeholder", "type": "function", "function": {"name": "read", "arguments": null}}]}),
+        json!({"tool_calls": [null]}),
+        json!({"tool_calls": [{}]}),
+        json!({"tool_calls": [{"index": 0, "id": "call-placeholder", "function": null}]}),
+        json!({"tool_calls": {"unexpected": true}}),
+        json!({"tool_calls": [{"index": 0, "id": "call-a", "type": "other", "function": {"name": "read", "arguments": "{}"}}]}),
+        json!({"tool_calls": [{"index": u64::MAX, "id": "call-a", "function": {"name": "read", "arguments": "{}"}}]}),
+        json!({"tool_calls": [{"index": 0, "id": "call-a", "function": {"name": 7, "arguments": "{}"}}]}),
+        json!({"tool_calls": [{"index": 0, "id": "call-a", "function": {"name": "read", "arguments": true}}]}),
+        json!({"tool_calls": [{"index": 0, "id": "call-a", "function": {"name": "read", "arguments": null}}]}),
+        json!({"tool_calls": [{"index": 0, "id": "call-a", "function": {"name": "write", "arguments": "{}"}}]}),
+    ];
     let expected_history_bytes = serde_json::to_vec(&json!({"role": "user", "content": "hello"}))
         .expect("wire message")
         .len() as u64;
-    assert!(app.events().iter().any(|event| matches!(
-        event.kind,
-        EventKind::ContextSnapshot { history_bytes, .. }
-            if history_bytes == expected_history_bytes
-    )));
-}
 
-#[test]
-fn free_provider_bridge_discards_null_tool_array_entry_on_normal_stop() {
-    let app = run_openai_fixture_sse(
-        "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{\"tool_calls\":[null]}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
-         data: [DONE]\n\n",
-    )
-    .expect("normal completion must ignore a null tool array entry");
-
-    assert!(app.events().iter().any(|event| matches!(
-        &event.kind,
-        EventKind::AssistantEnded { reason } if reason == "stop"
-    )));
-    assert!(!app
-        .events()
-        .iter()
-        .any(|event| matches!(event.kind, EventKind::ProviderToolCall { .. })));
-}
-
-#[test]
-fn free_provider_bridge_discards_empty_tool_object_on_normal_stop() {
-    let app = run_openai_fixture_sse(
-        "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{\"tool_calls\":[{}]}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
-         data: [DONE]\n\n",
-    )
-    .expect("normal completion must ignore an empty tool object");
-
-    assert!(!app
-        .events()
-        .iter()
-        .any(|event| matches!(event.kind, EventKind::ProviderToolCall { .. })));
-}
-
-#[test]
-fn free_provider_bridge_discards_null_function_placeholder_on_normal_stop() {
-    let app = run_openai_fixture_sse(
-        "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-placeholder\",\"function\":null}]}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
-         data: [DONE]\n\n",
-    )
-    .expect("normal completion must ignore a null function placeholder");
-
-    assert!(!app
-        .events()
-        .iter()
-        .any(|event| matches!(event.kind, EventKind::ProviderToolCall { .. })));
-}
-
-#[test]
-fn free_provider_bridge_discards_non_array_tool_placeholder_on_normal_stop() {
-    let app = run_openai_fixture_sse(
-        "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{\"tool_calls\":{\"unexpected\":true}}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
-         data: [DONE]\n\n",
-    )
-    .expect("normal completion must ignore a non-array tool placeholder");
-
-    assert!(!app
-        .events()
-        .iter()
-        .any(|event| matches!(event.kind, EventKind::ProviderToolCall { .. })));
-}
-
-#[test]
-fn free_provider_bridge_discards_invalid_tool_metadata_on_normal_stop() {
-    let malformed_calls = [
-        json!([{"index": 0, "id": "call-a", "type": "other", "function": {"name": "read", "arguments": "{}"}}]),
-        json!([{"index": u64::MAX, "id": "call-a", "function": {"name": "read", "arguments": "{}"}}]),
-        json!([{"index": 0, "id": "call-a", "function": {"name": 7, "arguments": "{}"}}]),
-        json!([{"index": 0, "id": "call-a", "function": {"name": "read", "arguments": true}}]),
-    ];
-
-    for tool_calls in malformed_calls {
+    for delta in placeholders {
         let sse = format!(
             "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-            json!({"choices":[{"delta":{"content":"answer"}}]}),
-            json!({"choices":[{"delta":{"tool_calls":tool_calls}}]}),
-            json!({"choices":[{"delta":{},"finish_reason":"stop"}]})
+            json!({"choices": [{"delta": {"content": "answer"}}]}),
+            json!({"choices": [{"delta": delta}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
         );
         let app = run_openai_fixture_sse(&sse)
-            .expect("normal completion must ignore invalid tool metadata");
+            .expect("a normal stop must ignore a non-executable tool payload");
 
-        assert!(!app
-            .events()
-            .iter()
-            .any(|event| matches!(event.kind, EventKind::ProviderToolCall { .. })));
+        assert!(
+            app.events().iter().any(|event| matches!(
+                &event.kind,
+                EventKind::AssistantTextDelta { text } if text == "answer"
+            )),
+            "{delta}"
+        );
+        assert!(
+            app.events().iter().any(|event| matches!(
+                &event.kind,
+                EventKind::AssistantEnded { reason } if reason == "stop"
+            )),
+            "{delta}"
+        );
+        assert!(
+            !app
+                .events()
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::ProviderToolCall { .. })),
+            "{delta}"
+        );
+        assert!(
+            app.events().iter().any(|event| matches!(
+                event.kind,
+                EventKind::ContextSnapshot { history_bytes, .. }
+                    if history_bytes == expected_history_bytes
+            )),
+            "{delta}"
+        );
     }
-}
-
-#[test]
-fn free_provider_bridge_discards_conflicting_tool_fragments_on_normal_stop() {
-    let app = run_openai_fixture_sse(
-        "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"function\":{\"name\":\"read\",\"arguments\":null}}]}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-b\",\"function\":{\"name\":\"write\",\"arguments\":\"{}\"}}]}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
-         data: [DONE]\n\n",
-    )
-    .expect("normal completion must discard conflicting tool fragments");
-
-    assert!(!app
-        .events()
-        .iter()
-        .any(|event| matches!(event.kind, EventKind::ProviderToolCall { .. })));
 }
 
 #[test]
@@ -2340,59 +2087,52 @@ fn free_provider_bridge_never_executes_tool_call_terminated_by_normal_stop() {
 }
 
 #[test]
-fn free_provider_bridge_rejects_malformed_tool_when_execution_is_required() {
-    let error = run_openai_fixture_sse(
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"function\":{\"name\":7,\"arguments\":true}}]}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
-         data: [DONE]\n\n",
-    )
-    .expect_err("a malformed required tool call must fail closed");
-
-    assert_eq!(error, ProviderError::MalformedToolCall);
+fn free_provider_bridge_rejects_malformed_tools_when_execution_is_required() {
+    for (label, tool_calls) in [
+        (
+            "a malformed required tool call must fail closed",
+            r#"[{"index":0,"id":"call-a","function":{"name":7,"arguments":true}}]"#,
+        ),
+        (
+            "a malformed sibling must block the entire tool batch",
+            r#"[{"index":0,"id":"call-a","function":{"name":"read","arguments":"{}"}},{"index":1,"type":"other"}]"#,
+        ),
+    ] {
+        let calls: Value = serde_json::from_str(tool_calls).expect("tool calls");
+        let sse = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"tool_calls": calls}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        );
+        let error = run_openai_fixture_sse(&sse).expect_err(label);
+        assert_eq!(error, ProviderError::MalformedToolCall, "{label}");
+    }
 }
 
 #[test]
-fn free_provider_bridge_rejects_malformed_sibling_when_execution_is_required() {
-    let error = run_openai_fixture_sse(
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}},{\"index\":1,\"type\":\"other\"}]}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
-         data: [DONE]\n\n",
-    )
-    .expect_err("a malformed sibling must block the entire tool batch");
-
-    assert_eq!(error, ProviderError::MalformedToolCall);
-}
-
-#[test]
-fn free_provider_bridge_keeps_valid_tool_when_a_null_sibling_is_present() {
-    let app = run_openai_fixture_sse(
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}},null]}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
-         data: [DONE]\n\n",
-    )
-    .expect("a null sibling is unused padding");
-
-    assert!(app.events().iter().any(|event| matches!(
-        &event.kind,
-        EventKind::ProviderToolCall { id, name, arguments }
-            if id == "call-a" && name == "read" && arguments == "{}"
-    )));
-}
-
-#[test]
-fn free_provider_bridge_keeps_valid_tool_when_an_empty_object_sibling_is_present() {
-    let app = run_openai_fixture_sse(
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}},{}]}}]}\n\n\
-         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
-         data: [DONE]\n\n",
-    )
-    .expect("an empty tool object is unused padding");
-
-    assert!(app.events().iter().any(|event| matches!(
-        &event.kind,
-        EventKind::ProviderToolCall { id, name, arguments }
-            if id == "call-a" && name == "read" && arguments == "{}"
-    )));
+fn free_provider_bridge_keeps_valid_tool_when_a_sibling_is_unused_padding() {
+    for (label, sibling) in [
+        ("a null sibling is unused padding", Value::Null),
+        ("an empty tool object is unused padding", json!({})),
+    ] {
+        let sse = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call-a", "function": {"name": "read", "arguments": "{}"}},
+                sibling,
+            ]}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        );
+        let app = run_openai_fixture_sse(&sse).expect(label);
+        assert!(
+            app.events().iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ProviderToolCall { id, name, arguments }
+                    if id == "call-a" && name == "read" && arguments == "{}"
+            )),
+            "{label}"
+        );
+    }
 }
 
 #[test]
@@ -2448,6 +2188,30 @@ fn free_provider_bridge_redacts_request_credentials_split_across_tool_arguments(
     let error = run_openai_fixture_sse(&sse).expect_err("credential-bearing tool call rejected");
     assert!(format!("{error:?}").contains("registered sensitive material"));
     assert!(!format!("{error:?}").contains("fixture-key"));
+}
+
+/// Full HTTP response carrying an SSE body, closed after the body.
+fn sse_http(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+    )
+}
+
+/// Local server that accepts one connection and writes `response` verbatim.
+///
+/// The returned endpoint is the base URL; the handle keeps the fixture's own
+/// panic (a failed write) visible to the test through `join`.
+fn serve_once(response: impl Into<Vec<u8>>) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    let response = response.into();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut request = [0_u8; 64 * 1024];
+        let _ = stream.read(&mut request);
+        stream.write_all(&response).expect("response");
+    });
+    (format!("http://{address}"), server)
 }
 
 fn run_openai_fixture_sse(sse: &str) -> Result<AppHandle, ProviderError> {
@@ -2520,20 +2284,9 @@ fn multiline_sse_aggregate_is_bounded() {
 
 #[test]
 fn free_provider_bridge_rejects_incomplete_fragmented_arguments() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 64 * 1024];
-        let _ = stream.read(&mut request);
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
-            )
-            .expect("response");
-    });
+    let (endpoint, server) = serve_once(sse_http("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"));
     let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
-        format!("http://{address}"),
+        endpoint,
         "fixture-model",
         "fixture-key",
     ))
@@ -3211,22 +2964,11 @@ fn tool_call_responses_are_never_cached() {
 
 #[test]
 fn anthropic_text_block_stop_is_not_treated_as_a_tool_stop() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = [0_u8; 64 * 1024];
-        let _ = stream.read(&mut request);
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
-            )
-            .expect("response");
-    });
+    let (endpoint, server) = serve_once(sse_http("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"));
     let cache = Arc::new(ProviderCache::new());
     let client = HttpProviderClient::new_with_cache(
         AnthropicAdapter::new(ProviderConfig::anthropic(
-            format!("http://{address}"),
+            endpoint,
             "claude-test",
             "fixture-key",
         ))

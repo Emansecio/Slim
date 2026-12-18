@@ -391,7 +391,6 @@ pub struct SubagentRuntimeContext {
     pub(super) base_config: AgentLoopConfig,
     pub(super) artifact_store: Option<ArtifactStore>,
     pub(super) sensitive_values: SensitiveValues,
-    pub(super) code_intel: Option<Arc<dyn CodeIntelligence>>,
     pub(super) mcp: Option<Arc<McpManager>>,
     pub(super) compaction_policy: crate::context::CompactionPolicy,
     pub(super) initial_workspace_snapshot: Option<String>,
@@ -490,7 +489,9 @@ impl SubagentRunArgs {
     }
 
     pub fn worktree_cwd(&self) -> Option<&Path> {
-        self.existing_worktree.as_ref().map(|wt| wt.wt_cwd.as_path())
+        self.existing_worktree
+            .as_ref()
+            .map(|wt| wt.wt_cwd.as_path())
     }
 }
 
@@ -498,12 +499,14 @@ impl SubagentRunArgs {
 /// for `fork_context: true`.
 pub(super) fn needs_fork_context(calls: &[ProviderToolCall]) -> bool {
     calls.iter().any(|call| match call.name.as_str() {
-        "subagent" => serde_json::from_str::<Value>(&call.arguments)
+        "subagent" => {
+            serde_json::from_str::<Value>(&call.arguments)
             .ok()
             .and_then(|v| v.get("fork_context").and_then(Value::as_bool))
-            == Some(true),
-        "codemode" | "batch_code" => call
-            .arguments
+                == Some(true)
+        }
+        "codemode" | "batch_code" => {
+            call.arguments
             .match_indices("fork_context")
             .any(|(pos, _)| {
                 let tail = &call.arguments[pos + "fork_context".len()..];
@@ -512,7 +515,8 @@ pub(super) fn needs_fork_context(calls: &[ProviderToolCall]) -> bool {
                 after_colon
                     .strip_prefix(':')
                     .is_some_and(|rest| rest.trim_start().starts_with("true"))
-            }),
+                })
+        }
         _ => false,
     })
 }
@@ -562,7 +566,10 @@ fn apply_result_limit_and_spill(
     if total_chars <= limit {
         return (text.to_owned(), None);
     }
-    let artifact = store.and_then(|s| s.put(&format!("subagent-{subagent_id}"), text.as_bytes()).ok());
+    let artifact = store.and_then(|s| {
+        s.put(&format!("subagent-{subagent_id}"), text.as_bytes())
+            .ok()
+    });
     let footer = match artifact.as_ref() {
         Some(handle) => format!(
             "\n\n[Saída completa salva no artefato {} ({total_chars} chars). Use artifact_read para inspecionar trechos específicos.]",
@@ -591,7 +598,11 @@ async fn run_git_checked(dir: &Path, args: &[&str]) -> Result<String, String> {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         return Err(if detail.is_empty() {
-            format!("git {:?} falhou com status {:?}", args, output.status.code())
+            format!(
+                "git {:?} falhou com status {:?}",
+                args,
+                output.status.code()
+            )
         } else {
             detail
         });
@@ -681,8 +692,10 @@ async fn finalize_subagent_worktree(
     if short_status.is_empty() && head == wt.base_head {
         if remove_if_clean {
             let wt_str = wt.wt_root.to_string_lossy().into_owned();
-            let _ =
-                run_git_checked(&wt.repo_toplevel, &["worktree", "remove", "--force", &wt_str])
+            let _ = run_git_checked(
+                &wt.repo_toplevel,
+                &["worktree", "remove", "--force", &wt_str],
+            )
                     .await;
             // Defer `worktree prune` off the critical path; `remove --force`
             // already deleted the worktree directory and its admin entry.
@@ -747,7 +760,6 @@ pub(super) struct ConcreteSubagentSpawner<A: ProviderAdapter + Send + Sync + 'st
     pub base_config: AgentLoopConfig,
     pub artifact_store: Option<ArtifactStore>,
     pub sensitive_values: SensitiveValues,
-    pub code_intel: Option<Arc<dyn CodeIntelligence>>,
     pub mcp: Option<Arc<McpManager>>,
     pub compaction_policy: crate::context::CompactionPolicy,
     pub initial_workspace_snapshot: Option<String>,
@@ -1036,7 +1048,6 @@ pub async fn run_subagent_with_client<A: ProviderAdapter + Send + Sync + 'static
     runtime.subagent_depth = 1;
     runtime.artifact_store = ctx.artifact_store.clone();
     runtime.sensitive_values = ctx.sensitive_values;
-    runtime.code_intel = ctx.code_intel;
     runtime.mcp = ctx.mcp;
     runtime.preseeded_workspace_snapshot = ctx.initial_workspace_snapshot.clone();
     runtime.preseeded_skill_discovery = ctx.skill_discovery;
@@ -1394,10 +1405,8 @@ pub async fn run_subagent_with_client<A: ProviderAdapter + Send + Sync + 'static
                 config.context_window_tokens = base_window;
                 args.registry
                     .set_provider_and_model(&args.id, target_provider_key, &target_model);
-                args.registry.set_activity(
-                    &args.id,
-                    "Modelo rápido indisponível; usando modelo ativo…",
-                );
+                args.registry
+                    .set_activity(&args.id, "Modelo rápido indisponível; usando modelo ativo…");
                 continue;
             }
             Err(err) => {
@@ -1487,7 +1496,6 @@ impl<A: ProviderAdapter + Send + Sync + 'static> SubagentSpawner for ConcreteSub
             base_config: self.base_config.clone(),
             artifact_store: self.artifact_store.clone(),
             sensitive_values: self.sensitive_values.clone(),
-            code_intel: self.code_intel.clone(),
             mcp: self.mcp.clone(),
             compaction_policy: self.compaction_policy.clone(),
             initial_workspace_snapshot: self.initial_workspace_snapshot.clone(),
@@ -1512,7 +1520,9 @@ impl<A: ProviderAdapter + Send + Sync + 'static> SubagentSpawner for ConcreteSub
                         ));
                         args.registry.set_activity(
                             &args.id,
-                            &format!("Provedor padrão indisponível ({reason}); usando modelo titular…"),
+                            &format!(
+                                "Provedor padrão indisponível ({reason}); usando modelo titular…"
+                            ),
                         );
                         args
                     }
@@ -1536,7 +1546,9 @@ fn budget_stop_reason(stop: AgentLoopStop) -> Option<&'static str> {
         AgentLoopStop::TimeLimit => Some("Limite de tempo do subagente atingido."),
         AgentLoopStop::TokenLimit => Some("Limite de tokens do subagente atingido."),
         AgentLoopStop::TurnLimit => Some("Limite de turnos do subagente atingido."),
-        AgentLoopStop::ToolLimit => Some("Limite de chamadas de ferramentas do subagente atingido."),
+        AgentLoopStop::ToolLimit => {
+            Some("Limite de chamadas de ferramentas do subagente atingido.")
+        }
         AgentLoopStop::RepeatedFailedTool => {
             Some("Subagente interrompido por falhas repetidas em ferramenta.")
         }
@@ -1616,9 +1628,9 @@ impl SubagentEntry {
             Some(started) => {
                 let active_end = self.finished_at.unwrap_or_else(Instant::now);
                 let wall = active_end.saturating_duration_since(started);
-                let current_pause = self
-                    .paused_at
-                    .map_or(Duration::ZERO, |at| active_end.saturating_duration_since(at));
+                let current_pause = self.paused_at.map_or(Duration::ZERO, |at| {
+                    active_end.saturating_duration_since(at)
+                });
                 let total_paused = self.paused_duration.saturating_add(current_pause);
                 wall.saturating_sub(total_paused)
             }
@@ -1690,7 +1702,11 @@ fn subagent_wait_result(id: &str, waited: &SubagentWait) -> Result<String, Strin
     match waited {
         SubagentWait::Done(info) => {
             let (ok, text) = format_subagent_outcome(info);
-            if ok { Ok(text) } else { Err(text) }
+            if ok {
+                Ok(text)
+            } else {
+                Err(text)
+            }
         }
         SubagentWait::Gone => Err(format!("Subagente {id} desapareceu.")),
         SubagentWait::Released => Ok(released_wait_text(id)),
@@ -1730,9 +1746,7 @@ impl std::fmt::Debug for SubagentRegistry {
 
 fn unpause_subagent_entry(e: &mut SubagentEntry, slots_free: bool, running_activity: &str) {
     if let Some(paused_at) = e.paused_at.take() {
-        e.paused_duration = e
-            .paused_duration
-            .saturating_add(paused_at.elapsed());
+        e.paused_duration = e.paused_duration.saturating_add(paused_at.elapsed());
     }
     e.has_slot = e.pause.has_permit();
     e.pause.resume();
@@ -2115,7 +2129,12 @@ impl SubagentRegistry {
             // arrived while it was queued for one.
             let permit = loop {
                 if !pause.wait_if_paused(&cancel).await {
-                    reg.finish_entry(&task_id, SubagentStatus::Cancelled, None, Some("Cancelado".into()));
+                    reg.finish_entry(
+                        &task_id,
+                        SubagentStatus::Cancelled,
+                        None,
+                        Some("Cancelado".into()),
+                    );
                     task_guard.finished = true;
                     return;
                 }
@@ -2124,7 +2143,12 @@ impl SubagentRegistry {
                     p = Arc::clone(&slots).acquire_owned() => p.ok(),
                 };
                 let Some(permit) = permit.filter(|_| !cancel.is_cancelled()) else {
-                    reg.finish_entry(&task_id, SubagentStatus::Cancelled, None, Some("Cancelado".into()));
+                    reg.finish_entry(
+                        &task_id,
+                        SubagentStatus::Cancelled,
+                        None,
+                        Some("Cancelado".into()),
+                    );
                     task_guard.finished = true;
                     return;
                 };
@@ -2140,7 +2164,12 @@ impl SubagentRegistry {
             match outcome {
                 Ok(text) => {
                     if cancel.is_cancelled() {
-                        reg.finish_entry(&task_id, SubagentStatus::Cancelled, None, Some("Cancelado".into()));
+                        reg.finish_entry(
+                            &task_id,
+                            SubagentStatus::Cancelled,
+                            None,
+                            Some("Cancelado".into()),
+                        );
                     } else {
                         reg.finish_entry(&task_id, SubagentStatus::Completed, Some(text), None);
                     }
@@ -2168,8 +2197,6 @@ impl SubagentRegistry {
         }
         self.emit_change();
     }
-
-
 
     fn set_worktree(&self, id: &str, wt: WorktreeHandle) {
         {
@@ -2371,10 +2398,7 @@ impl SubagentRegistry {
                 }
             }
             if let Some(text) = result {
-                let clipped: String = text
-                    .chars()
-                    .take(e.saved_config.max_result_chars)
-                    .collect();
+                let clipped: String = text.chars().take(e.saved_config.max_result_chars).collect();
                 e.info.result = Some(clipped);
                 // Once final `result` is stored, drop streaming buffers to avoid cloning up to
                 // 20 KiB per finished subagent on every subsequent `emit_change`.
@@ -2415,7 +2439,11 @@ impl SubagentRegistry {
                 EventKind::ReasoningDelta { text } => {
                     if !text.is_empty() {
                         e.info.thinking = true;
-                        append_capped_utf8(&mut e.info.live_thinking, text, MAX_LIVE_THINKING_BYTES);
+                        append_capped_utf8(
+                            &mut e.info.live_thinking,
+                            text,
+                            MAX_LIVE_THINKING_BYTES,
+                        );
                         if e.info.activity.is_empty()
                             || e.info.activity == "Iniciando…"
                             || e.info.activity == "Conectando ao modelo…"
@@ -2528,16 +2556,13 @@ impl SubagentRegistry {
                     append_capped_utf8(&mut e.info.live_text, text, MAX_LIVE_TEXT_BYTES);
                     if matches!(
                         e.info.activity.as_str(),
-                        "Iniciando…"
-                            | "Pensando…"
-                            | "Conectando ao modelo…"
-                            | "Respondendo…"
+                        "Iniciando…" | "Pensando…" | "Conectando ao modelo…" | "Respondendo…"
                     ) {
                         e.info.activity = "Escrevendo resposta…".to_owned();
                     }
                     false
                 }
-                EventKind::UsageBreakdown { usage } => {
+                EventKind::UsageBreakdown { usage } | EventKind::CumulativeUsage { usage } => {
                     e.turn_had_breakdown = true;
                     let total_in = usage.total_input_tokens();
                     let total_out = usage.output_tokens;
@@ -2559,10 +2584,8 @@ impl SubagentRegistry {
                         .saturating_add(usage.reasoning_tokens);
                     e.info.input_tokens = e.info.input_tokens.saturating_add(total_in);
                     e.info.output_tokens = e.info.output_tokens.saturating_add(total_out);
-                    self.total_tokens_spent.fetch_add(
-                        total_in.saturating_add(total_out),
-                        Ordering::Relaxed,
-                    );
+                    self.total_tokens_spent
+                        .fetch_add(total_in.saturating_add(total_out), Ordering::Relaxed);
                     if let Some(cb) = on_usage {
                         usage_delta = Some((
                             cb,
@@ -2807,7 +2830,9 @@ impl SubagentRegistry {
                 return Err(format!("Subagente \"{id}\" já terminou."));
             }
             if e.closing {
-                return Err(format!("Subagente \"{id}\" está concluindo; continue com resume e 'message'."));
+                return Err(format!(
+                    "Subagente \"{id}\" está concluindo; continue com resume e 'message'."
+                ));
             }
             match delivery {
                 SubagentDelivery::Steer => {
@@ -2916,8 +2941,15 @@ impl SubagentRegistry {
             }
         }
         // Dropping the set only stops the waiters; the subagents themselves keep running.
-        let pending = if released { SubagentWait::Released } else { SubagentWait::Gone };
-        waited.into_iter().map(|w| w.unwrap_or_else(|| pending.clone())).collect()
+        let pending = if released {
+            SubagentWait::Released
+        } else {
+            SubagentWait::Gone
+        };
+        waited
+            .into_iter()
+            .map(|w| w.unwrap_or_else(|| pending.clone()))
+            .collect()
     }
 
     /// Waits until the specified subagent completes (or parent cancellation triggers).
@@ -3094,17 +3126,21 @@ fn short_tool_target(name: &str, arguments: &str) -> String {
             .or_else(|| val.get("pattern"))
             .and_then(Value::as_str),
         "shell" => val.get("command").and_then(Value::as_str),
-        "code_intel" => val
-            .get("symbol")
-            .or_else(|| val.get("path"))
-            .and_then(Value::as_str),
         _ => val
             .get("path")
             .or_else(|| val.get("command"))
             .or_else(|| val.get("name"))
             .and_then(Value::as_str),
     };
-    pick.map(|s| s.lines().next().unwrap_or("").trim().chars().take(64).collect())
+    pick.map(|s| {
+        s.lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(64)
+            .collect()
+    })
         .unwrap_or_default()
 }
 
@@ -3247,9 +3283,7 @@ pub(super) async fn execute_subagent_request(
         ));
     }
     let ids = [id];
-    let waited = registry
-        .wait_all(&ids, wait_cancel, steer_inbox)
-        .await;
+    let waited = registry.wait_all(&ids, wait_cancel, steer_inbox).await;
     if matches!(waited[0], SubagentWait::Done(_)) {
         registry.mark_collected(&ids);
     }
@@ -3600,8 +3634,10 @@ impl Runtime {
             if depth > 0 {
                 spawned.push((
                     idx,
-                    Err("Subagentes não podem criar sub-subagentes (profundidade máxima = 1)."
-                        .to_owned()),
+                    Err(
+                        "Subagentes não podem criar sub-subagentes (profundidade máxima = 1)."
+                            .to_owned(),
+                    ),
                 ));
                 continue;
             }
@@ -3615,10 +3651,8 @@ impl Runtime {
             match serde_json::from_str::<SubagentInput>(&call.arguments) {
                 Ok(parsed) => {
                     let background = parsed.background;
-                    let mut req = parsed.into_spawn_request_with_anchors(
-                        active_fork.as_deref(),
-                        &active_anchors,
-                    );
+                    let mut req = parsed
+                        .into_spawn_request_with_anchors(active_fork.as_deref(), &active_anchors);
                     if !call.id.is_empty() {
                         req.tool_call_id = Some(call.id.clone());
                     }
@@ -3806,20 +3840,30 @@ mod tests {
             }
         });
         let waited = reg.wait_all(&ids, None, Some(&inbox)).await;
-        assert!(waited.iter().all(|w| matches!(w, SubagentWait::Released)), "{waited:?}");
+        assert!(
+            waited.iter().all(|w| matches!(w, SubagentWait::Released)),
+            "{waited:?}"
+        );
         assert!(ids.iter().all(|id| reg.get(id).unwrap().status.is_active()));
         let text = subagent_wait_result(&ids[0], &waited[0]).unwrap();
-        assert!(text.contains(&ids[0]) && text.contains("subagent_control"), "{text}");
+        assert!(
+            text.contains(&ids[0]) && text.contains("subagent_control"),
+            "{text}"
+        );
         // The message is still there for the loop to deliver.
         assert_eq!(inbox.drain(), vec!["e agora?".to_owned()]);
 
         // Waiting again (inbox empty) collects every result, in the order asked.
         let waited = reg.wait_all(&ids, None, Some(&inbox)).await;
         for (i, w) in waited.iter().enumerate() {
-            let SubagentWait::Done(info) = w else { panic!("{w:?}") };
+            let SubagentWait::Done(info) = w else {
+                panic!("{w:?}")
+            };
             assert_eq!(info.status, SubagentStatus::Completed);
             assert_eq!(info.id, ids[i]);
-            assert!(subagent_wait_result(&ids[i], w).unwrap().contains(&format!("task-{i}")));
+            assert!(subagent_wait_result(&ids[i], w)
+                .unwrap()
+                .contains(&format!("task-{i}")));
         }
         // Without an inbox nothing releases the wait; an unknown id is reported as gone.
         let gone = reg.wait_all(&["nope".to_owned()], None, None).await;
@@ -3876,7 +3920,10 @@ mod tests {
         assert!(peak.load(Ordering::SeqCst) >= 2, "deve rodar em paralelo");
         assert_eq!(done[0].status, SubagentStatus::Completed);
         let r0 = done[0].result.as_deref().unwrap();
-        assert!(r0.contains("steer:foco") && r0.contains("queue:depois"), "r0={r0}");
+        assert!(
+            r0.contains("steer:foco") && r0.contains("queue:depois"),
+            "r0={r0}"
+        );
         assert_eq!(done[1].status, SubagentStatus::Cancelled);
         for d in &done[2..] {
             assert_eq!(d.status, SubagentStatus::Completed);
@@ -4024,13 +4071,21 @@ mod tests {
         let reg = scripted_registry(200);
         let id = spawn_scripted(&reg, "work");
         tokio::time::sleep(Duration::from_millis(10)).await;
-        reg.send_message(&id, "one".into(), SubagentDelivery::Queue).unwrap();
-        assert!(!reg.close_if_idle(&id), "a queued message keeps the run open");
+        reg.send_message(&id, "one".into(), SubagentDelivery::Queue)
+            .unwrap();
+        assert!(
+            !reg.close_if_idle(&id),
+            "a queued message keeps the run open"
+        );
         assert_eq!(reg.pop_queued_message(&id).as_deref(), Some("one"));
         assert!(reg.close_if_idle(&id));
         // Accepted now, it would never be read: the run already saw nothing left.
-        assert!(reg.send_message(&id, "late".into(), SubagentDelivery::Steer).is_err());
-        assert!(reg.resume_with_message(&id, Some("late".into()), None).is_err());
+        assert!(reg
+            .send_message(&id, "late".into(), SubagentDelivery::Steer)
+            .is_err());
+        assert!(reg
+            .resume_with_message(&id, Some("late".into()), None)
+            .is_err());
         reg.cancel_all();
     }
 
@@ -4056,14 +4111,26 @@ mod tests {
             name: name.into(),
             arguments: arguments.into(),
         };
-        assert!(needs_fork_context(&[call("subagent", r#"{"role":"A","prompt":"p","fork_context":true}"#)]));
+        assert!(needs_fork_context(&[call(
+            "subagent",
+            r#"{"role":"A","prompt":"p","fork_context":true}"#
+        )]));
         assert!(needs_fork_context(&[call(
             "codemode",
             r#"{"code":"await slim.subagent({role:'A',prompt:'p',fork_context:true})"}"#
         )]));
-        assert!(!needs_fork_context(&[call("subagent", r#"{"role":"A","prompt":"p"}"#)]));
-        assert!(!needs_fork_context(&[call("codemode", r#"{"code":"return await slim.read({path:'a'})"}"#)]));
-        assert!(!needs_fork_context(&[call("read", r#"{"path":"fork_context"}"#)]));
+        assert!(!needs_fork_context(&[call(
+            "subagent",
+            r#"{"role":"A","prompt":"p"}"#
+        )]));
+        assert!(!needs_fork_context(&[call(
+            "codemode",
+            r#"{"code":"return await slim.read({path:'a'})"}"#
+        )]));
+        assert!(!needs_fork_context(&[call(
+            "read",
+            r#"{"path":"fork_context"}"#
+        )]));
     }
 
     #[tokio::test]
@@ -4146,7 +4213,8 @@ mod tests {
                 None,
             )
             .unwrap();
-        let slow_args = serde_json::json!({"action":"wait","id":slow_id,"timeout_ms":20}).to_string();
+        let slow_args =
+            serde_json::json!({"action":"wait","id":slow_id,"timeout_ms":20}).to_string();
         let (timed, _) = rt
             .execute_subagent_control(
                 ToolInvocation {
@@ -4234,7 +4302,11 @@ mod tests {
         reg.record_spilled_artifact(handle.clone());
         assert!(reg.has_spilled_artifact(&handle.id));
         assert_eq!(reg.spilled_artifacts().len(), 1);
-        assert!(limited.chars().count() <= 600, "len={}", limited.chars().count());
+        assert!(
+            limited.chars().count() <= 600,
+            "len={}",
+            limited.chars().count()
+        );
         assert!(limited.contains("HEAD-"));
         assert!(limited.contains("-TAIL"));
         assert!(limited.contains("artifact_read"));
@@ -4255,7 +4327,8 @@ mod tests {
             fn run(
                 &self,
                 args: SubagentRunArgs,
-            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>> {
+            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>>
+            {
                 Box::pin(async move {
                     let prev_count = args.resume_messages.as_ref().map_or(0, Vec::len);
                     let mut conv = args.resume_messages.unwrap_or_default();
@@ -4292,7 +4365,11 @@ mod tests {
             .resume_with_message(&id, Some("step2".into()), None)
             .unwrap();
         assert_eq!(outcome, SubagentResumeOutcome::Relaunched);
-        assert_eq!(reg.get(&id).unwrap().result, None, "the old result leaves the screen");
+        assert_eq!(
+            reg.get(&id).unwrap().result,
+            None,
+            "the old result leaves the screen"
+        );
         let second = reg.wait_one(&id, None).await.unwrap();
         assert_eq!(second.status, SubagentStatus::Completed);
         assert_eq!(second.result.as_deref(), Some("prev=2|prompt=step2"));
@@ -4332,7 +4409,10 @@ mod tests {
         assert!(summary_dirty.unwrap().contains("b.txt"));
 
         let wt_str = dirty.wt_root.to_string_lossy().into_owned();
-        let _ = run_git_checked(&dirty.repo_toplevel, &["worktree", "remove", "--force", &wt_str])
+        let _ = run_git_checked(
+            &dirty.repo_toplevel,
+            &["worktree", "remove", "--force", &wt_str],
+        )
             .await;
         let _ = std::fs::remove_dir_all(&repo);
     }
@@ -4343,10 +4423,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let non_git = std::env::temp_dir().join(format!(
-            "slim-wt-nongit-{}-{nanos}",
-            std::process::id()
-        ));
+        let non_git =
+            std::env::temp_dir().join(format!("slim-wt-nongit-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&non_git).unwrap();
         let err_non_git = create_subagent_worktree(&non_git, "ng").await.unwrap_err();
         assert!(
@@ -4355,10 +4433,8 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&non_git);
 
-        let unborn = std::env::temp_dir().join(format!(
-            "slim-wt-unborn-{}-{nanos}",
-            std::process::id()
-        ));
+        let unborn =
+            std::env::temp_dir().join(format!("slim-wt-unborn-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&unborn).unwrap();
         run_git_checked(&unborn, &["init"]).await.unwrap();
         let err_unborn = create_subagent_worktree(&unborn, "ub").await.unwrap_err();
@@ -4413,7 +4489,8 @@ mod tests {
             fn run(
                 &self,
                 args: SubagentRunArgs,
-            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>> {
+            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>>
+            {
                 Box::pin(async move {
                     args.cancel.cancelled().await;
                     Ok("done".into())
@@ -4525,7 +4602,9 @@ mod tests {
         assert_eq!(slots.available_permits(), 1);
 
         // Another subagent can take and return the slot while the first is paused.
-        let other = Arc::clone(&slots).try_acquire_owned().expect("slot free while paused");
+        let other = Arc::clone(&slots)
+            .try_acquire_owned()
+            .expect("slot free while paused");
         drop(other);
 
         gate.resume();
@@ -4575,7 +4654,10 @@ mod tests {
         );
         let snap2 = reg.get(&id).unwrap();
         assert_eq!(snap2.live_text.len(), len1);
-        assert!(snap2.update_seq > seq1, "update_seq must advance even when live_text is capped");
+        assert!(
+            snap2.update_seq > seq1,
+            "update_seq must advance even when live_text is capped"
+        );
 
         // Breakdown + Usage pair (Antigravity/Codex/OpenAI) must not double count.
         reg.apply_child_event(
@@ -4666,7 +4748,8 @@ mod tests {
             fn run(
                 &self,
                 args: SubagentRunArgs,
-            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>> {
+            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>>
+            {
                 let flag = Arc::clone(&self.saw_none_resume);
                 Box::pin(async move {
                     if args.resume_messages.is_none() {
@@ -4716,7 +4799,8 @@ mod tests {
             fn run(
                 &self,
                 args: SubagentRunArgs,
-            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>> {
+            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>>
+            {
                 Box::pin(async move {
                     args.cancel.cancelled().await;
                     Ok("never".into())
@@ -4745,7 +4829,10 @@ mod tests {
             None,
         )
         .await;
-        assert!(res.is_err(), "cancelled wait while still running must not return Ok: {res:?}");
+        assert!(
+            res.is_err(),
+            "cancelled wait while still running must not return Ok: {res:?}"
+        );
         let err = res.unwrap_err();
         assert!(err.contains("interrompida/cancelada"), "{err}");
         // Control wait must also return Err when wait_cancel fires while still running.
@@ -4765,7 +4852,10 @@ mod tests {
             None,
         )
         .await;
-        assert!(wait_res.is_err(), "control wait cancelled while running must return Err: {wait_res:?}");
+        assert!(
+            wait_res.is_err(),
+            "control wait cancelled while running must return Err: {wait_res:?}"
+        );
         lifetime_cancel.cancel();
     }
 
@@ -4776,7 +4866,8 @@ mod tests {
             fn run(
                 &self,
                 _args: SubagentRunArgs,
-            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>> {
+            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>>
+            {
                 Box::pin(async move {
                     panic!("simulated subagent panic");
                 })
@@ -4817,7 +4908,8 @@ mod tests {
             fn run(
                 &self,
                 args: SubagentRunArgs,
-            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>> {
+            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>>
+            {
                 let entered = Arc::clone(&self.entered_pause);
                 Box::pin(async move {
                     loop {
@@ -4890,7 +4982,8 @@ mod tests {
             fn run(
                 &self,
                 args: SubagentRunArgs,
-            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>> {
+            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>>
+            {
                 Box::pin(async move {
                     args.registry.apply_child_event(
                         &args.id,
@@ -4956,7 +5049,8 @@ mod tests {
         assert!(budget_stop_reason(AgentLoopStop::NoProgress).is_some());
         assert!(budget_stop_reason(AgentLoopStop::RepeatedFailedTool).is_some());
         assert!(budget_stop_reason(AgentLoopStop::ProviderCompleted).is_none());
-        let formatted = format_budget_stop_error("Limite de tempo atingido.", "achado parcial", 2, 500);
+        let formatted =
+            format_budget_stop_error("Limite de tempo atingido.", "achado parcial", 2, 500);
         assert!(formatted.contains("2 instrução(ões) pendente(s)"));
         assert!(formatted.contains("achado parcial"));
     }
@@ -5021,7 +5115,8 @@ mod tests {
                     seen_models_srv.lock().unwrap().push(model.to_owned());
                 }
                 if attempt == 0 {
-                    let err_body = r#"{"error":{"type":"not_found_error","message":"model not found"}}"#;
+                    let err_body =
+                        r#"{"error":{"type":"not_found_error","message":"model not found"}}"#;
                     write!(
                         stream,
                         "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
@@ -5070,7 +5165,6 @@ mod tests {
                 },
                 artifact_store: None,
                 sensitive_values: SensitiveValues::default(),
-                code_intel: None,
                 mcp: None,
                 compaction_policy: crate::context::CompactionPolicy::default(),
                 initial_workspace_snapshot: None,
@@ -5228,7 +5322,8 @@ mod tests {
                 &self,
                 ctx: SubagentRuntimeContext,
                 args: SubagentRunArgs,
-            ) -> Pin<Box<dyn Future<Output = SubagentClientRunOutcome> + Send + 'static>> {
+            ) -> Pin<Box<dyn Future<Output = SubagentClientRunOutcome> + Send + 'static>>
+            {
                 let endpoint = self.endpoint.clone();
                 let model = self.model.clone();
                 Box::pin(async move {
@@ -5241,13 +5336,12 @@ mod tests {
         }
 
         let root = crate::runtime::temp_root::TempRoot::new("subagent-custom-factory");
-        let parent_adapter = crate::provider::AnthropicAdapter::new(
-            crate::provider::ProviderConfig::anthropic(
+        let parent_adapter =
+            crate::provider::AnthropicAdapter::new(crate::provider::ProviderConfig::anthropic(
                 "http://127.0.0.1:1",
                 "claude-sonnet-4-6",
                 "parent-key",
-            ),
-        )
+            ))
         .expect("parent adapter");
         let parent_client =
             HttpProviderClient::new(parent_adapter, Duration::from_secs(5)).expect("client");
@@ -5274,7 +5368,6 @@ mod tests {
                 },
                 artifact_store: None,
                 sensitive_values: SensitiveValues::default(),
-                code_intel: None,
                 mcp: None,
                 compaction_policy: crate::context::CompactionPolicy::default(),
                 initial_workspace_snapshot: None,
@@ -5401,7 +5494,8 @@ mod tests {
                 &self,
                 ctx: SubagentRuntimeContext,
                 args: SubagentRunArgs,
-            ) -> Pin<Box<dyn Future<Output = SubagentClientRunOutcome> + Send + 'static>> {
+            ) -> Pin<Box<dyn Future<Output = SubagentClientRunOutcome> + Send + 'static>>
+            {
                 let endpoint = self.endpoint.clone();
                 Box::pin(async move {
                     let cfg = crate::provider::ProviderConfig::openai(
@@ -5417,13 +5511,12 @@ mod tests {
         }
 
         let root = crate::runtime::temp_root::TempRoot::new("subagent-turn0-fallback");
-        let parent_adapter = crate::provider::OpenAiCompatibleAdapter::new(
-            crate::provider::ProviderConfig::openai(
+        let parent_adapter =
+            crate::provider::OpenAiCompatibleAdapter::new(crate::provider::ProviderConfig::openai(
                 format!("http://{parent_addr}"),
                 "parent-model",
                 "ok-key",
-            ),
-        )
+            ))
         .unwrap();
         let parent_client =
             HttpProviderClient::new(parent_adapter, Duration::from_secs(5)).unwrap();
@@ -5447,7 +5540,6 @@ mod tests {
                 },
                 artifact_store: None,
                 sensitive_values: SensitiveValues::default(),
-                code_intel: None,
                 mcp: None,
                 compaction_policy: crate::context::CompactionPolicy::default(),
                 initial_workspace_snapshot: None,
@@ -5476,7 +5568,10 @@ mod tests {
 
         assert_eq!(done.status, SubagentStatus::Completed);
         assert_eq!(done.model.as_deref(), Some("parent-model"));
-        assert!(done.result.as_deref().is_some_and(|r| r.contains("parent rescued")));
+        assert!(done
+            .result
+            .as_deref()
+            .is_some_and(|r| r.contains("parent rescued")));
         assert_eq!(notices.lock().unwrap().len(), 1);
     }
 
@@ -5507,7 +5602,8 @@ mod tests {
                 let mut body = vec![0u8; len];
                 let _ = reader.read_exact(&mut body);
                 if attempt == 0 {
-                    let err_body = r#"{"error":{"code":"model_not_found","message":"model not found"}}"#;
+                    let err_body =
+                        r#"{"error":{"code":"model_not_found","message":"model not found"}}"#;
                     write!(
                         stream,
                         "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
@@ -5553,7 +5649,6 @@ mod tests {
                 },
                 artifact_store: None,
                 sensitive_values: SensitiveValues::default(),
-                code_intel: None,
                 mcp: None,
                 compaction_policy: crate::context::CompactionPolicy::default(),
                 initial_workspace_snapshot: None,

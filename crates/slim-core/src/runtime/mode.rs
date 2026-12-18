@@ -61,7 +61,14 @@ impl WriteProjectionCache {
         self.entries.get(&(id.to_owned(), args_hash, args_len))
     }
 
-    fn insert(&mut self, id: &str, args_hash: u64, args_len: usize, receipt: String, projected: &str) {
+    fn insert(
+        &mut self,
+        id: &str,
+        args_hash: u64,
+        args_len: usize,
+        receipt: String,
+        projected: &str,
+    ) {
         let bytes = id.len() + receipt.len() + projected.len();
         // Keep entries reused by the next forward scan; FIFO would thrash when
         // the history exceeds the cap. Check capacity before inserting.
@@ -530,9 +537,7 @@ fn project_call_indexed(
         "codemode" | "batch_code" => {
             let tool_label = call.name.as_str();
             let is_completed = succeeded("");
-            let is_superseded_failure = allow_delayed_elision
-                && !is_completed
-                && {
+            let is_superseded_failure = allow_delayed_elision && !is_completed && {
                     let has_failure = if let Some(idx) = result_index {
                         idx.by_call
                             .get(&(tool_label, call.id.as_str()))
@@ -991,7 +996,11 @@ mod tests {
                 ],
             ),
             ProviderMessage::tool("mcp__docs__write_note", "mcp-ok", "updated ok"),
-            ProviderMessage::tool("mcp__docs__write_note", "mcp-err", "Error: permission denied"),
+            ProviderMessage::tool(
+                "mcp__docs__write_note",
+                "mcp-err",
+                "Error: permission denied",
+            ),
             ProviderMessage::tool("mcp", "mcp-dispatch", "{\"ok\":true}"),
         ];
         let mut cache = super::WriteProjectionCache::default();
@@ -1332,7 +1341,6 @@ mod tests {
             "patch",
             "shell",
             "shell_job",
-            "code_intel",
             "mcp",
             "mcp__fs__read",
             "no_such_tool",
@@ -1349,8 +1357,14 @@ mod tests {
                 assert_eq!(code_mode_direct_refusal(mode, name), None, "{mode:?}");
             }
         }
-        assert_eq!(code_mode_direct_refusal(OperatingMode::Code, "mcp__slim_swarm__board_post"), None);
-        assert_eq!(code_mode_direct_refusal(OperatingMode::Code, "mcp__slim_swarm__team"), None);
+        assert_eq!(
+            code_mode_direct_refusal(OperatingMode::Code, "mcp__slim_swarm__board_post"),
+            None
+        );
+        assert_eq!(
+            code_mode_direct_refusal(OperatingMode::Code, "mcp__slim_swarm__team"),
+            None
+        );
         assert!(code_mode_direct_refusal(OperatingMode::Code, "mcp__slim_swarm__").is_some());
         assert!(code_mode_direct_refusal(OperatingMode::Code, "mcp__slim_swarm_evil__x").is_some());
         let long = "x".repeat(500);
@@ -1421,7 +1435,9 @@ mod tests {
         assert!(ok_args.contains("first=const ok = true;"));
         assert!(!ok_args.contains("/*"));
         assert!(ok_args.contains("never resend this marker"));
-        assert!(view[3].tool_calls[0].arguments.contains("const fail = true;"));
+        assert!(view[3].tool_calls[0]
+            .arguments
+            .contains("const fail = true;"));
         let mid_args = &view[5].tool_calls[0].arguments;
         assert!(
             mid_args.contains("completed codemode program elided"),
@@ -1529,11 +1545,24 @@ mod tests {
                     },
                 ],
             ),
-            ProviderMessage::tool("patch", "p1", "patched src/lib.rs; 1 edits applied atomically"),
-            ProviderMessage::tool("patch", "p2", "patch failed: expected text not found\nCurrent file is below:"),
+            ProviderMessage::tool(
+                "patch",
+                "p1",
+                "patched src/lib.rs; 1 edits applied atomically",
+            ),
+            ProviderMessage::tool(
+                "patch",
+                "p2",
+                "patch failed: expected text not found\nCurrent file is below:",
+            ),
         ];
         let mut cache = super::WriteProjectionCache::default();
-        let overlay = super::ChannelOverlay::apply(&mut messages, OperatingMode::Auto, false, Some(&mut cache));
+        let overlay = super::ChannelOverlay::apply(
+            &mut messages,
+            OperatingMode::Auto,
+            false,
+            Some(&mut cache),
+        );
         let p1 = &overlay.view()[1].tool_calls[0].arguments;
         assert!(p1.contains("successful patch elided; edits=1"), "{p1}");
         assert!(!p1.contains("old line;"));
@@ -1561,8 +1590,7 @@ mod tests {
             ProviderMessage::assistant("done", Vec::new()),
             ProviderMessage::user("second prompt"),
         ];
-        let first_frame =
-            super::ChannelFrame::new(&messages[..1], Some("MCP servers: fs".into()))
+        let first_frame = super::ChannelFrame::new(&messages[..1], Some("MCP servers: fs".into()))
                 .with_subagents(true);
         let first_text = first_frame.applied_text(OperatingMode::Auto, true);
         let second_frame = super::ChannelFrame::with_prior(
@@ -1583,7 +1611,10 @@ mod tests {
         assert!(!overlay.view()[4].content.contains("Harness channel"));
         // Completed subagent prompt argument is elided while keeping role intact.
         let projected = &overlay.view()[1].tool_calls[0].arguments;
-        assert!(projected.contains("completed subagent brief elided"), "{projected}");
+        assert!(
+            projected.contains("completed subagent brief elided"),
+            "{projected}"
+        );
         assert!(projected.contains("Audit callers"), "{projected}");
         assert!(!projected.contains("Investigate every caller"));
         drop(overlay);
@@ -1632,7 +1663,11 @@ mod tests {
                     arguments: serde_json::json!({"code": fail_code}).to_string(),
                 }],
             ),
-            ProviderMessage::tool("codemode", "f1", "codemode failed after 0 tool call(s).\nError: syntax"),
+            ProviderMessage::tool(
+                "codemode",
+                "f1",
+                "codemode failed after 0 tool call(s).\nError: syntax",
+            ),
             ProviderMessage::assistant(
                 "",
                 vec![ProviderToolCall {

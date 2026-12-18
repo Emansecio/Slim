@@ -119,27 +119,6 @@ fn torn_tail_is_quarantined_and_truncated_on_open() {
 }
 
 #[test]
-fn open_no_repair_rejects_torn_tail_and_leaves_bytes() {
-    let dir = temp_dir("torn-norep");
-    let path = dir.join("s.jsonl");
-    write_raw(
-        &path,
-        &format!(
-            "{}\n{}\n{{\"type\":\"entry\",\"seq\":1",
-            header_line("s"),
-            entry_line(0, "e0")
-        ),
-    );
-    let before = fs::read(&path).expect("read");
-
-    let error = expect_io_error(JsonlRepo::open_no_repair(&path), "torn tail rejected");
-    assert_eq!(error.kind(), ErrorKind::InvalidData);
-    assert!(error.to_string().contains("torn tail"));
-    assert_eq!(fs::read(&path).expect("read"), before);
-    assert!(!path.with_file_name("s.jsonl.quarantine").exists());
-}
-
-#[test]
 fn missing_trailing_newline_is_repaired_on_open() {
     let dir = temp_dir("nosep");
     let path = dir.join("s.jsonl");
@@ -156,18 +135,6 @@ fn missing_trailing_newline_is_repaired_on_open() {
     drop(repo);
     let reopened = JsonlRepo::open(&path).expect("reopen");
     assert_eq!(reopened.records().len(), 2);
-}
-
-#[test]
-fn open_no_repair_rejects_missing_separator() {
-    let dir = temp_dir("nosep-norep");
-    let path = dir.join("s.jsonl");
-    write_raw(
-        &path,
-        &format!("{}\n{}", header_line("s"), entry_line(0, "e0")),
-    );
-    let error = expect_io_error(JsonlRepo::open_no_repair(&path), "separator required");
-    assert!(error.to_string().contains("missing a separator"));
 }
 
 #[test]
@@ -189,30 +156,6 @@ fn invalid_complete_line_mid_file_fails_without_quarantine() {
     // No repair may run for a syntactically complete corrupt line.
     assert_eq!(fs::read(&path).expect("read"), before);
     assert!(!path.with_file_name("s.jsonl.quarantine").exists());
-}
-
-#[test]
-fn duplicate_session_header_is_rejected() {
-    let dir = temp_dir("duphead");
-    let path = dir.join("s.jsonl");
-    write_raw(
-        &path,
-        &format!("{}\n{}\n", header_line("s"), header_line("s2")),
-    );
-    let error = expect_io_error(JsonlRepo::open(&path), "duplicate header");
-    assert!(error.to_string().contains("duplicate session header"));
-}
-
-#[test]
-fn record_before_header_is_rejected() {
-    let dir = temp_dir("nohead");
-    let path = dir.join("s.jsonl");
-    write_raw(
-        &path,
-        &format!("{}\n{}\n", entry_line(0, "e0"), header_line("s")),
-    );
-    let error = expect_io_error(JsonlRepo::open(&path), "record first");
-    assert!(error.to_string().contains("record before session header"));
 }
 
 #[test]
@@ -277,32 +220,6 @@ fn sequence_at_u64_max_fails_closed() {
     assert!(error.to_string().contains("overflowed"));
     let error = repo.append(entry(0)).expect_err("append must fail");
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
-}
-
-#[test]
-fn empty_file_has_no_header() {
-    let dir = temp_dir("empty");
-    let path = dir.join("s.jsonl");
-    write_raw(&path, "");
-    let error = expect_io_error(JsonlRepo::open(&path), "empty file");
-    assert!(error.to_string().contains("missing session header"));
-}
-
-/// Documents the current recovery boundary: a torn header cannot be
-/// quarantined because there is no validated session identity to repair
-/// against. `parse` flags a torn tail, but `open` checks the missing header
-/// first — the file fails closed with no quarantine sidecar.
-#[test]
-fn torn_header_line_fails_without_quarantine() {
-    let dir = temp_dir("tornhead");
-    let path = dir.join("s.jsonl");
-    write_raw(&path, r#"{"type":"session","schema_vers"#);
-    let error = expect_io_error(JsonlRepo::open(&path), "torn header");
-    assert!(error.to_string().contains("missing session header"));
-    assert!(
-        !path.with_file_name("s.jsonl.quarantine").exists(),
-        "no quarantine when the header itself is torn"
-    );
 }
 
 #[test]
@@ -387,76 +304,6 @@ fn non_numeric_and_out_of_range_seq_is_rejected() {
 }
 
 #[test]
-fn operation_terminal_before_start_is_rejected() {
-    let dir = temp_dir("termfirst");
-    let path = dir.join("s.jsonl");
-    write_raw(
-        &path,
-        &format!(
-            "{}\n{}\n{}\n",
-            header_line("s"),
-            entry_line(0, "e0"),
-            operation_line(1, "op-9", json!({"kind": "finished", "outcome": "success"}))
-        ),
-    );
-    let error = expect_io_error(JsonlRepo::open(&path), "terminal before start");
-    assert!(error.to_string().contains("terminal before start"));
-}
-
-#[test]
-fn operation_started_twice_is_rejected() {
-    let dir = temp_dir("dblstart");
-    let path = dir.join("s.jsonl");
-    write_raw(
-        &path,
-        &format!(
-            "{}\n{}\n{}\n{}\n",
-            header_line("s"),
-            entry_line(0, "e0"),
-            operation_line(
-                1,
-                "op-9",
-                json!({"kind": "started", "input_entry_id": "e0"})
-            ),
-            operation_line(
-                2,
-                "op-9",
-                json!({"kind": "queue_intent", "input_entry_id": null})
-            )
-        ),
-    );
-    let error = expect_io_error(JsonlRepo::open(&path), "double start");
-    assert!(error.to_string().contains("started more than once"));
-}
-
-#[test]
-fn operation_restarted_after_terminal_is_rejected() {
-    let dir = temp_dir("reopenterm");
-    let path = dir.join("s.jsonl");
-    write_raw(
-        &path,
-        &format!(
-            "{}\n{}\n{}\n{}\n{}\n",
-            header_line("s"),
-            entry_line(0, "e0"),
-            operation_line(
-                1,
-                "op-9",
-                json!({"kind": "started", "input_entry_id": "e0"})
-            ),
-            operation_line(2, "op-9", json!({"kind": "finished", "outcome": "success"})),
-            operation_line(
-                3,
-                "op-9",
-                json!({"kind": "started", "input_entry_id": "e0"})
-            )
-        ),
-    );
-    let error = expect_io_error(JsonlRepo::open(&path), "restart after terminal");
-    assert!(error.to_string().contains("started after terminal"));
-}
-
-#[test]
 fn quarantine_suffix_increments_on_collision() {
     let dir = temp_dir("quarcollide");
     let path = dir.join("s.jsonl");
@@ -520,4 +367,106 @@ fn open_no_repair_expected_detects_post_preflight_mutation() {
     drop(snapshot);
     JsonlRepo::open_no_repair_expected(&path, &header("s"), &live_records)
         .expect("matching preflight opens");
+}
+
+/// `open_no_repair` never rewrites the file: an unrepairable tail keeps its
+/// bytes and gets no quarantine sidecar.
+#[test]
+fn open_no_repair_rejects_unrepairable_files_without_mutation() {
+    for (label, body, fragment) in [
+        (
+            "torn",
+            format!(
+                "{}\n{}\n{{\"type\":\"entry\",\"seq\":1",
+                header_line("s"),
+                entry_line(0, "e0")
+            ),
+            "torn tail",
+        ),
+        (
+            "nosep",
+            format!("{}\n{}", header_line("s"), entry_line(0, "e0")),
+            "missing a separator",
+        ),
+    ] {
+        let dir = temp_dir(label);
+        let path = dir.join("s.jsonl");
+        write_raw(&path, &body);
+        let before = fs::read(&path).expect("read");
+        let error = expect_io_error(JsonlRepo::open_no_repair(&path), label);
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{label}");
+        assert!(error.to_string().contains(fragment), "{label}: {error}");
+        assert_eq!(fs::read(&path).expect("read"), before, "{label}");
+        assert!(
+            !path.with_file_name("s.jsonl.quarantine").exists(),
+            "{label}: a file with no validated header is never quarantined"
+        );
+    }
+}
+
+/// Structural violations fail closed with the parser's own reason. Nothing is
+/// quarantined: repair only applies to a torn tail under a valid header.
+#[test]
+fn structural_violations_are_rejected_with_their_reason() {
+    for (label, body, fragment) in [
+        ("empty", String::new(), "missing session header"),
+        (
+            "tornhead",
+            r#"{"type":"session","schema_vers"#.to_owned(),
+            "missing session header",
+        ),
+        (
+            "duphead",
+            format!("{}\n{}\n", header_line("s"), header_line("s2")),
+            "duplicate session header",
+        ),
+        (
+            "nohead",
+            format!("{}\n{}\n", entry_line(0, "e0"), header_line("s")),
+            "record before session header",
+        ),
+        (
+            "termfirst",
+            format!(
+                "{}\n{}\n{}\n",
+                header_line("s"),
+                entry_line(0, "e0"),
+                operation_line(1, "op-9", json!({"kind": "finished", "outcome": "success"}))
+            ),
+            "terminal before start",
+        ),
+        (
+            "dblstart",
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                header_line("s"),
+                entry_line(0, "e0"),
+                operation_line(1, "op-9", json!({"kind": "started", "input_entry_id": "e0"})),
+                operation_line(2, "op-9", json!({"kind": "queue_intent", "input_entry_id": null}))
+            ),
+            "started more than once",
+        ),
+        (
+            "reopenterm",
+            format!(
+                "{}\n{}\n{}\n{}\n{}\n",
+                header_line("s"),
+                entry_line(0, "e0"),
+                operation_line(1, "op-9", json!({"kind": "started", "input_entry_id": "e0"})),
+                operation_line(2, "op-9", json!({"kind": "finished", "outcome": "success"})),
+                operation_line(3, "op-9", json!({"kind": "started", "input_entry_id": "e0"}))
+            ),
+            "started after terminal",
+        ),
+    ] {
+        let dir = temp_dir(label);
+        let path = dir.join("s.jsonl");
+        write_raw(&path, &body);
+        let error = expect_io_error(JsonlRepo::open(&path), label);
+        assert!(error.to_string().contains(fragment), "{label}: {error}");
+        assert!(
+            !path.with_file_name("s.jsonl.quarantine").exists(),
+            "{label}: no quarantine without a torn tail"
+        );
+    }
 }

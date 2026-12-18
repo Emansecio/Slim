@@ -51,8 +51,8 @@ pub(crate) fn prewarm_worker_cell() {
     engine::prewarm_worker_cell();
 }
 
-pub(crate) fn prewarm_worker_cell_with_flags(code_intel_enabled: bool, subagents_enabled: bool) {
-    let natives = native_names_for(code_intel_enabled, subagents_enabled, true);
+pub(crate) fn prewarm_worker_cell_with_flags(subagents_enabled: bool) {
+    let natives = native_names_for(subagents_enabled, true);
     engine::prewarm_worker_cell_with_natives(natives);
 }
 
@@ -106,7 +106,6 @@ pub(crate) async fn run_readonly_speculative_cell(
     arguments: String,
     max_read_calls: usize,
     tools: ToolRegistry,
-    code_intel: Option<Arc<dyn CodeIntelligence>>,
     subagents_enabled: bool,
     spec_cancel: CancellationToken,
     sensitive_values: Vec<String>,
@@ -118,7 +117,6 @@ pub(crate) async fn run_readonly_speculative_cell(
         arguments,
         max_read_calls,
         tools,
-        code_intel,
         subagents_enabled,
         spec_cancel,
         sensitive_values,
@@ -137,7 +135,6 @@ pub(crate) async fn run_readonly_speculative_cell_with_context(
     arguments: String,
     max_read_calls: usize,
     tools: ToolRegistry,
-    code_intel: Option<Arc<dyn CodeIntelligence>>,
     subagents_enabled: bool,
     spec_cancel: CancellationToken,
     sensitive_values: Vec<String>,
@@ -147,7 +144,6 @@ pub(crate) async fn run_readonly_speculative_cell_with_context(
         return None;
     }
     let mut rt = Runtime::new_with_tools(tools);
-    rt.code_intel = code_intel;
     rt.artifact_store = ctx.artifact_store;
     rt.restored_artifact_ids = ctx.known_artifact_ids;
     rt.cancellation = Some(spec_cancel.clone());
@@ -234,23 +230,23 @@ pub(super) fn batch_code_enabled() -> bool {
 const MCP_SERIAL_READ_PARALLEL: usize = 4;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CellProfile {
-    McpSerial { speculative: bool },
+    McpSerial {
+        speculative: bool,
+    },
     FullCode,
     /// Stage 2 speculative read-only CodeMode cell: enforces `allow_mutation = false`
     /// in Rust while reusing the exact same JS `WarmCell` native list as `FullCode`
     /// so speculative and normal turns share the warm QuickJS Context with 0 rebuilds.
-    SpeculativeCode { subagents_enabled: bool },
+    SpeculativeCode {
+        subagents_enabled: bool,
+    },
     HybridBatch {
         allow_mutation: bool,
         speculative: bool,
     },
 }
 
-const CODE_DESCRIPTION_CODE_INTEL: &str = " `slim.code_intel`: definition/references/hover need path+line+column; symbol needs path|query.";
-
 const CODE_DESCRIPTION_CONCURRENCY_LOCAL: &str = " `Promise.all` runs <=12 reads/glob/git/readonly-shell + disjoint writes/patches. `finish(ans)` ends turn; `store`/`load` 512KiB.";
-
-const CODE_DESCRIPTION_CONCURRENCY_CODE_INTEL: &str = " `Promise.all` runs <=12 reads/glob/git/code_intel/readonly-shell + disjoint writes/patches. `finish(ans)` ends turn; `store`/`load` 512KiB.";
 
 const CODE_DESCRIPTION_MCP: &str = " MCP (readonly parallel):";
 
@@ -261,12 +257,8 @@ const CODE_HELPERS_BASE: &str = "declare function finish(a:string):void; // glob
 const CODE_HELPERS_MCP: &str = "declare function describeTool(n:string):any; // sync discovery: searchTools(q,{limit?,server?}?),describeTool(n),listServers() — then call await tools.call('mcp.s.t',a?) in same cell";
 
 /// Memoized `codemode` tool definitions built lazily per slot: `[0]` = Auto,
-/// `[1..9]` = Code indexed by `(code_intel << 2) | (mcp << 1) | subagents`.
-static CODEMODE_DEFINITIONS: [OnceLock<Value>; 9] = [
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
+/// `[1..4]` = Code indexed by `(mcp << 1) | subagents`.
+static CODEMODE_DEFINITIONS: [OnceLock<Value>; 5] = [
     OnceLock::new(),
     OnceLock::new(),
     OnceLock::new(),
@@ -274,16 +266,11 @@ static CODEMODE_DEFINITIONS: [OnceLock<Value>; 9] = [
     OnceLock::new(),
 ];
 
-/// `slim` definitions indexed by `(code_intel << 1) | subagents`, built lazily per slot.
-static NATIVE_DEFINITIONS: [OnceLock<Vec<Value>>; 4] = [
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-];
+/// `slim` definitions indexed by `subagents`, built lazily per slot.
+static NATIVE_DEFINITIONS: [OnceLock<Vec<Value>>; 2] = [OnceLock::new(), OnceLock::new()];
 
-/// Read-only `slim` definitions for `batch_code` under `Plan`/`ReadOnly` indexed by `code_intel`.
-static NATIVE_READONLY_DEFINITIONS: [OnceLock<Vec<Value>>; 2] = [OnceLock::new(), OnceLock::new()];
+/// Read-only `slim` definitions for `batch_code` under `Plan`/`ReadOnly`.
+static NATIVE_READONLY_DEFINITIONS: OnceLock<Vec<Value>> = OnceLock::new();
 
 const NATIVES_RW_BASE: &[&str] = &[
     "read", "list", "search", "write", "patch", "shell", "glob", "git",
@@ -300,45 +287,16 @@ const NATIVES_RW_SUB: &[&str] = &[
     "subagent",
     "subagent_control",
 ];
-const NATIVES_RW_CI: &[&str] = &[
-    "read",
-    "list",
-    "search",
-    "write",
-    "patch",
-    "shell",
-    "code_intel",
-    "glob",
-    "git",
-];
-const NATIVES_RW_CI_SUB: &[&str] = &[
-    "read",
-    "list",
-    "search",
-    "write",
-    "patch",
-    "shell",
-    "code_intel",
-    "glob",
-    "git",
-    "subagent",
-    "subagent_control",
-];
 const NATIVES_RO_BASE: &[&str] = &["read", "list", "search", "glob", "git"];
 
-fn native_names_for(
-    code_intel_enabled: bool,
-    subagents_enabled: bool,
-    allow_mutation: bool,
-) -> &'static [&'static str] {
+fn native_names_for(subagents_enabled: bool, allow_mutation: bool) -> &'static [&'static str] {
     if !allow_mutation {
         return NATIVES_RO_BASE;
     }
-    match (code_intel_enabled, subagents_enabled) {
-        (false, false) => NATIVES_RW_BASE,
-        (false, true) => NATIVES_RW_SUB,
-        (true, false) => NATIVES_RW_CI,
-        (true, true) => NATIVES_RW_CI_SUB,
+    if subagents_enabled {
+        NATIVES_RW_SUB
+    } else {
+        NATIVES_RW_BASE
     }
 }
 
@@ -419,9 +377,7 @@ impl SessionReadCache {
     fn unwritten_since(&self, start: LocalWriteCursor, deps: &[PathBuf]) -> bool {
         match (start, &self.local_writes) {
             (None, None) => true,
-            (Some((id, generation)), Some((daemon, _)))
-                if Arc::as_ptr(daemon) as usize == id =>
-            {
+            (Some((id, generation)), Some((daemon, _))) if Arc::as_ptr(daemon) as usize == id => {
                 matches!(
                     daemon.local_writes_since(generation).0,
                     Some(paths) if !paths.iter().any(|p| deps.contains(p))
@@ -491,7 +447,13 @@ impl SessionReadCache {
             } else {
                 workspace_rev
             };
-            self.insert(key, entry.rev, entry.path_scoped, entry.deps, entry.finished);
+            self.insert(
+                key,
+                entry.rev,
+                entry.path_scoped,
+                entry.deps,
+                entry.finished,
+            );
         }
     }
 
@@ -500,9 +462,8 @@ impl SessionReadCache {
             self.entries.clear();
             return;
         }
-        self.entries.retain(|_, entry| {
-            entry.path_scoped && !entry.deps.iter().any(|d| paths.contains(d))
-        });
+        self.entries
+            .retain(|_, entry| entry.path_scoped && !entry.deps.iter().any(|d| paths.contains(d)));
     }
 
     fn clear(&mut self) {
@@ -572,39 +533,31 @@ impl CodeMode {
     }
 }
 
-pub(super) fn definition(mode: crate::OperatingMode, code_intel_enabled: bool) -> Value {
-    definition_for(mode, code_intel_enabled, true)
+pub(super) fn definition(mode: crate::OperatingMode) -> Value {
+    definition_for(mode, true)
 }
 
-pub(super) fn definition_for(
-    mode: crate::OperatingMode,
-    code_intel_enabled: bool,
-    mcp_enabled: bool,
-) -> Value {
-    definition_for_with_subagents(mode, code_intel_enabled, mcp_enabled, false)
+pub(super) fn definition_for(mode: crate::OperatingMode, mcp_enabled: bool) -> Value {
+    definition_for_with_subagents(mode, mcp_enabled, false)
 }
 
 pub(super) fn definition_for_with_subagents(
     mode: crate::OperatingMode,
-    code_intel_enabled: bool,
     mcp_enabled: bool,
     subagents_enabled: bool,
 ) -> Value {
     let idx = if mode == crate::OperatingMode::Code {
-        1 + ((usize::from(code_intel_enabled) << 2)
-            | (usize::from(mcp_enabled) << 1)
-            | usize::from(subagents_enabled))
+        1 + ((usize::from(mcp_enabled) << 1) | usize::from(subagents_enabled))
     } else {
         0
     };
     CODEMODE_DEFINITIONS[idx]
         .get_or_init(|| {
             if idx == 0 {
-                build_codemode_definition(crate::OperatingMode::Auto, false, false, false)
+                build_codemode_definition(crate::OperatingMode::Auto, false, false)
             } else {
                 build_codemode_definition(
                     crate::OperatingMode::Code,
-                    code_intel_enabled,
                     mcp_enabled,
                     subagents_enabled,
                 )
@@ -615,28 +568,20 @@ pub(super) fn definition_for_with_subagents(
 
 fn build_codemode_definition(
     mode: crate::OperatingMode,
-    code_intel_enabled: bool,
     mcp_enabled: bool,
     subagents_enabled: bool,
 ) -> Value {
     let description = if mode == crate::OperatingMode::Code {
         let mut prose = String::from(CODE_DESCRIPTION_BASE);
-        if code_intel_enabled {
-            prose.push_str(CODE_DESCRIPTION_CODE_INTEL);
-            prose.push_str(CODE_DESCRIPTION_CONCURRENCY_CODE_INTEL);
-        } else {
             prose.push_str(CODE_DESCRIPTION_CONCURRENCY_LOCAL);
-        }
         if mcp_enabled {
             prose.push_str(CODE_DESCRIPTION_MCP);
         }
         if subagents_enabled {
             prose.push_str(CODE_DESCRIPTION_SUBAGENTS);
         }
-        let decls = typescript::declarations_compact(
-            "slim",
-            native_definitions_for(code_intel_enabled, subagents_enabled),
-        );
+        let decls =
+            typescript::declarations_compact("slim", native_definitions_for(subagents_enabled));
         let helpers_block = concat!(
             "shorthand: read(p,o?)|list(p,o?)|glob(pat,o?)|search(q,o?)|shell(cmd,o?)|git(op,o?); ",
             "readMany(paths:(string|object)[],o?):Record<string,string|ReadObj>;",
@@ -652,9 +597,7 @@ fn build_codemode_definition(
                 "{prose}\n```ts\n{decls}\n// +slim: {helpers_block}\n{CODE_HELPERS_MCP}\n{CODE_HELPERS_BASE}\n```"
             )
         } else {
-            format!(
-                "{prose}\n```ts\n{decls}\n// +slim: {helpers_block}\n{CODE_HELPERS_BASE}\n```"
-            )
+            format!("{prose}\n```ts\n{decls}\n// +slim: {helpers_block}\n{CODE_HELPERS_BASE}\n```")
         }
     } else {
         AUTO_DESCRIPTION.to_owned()
@@ -674,14 +617,9 @@ fn build_codemode_definition(
 /// Compact Auto/Plan hybrid batching tool: lets the model combine multiple
 /// native workspace reads/graph queries/disjoint edits in 1 turn with compact
 /// helper signatures & return shapes without repeating full native schemas.
-pub(super) fn batch_code_definition(code_intel_enabled: bool) -> Value {
-    let ci = if code_intel_enabled {
-        ", code_intel(a)"
-    } else {
-        ""
-    };
+pub(super) fn batch_code_definition() -> Value {
     let description = format!(
-        "Parallel async JS batch for multi-file inspection/disjoint edits in 1 turn. slim.*: read(p,o?), readMany(paths,o?)->Record<path,string|ReadObj>, outlineMany(paths|{{glob,path?,limit?}},o?)->Record<path,Sym[]>, grepIndex(q|q[],{{path?,case_insensitive?,max_hits?,context_lines?}})->{{matches:[{{query,path,line,text,context?}}],truncated}}, graph({{op,symbol?,path?,depth?,limit?}}), stat(paths)->Record<path,{{exists,is_file,is_dir,bytes,lines,modified_ms}}>, list(p,o?), search(q,o?), glob(pat,o?)->{{files,truncated}}, git(op,o?){ci}; writable: write, patch, patchMany(specs,{{atomic?}})->string[], atomic(fn), shell(cmd,o?). Globals: lines,grepText,diffText,parseJsonSafe,chunk,unique,store,load. Filter in JS; return compact summary."
+        "Parallel async JS batch for multi-file inspection/disjoint edits in 1 turn. slim.*: read(p,o?), readMany(paths,o?)->Record<path,string|ReadObj>, outlineMany(paths|{{glob,path?,limit?}},o?)->Record<path,Sym[]>, grepIndex(q|q[],{{path?,case_insensitive?,max_hits?,context_lines?}})->{{matches:[{{query,path,line,text,context?}}],truncated}}, graph({{op,symbol?,path?,depth?,limit?}}), stat(paths)->Record<path,{{exists,is_file,is_dir,bytes,lines,modified_ms}}>, list(p,o?), search(q,o?), glob(pat,o?)->{{files,truncated}}, git(op,o?); writable: write, patch, patchMany(specs,{{atomic?}})->string[], atomic(fn), shell(cmd,o?). Globals: lines,grepText,diffText,parseJsonSafe,chunk,unique,store,load. Filter in JS; return compact summary."
     );
     json!({
         "name": "batch_code",
@@ -696,32 +634,22 @@ pub(super) fn batch_code_definition(code_intel_enabled: bool) -> Value {
 }
 
 /// The native tools a Code-mode program reaches as `slim.<name>`.
-pub(super) fn native_definitions_for(
-    code_intel_enabled: bool,
-    subagents_enabled: bool,
-) -> &'static [Value] {
-    let idx = (usize::from(code_intel_enabled) << 1) | usize::from(subagents_enabled);
-    NATIVE_DEFINITIONS[idx].get_or_init(|| {
-        build_native_definitions(code_intel_enabled, subagents_enabled, true)
-    })
+pub(super) fn native_definitions_for(subagents_enabled: bool) -> &'static [Value] {
+    NATIVE_DEFINITIONS[usize::from(subagents_enabled)]
+        .get_or_init(|| build_native_definitions(subagents_enabled, true))
 }
 
-fn native_readonly_definitions_for(code_intel_enabled: bool) -> &'static [Value] {
-    NATIVE_READONLY_DEFINITIONS[usize::from(code_intel_enabled)]
-        .get_or_init(|| build_native_definitions(code_intel_enabled, false, false))
+fn native_readonly_definitions_for() -> &'static [Value] {
+    NATIVE_READONLY_DEFINITIONS.get_or_init(|| build_native_definitions(false, false))
 }
 
 #[cfg(test)]
-fn native_definitions(code_intel_enabled: bool) -> &'static [Value] {
-    native_definitions_for(code_intel_enabled, false)
+fn native_definitions(subagents_enabled: bool) -> &'static [Value] {
+    native_definitions_for(subagents_enabled)
 }
 
 /// As Auto advertises them, without what a program cannot use.
-fn build_native_definitions(
-    code_intel_enabled: bool,
-    subagents_enabled: bool,
-    allow_mutation: bool,
-) -> Vec<Value> {
+fn build_native_definitions(subagents_enabled: bool, allow_mutation: bool) -> Vec<Value> {
     let mode = if allow_mutation {
         crate::OperatingMode::Code
     } else {
@@ -732,14 +660,11 @@ fn build_native_definitions(
         .as_ref()
         .to_vec();
     crate::tools::compact_provider_definitions(&mut definitions);
-    definitions.retain(|definition| code_intel_enabled || definition["name"] != "code_intel");
     for definition in &mut definitions {
         let name = definition["name"].as_str().unwrap_or_default().to_owned();
         match name.as_str() {
             "read" => {
-                if let Some(properties) =
-                    definition["input_schema"]["properties"].as_object_mut()
-                {
+                if let Some(properties) = definition["input_schema"]["properties"].as_object_mut() {
                     properties.insert("structured".into(), json!({"type": "boolean"}));
                 }
                 definition["return_type"] = json!(
@@ -747,9 +672,7 @@ fn build_native_definitions(
                 );
             }
             "shell" => {
-                if let Some(properties) =
-                    definition["input_schema"]["properties"].as_object_mut()
-                {
+                if let Some(properties) = definition["input_schema"]["properties"].as_object_mut() {
                     for argument in UNSUPPORTED_SHELL_ARGUMENTS {
                         properties.remove(argument);
                     }
@@ -765,9 +688,7 @@ fn build_native_definitions(
                 // In Code mode, programs chain `await slim.shell(...)` directly;
                 // omit `then_run` (and dead `rollback_on_check_fail`) from
                 // advertised TS signatures while keeping runtime `then_run.final` refusal.
-                if let Some(properties) =
-                    definition["input_schema"]["properties"].as_object_mut()
-                {
+                if let Some(properties) = definition["input_schema"]["properties"].as_object_mut() {
                     properties.remove("then_run");
                     if name == "patch" {
                         properties.remove("rollback_on_check_fail");
@@ -783,9 +704,7 @@ fn build_native_definitions(
                 }
             }
             "search" => {
-                if let Some(properties) =
-                    definition["input_schema"]["properties"].as_object_mut()
-                {
+                if let Some(properties) = definition["input_schema"]["properties"].as_object_mut() {
                     properties.insert("structured".into(), json!({"type": "boolean"}));
                 }
                 definition["return_type"] = json!(
@@ -793,9 +712,7 @@ fn build_native_definitions(
                 );
             }
             "list" => {
-                if let Some(properties) =
-                    definition["input_schema"]["properties"].as_object_mut()
-                {
+                if let Some(properties) = definition["input_schema"]["properties"].as_object_mut() {
                     properties.insert("structured".into(), json!({"type": "boolean"}));
                 }
                 definition["return_type"] = json!(
@@ -930,15 +847,10 @@ impl Runtime {
         backups: Vec<(PathBuf, AtomicBackup)>,
         cwd: &Path,
     ) -> (Vec<String>, Vec<String>) {
-        if !self.pending_lsp_syncs.is_empty() {
-            self.drain_pending_lsp_syncs().await;
-        }
         let reversed: Vec<(PathBuf, AtomicBackup)> = backups.into_iter().rev().collect();
         let cwd_buf = cwd.to_path_buf();
-        let (reversed, rolled_back, restored_paths, notif_slots, errors) =
-            tokio::task::spawn_blocking(move || {
+        let (reversed, rolled_back, notif_slots, errors) = tokio::task::spawn_blocking(move || {
                 let mut rolled_back = Vec::new();
-                let mut restored_paths = Vec::with_capacity(reversed.len());
                 let mut notif_slots: Vec<(usize, bool)> = Vec::with_capacity(reversed.len());
                 let mut errors = Vec::new();
                 for (idx, (path, original)) in reversed.iter().enumerate() {
@@ -972,18 +884,14 @@ impl Runtime {
                         if !rolled_back.iter().any(|existing| existing == &label) {
                             rolled_back.push(label);
                         }
-                        if !restored_paths.contains(path) {
-                            restored_paths.push(path.clone());
                             notif_slots.push((idx, has_bytes));
                         }
                     }
-                }
-                (reversed, rolled_back, restored_paths, notif_slots, errors)
+            (reversed, rolled_back, notif_slots, errors)
             })
             .await
             .unwrap_or_else(|err| {
                 (
-                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -1001,24 +909,8 @@ impl Runtime {
                 Some((path.clone(), bytes))
             })
             .collect();
-        self.tools.notify_external_paths_changed(cwd, &notifications);
-        self.edited.remove_paths(&restored_paths);
-        if let Some(code_intel) = self.code_intel.clone() {
-            let sync = async {
-                for path in &restored_paths {
-                    code_intel.notify_file_changed(cwd, path, None).await;
-                }
-            };
-            if let Some(cancel) = &self.cancellation {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {},
-                    _ = sync => {},
-                }
-            } else {
-                sync.await;
-            }
-        }
+        self.tools
+            .notify_external_paths_changed(cwd, &notifications);
         (rolled_back, errors)
     }
 
@@ -1204,9 +1096,11 @@ impl Runtime {
                     {
                         self.codemode.remaining_calls -= cm.used_calls;
                         self.codemode.used_calls += cm.used_calls;
-                        self.codemode
-                            .session_read_cache
-                            .merge_from(cm.cache, self.codemode.global_rev, rev_after);
+                        self.codemode.session_read_cache.merge_from(
+                            cm.cache,
+                            self.codemode.global_rev,
+                            rev_after,
+                        );
                         let spec_prefix = "__spec__:__spec__:";
                         let real_prefix =
                             format!("{}:{}:", invocation.batch_id, invocation.call_id);
@@ -1293,8 +1187,7 @@ impl Runtime {
                                         fingerprint,
                                         result,
                                     } => {
-                                        let new_id =
-                                            step_id.replacen(spec_prefix, &real_prefix, 1);
+                                        let new_id = step_id.replacen(spec_prefix, &real_prefix, 1);
                                         let observations = gov.observe_codemode_glob(
                                             invocation.batch_id,
                                             &new_id,
@@ -1308,8 +1201,7 @@ impl Runtime {
                                         prepared,
                                         outcome,
                                     } => {
-                                        let new_id =
-                                            step_id.replacen(spec_prefix, &real_prefix, 1);
+                                        let new_id = step_id.replacen(spec_prefix, &real_prefix, 1);
                                         let (pending, mut observations) = gov
                                             .observe_before_identified(
                                                 &prepared,
@@ -1336,7 +1228,9 @@ impl Runtime {
         let outcome = if let Some(hit) = speculative_outcome {
             hit
         } else if let Some(profile) = profile {
-            self.run_codemode_with_governor(mode, profile, cwd, invocation, &mut seq, wall, governor)
+            self.run_codemode_with_governor(
+                mode, profile, cwd, invocation, &mut seq, wall, governor,
+            )
                 .await?
         } else if is_batch_code {
             Err("batch_code is disabled in this session".into())
@@ -1485,7 +1379,12 @@ impl Runtime {
         }
         let args: Arguments = match serde_json::from_str(invocation.arguments) {
             Ok(args) => args,
-            Err(error) => return Ok(Err(format!("invalid {} arguments: {error}", invocation.name))),
+            Err(error) => {
+                return Ok(Err(format!(
+                    "invalid {} arguments: {error}",
+                    invocation.name
+                )))
+            }
         };
         if args.code.trim().is_empty() || args.code.len() > MAX_CODE_BYTES {
             return Ok(Err("code must contain 1-65536 bytes".into()));
@@ -1507,10 +1406,6 @@ impl Runtime {
                 &mut fallback_governor
             }
         };
-        let code_intel_supported = self
-            .code_intel
-            .as_ref()
-            .is_some_and(|backend| backend.supports_workspace(cwd));
         let (natives, native_slice, allow_mutation, speculative, parallel_limit): (
             &'static [Value],
             &'static [&'static str],
@@ -1521,16 +1416,16 @@ impl Runtime {
             CellProfile::FullCode => {
                 let subagents_enabled = self.subagent_depth == 0 && self.subagents.is_some();
                 (
-                    native_definitions_for(code_intel_supported, subagents_enabled),
-                    native_names_for(code_intel_supported, subagents_enabled, true),
+                    native_definitions_for(subagents_enabled),
+                    native_names_for(subagents_enabled, true),
                     true,
                     false,
                     dispatch::MAX_PARALLEL_CALLS,
                 )
             }
             CellProfile::SpeculativeCode { subagents_enabled } => (
-                native_definitions_for(code_intel_supported, subagents_enabled),
-                native_names_for(code_intel_supported, subagents_enabled, true),
+                native_definitions_for(subagents_enabled),
+                native_names_for(subagents_enabled, true),
                 false,
                 true,
                 dispatch::MAX_PARALLEL_CALLS,
@@ -1540,13 +1435,13 @@ impl Runtime {
                 speculative,
             } => {
                 let defs = if allow_mutation {
-                    native_definitions_for(code_intel_supported, false)
+                    native_definitions_for(false)
                 } else {
-                    native_readonly_definitions_for(code_intel_supported)
+                    native_readonly_definitions_for()
                 };
                 (
                     defs,
-                    native_names_for(code_intel_supported, false, allow_mutation),
+                    native_names_for(false, allow_mutation),
                     allow_mutation,
                     speculative,
                     dispatch::MAX_PARALLEL_CALLS,
@@ -1604,7 +1499,6 @@ impl Runtime {
             calls: Scheduler::new(
                 dispatch::CallEnv {
                     tools: self.tools.clone(),
-                    code_intel: self.code_intel.clone(),
                     daemon: scope.daemon.clone(),
                     cell: cell.cancellation.clone(),
                     run: run.clone(),
@@ -1760,7 +1654,8 @@ impl Runtime {
             },
         }
         let cell_cancel_tok = cell.cancellation.clone();
-        let deadline_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(cell.deadline));
+        let deadline_sleep =
+            tokio::time::sleep_until(tokio::time::Instant::from_std(cell.deadline));
         let cell_cancelled = cell_cancel_tok.cancelled();
         let run_cancelled = run.cancelled();
         tokio::pin!(deadline_sleep, cell_cancelled, run_cancelled);
@@ -2170,10 +2065,14 @@ impl Runtime {
             }
             Command::BeginAtomic => {
                 if !scope.allow_mutation || scope.natives.is_empty() {
-                    return Ok(Err("slim.atomic() requires a writable workspace cell".into()));
+                    return Ok(Err(
+                        "slim.atomic() requires a writable workspace cell".into()
+                    ));
                 }
                 if state.atomic_tx.is_some() {
-                    return Ok(Err("nested slim.atomic() transactions are not supported".into()));
+                    return Ok(Err(
+                        "nested slim.atomic() transactions are not supported".into()
+                    ));
                 }
                 state.atomic_tx = Some(AtomicTx {
                     effect_start: state.applied_effects.len(),
@@ -2191,9 +2090,8 @@ impl Runtime {
                 self.drain_atomic_calls(scope, cell, state, seq, governor, false)
                     .await?;
                 if let Some(tx) = state.atomic_tx.take() {
-                    let (rolled_back, errors) = self
-                        .finish_atomic_rollback(state, tx, scope.cwd)
-                        .await;
+                    let (rolled_back, errors) =
+                        self.finish_atomic_rollback(state, tx, scope.cwd).await;
                     if errors.is_empty() {
                         Ok(json!({ "rolled_back": rolled_back }))
                     } else {
@@ -2236,8 +2134,7 @@ impl Runtime {
             let mut key_bytes = HashMap::with_capacity(values.len());
             let mut restored_len = 2usize;
             for (k, v) in &values {
-                let entry_len = store_entry_bytes(k, v)
-                    .ok_or_else(|| {
+                let entry_len = store_entry_bytes(k, v).ok_or_else(|| {
                         journal_error(
                             "stored session values exceed 512 KiB; remove values with store(key,null)",
                         )
@@ -2246,9 +2143,7 @@ impl Runtime {
                 key_bytes.insert(k.clone(), entry_len);
             }
             if restored_len > MAX_STATE_BYTES + 64 {
-                let exact = serde_json::to_vec(&values)
-                    .map_err(journal_error)?
-                    .len();
+                let exact = serde_json::to_vec(&values).map_err(journal_error)?.len();
                 if exact > MAX_STATE_BYTES {
                     return Err(journal_error(
                         "stored session values exceed 512 KiB; remove values with store(key,null)",
@@ -2320,9 +2215,7 @@ impl Runtime {
     pub(super) fn flush_codemode_store_sync(&self) -> Result<(), ProviderError> {
         if let Some(journal) = &self.app.run_journal {
             super::events::journal_io(|| {
-                lock_journal(journal)?
-                    .sync_barrier()
-                    .map_err(journal_error)
+                lock_journal(journal)?.sync_barrier().map_err(journal_error)
             })?;
         }
         Ok(())

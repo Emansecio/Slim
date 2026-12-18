@@ -2,7 +2,6 @@
 
 pub mod cache_db;
 pub mod checkpoint;
-pub mod codeintel;
 pub mod context;
 pub mod events;
 pub mod interaction;
@@ -17,15 +16,11 @@ pub mod redaction;
 pub mod runtime;
 pub mod session;
 pub mod skills;
-pub mod task;
 mod sync;
+pub mod task;
 pub mod tools;
 pub mod workspace_files;
 
-pub use codeintel::{
-    CodeIntelCompleteness, CodeIntelDiagnosticsQuery, CodeIntelMeta, CodeIntelOutcome,
-    CodeIntelPositionQuery, CodeIntelServerState, CodeIntelSymbolQuery, CodeIntelligence,
-};
 pub use events::{
     CausalAnomalyKind, CausalBoundaryKind, CausalConfidence, CausalProgressKind,
     CausalShadowAction, EventKind, ReasoningClassification, RequestKind, SessionEvent,

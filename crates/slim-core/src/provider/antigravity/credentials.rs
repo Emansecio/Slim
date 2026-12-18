@@ -2,13 +2,17 @@
 //! temporary login directory, staging into a per-account `--gemini-dir`, and
 //! OAuth2 refresh.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
 
 /// Public installed-application client ID matching `agy`'s consumer OAuth branch.
 pub const AGY_OAUTH_CLIENT_ID: &str = match option_env!("SLIM_AGY_OAUTH_CLIENT_ID") {
@@ -150,8 +154,9 @@ impl AgyAuthUrlParser {
             let rest = &search_buf[start..];
             if let Some(end_idx) = rest.find(|c: char| c.is_whitespace() || c == '\x1b') {
                 let raw = &rest[..end_idx];
-                let parsed = reqwest::Url::parse(raw)
-                    .map_err(|_| "Antigravity CLI returned an invalid authorization URL".to_owned())?;
+                let parsed = reqwest::Url::parse(raw).map_err(|_| {
+                    "Antigravity CLI returned an invalid authorization URL".to_owned()
+                })?;
                 let client_id = parsed
                     .query_pairs()
                     .find(|(k, _)| k == "client_id")
@@ -255,19 +260,26 @@ pub fn parse_agy_stored_credentials(value: &Value) -> Result<AgyCredential, Stri
     })
 }
 
-pub fn export_agy_credentials(gemini_dir: &Path) -> Result<AgyCredential, String> {
+pub fn export_agy_file_credentials(gemini_dir: &Path) -> Result<Option<AgyCredential>, String> {
     let direct = gemini_dir.join(TOKEN_REL_PATH);
     let file_path = if direct.is_file() {
         Some(direct)
     } else {
         find_oauth_token_file(gemini_dir)
     };
-    if let Some(path) = file_path {
+    let Some(path) = file_path else {
+        return Ok(None);
+    };
         let raw = std::fs::read_to_string(&path)
             .map_err(|_| "Antigravity CLI did not write a token file during sign-in".to_owned())?;
         let val: Value = serde_json::from_str(&raw)
             .map_err(|_| "Antigravity CLI token file is not valid JSON".to_owned())?;
-        return parse_agy_stored_credentials(&val);
+    parse_agy_stored_credentials(&val).map(Some)
+}
+
+pub fn export_agy_credentials(gemini_dir: &Path) -> Result<AgyCredential, String> {
+    if let Some(cred) = export_agy_file_credentials(gemini_dir)? {
+        return Ok(cred);
     }
     // agy 1.5.17 on macOS ignores SSH_TTY and persists the consumer grant in
     // the login keychain (`gemini` / `antigravity`, `go-keyring-base64:` JSON).
@@ -383,7 +395,9 @@ pub fn stage_agy_credentials(cred: &AgyCredential, gemini_dir: &Path) -> Result<
     })
 }
 
-/// Refreshes an expired `agy` consumer OAuth token via Google's token endpoint.
+/// Refreshes an expired `agy` consumer OAuth token via Google's token endpoint
+/// when OAuth client credentials are configured, or delegates to the managed
+/// `agy` CLI binary in an isolated environment otherwise.
 pub async fn refresh_agy_credentials(
     client: &Client,
     cred: &AgyCredential,
@@ -391,13 +405,10 @@ pub async fn refresh_agy_credentials(
     if cred.refresh.trim().is_empty() {
         return Err("Antigravity CLI credential has no refresh_token".into());
     }
-    let client_id = agy_oauth_client_id().ok_or_else(|| {
-        "Antigravity OAuth client id not configured; set SLIM_AGY_OAUTH_CLIENT_ID".to_owned()
-    })?;
-    let client_secret = agy_oauth_client_secret().ok_or_else(|| {
-        "Antigravity OAuth client secret not configured; set SLIM_AGY_OAUTH_CLIENT_SECRET"
-            .to_owned()
-    })?;
+    let (Some(client_id), Some(client_secret)) = (agy_oauth_client_id(), agy_oauth_client_secret())
+    else {
+        return refresh_agy_credentials_via_agy(client, cred).await;
+    };
     let resp = client
         .post("https://oauth2.googleapis.com/token")
         .timeout(Duration::from_secs(30))
@@ -470,11 +481,346 @@ pub async fn refresh_agy_credentials(
     })
 }
 
+const REFRESH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
+const REFRESH_EXIT_WAIT: Duration = Duration::from_secs(2);
+const MAX_REFRESH_ACP_LINES: usize = 64;
+const MAX_REFRESH_ACP_LINE_BYTES: usize = 256 * 1024;
+const MAX_REFRESH_ERR_CHARS: usize = 160;
+static REFRESH_NONCE: AtomicU64 = AtomicU64::new(0);
+
+struct RefreshTempDirGuard {
+    dir: Option<PathBuf>,
+}
+
+impl RefreshTempDirGuard {
+    async fn cleanup_async(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir)).await;
+        }
+    }
+}
+
+impl Drop for RefreshTempDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(&dir);
+                });
+            } else {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+async fn refresh_agy_credentials_via_agy(
+    client: &Client,
+    cred: &AgyCredential,
+) -> Result<AgyCredential, String> {
+    let binary = super::binary::resolve_agy_binary(client).await?;
+    refresh_agy_credentials_via_binary(&binary, cred).await
+}
+
+async fn refresh_agy_credentials_via_binary(
+    binary: &Path,
+    cred: &AgyCredential,
+) -> Result<AgyCredential, String> {
+    let refreshes_root = super::binary::agy_gemini_dir().join("refreshes");
+    let nonce = REFRESH_NONCE.fetch_add(1, Ordering::Relaxed);
+    let temp_dir = refreshes_root.join(format!("refresh-{}-{nonce}", std::process::id()));
+    let home_dir = temp_dir.join("home");
+    let gemini_dir = temp_dir.join("gemini");
+
+    let mk_root = refreshes_root.clone();
+    let mk_temp = temp_dir.clone();
+    let mk_home = home_dir.clone();
+    let mk_gemini = gemini_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        std::fs::create_dir_all(&mk_root)
+            .map_err(|e| format!("Failed to create agy refreshes root: {e}"))?;
+        std::fs::create_dir_all(&mk_home)
+            .map_err(|e| format!("Failed to create isolated agy refresh home: {e}"))?;
+        std::fs::create_dir_all(&mk_gemini)
+            .map_err(|e| format!("Failed to create isolated agy refresh gemini dir: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&mk_root, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&mk_temp, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&mk_home, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&mk_gemini, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Failed to prepare agy refresh directories: {e}"))??;
+
+    let mut cleanup = RefreshTempDirGuard {
+        dir: Some(temp_dir.clone()),
+    };
+
+    // Always stage with `expires_ms = 0` (`expired=true`) so `agy` refreshes
+    // proactively even when called within the pre-expiry background window.
+    let staged_cred = AgyCredential {
+        expires_ms: 0,
+        ..cred.clone()
+    };
+    let stage_dir = gemini_dir.clone();
+    tokio::task::spawn_blocking(move || stage_agy_credentials(&staged_cred, &stage_dir))
+        .await
+        .map_err(|e| format!("Failed to stage agy credential for refresh: {e}"))??;
+
+    let mut cmd = Command::new(binary);
+    cmd.args([
+        "acp",
+        "--gemini-dir",
+        &gemini_dir.display().to_string(),
+        "--app-data-dir",
+        "antigravity-cli",
+        "--dangerously-skip-permissions",
+        "--disable-telemetry",
+        "--include-default-customizations=false",
+    ]);
+    #[cfg(unix)]
+    cmd.args(["--log-file", "/dev/null"]);
+    cmd.current_dir(&temp_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for (k, v) in agy_credential_env() {
+        cmd.env(k, v);
+    }
+    cmd.env("HOME", &home_dir)
+        .env("XDG_CONFIG_HOME", home_dir.join(".config"))
+        .env("XDG_DATA_HOME", home_dir.join(".local/share"));
+    #[cfg(windows)]
+    cmd.env("USERPROFILE", &home_dir);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start agy acp for credential refresh: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "agy acp refresh stdin unavailable".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "agy acp refresh stdout unavailable".to_owned())?;
+
+    let mut reader = BufReader::new(stdout);
+    let temp_cwd = temp_dir.display().to_string();
+    let session_err = match tokio::time::timeout(REFRESH_HANDSHAKE_TIMEOUT, async {
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": { "name": "slim", "version": env!("CARGO_PKG_VERSION") },
+            },
+        });
+        let mut init_line = init_req.to_string();
+        init_line.push('\n');
+        if let Err(e) = stdin.write_all(init_line.as_bytes()).await {
+            return Some(format!("failed to send initialize ({e})"));
+        }
+        if let Err(e) = stdin.flush().await {
+            return Some(format!("failed to flush initialize ({e})"));
+        }
+
+        let mut lines_read = 0usize;
+        let init_resp = match wait_for_acp_response(&mut reader, 1, &mut lines_read).await {
+            Ok(val) => val,
+            Err(err) => return Some(err),
+        };
+        if let Some(err) = init_resp.get("error").and_then(extract_acp_error) {
+            return Some(err);
+        }
+
+        let new_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": temp_cwd,
+                "mcpServers": [],
+            },
+        });
+        let mut new_line = new_req.to_string();
+        new_line.push('\n');
+        if let Err(e) = stdin.write_all(new_line.as_bytes()).await {
+            return Some(format!("failed to send session/new ({e})"));
+        }
+        if let Err(e) = stdin.flush().await {
+            return Some(format!("failed to flush session/new ({e})"));
+        }
+
+        let new_resp = match wait_for_acp_response(&mut reader, 2, &mut lines_read).await {
+            Ok(val) => val,
+            Err(err) => return Some(err),
+        };
+        new_resp.get("error").and_then(extract_acp_error)
+    })
+    .await
+    {
+        Ok(err) => err,
+        Err(_) => Some("timed out waiting for agy acp".to_owned()),
+    };
+
+    drop(stdin);
+    if tokio::time::timeout(Duration::from_millis(500), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(REFRESH_EXIT_WAIT, child.wait()).await;
+    }
+
+    let read_dir = gemini_dir.clone();
+    let exported = tokio::task::spawn_blocking(move || export_agy_file_credentials(&read_dir))
+        .await
+        .map_err(|e| format!("Failed to read refreshed agy credential: {e}"));
+    cleanup.cleanup_async().await;
+    let refreshed_opt = exported??;
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    if let Some(refreshed) = refreshed_opt {
+        if !refreshed.access.trim().is_empty() && refreshed.expires_ms > now_ms {
+            if identity_changed(
+                cred,
+                refreshed.email.as_deref(),
+                refreshed.account_id.as_deref(),
+            ) {
+                return Err("Antigravity CLI credential refresh changed account identity".into());
+            }
+            let remaining_secs = refreshed.expires_ms.saturating_sub(now_ms) / 1000;
+            let skew = EXPIRY_SKEW_MS.min(remaining_secs.saturating_mul(100));
+            return Ok(AgyCredential {
+                access: refreshed.access,
+                refresh: if refreshed.refresh.trim().is_empty() {
+                    cred.refresh.clone()
+                } else {
+                    refreshed.refresh
+                },
+                expires_ms: refreshed.expires_ms.saturating_sub(skew),
+                email: refreshed.email.or_else(|| cred.email.clone()),
+                account_id: refreshed.account_id.or_else(|| cred.account_id.clone()),
+            });
+        }
+    }
+
+    if let Some(msg) = session_err {
+        Err(format!(
+            "Antigravity CLI credential refresh failed: {msg}; sign in again"
+        ))
+    } else {
+        Err(
+            "Antigravity CLI did not persist a refreshed token; sign in again or set SLIM_AGY_OAUTH_CLIENT_ID"
+                .into(),
+        )
+    }
+}
+
+async fn wait_for_acp_response<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    expected_id: u64,
+    lines_read: &mut usize,
+) -> Result<Value, String> {
+    while *lines_read < MAX_REFRESH_ACP_LINES {
+        *lines_read += 1;
+        let Some(line) = read_bounded_acp_line(reader, MAX_REFRESH_ACP_LINE_BYTES).await? else {
+            return Err("agy acp exited before responding".to_owned());
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
+            return Ok(val);
+        }
+    }
+    Err("agy acp exceeded maximum response lines".to_owned())
+}
+
+async fn read_bounded_acp_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited
+        .read_until(b'\n', &mut buf)
+        .await
+        .map_err(|e| format!("failed to read agy acp output ({e})"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err("agy acp output line exceeded size limit".to_owned());
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+fn extract_acp_error(error: &Value) -> Option<String> {
+    let raw = error
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| error.as_str())
+        .unwrap_or("unknown error");
+    Some(sanitize_agy_refresh_error(raw))
+}
+
+fn sanitize_agy_refresh_error(raw: &str) -> String {
+    let mut cleaned = Vec::new();
+    for token in raw.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if lower.contains("http://")
+            || lower.contains("https://")
+            || lower.contains("ya29.")
+            || lower.contains("1//")
+            || lower.contains("access_token")
+            || lower.contains("refresh_token")
+            || lower.contains("id_token")
+            || lower.contains("client_secret")
+            || lower == "bearer"
+        {
+            cleaned.push("[redacted]");
+            continue;
+        }
+        cleaned.push(token);
+    }
+    let joined = cleaned.join(" ");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return "unknown error".to_owned();
+    }
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(MAX_REFRESH_ERR_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 /// Whether a refreshed token names another account than `cred`. Callers that
 /// store a single identity keep the login's e-mail or, without one, its
 /// account id, in either field: each is checked against the token's identity
 /// of its own kind, never an e-mail against a `sub`.
-fn identity_changed(cred: &AgyCredential, next_email: Option<&str>, next_sub: Option<&str>) -> bool {
+fn identity_changed(
+    cred: &AgyCredential,
+    next_email: Option<&str>,
+    next_sub: Option<&str>,
+) -> bool {
     [cred.account_id.as_deref(), cred.email.as_deref()]
         .into_iter()
         .flatten()
@@ -556,9 +902,8 @@ pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<u64> {
     let year: i64 = d.next()?.parse().ok()?;
     let month: u32 = d.next()?.parse().ok()?;
     let day: u32 = d.next()?.parse().ok()?;
-    let (time_part, offset_secs): (&str, i64) = if let Some(t) =
-        rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z'))
-    {
+    let (time_part, offset_secs): (&str, i64) =
+        if let Some(t) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
         (t, 0)
     } else if let Some((t, tz)) = rest.rsplit_once('+') {
         (t, parse_tz_offset_secs(tz)?)
@@ -587,7 +932,8 @@ pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<u64> {
         }
         std::str::from_utf8(&digits).ok()?.parse().ok()?
     };
-    let local_secs = i64::try_from(days.checked_mul(86_400)? + hour * 3600 + min * 60 + sec).ok()?;
+    let local_secs =
+        i64::try_from(days.checked_mul(86_400)? + hour * 3600 + min * 60 + sec).ok()?;
     let utc_secs = u64::try_from(local_secs.checked_sub(offset_secs)?).ok()?;
     Some(utc_secs.saturating_mul(1000).saturating_add(ms))
 }
@@ -658,26 +1004,58 @@ mod tests {
     fn refresh_of_the_same_account_keeps_its_identity() {
         // The CLI stores the login's e-mail and passes it in both fields.
         let stored = credential(Some("dev@example.com"), Some("dev@example.com"));
-        assert!(!identity_changed(&stored, Some("Dev@Example.com"), Some("1093")));
+        assert!(!identity_changed(
+            &stored,
+            Some("Dev@Example.com"),
+            Some("1093")
+        ));
         // An e-mail is never compared with the token's `sub`.
         assert!(!identity_changed(&stored, None, Some("1093")));
         let by_sub = credential(None, Some("1093"));
-        assert!(!identity_changed(&by_sub, Some("dev@example.com"), Some("1093")));
+        assert!(!identity_changed(
+            &by_sub,
+            Some("dev@example.com"),
+            Some("1093")
+        ));
         // Nothing known, or a token without identity, cannot contradict.
-        assert!(!identity_changed(&credential(None, None), Some("x@example.com"), Some("7")));
-        assert!(!identity_changed(&credential(Some(""), Some("")), None, Some("7")));
+        assert!(!identity_changed(
+            &credential(None, None),
+            Some("x@example.com"),
+            Some("7")
+        ));
+        assert!(!identity_changed(
+            &credential(Some(""), Some("")),
+            None,
+            Some("7")
+        ));
         assert!(!identity_changed(&stored, None, None));
     }
 
     #[test]
     fn refresh_into_another_account_is_detected() {
         let stored = credential(Some("dev@example.com"), Some("dev@example.com"));
-        assert!(identity_changed(&stored, Some("other@example.com"), Some("1093")));
+        assert!(identity_changed(
+            &stored,
+            Some("other@example.com"),
+            Some("1093")
+        ));
         let by_sub = credential(None, Some("1093"));
-        assert!(identity_changed(&by_sub, Some("dev@example.com"), Some("2204")));
+        assert!(identity_changed(
+            &by_sub,
+            Some("dev@example.com"),
+            Some("2204")
+        ));
         let both = credential(Some("dev@example.com"), Some("1093"));
-        assert!(identity_changed(&both, Some("dev@example.com"), Some("2204")));
-        assert!(identity_changed(&both, Some("other@example.com"), Some("1093")));
+        assert!(identity_changed(
+            &both,
+            Some("dev@example.com"),
+            Some("2204")
+        ));
+        assert!(identity_changed(
+            &both,
+            Some("other@example.com"),
+            Some("1093")
+        ));
     }
 
     #[test]
@@ -693,5 +1071,217 @@ mod tests {
         tok_b.access = "ya29.beta".into();
         assert_ne!(agy_credential_key(&tok_a), agy_credential_key(&tok_b));
         assert_eq!(format_rfc3339_ms(u64::MAX / 2), "9999-12-31T23:59:59Z");
+    }
+
+    #[cfg(unix)]
+    struct TestTempDir(PathBuf);
+
+    #[cfg(unix)]
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            static TEST_NONCE: AtomicU64 = AtomicU64::new(0);
+            let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "slim-agy-refresh-test-{label}-{}-{nonce}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_fake_agy_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_via_binary_isolates_home_forces_expiry_and_reads_refreshed_token() {
+        let tmp = TestTempDir::new("ok");
+        let real_home = std::env::var("HOME").unwrap_or_default();
+        let observed_home = tmp.path().join("observed-home");
+        let observed_ssh = tmp.path().join("observed-ssh");
+        let observed_staged_expiry = tmp.path().join("observed-expiry");
+        let future_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+        let future_rfc3339 = format_rfc3339_ms(future_ms);
+
+        let script = write_fake_agy_script(
+            tmp.path(),
+            "fake-agy.sh",
+            &format!(
+                r#"gdir=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --gemini-dir) gdir="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s' "$HOME" > "{obs_home}"
+printf '%s' "${{SSH_TTY:-}}" > "{obs_ssh}"
+cat "$gdir/antigravity-cli/antigravity-oauth-token" > "{obs_exp}"
+IFS= read -r _init
+printf '{{"jsonrpc":"2.0","result":{{"protocolVersion":1}},"id":1}}\n'
+IFS= read -r _new
+cat > "$gdir/antigravity-cli/antigravity-oauth-token" << 'EOF'
+{{"token":{{"access_token":"ya29.fresh-access","token_type":"Bearer","refresh_token":"1//rotated-refresh","expiry":"{expiry}"}},"auth_method":"consumer","id_token_email":"dev@example.com"}}
+EOF
+printf '{{"jsonrpc":"2.0","result":{{"sessionId":"s-1"}},"id":2}}\n'
+"#,
+                obs_home = observed_home.display(),
+                obs_ssh = observed_ssh.display(),
+                obs_exp = observed_staged_expiry.display(),
+                expiry = future_rfc3339,
+            ),
+        );
+
+        let initial = AgyCredential {
+            access: "ya29.old".into(),
+            refresh: "1//old-refresh".into(),
+            expires_ms: future_ms,
+            email: Some("dev@example.com".into()),
+            account_id: Some("1093".into()),
+        };
+        let refreshed = refresh_agy_credentials_via_binary(&script, &initial)
+            .await
+            .expect("binary refresh should succeed");
+
+        assert_eq!(refreshed.access, "ya29.fresh-access");
+        assert_eq!(refreshed.refresh, "1//rotated-refresh");
+        assert_eq!(refreshed.email.as_deref(), Some("dev@example.com"));
+        assert_eq!(refreshed.account_id.as_deref(), Some("1093"));
+        assert!(
+            refreshed.expires_ms
+                > SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64
+        );
+
+        let home_used = std::fs::read_to_string(&observed_home).unwrap();
+        assert_ne!(home_used, real_home);
+        assert!(home_used.ends_with("/home"));
+        assert_eq!(
+            std::fs::read_to_string(&observed_ssh).unwrap(),
+            "slim-agy-file-auth"
+        );
+        let staged_raw = std::fs::read_to_string(&observed_staged_expiry).unwrap();
+        let staged_val: Value = serde_json::from_str(&staged_raw).unwrap();
+        assert_eq!(
+            staged_val.pointer("/token/expiry").and_then(Value::as_str),
+            Some("1970-01-01T00:00:00Z")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_via_binary_rejects_identity_change() {
+        let tmp = TestTempDir::new("identity");
+        let future_rfc3339 = format_rfc3339_ms(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 3_600_000,
+        );
+        let script = write_fake_agy_script(
+            tmp.path(),
+            "fake-agy-other-user.sh",
+            &format!(
+                r#"gdir=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --gemini-dir) gdir="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+IFS= read -r _init
+printf '{{"jsonrpc":"2.0","result":{{"protocolVersion":1}},"id":1}}\n'
+IFS= read -r _new
+cat > "$gdir/antigravity-cli/antigravity-oauth-token" << 'EOF'
+{{"token":{{"access_token":"ya29.fresh","token_type":"Bearer","refresh_token":"1//ref","expiry":"{expiry}"}},"auth_method":"consumer","id_token_email":"other@example.com"}}
+EOF
+printf '{{"jsonrpc":"2.0","result":{{"sessionId":"s-1"}},"id":2}}\n'
+"#,
+                expiry = future_rfc3339,
+            ),
+        );
+
+        let initial = credential(Some("dev@example.com"), Some("dev@example.com"));
+        let err = refresh_agy_credentials_via_binary(&script, &initial)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("changed account identity"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_via_binary_surfaces_auth_required_without_reading_keychain() {
+        let tmp = TestTempDir::new("auth-req");
+        let script = write_fake_agy_script(
+            tmp.path(),
+            "fake-agy-auth-required.sh",
+            r#"IFS= read -r _init
+printf '{"jsonrpc":"2.0","result":{"protocolVersion":1},"id":1}\n'
+IFS= read -r _new
+printf '{"jsonrpc":"2.0","error":{"code":-32000,"message":"Authentication required"},"id":2}\n'
+"#,
+        );
+
+        let initial = credential(Some("dev@example.com"), Some("dev@example.com"));
+        let err = refresh_agy_credentials_via_binary(&script, &initial)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Authentication required"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_via_binary_fails_when_session_succeeds_without_persisting_token() {
+        let tmp = TestTempDir::new("no-token");
+        let script = write_fake_agy_script(
+            tmp.path(),
+            "fake-agy-no-token.sh",
+            r#"IFS= read -r _init
+printf '{"jsonrpc":"2.0","result":{"protocolVersion":1},"id":1}\n'
+IFS= read -r _new
+printf '{"jsonrpc":"2.0","result":{"sessionId":"s-1"},"id":2}\n'
+"#,
+        );
+
+        let initial = credential(Some("dev@example.com"), Some("dev@example.com"));
+        let err = refresh_agy_credentials_via_binary(&script, &initial)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("did not persist a refreshed token"),
+            "unexpected error: {err}"
+        );
     }
 }

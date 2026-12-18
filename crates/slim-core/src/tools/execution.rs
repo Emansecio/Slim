@@ -1,11 +1,9 @@
 use super::{
-    code_intel::parse_prepared_code_intel_request, code_intel::CodeIntelRequest,
     resolve_workspace_path_from_root, workspace_relative_spelling, PresentationBudget,
     ToolCacheability, ToolDependencyScope, ToolEffectClass, ToolError, ToolOperationalSpec,
     ToolPresentation, ToolReplayPolicy, ToolResult, ToolVolatility, DEFAULT_MAX_ENTRIES,
     DEFAULT_MAX_HITS, MAX_ENTRIES_CAP, MAX_HITS_CAP, MAX_MUTATING_FILE_BYTES, MAX_READ_LINES_CAP,
 };
-use crate::codeintel::DEFAULT_CODE_INTEL_LIMIT;
 use crate::OperatingMode;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -39,77 +37,6 @@ pub(crate) enum ToolPresentationSource {
         page: super::search::SearchBatchPage,
         display_root: PathBuf,
     },
-    CodeIntel {
-        prefix: String,
-        presentation: CodeIntelPresentation,
-    },
-}
-
-/// One semantic code-intelligence result. The complete text and every
-/// budgeted projection render the same records through
-/// [`CodeIntelPresentation::render`], so they cannot diverge.
-#[derive(Clone, Debug)]
-pub(crate) struct CodeIntelPresentation {
-    /// `render(records.len())`, cached.
-    pub(crate) full: String,
-    pub(crate) header: String,
-    /// Lines always kept right after the header.
-    pub(crate) notes: Vec<String>,
-    pub(crate) records: Vec<CodeIntelRecord>,
-    /// Lines always kept after the delivered records.
-    pub(crate) trailer: Vec<String>,
-    pub(crate) header_kind: CodeIntelHeaderKind,
-    pub(crate) continuation: Option<CodeIntelContinuation>,
-    pub(crate) meta: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CodeIntelRecord {
-    /// Printed once before a run of records sharing it (e.g. a file name).
-    pub(crate) group: Option<String>,
-    pub(crate) text: String,
-}
-
-impl CodeIntelRecord {
-    pub(crate) fn line(text: impl Into<String>) -> Self {
-        Self {
-            group: None,
-            text: text.into(),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum CodeIntelHeaderKind {
-    Static,
-    References {
-        symbol: Option<String>,
-        total: usize,
-        file_count: usize,
-        completeness: String,
-    },
-    Symbols {
-        document: bool,
-        query: Option<String>,
-        total: Option<usize>,
-    },
-    Diagnostics {
-        published: bool,
-        total: Option<usize>,
-    },
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct CodeIntelContinuation {
-    /// Starting result offset echoed by the semantic backend. It lets a
-    /// budgeted final page derive a continuation when the backend omits
-    /// `next_offset` but still binds the page to a revision.
-    pub(crate) offset: Option<usize>,
-    pub(crate) next_offset: Option<usize>,
-    pub(crate) revision: Option<u64>,
-    pub(crate) scan_notice: Option<String>,
-    /// The backend reported results beyond this page.
-    pub(crate) has_more: bool,
 }
 
 impl ToolPresentationSource {
@@ -122,7 +49,6 @@ impl ToolPresentationSource {
             Self::Read { full, .. } => full.len(),
             Self::List { full_len, .. } => *full_len,
             Self::Search { full, .. } => full.len(),
-            Self::CodeIntel { presentation, .. } => presentation.full.len(),
         }
     }
 
@@ -161,10 +87,6 @@ impl ToolPresentationSource {
                     page.present(remaining.max_bytes, display_root)
                 }
             }),
-            Self::CodeIntel {
-                prefix,
-                presentation,
-            } => present_prefixed(prefix, budget, |remaining| presentation.present(remaining)),
         }
     }
 
@@ -181,9 +103,6 @@ impl ToolPresentationSource {
             }
             | Self::Search {
                 prefix: current, ..
-            }
-            | Self::CodeIntel {
-                prefix: current, ..
             } => current.push_str(&prefix),
         }
         self
@@ -191,10 +110,7 @@ impl ToolPresentationSource {
 
     pub(crate) fn replace_prefix(mut self, from: String, to: String) -> Self {
         match &mut self {
-            Self::Read { prefix, .. }
-            | Self::List { prefix, .. }
-            | Self::Search { prefix, .. }
-            | Self::CodeIntel { prefix, .. } => {
+            Self::Read { prefix, .. } | Self::List { prefix, .. } | Self::Search { prefix, .. } => {
                 if !from.is_empty() && prefix.starts_with(&from) {
                     prefix.drain(..from.len());
                 }
@@ -315,197 +231,6 @@ fn present_read_records(
         delivered_records: low,
         complete: false,
         oversized_record: low == 0,
-    }
-}
-
-impl CodeIntelPresentation {
-    /// Seals the presentation: the complete text is the rendering of every
-    /// record, so no second renderer can drift from the budgeted one.
-    pub(crate) fn sealed(mut self) -> Self {
-        self.full = self.render(self.records.len());
-        self
-    }
-
-    /// Text for the first `count` records: header, notes, records (group
-    /// lines once per run), trailer, continuation or omission notice, meta.
-    pub(crate) fn render(&self, count: usize) -> String {
-        let mut lines = vec![self.header_for_count(count)];
-        lines.extend(self.notes.iter().cloned());
-        let mut group = None;
-        for record in &self.records[..count] {
-            if record.group.is_some() && record.group != group {
-                lines.extend(record.group.clone());
-            }
-            group.clone_from(&record.group);
-            lines.push(record.text.clone());
-        }
-        lines.extend(self.trailer.iter().cloned());
-        if let Some(continuation) = self.continuation_for_count(count) {
-            lines.push(continuation);
-        }
-        if count < self.records.len() && self.continuation.is_none() {
-            lines.push(if count == 0 {
-                "[semantic item and metadata exceed presentation budget; no item delivered; request a narrower page; not safe for patch.expected]".into()
-            } else {
-                "[semantic items omitted by presentation budget; request a narrower page; not safe for patch.expected]".into()
-            });
-        }
-        if !self.meta.is_empty() {
-            lines.push(self.meta.clone());
-        }
-        lines.retain(|line| !line.is_empty());
-        lines.join("\n")
-    }
-
-    fn present(&self, budget: PresentationBudget) -> ToolPresentation {
-        if self.full.len() <= budget.max_bytes {
-            return ToolPresentation::complete(self.full.clone());
-        }
-        // `full` is `render(records.len())` (see `sealed`) and did not fit above.
-        let rendered_len = self.rendered_len_fn();
-        let low = fit_count(self.records.len(), |count| {
-            rendered_len(count) <= budget.max_bytes
-        });
-        let mut text = self.render(low);
-        debug_assert_eq!(text.len(), rendered_len(low));
-        if low == 0 && self.records.is_empty() {
-            text.push_str("\n[semantic item and metadata exceed presentation budget; no item delivered; request a narrower page; not safe for patch.expected]");
-        }
-        ToolPresentation {
-            text,
-            delivered_records: low,
-            complete: false,
-            oversized_record: low == 0,
-        }
-    }
-
-    /// `|count| render(count).len()` without building the text: the record
-    /// lines (with their group lines, as `render` emits them) are summed once,
-    /// and each probe formats only the count-dependent header, continuation
-    /// and omission lines.
-    fn rendered_len_fn(&self) -> impl Fn(usize) -> usize + '_ {
-        // (bytes, lines) of the non-empty lines `render` keeps.
-        fn add(total: &mut (usize, usize), line: &str) {
-            if !line.is_empty() {
-                total.0 += line.len();
-                total.1 += 1;
-            }
-        }
-        let mut records = Vec::with_capacity(self.records.len() + 1);
-        records.push((0usize, 0usize));
-        let mut group: Option<&String> = None;
-        for record in &self.records {
-            let mut total = records[records.len() - 1];
-            if record.group.is_some() && record.group.as_ref() != group {
-                add(&mut total, record.group.as_deref().unwrap_or_default());
-            }
-            group = record.group.as_ref();
-            add(&mut total, &record.text);
-            records.push(total);
-        }
-        let mut fixed = (0usize, 0usize);
-        for line in self.notes.iter().chain(&self.trailer) {
-            add(&mut fixed, line);
-        }
-        add(&mut fixed, &self.meta);
-        move |count| {
-            let mut total = (records[count].0 + fixed.0, records[count].1 + fixed.1);
-            add(&mut total, &self.header_for_count(count));
-            if let Some(continuation) = self.continuation_for_count(count) {
-                add(&mut total, &continuation);
-            }
-            if count < self.records.len() && self.continuation.is_none() {
-                add(
-                    &mut total,
-                    if count == 0 {
-                        "[semantic item and metadata exceed presentation budget; no item delivered; request a narrower page; not safe for patch.expected]"
-                    } else {
-                        "[semantic items omitted by presentation budget; request a narrower page; not safe for patch.expected]"
-                    },
-                );
-            }
-            total.0 + total.1.saturating_sub(1)
-        }
-    }
-
-    fn header_for_count(&self, count: usize) -> String {
-        match &self.header_kind {
-            CodeIntelHeaderKind::Static => self.header.clone(),
-            CodeIntelHeaderKind::References {
-                symbol,
-                total,
-                file_count,
-                completeness,
-            } => match symbol {
-                Some(symbol) => format!(
-                    "code_intel references: {symbol} - {count} of {total} across {file_count} file(s) | {completeness}"
-                ),
-                None => format!(
-                    "code_intel references: {count} of {total} across {file_count} file(s) | {completeness}"
-                ),
-            },
-            CodeIntelHeaderKind::Symbols {
-                document,
-                query,
-                total,
-            } => match (document, total) {
-                (true, Some(total)) => format!(
-                    "code_intel action=symbol (document): {} of {} shown",
-                    count, total
-                ),
-                (true, None) => format!("code_intel action=symbol (document): {count} shown"),
-                (false, Some(total)) => format!(
-                    "code_intel action=symbol (workspace): {} - {} of {} shown",
-                    query.as_deref().unwrap_or(""), count, total
-                ),
-                (false, None) => format!(
-                    "code_intel action=symbol (workspace): {} - {count} shown",
-                    query.as_deref().unwrap_or("")
-                ),
-            },
-            CodeIntelHeaderKind::Diagnostics { published, total } => {
-                let counts = match total {
-                    Some(total) => format!("{count} shown of {total}"),
-                    None => format!("{count} shown; total unknown"),
-                };
-                if *published {
-                    format!("code_intel diagnostics (published cache): {counts}")
-                } else {
-                    format!("code_intel diagnostics: {counts}")
-                }
-            }
-        }
-    }
-
-    fn continuation_for_count(&self, count: usize) -> Option<String> {
-        let continuation = self.continuation.as_ref()?;
-        let trimmed = count < self.records.len();
-        let next = match continuation.next_offset {
-            Some(offset) => Some(
-                offset
-                    .saturating_sub(self.records.len())
-                    .saturating_add(count),
-            ),
-            None if trimmed => continuation
-                .offset
-                .map(|offset| offset.saturating_add(count)),
-            None => None,
-        };
-        let mut parts = Vec::new();
-        if let Some(next) = next {
-            parts.push(match continuation.revision {
-                Some(revision) => format!(
-                    "more results; pass \"offset\": {next}, \"revision\": {revision} for the next page"
-                ),
-                None => format!("more results; pass \"offset\": {next} for the next page"),
-            });
-        } else if (trimmed || continuation.has_more) && continuation.scan_notice.is_none() {
-            parts.push("more results omitted".into());
-        }
-        if let Some(notice) = &continuation.scan_notice {
-            parts.push(notice.clone());
-        }
-        (!parts.is_empty()).then(|| parts.join("\n"))
     }
 }
 
@@ -864,14 +589,7 @@ pub(crate) enum PreparedToolArguments {
         stdin: bool,
         no_cache: bool,
     },
-    CodeIntel(CodeIntelRequest),
     External,
-}
-
-impl PreparedToolArguments {
-    pub(crate) fn is_diagnostics(&self) -> bool {
-        matches!(self, Self::CodeIntel(CodeIntelRequest::Diagnostics(_)))
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -907,14 +625,16 @@ impl PreparedToolInvocation {
     pub(crate) fn is_tuning_patch(&self) -> bool {
         match &self.arguments {
             PreparedToolArguments::Patch {
-                edits,
-                extra_files,
-                ..
+                edits, extra_files, ..
             } => {
                 let mut has_any = false;
                 let all_tuning = edits
                     .iter()
-                    .chain(extra_files.iter().flat_map(|(_, file_edits)| file_edits.iter()))
+                    .chain(
+                        extra_files
+                            .iter()
+                            .flat_map(|(_, file_edits)| file_edits.iter()),
+                    )
                     .all(|(expected, replacement, _)| {
                         has_any = true;
                         super::patch::tuning_only_edit(expected, replacement)
@@ -1077,7 +797,6 @@ pub(crate) struct ToolExecutionReceipt {
     pub(crate) bytes_read: u64,
     pub(crate) execution_us: u64,
     pub(crate) finalization_us: u64,
-    pub(crate) synced_text: Option<crate::codeintel::CodeIntelFileUpdate>,
     /// Display diff of a successful patch; emitted as `ToolEditApplied`.
     pub(crate) edit_diff: Option<crate::ToolEditDiff>,
     pub(crate) process: Option<crate::process::ProcessExecutionFacts>,
@@ -1097,7 +816,6 @@ impl ToolExecutionReceipt {
             bytes_read: 0,
             execution_us,
             finalization_us: 0,
-            synced_text: None,
             edit_diff: None,
             process: None,
             fused_shell: None,
@@ -1354,14 +1072,6 @@ fn materialize_defaults_and_paths(
             }
             normalize_cursor(object, "search", admission_notes)?;
         }
-        "code_intel" => {
-            insert_default(object, "include_info", Value::Bool(false));
-            insert_default(
-                object,
-                "max_results",
-                Value::from(u64::try_from(DEFAULT_CODE_INTEL_LIMIT).unwrap_or(u64::MAX)),
-            );
-        }
         "shell" => {
             insert_default(
                 object,
@@ -1416,12 +1126,7 @@ fn materialize_defaults_and_paths(
         _ => {}
     }
     let required_path = matches!(tool_name, "read" | "list" | "search" | "write" | "patch");
-    let optional_code_intel_path = tool_name == "code_intel"
-        && object
-            .get("path")
-            .and_then(Value::as_str)
-            .is_some_and(|path| !path.is_empty());
-    if required_path || optional_code_intel_path {
+    if required_path {
         let path = object
             .get("path")
             .and_then(Value::as_str)
@@ -1435,8 +1140,8 @@ fn materialize_defaults_and_paths(
                 "absolute path inside the workspace; used as a workspace-relative path".into(),
             );
         }
-        let normalized = match resolve_workspace_path_from_root(cwd, spelled.as_deref().unwrap_or(path))
-        {
+        let normalized =
+            match resolve_workspace_path_from_root(cwd, spelled.as_deref().unwrap_or(path)) {
             Ok(normalized) => normalized,
             Err(workspace_err) => {
                 if tool_name == "read" {
@@ -1484,8 +1189,10 @@ fn materialize_defaults_and_paths(
                             .into(),
                     );
                 }
-                let normalized =
-                    resolve_workspace_path_from_root(cwd, spelled.as_deref().unwrap_or(&file_path))?;
+                let normalized = resolve_workspace_path_from_root(
+                    cwd,
+                    spelled.as_deref().unwrap_or(&file_path),
+                )?;
                 let id = path_identity(&normalized);
                 if !seen_identities.insert(id.clone()) {
                     return Err(format!("duplicate target path in patch files: {file_path}"));
@@ -1540,19 +1247,6 @@ fn native_argument_keys(tool_name: &str) -> Option<&'static [&'static str]> {
             "background",
             "stdin",
             "no_cache",
-        ]),
-        "code_intel" => Some(&[
-            "action",
-            "path",
-            "server",
-            "line",
-            "column",
-            "symbol",
-            "query",
-            "include_info",
-            "max_results",
-            "offset",
-            "revision",
         ]),
         _ => None,
     }
@@ -1614,10 +1308,9 @@ fn reject_unknown_native_fields(
                         let Some(edit) = edit.as_object() else {
                             continue;
                         };
-                        if let Some(key) = edit
-                            .keys()
-                            .find(|key| !matches!(key.as_str(), "expected" | "replacement" | "replace_all"))
-                        {
+                        if let Some(key) = edit.keys().find(|key| {
+                            !matches!(key.as_str(), "expected" | "replacement" | "replace_all")
+                        }) {
                             return Err(format!(
                                 "patch files[{f_idx}] edit {e_idx} has unknown argument `{key}`; valid fields: expected, replacement, replace_all"
                             ));
@@ -1863,132 +1556,6 @@ fn normalize_cursor(
     Ok(())
 }
 
-fn canonicalize_code_intel_arguments(
-    arguments: &mut Value,
-    request: &CodeIntelRequest,
-    admission_notes: &mut Vec<String>,
-) {
-    let Some(object) = arguments.as_object_mut() else {
-        return;
-    };
-    // Existing parsing treats an empty query/path as absent.  Remove those
-    // spellings before canonicalization so they cannot split identities.
-    if object
-        .get("query")
-        .and_then(Value::as_str)
-        .is_some_and(|query| query.trim().is_empty())
-    {
-        object.remove("query");
-        admission_notes.push("code_intel query blank omitted".into());
-    }
-    if object
-        .get("path")
-        .and_then(Value::as_str)
-        .is_some_and(|path| path.is_empty())
-    {
-        object.remove("path");
-        admission_notes.push("code_intel path blank omitted".into());
-    }
-    if object.get("path").is_some_and(Value::is_null) {
-        object.remove("path");
-        admission_notes.push("code_intel path null omitted".into());
-    }
-    if object.get("revision").is_some_and(Value::is_null) {
-        object.remove("revision");
-    }
-
-    const STATUS_KEYS: &[&str] = &["action"];
-    const POSITION_KEYS: &[&str] = &[
-        "action",
-        "path",
-        "line",
-        "column",
-        "symbol",
-        "max_results",
-        "offset",
-        "revision",
-    ];
-    const SYMBOL_KEYS: &[&str] = &[
-        "action",
-        "path",
-        "server",
-        "query",
-        "max_results",
-        "offset",
-        "revision",
-    ];
-    const DIAGNOSTIC_KEYS: &[&str] = &["action", "path", "server", "include_info", "max_results"];
-    let (allowed, effective_limit, offset, revision) = match request {
-        CodeIntelRequest::Status { .. } => (STATUS_KEYS, None, None, None),
-        CodeIntelRequest::Definition(query)
-        | CodeIntelRequest::References(query)
-        | CodeIntelRequest::Hover(query) => (
-            POSITION_KEYS,
-            Some(query.max_results),
-            Some(query.offset),
-            query.revision,
-        ),
-        CodeIntelRequest::Symbols(query) => (
-            SYMBOL_KEYS,
-            Some(query.max_results),
-            Some(query.offset),
-            query.revision,
-        ),
-        CodeIntelRequest::Diagnostics(query) => {
-            (DIAGNOSTIC_KEYS, Some(query.max_results), None, None)
-        }
-    };
-    if let Some(effective_limit) = effective_limit {
-        let raw_limit = object.get("max_results").and_then(Value::as_u64);
-        match raw_limit {
-            None => admission_notes.push(format!(
-                "code_intel max_results defaulted to {effective_limit}"
-            )),
-            Some(raw) => {
-                let raw_usize = usize::try_from(raw).unwrap_or(usize::MAX);
-                if raw_usize != effective_limit {
-                    admission_notes.push(format!(
-                        "code_intel max_results {raw_usize} -> {effective_limit}"
-                    ));
-                }
-            }
-        }
-        object.insert("max_results".into(), Value::from(effective_limit));
-    }
-    if let Some(offset) = offset {
-        object.insert("offset".into(), Value::from(offset));
-    } else {
-        object.remove("offset");
-    }
-    match revision {
-        Some(revision) => {
-            object.insert("revision".into(), Value::from(revision));
-        }
-        None => {
-            object.remove("revision");
-        }
-    }
-    if let CodeIntelRequest::Definition(query)
-    | CodeIntelRequest::References(query)
-    | CodeIntelRequest::Hover(query) = request
-    {
-        object.insert("line".into(), Value::from(query.line));
-        object.insert("column".into(), Value::from(query.column));
-        match query.symbol.as_deref() {
-            Some(symbol) => {
-                object.insert("symbol".into(), Value::String(symbol.to_owned()));
-            }
-            None => {
-                object.remove("symbol");
-            }
-        }
-    }
-    if let CodeIntelRequest::Diagnostics(query) = request {
-        object.insert("include_info".into(), Value::Bool(query.include_info));
-    }
-    object.retain(|key, _| allowed.contains(&key.as_str()));
-}
-
 fn typed_arguments(
     mode: OperatingMode,
     tool_name: &str,
@@ -2041,7 +1608,9 @@ fn typed_arguments(
             let ranges = parse_read_ranges(arguments)?;
             let symbols = parse_read_symbols(arguments)?;
             if outline && (!ranges.is_empty() || !symbols.is_empty()) {
-                return Err("read `outline: true` cannot be combined with `ranges` or `symbols`".into());
+                return Err(
+                    "read `outline: true` cannot be combined with `ranges` or `symbols`".into(),
+                );
             }
             let out_of_workspace = target_paths
                 .first()
@@ -2187,7 +1756,9 @@ fn typed_arguments(
                             .and_then(Value::as_str)
                             .ok_or("each edit needs a replacement string")?;
                         let replace_all = edit.get("replace_all").map_or(Ok(false), |value| {
-                            value.as_bool().ok_or("each edit's replace_all must be boolean")
+                            value
+                                .as_bool()
+                                .ok_or("each edit's replace_all must be boolean")
                         })?;
                         Ok((expected.to_owned(), replacement.to_owned(), replace_all))
                     })
@@ -2353,15 +1924,6 @@ fn typed_arguments(
                 stdin,
                 no_cache,
             })
-        }
-        "code_intel" => {
-            let request = parse_prepared_code_intel_request(
-                canonical_workspace,
-                arguments,
-                target_paths.first().map(PathBuf::as_path),
-            )?;
-            canonicalize_code_intel_arguments(arguments, &request, admission_notes);
-            Ok(PreparedToolArguments::CodeIntel(request))
         }
         _ => Ok(PreparedToolArguments::External),
     }
@@ -2828,11 +2390,7 @@ fn allowlisted_validation(arguments: &Value) -> bool {
 
 /// Streams canonicalized JSON arguments directly into SHA-256 without
 /// allocating or JSON-escaping large `write`/`patch` string bodies.
-fn hash_prepared_call(
-    name: &str,
-    arguments: &Value,
-    spec: Option<ToolOperationalSpec>,
-) -> String {
+fn hash_prepared_call(name: &str, arguments: &Value, spec: Option<ToolOperationalSpec>) -> String {
     let mut hasher = Sha256::new();
     hash_field(&mut hasher, b"slim-prepared-call-v2");
     hash_field(&mut hasher, name.as_bytes());
@@ -2868,14 +2426,22 @@ fn hash_canonical_value(hasher: &mut Sha256, value: &Value) {
         }
         Value::Array(values) => {
             hasher.update([5u8]);
-            hasher.update(u64::try_from(values.len()).unwrap_or(u64::MAX).to_be_bytes());
+            hasher.update(
+                u64::try_from(values.len())
+                    .unwrap_or(u64::MAX)
+                    .to_be_bytes(),
+            );
             for item in values {
                 hash_canonical_value(hasher, item);
             }
         }
         Value::Object(object) => {
             hasher.update([6u8]);
-            hasher.update(u64::try_from(object.len()).unwrap_or(u64::MAX).to_be_bytes());
+            hasher.update(
+                u64::try_from(object.len())
+                    .unwrap_or(u64::MAX)
+                    .to_be_bytes(),
+            );
             let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
             keys.sort_unstable();
             for key in keys {
@@ -3086,7 +2652,6 @@ fn file_identity(_file: &File, _metadata: &Metadata) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::code_intel;
     use serde_json::json;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -3220,182 +2785,8 @@ mod tests {
             .contains("searching for a distinctive substring"));
     }
 
-    #[test]
-    fn code_intel_projection_keeps_grouped_reference_cursor_and_revision() {
-        let outcome = crate::codeintel::CodeIntelOutcome {
-            meta: crate::codeintel::CodeIntelMeta {
-                server: "fixture".into(),
-                state: crate::codeintel::CodeIntelServerState::Ready,
-                completeness: crate::codeintel::CodeIntelCompleteness::Complete,
-                document_version: Some(4),
-                stale: false,
-                elapsed_ms: 2,
-            },
-            payload: json!({
-                "offset": 4,
-                "total": 7,
-                "shown": 3,
-                "has_more": true,
-                "next_offset": 8,
-                "revision": 19,
-                "files": [
-                    {"file":"src/a.rs", "count":2, "results":[
-                        {"line":10,"column":2,"context":"first"},
-                        {"line":20,"column":4,"context":"second"}
-                    ]},
-                    {"file":"src/b.rs", "count":1, "results":[
-                        {"line":30,"column":6,"context":"third"}
-                    ]}
-                ],
-                "symbol":"target"
-            }),
-        };
-        let full = code_intel::render_code_intel("references", &outcome);
-        let presentation = code_intel::presentation_for_code_intel("references", &outcome);
-        assert_eq!(presentation.full, full);
-        assert_eq!(presentation.records.len(), 3);
-        assert_eq!(
-            presentation.header_for_count(2),
-            "code_intel references: target - 2 of 7 across 2 file(s) | complete"
-        );
-        assert_eq!(
-            presentation.continuation_for_count(1).as_deref(),
-            Some("more results; pass \"offset\": 6, \"revision\": 19 for the next page")
-        );
-    }
-
-    fn ready_outcome(payload: Value) -> crate::codeintel::CodeIntelOutcome {
-        crate::codeintel::CodeIntelOutcome {
-            meta: crate::codeintel::CodeIntelMeta {
-                server: "fixture".into(),
-                state: crate::codeintel::CodeIntelServerState::Ready,
-                completeness: crate::codeintel::CodeIntelCompleteness::Complete,
-                document_version: Some(1),
-                stale: false,
-                elapsed_ms: 1,
-            },
-            payload,
-        }
-    }
-
     /// The budgeted projection is built from the same records as the full
     /// text: trimming drops whole records, never the details of kept ones.
-    #[test]
-    fn code_intel_budgeted_text_keeps_the_details_of_the_full_text() {
-        let long_detail = "d".repeat(400);
-        let symbols = (0..8)
-            .map(|index| {
-                json!({"name": format!("item{index}"), "kind": "function", "file": "src/lib.rs",
-                    "line": index + 1, "column": 1, "detail": long_detail})
-            })
-            .collect::<Vec<_>>();
-        for (action, payload, detail) in [
-            (
-                "diagnostics",
-                json!({"total": 2, "files": [{"file": "src/lib.rs", "count": 2, "diagnostics": [
-                    {"severity": "error", "line": 3, "column": 5, "code": "E0308",
-                        "source": "rustc", "message": "mismatched types"},
-                    {"severity": "warning", "line": 9, "column": 1, "code": "unused",
-                        "source": "rustc", "message": format!("unused variable {}", "x".repeat(300))}
-                ]}]}),
-                "[E0308] (rustc): mismatched types",
-            ),
-            (
-                "definition",
-                json!({"found": true, "file": "src/lib.rs", "line": 2, "column": 4,
-                    "preview": format!("fn target() {{ {} }}", "y".repeat(300)), "locations_received": 3,
-                    "locations_out_of_scope": 0}),
-                "(3 in-scope locations; showing the first)",
-            ),
-            (
-                "symbol",
-                json!({"kind": "document", "symbols": symbols}),
-                "symbol details truncated",
-            ),
-        ] {
-            let outcome = ready_outcome(payload);
-            let full = code_intel::render_code_intel(action, &outcome);
-            assert!(full.contains(detail), "{action} full: {full}");
-            let presentation = code_intel::presentation_for_code_intel(action, &outcome);
-            let one_record = presentation.render(1).len();
-            assert!(one_record < full.len(), "{action}");
-            let source = ToolPresentationSource::CodeIntel {
-                prefix: String::new(),
-                presentation,
-            };
-            let limited = source.present(PresentationBudget {
-                max_bytes: one_record,
-            });
-            assert_eq!(limited.delivered_records, 1, "{action}: {}", limited.text);
-            assert!(limited.text.contains(detail), "{action}: {}", limited.text);
-            let complete = source.present(PresentationBudget {
-                max_bytes: usize::MAX,
-            });
-            assert_eq!(complete.text, full, "{action}");
-        }
-    }
-
-    #[test]
-    fn code_intel_final_symbol_page_keeps_validity_when_budget_omits_rows() {
-        let outcome = crate::codeintel::CodeIntelOutcome {
-            meta: crate::codeintel::CodeIntelMeta {
-                server: "fixture".into(),
-                state: crate::codeintel::CodeIntelServerState::Ready,
-                completeness: crate::codeintel::CodeIntelCompleteness::Complete,
-                document_version: Some(9),
-                stale: false,
-                elapsed_ms: 1,
-            },
-            payload: json!({
-                "kind":"document",
-                "offset":3,
-                "revision":23,
-                "has_more":false,
-                "symbols":[
-                    {"name":"alpha","kind":"function","file":"src/lib.rs","line":1,"column":1},
-                    {"name":"beta","kind":"function","file":"src/lib.rs","line":2,"column":1}
-                ]
-            }),
-        };
-        let presentation = code_intel::presentation_for_code_intel("symbol", &outcome);
-        let continuation = presentation
-            .continuation
-            .as_ref()
-            .expect("offset/revision preserve page validity");
-        assert_eq!(continuation.next_offset, None);
-        assert_eq!(continuation.offset, Some(3));
-        let source = ToolPresentationSource::CodeIntel {
-            prefix: String::new(),
-            presentation,
-        };
-        let limited = source.present(PresentationBudget { max_bytes: 96 });
-        assert!(limited.delivered_records < 2, "{}", limited.text);
-        assert!(limited.text.contains("document_version: 9"));
-        assert!(limited.text.contains("offset\": 3"), "{}", limited.text);
-        assert!(limited.text.contains("revision\": 23"), "{}", limited.text);
-
-        let empty_outcome = crate::codeintel::CodeIntelOutcome {
-            meta: crate::codeintel::CodeIntelMeta {
-                server: "fixture".into(),
-                state: crate::codeintel::CodeIntelServerState::Ready,
-                completeness: crate::codeintel::CodeIntelCompleteness::Complete,
-                document_version: Some(10),
-                stale: false,
-                elapsed_ms: 1,
-            },
-            payload: json!({"kind":"document", "offset":3, "revision":24, "has_more":false, "symbols":[]}),
-        };
-        let empty = code_intel::presentation_for_code_intel("symbol", &empty_outcome);
-        let empty_source = ToolPresentationSource::CodeIntel {
-            prefix: String::new(),
-            presentation: empty,
-        };
-        let empty_limited = empty_source.present(PresentationBudget { max_bytes: 0 });
-        assert_eq!(empty_limited.delivered_records, 0);
-        assert!(empty_limited.text.contains("code_intel action=symbol"));
-        assert!(empty_limited.text.contains("document_version: 10"));
-    }
-
     #[test]
     fn search_max_entries_alias_is_bounded_and_conflict_checked() {
         let root = workspace("search-limit-alias");
@@ -3534,196 +2925,6 @@ mod tests {
             "MCP payload was filtered: {:?}",
             mcp.error
         );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn context_cursor_timeout_and_code_intel_use_effective_identity() {
-        let root = workspace("effective-values");
-        fs::write(root.join("text.txt"), "needle\ncontext\n").expect("fixture");
-
-        let capped = prepare(
-            &root,
-            "search",
-            json!({"path":"text.txt", "query":"needle", "context_lines":10}),
-        );
-        let explicit_cap = prepare(
-            &root,
-            "search",
-            json!({"path":"text.txt", "query":"needle", "context_lines":3}),
-        );
-        assert!(capped.error.is_none(), "{:?}", capped.error);
-        assert_eq!(
-            capped.canonical_fingerprint,
-            explicit_cap.canonical_fingerprint
-        );
-        assert!(capped
-            .admission_notes
-            .iter()
-            .any(|note| note.contains("context_lines") && note.contains("10")));
-        let negative = prepare(
-            &root,
-            "search",
-            json!({"path":"text.txt", "query":"needle", "context_lines":-1}),
-        );
-        assert!(negative.error.is_some());
-
-        let blank_cursor = prepare(&root, "list", json!({"path":".", "cursor":"  "}));
-        let no_cursor = prepare(&root, "list", json!({"path":"."}));
-        assert_eq!(
-            blank_cursor.canonical_fingerprint,
-            no_cursor.canonical_fingerprint
-        );
-        let trimmed_cursor = prepare(
-            &root,
-            "search",
-            json!({"path":"text.txt", "query":"needle", "cursor":"  token  "}),
-        );
-        let canonical_cursor = prepare(
-            &root,
-            "search",
-            json!({"path":"text.txt", "query":"needle", "cursor":"token"}),
-        );
-        assert_eq!(
-            trimmed_cursor.canonical_fingerprint,
-            canonical_cursor.canonical_fingerprint
-        );
-
-        for timeout in [json!(0), json!(super::super::MAX_SHELL_TIMEOUT_MS + 1)] {
-            let rejected = prepare(
-                &root,
-                "shell",
-                json!({"command":"echo", "timeout_ms":timeout}),
-            );
-            assert!(
-                rejected.error.is_some(),
-                "accepted invalid timeout: {timeout}"
-            );
-        }
-
-        fs::write(root.join("lib.rs"), "fn target() {}\n").expect("code fixture");
-        let max_zero = prepare(
-            &root,
-            "code_intel",
-            json!({"action":"symbol", "path":"lib.rs", "max_results":0}),
-        );
-        let max_one = prepare(
-            &root,
-            "code_intel",
-            json!({"action":"symbol", "path":"lib.rs", "max_results":1}),
-        );
-        assert!(max_zero.error.is_none(), "{:?}", max_zero.error);
-        assert_eq!(
-            max_zero.canonical_fingerprint,
-            max_one.canonical_fingerprint
-        );
-        let max_default = prepare(
-            &root,
-            "code_intel",
-            json!({"action":"symbol", "path":"lib.rs"}),
-        );
-        let max_twenty = prepare(
-            &root,
-            "code_intel",
-            json!({"action":"symbol", "path":"lib.rs", "max_results":20}),
-        );
-        assert_eq!(
-            max_default.canonical_fingerprint,
-            max_twenty.canonical_fingerprint
-        );
-        let symbol_query = prepare(
-            &root,
-            "code_intel",
-            json!({"action":"symbol", "query":"target"}),
-        );
-        let symbol_query_null_path = prepare(
-            &root,
-            "code_intel",
-            json!({"action":"symbol", "path":null, "query":"target"}),
-        );
-        assert_eq!(
-            symbol_query.canonical_fingerprint,
-            symbol_query_null_path.canonical_fingerprint
-        );
-        let status = prepare(&root, "code_intel", json!({"action":"status"}));
-        let status_with_ignored = prepare(
-            &root,
-            "code_intel",
-            json!({"action":"status", "max_results":20, "include_info":false, "query":"ignored"}),
-        );
-        assert_eq!(
-            status.canonical_fingerprint,
-            status_with_ignored.canonical_fingerprint
-        );
-        let diagnostics = prepare(
-            &root,
-            "code_intel",
-            json!({"action":"diagnostics", "path":"lib.rs", "offset":0, "revision":null}),
-        );
-        let diagnostics_canonical = prepare(
-            &root,
-            "code_intel",
-            json!({"action":"diagnostics", "path":"lib.rs"}),
-        );
-        assert_eq!(
-            diagnostics.canonical_fingerprint,
-            diagnostics_canonical.canonical_fingerprint
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn code_intel_server_survives_admission_and_separates_request_identity() {
-        let root = workspace("intel-server");
-        fs::write(root.join("app.ts"), "export const target = 1;\n").expect("fixture");
-        for action in ["symbol", "diagnostics"] {
-            for path in [None, Some("app.ts")] {
-                let mut args = json!({"action": action, "query": "target", "server": "typescript-language-server"});
-                if let Some(path) = path {
-                    args["path"] = json!(path);
-                }
-                let prepared = prepare(&root, "code_intel", args.clone());
-                assert!(prepared.error.is_none(), "{:?}", prepared.error);
-                let server = match &prepared.arguments {
-                    PreparedToolArguments::CodeIntel(CodeIntelRequest::Symbols(query)) => {
-                        assert_eq!(query.path.is_some(), path.is_some());
-                        query.server.as_deref()
-                    }
-                    PreparedToolArguments::CodeIntel(CodeIntelRequest::Diagnostics(query)) => {
-                        assert_eq!(query.path.is_some(), path.is_some());
-                        query.server.as_deref()
-                    }
-                    other => panic!("server filter lost before execution: {other:?}"),
-                };
-                assert_eq!(server, Some("typescript-language-server"));
-                args["server"] = json!("rust-analyzer");
-                let different = prepare(&root, "code_intel", args.clone());
-                assert!(different.error.is_none(), "{:?}", different.error);
-                assert_ne!(
-                    prepared.canonical_fingerprint,
-                    different.canonical_fingerprint
-                );
-                args.as_object_mut().unwrap().remove("server");
-                let inferred = prepare(&root, "code_intel", args);
-                assert!(inferred.error.is_none(), "{:?}", inferred.error);
-                assert_ne!(
-                    prepared.canonical_fingerprint,
-                    inferred.canonical_fingerprint
-                );
-            }
-        }
-        let status = crate::tools::ToolRegistry::default().prepare_invocation(
-            OperatingMode::Auto,
-            &root,
-            "code_intel",
-            r#"{"action":"status","server":"rust-analyzer"}"#,
-        );
-        assert!(status.structural_rejection);
-        assert_eq!(
-            status.error.as_deref(),
-            Some("server is supported only for symbol and diagnostics")
-        );
-        assert!(matches!(status.arguments, PreparedToolArguments::External));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -4124,7 +3325,10 @@ mod tests {
     #[test]
     fn nearest_native_field_requires_one_unambiguous_match() {
         let shell = native_argument_keys("shell").expect("shell keys");
-        assert_eq!(nearest_native_field("YIELD-TIME-MS", shell), Some("yield_ms"));
+        assert_eq!(
+            nearest_native_field("YIELD-TIME-MS", shell),
+            Some("yield_ms")
+        );
         assert_eq!(nearest_native_field("extra", shell), None);
         assert_eq!(nearest_native_field("", shell), None);
         // `max` leads both read limits: no single answer.
@@ -4464,7 +3668,10 @@ mod tests {
         ] {
             assert_eq!(v.as_debug_bytes(), format!("{v:?}").as_bytes());
         }
-        for v in [ToolReplayPolicy::Never, ToolReplayPolicy::EquivalentEvidence] {
+        for v in [
+            ToolReplayPolicy::Never,
+            ToolReplayPolicy::EquivalentEvidence,
+        ] {
             assert_eq!(v.as_debug_bytes(), format!("{v:?}").as_bytes());
         }
 
@@ -4485,7 +3692,11 @@ mod tests {
                 b"slim-fast-stamp-v1",
                 format!("{:?}", stamp.kind).as_bytes(),
                 stamp.len.to_string().as_bytes(),
-                stamp.modified_nanos.unwrap_or_default().to_string().as_bytes(),
+                stamp
+                    .modified_nanos
+                    .unwrap_or_default()
+                    .to_string()
+                    .as_bytes(),
                 stamp.file_id.as_deref().unwrap_or("").as_bytes(),
                 stamp.operation_digest.as_deref().unwrap_or("").as_bytes(),
             ]);
@@ -4493,10 +3704,17 @@ mod tests {
             let expected_cmp = hash_fields(&[
                 b"slim-fast-file-identity-v1",
                 stamp.len.to_string().as_bytes(),
-                stamp.modified_nanos.unwrap_or_default().to_string().as_bytes(),
+                stamp
+                    .modified_nanos
+                    .unwrap_or_default()
+                    .to_string()
+                    .as_bytes(),
                 stamp.file_id.as_deref().unwrap_or("").as_bytes(),
             ]);
-            assert_eq!(stamp.comparison_digest().as_deref(), Some(expected_cmp.as_str()));
+            assert_eq!(
+                stamp.comparison_digest().as_deref(),
+                Some(expected_cmp.as_str())
+            );
         }
     }
 

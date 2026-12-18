@@ -77,9 +77,7 @@ pub(super) fn push_tool_started_notice(
     notice: ToolStartedNotice,
 ) -> Result<(), ProviderError> {
     let Some(call) = calls.get(notice.index) else {
-        return Err(ProviderError::InvalidResponse {
-            message: format!("tool start notice index {} is out of range", notice.index),
-        });
+        return Err(ProviderError::invalid(format!("tool start notice index {} is out of range", notice.index)));
     };
     push_runtime_event(
         app,
@@ -159,9 +157,7 @@ pub(super) fn replace_admission_prefix(output: &mut String, from: &[String], to:
 }
 
 pub(super) fn journal_error(error: impl std::fmt::Display) -> ProviderError {
-    ProviderError::InvalidResponse {
-        message: error.to_string(),
-    }
+    ProviderError::invalid(error.to_string())
 }
 
 /// The durable run journal, or the error of a poisoned lock.
@@ -175,9 +171,7 @@ pub(super) fn lock_journal(
 
 /// A session event the app refused (`push_event`'s static reason).
 pub(super) fn event_rejected(message: &'static str) -> ProviderError {
-    ProviderError::InvalidResponse {
-        message: message.into(),
-    }
+    ProviderError::invalid(message)
 }
 
 pub(crate) fn persist_provider_call(
@@ -262,9 +256,7 @@ pub(super) fn push_tool_progress(
 
 pub(super) fn checked_next_seq(seq: u64) -> Result<u64, ProviderError> {
     seq.checked_add(1)
-        .ok_or_else(|| ProviderError::InvalidResponse {
-            message: "event sequence overflow".into(),
-        })
+        .ok_or_else(|| ProviderError::invalid("event sequence overflow"))
 }
 
 pub(super) fn usage_since(app: &AppHandle, start: usize) -> UsageTotals {

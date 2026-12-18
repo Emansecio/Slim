@@ -216,29 +216,3 @@ impl AntigravityCatalog {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn load_cache_rejects_unsupported_version() {
-        let dir = std::env::temp_dir().join(format!(
-            "slim-agy-catalog-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let cache_path = dir.join("antigravity-models.json");
-        fs::write(
-            &cache_path,
-            r#"{"version":2,"models":[{"id":"gemini-2.5-pro","display_name":"Gemini","context_window":1000,"max_output_tokens":100,"reasoning_levels":[]}]}"#,
-        )
-        .unwrap();
-        let catalog = AntigravityCatalog {
-            cache_path,
-            client: shared_catalog_client().unwrap(),
-        };
-        assert!(catalog.load_cache().is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
-}

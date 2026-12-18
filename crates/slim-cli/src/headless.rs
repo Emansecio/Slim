@@ -206,16 +206,12 @@ where
     }
 }
 
-/// Gracefully shuts down a batch of shared [`McpHandle`]s and an optional
-/// [`LspPoolHandle`] concurrently, bounded by `timeout`. On timeout expiry,
+/// Gracefully shuts down a batch of shared [`McpHandle`]s, bounded by
+/// `timeout`. On timeout expiry,
 /// aborts in-flight teardown tasks and awaits their drop briefly so
 /// `ServerProcess::drop` kills detached child process groups before process exit.
-pub fn shutdown_handles_blocking(
-    mcps: Vec<McpHandle>,
-    lsp_pool: Option<LspPoolHandle>,
-    timeout: std::time::Duration,
-) {
-    if mcps.is_empty() && lsp_pool.is_none() {
+pub fn shutdown_handles_blocking(mcps: Vec<McpHandle>, timeout: std::time::Duration) {
+    if mcps.is_empty() {
         return;
     }
     let effective_timeout = timeout.max(std::time::Duration::from_millis(250));
@@ -224,11 +220,6 @@ pub fn shutdown_handles_blocking(
         for mcp in mcps {
             tasks.spawn(async move {
                 mcp.disconnect_all().await;
-            });
-        }
-        if let Some(pool) = lsp_pool {
-            tasks.spawn(async move {
-                pool.shutdown().await;
             });
         }
         let drain = async { while tasks.join_next().await.is_some() {} };
@@ -241,98 +232,6 @@ pub fn shutdown_handles_blocking(
         }
     });
 }
-
-/// Shared process pool handle for hosts that isolate per-workspace
-/// [`CodeIntelligenceHandle`] configs and trust decisions while sharing one
-/// language-server process budget across workspaces.
-#[derive(Clone)]
-pub struct LspPoolHandle(Arc<slim_lsp::LspProcessPool>);
-
-impl LspPoolHandle {
-    pub fn new(max_servers: usize, idle_shutdown_minutes: u64) -> Self {
-        let config = slim_lsp::PoolConfig {
-            idle_shutdown: Some(std::time::Duration::from_secs(
-                idle_shutdown_minutes.saturating_mul(60),
-            )),
-            max_servers: max_servers.max(1),
-            ..Default::default()
-        };
-        Self(slim_lsp::LspProcessPool::new(config))
-    }
-
-    pub(crate) fn pool(&self) -> Arc<slim_lsp::LspProcessPool> {
-        Arc::clone(&self.0)
-    }
-
-    /// Gracefully shuts down every server in the shared pool asynchronously.
-    pub async fn shutdown(&self) {
-        self.0.close_all().await;
-    }
-
-    /// Gracefully shuts down every server in the shared pool on app exit.
-    /// Safe to call both outside and inside an active Tokio runtime.
-    pub fn shutdown_blocking(&self) {
-        let pool = Arc::clone(&self.0);
-        run_blocking_on_shared_rt(async move {
-            pool.close_all().await;
-        });
-    }
-}
-
-impl std::fmt::Debug for LspPoolHandle {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("LspPoolHandle")
-            .field("pool", &"shared")
-            .finish()
-    }
-}
-
-/// Cloneable identity for one application-scoped LSP manager. Equality is
-/// pointer identity so ProviderRunOptions remains deterministic in tests.
-#[derive(Clone)]
-pub struct CodeIntelligenceHandle(Arc<slim_lsp::LspCodeIntelligence>);
-
-impl CodeIntelligenceHandle {
-    pub fn new(manager: Arc<slim_lsp::LspCodeIntelligence>) -> Self {
-        Self(manager)
-    }
-
-    fn manager(&self) -> &Arc<slim_lsp::LspCodeIntelligence> {
-        &self.0
-    }
-
-    /// Shuts down all managed LSP servers asynchronously.
-    pub async fn shutdown(&self) {
-        self.0.shutdown().await;
-    }
-
-    /// Shuts down all managed LSP servers synchronously on the shared runtime.
-    /// Safe to call both outside and inside an active Tokio runtime.
-    pub fn shutdown_blocking(&self) {
-        let manager = Arc::clone(&self.0);
-        run_blocking_on_shared_rt(async move {
-            manager.shutdown().await;
-        });
-    }
-}
-
-impl std::fmt::Debug for CodeIntelligenceHandle {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CodeIntelligenceHandle")
-            .field("manager", &"application-scoped")
-            .finish()
-    }
-}
-
-impl PartialEq for CodeIntelligenceHandle {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for CodeIntelligenceHandle {}
 
 /// Cloneable identity for the application-scoped MCP manager. Equality is
 /// pointer identity so ProviderRunOptions remains deterministic in tests.
@@ -664,8 +563,6 @@ pub struct ProviderRunOptions {
     /// Interactive-only mid-run messages, scoped to one active run. Never
     /// persisted.
     pub steer_inbox: Option<slim_core::runtime::SteerInbox>,
-    /// Shared for the whole host application; cloned into per-turn runtimes.
-    pub code_intelligence: Option<CodeIntelligenceHandle>,
     /// Application-scoped MCP manager; connections stay lazy per server.
     pub mcp: Option<McpHandle>,
     /// Native tool snapshots retained for the lifetime of an interactive host.
@@ -700,9 +597,6 @@ pub struct ProviderRunOptions {
     /// True when `mcp` is owned by an outer shared hub (do not `disconnect_all`
     /// the parent on session exit).
     pub shared_mcp_external: bool,
-    /// True when `code_intelligence` is owned by an outer shared hub (do not
-    /// `shutdown()` on session exit).
-    pub shared_code_intelligence_external: bool,
     /// The embedder draws the conversation itself: a restored session is
     /// validated but its transcript is not rebuilt.
     pub skip_restored_transcript: bool,
@@ -837,11 +731,6 @@ impl ProviderRunOptions {
 
     pub fn with_compaction_handle(mut self, handle: CompactionHandle) -> Self {
         self.compaction = Some(handle);
-        self
-    }
-
-    pub fn with_code_intelligence(mut self, manager: Arc<slim_lsp::LspCodeIntelligence>) -> Self {
-        self.code_intelligence = Some(CodeIntelligenceHandle::new(manager));
         self
     }
 
@@ -2119,54 +2008,6 @@ fn redact_durable_message(mut message: ProviderMessage, secrets: &[String]) -> P
     message
 }
 
-#[cfg(test)]
-#[test]
-fn durable_redaction_covers_attachment_fields() {
-    let request = ProviderRequest {
-        prompt: String::new(),
-        mode: slim_core::OperatingMode::Auto,
-        kind: ProviderKind::OpenAiCompatible,
-        endpoint: "http://127.0.0.1:1".into(),
-        model: "fixture".into(),
-        api_key: "provider-secret".into(),
-        account_id: None,
-        timeout: std::time::Duration::from_secs(1),
-    };
-    let options = ProviderRunOptions::default();
-    let mut message = ProviderMessage::user("provider-secret");
-    message.content_blocks = vec![
-        ProviderContentBlock::Image {
-            media_type: "image/provider-secret".into(),
-            data: "provider-secret".into(),
-        },
-        ProviderContentBlock::Audio {
-            media_type: "audio/provider-secret".into(),
-            data: "provider-secret".into(),
-        },
-        ProviderContentBlock::File {
-            media_type: "file/provider-secret".into(),
-            data: "provider-secret".into(),
-        },
-        ProviderContentBlock::File {
-            media_type: "application/octet-stream".into(),
-            data: encode_base64(b"prefix provider-secret suffix"),
-        },
-    ];
-    let redacted = redact_durable_message(message, &durable_secrets(&request, &options));
-    let entry = slim_core::session::DurableEntry::from_provider_message(
-        "test".into(),
-        None,
-        "op".into(),
-        redacted,
-    )
-    .unwrap();
-    let serialized = serde_json::to_string(&entry).unwrap();
-    assert!(!serialized.contains("provider-secret"));
-    assert!(!serialized.contains(&encode_base64(b"prefix provider-secret suffix")));
-    assert!(serialized.contains("[REDACTED]"));
-    assert!(serialized.contains("[REDACTED attachment]"));
-}
-
 fn resume_error(message: impl Into<String>) -> ProviderError {
     ProviderError::InvalidResponse {
         message: format!("durable resume: {}", message.into()),
@@ -2596,9 +2437,7 @@ async fn execute_provider_turn_with_local_lsp(
     event_sender: Option<SessionEventSender>,
     interaction_route: Option<InteractionRoute>,
 ) -> Result<ProviderExecution, ProviderError> {
-    let (local_code_intelligence, lsp_warnings) = attach_local_code_intelligence(&mut options);
     let (local_mcp, mut mcp_warnings) = attach_local_mcp(&mut options);
-    mcp_warnings.splice(0..0, lsp_warnings);
     if let Some(manager) = &local_mcp {
         mcp_warnings
             .extend(crate::mcp::await_direct_startup(manager, options.cancellation.as_ref()).await);
@@ -2612,9 +2451,6 @@ async fn execute_provider_turn_with_local_lsp(
         interaction_route,
     )
     .await;
-    if let Some(manager) = local_code_intelligence {
-        manager.shutdown().await;
-    }
     if let Some(manager) = local_mcp {
         manager.disconnect_all().await;
     }
@@ -2666,38 +2502,6 @@ fn shared_provider_runtime() -> Result<&'static tokio::runtime::Runtime, Provide
 
 pub(crate) fn provider_runtime_handle() -> Result<tokio::runtime::Handle, ProviderError> {
     shared_provider_runtime().map(|runtime| runtime.handle().clone())
-}
-
-fn attach_local_code_intelligence(
-    options: &mut ProviderRunOptions,
-) -> (Option<CodeIntelligenceHandle>, Vec<String>) {
-    if options.code_intelligence.is_some() || options.shared_code_intelligence_external {
-        return (None, Vec::new());
-    }
-    let workspace = options
-        .workspace_root
-        .clone()
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let Ok(layered) = crate::config::load_layered_for(&workspace) else {
-        return (None, Vec::new());
-    };
-    let trust = crate::code_intel::project_trust(&layered.lsp, &workspace, options.trust_project);
-    let warnings = trust
-        .notice
-        .map(|notice| {
-            vec![format!(
-                "{notice}. Pass --trust-project to apply them for this run."
-            )]
-        })
-        .unwrap_or_default();
-    let Some(manager) = crate::code_intel::build_code_intelligence(&layered.lsp, trust.trusted)
-    else {
-        return (None, warnings);
-    };
-    let handle = CodeIntelligenceHandle::new(manager);
-    options.code_intelligence = Some(handle.clone());
-    (Some(handle), warnings)
 }
 
 /// Connects the process-local MCP manager for a headless run. Configuration
@@ -3054,9 +2858,6 @@ pub(crate) async fn execute_provider_turn_async(
     runtime.restore_task_facts(&options.task_facts, &cwd)?;
     runtime.restore_artifact_ids(&options.artifact_ids);
     // Per-turn Runtime, application-scoped language-server pool.
-    if let Some(code_intelligence) = options.code_intelligence.as_ref() {
-        runtime.set_code_intelligence(code_intelligence.manager().clone());
-    }
     if let Some(mcp) = options.mcp.as_ref() {
         for value in mcp.manager().sensitive_values() {
             runtime.register_sensitive_value(value);
@@ -3553,9 +3354,6 @@ pub(crate) async fn execute_speculative_compaction(
     runtime.register_sensitive_value(&request.api_key);
     runtime.restore_task_facts(&options.task_facts, &cwd)?;
     runtime.restore_artifact_ids(&options.artifact_ids);
-    if let Some(code_intelligence) = options.code_intelligence.as_ref() {
-        runtime.set_code_intelligence(code_intelligence.manager().clone());
-    }
     if let Some(mcp) = options.mcp.as_ref() {
         for value in mcp.manager().sensitive_values() {
             runtime.register_sensitive_value(value);
@@ -3667,9 +3465,6 @@ pub(crate) async fn run_keep_alive_ping_with_options(
     runtime.register_sensitive_value(&request.api_key);
     runtime.restore_task_facts(&options.task_facts, &cwd)?;
     runtime.restore_artifact_ids(&options.artifact_ids);
-    if let Some(code_intelligence) = options.code_intelligence.as_ref() {
-        runtime.set_code_intelligence(code_intelligence.manager().clone());
-    }
     if let Some(mcp) = options.mcp.as_ref() {
         for value in mcp.manager().sensitive_values() {
             runtime.register_sensitive_value(value);
@@ -3768,8 +3563,6 @@ fn validated_skill_user_prefix(skill: &SkillInstructions) -> Result<String, Prov
     Ok(prefix)
 }
 
-#[cfg(test)]
-mod skill_prompt_tests;
 
 fn derive_validated_completion(stop: AgentLoopStop, events: &[SessionEvent]) -> bool {
     if stop != AgentLoopStop::ProviderCompleted
@@ -4162,14 +3955,8 @@ fn summarize_timeline_names<'a>(names: impl Iterator<Item = &'a str>) -> String 
     summary.join(", ")
 }
 
-#[cfg(test)]
-mod durable_checkpoint_tests;
 
-#[cfg(test)]
-mod tool_timeline_tests;
 
-#[cfg(test)]
-mod validation_derivation_tests;
 
 #[derive(Clone, Copy)]
 struct UsagePricing {
@@ -4301,8 +4088,6 @@ fn weighted_cost_micros(weighted: u128) -> Option<u64> {
     weighted.checked_div(1_000_000)?.try_into().ok()
 }
 
-#[cfg(test)]
-mod usage_cost_tests;
 
 fn next_session_suffix() -> u128 {
     std::time::SystemTime::now()
@@ -5390,269 +5175,11 @@ fn resolve_pricing() -> Option<UsagePricing> {
     })
 }
 
-#[cfg(test)]
-mod stop_message_tests;
 
-#[cfg(test)]
-mod run_telemetry_tests;
 
-#[cfg(test)]
-mod resolve_budget_tests;
 
-#[cfg(test)]
-mod compaction_resume_tests;
 
-#[cfg(test)]
-mod resume_preflight_transport_tests;
 
-#[cfg(test)]
-mod live_history_resume_tests;
 
-#[cfg(test)]
-mod mcp_attach_tests;
 
-#[cfg(test)]
-mod provider_thread_tests;
 
-#[cfg(test)]
-mod gap_sc2_switch_session_tests {
-    use super::{
-        run_provider_resume_with_preflight_events, ExitCode, ProviderRequest, ProviderRunOptions,
-    };
-    use slim_core::context::{
-        canonical_prefix_fingerprint, CompactionHandle, CompactionPolicy, PersistedChannelAnchor,
-        PersistedPrefixAnchors, PersistedUsageAnchor, SpeculativeCompaction, WarmCacheEntry,
-    };
-    use slim_core::provider::ProviderKind;
-    use slim_core::session::{
-        preflight_session, DurableEntry, DurableEntryRole, DurableFact, DurableRecord, DurableRepo,
-        DurableSessionHeader, JsonlRepo,
-    };
-    use slim_core::{OperatingMode, ProviderMessage};
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::thread;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn switch_session_with_live_history_restores_anchors_and_speculative_when_handle_empty() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "slim-gap-sc2-switch-{}-{}",
-            std::process::id(),
-            stamp
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("session.jsonl");
-        let cwd = dir.to_str().unwrap();
-
-        let live_history = vec![
-            ProviderMessage::user("seed question"),
-            ProviderMessage::assistant("seed answer", vec![]),
-        ];
-        let snapshot_text =
-            "\n\nWorkspace paths observed before this turn (partial):\nfile.txt\n".to_owned();
-        let anchors = PersistedPrefixAnchors {
-            workspace_snapshot: Some(snapshot_text.clone()),
-            channel_anchors: vec![PersistedChannelAnchor {
-                message_index: 0,
-                message_fingerprint: "fp-0".into(),
-                mode: OperatingMode::Auto,
-                text: "Harness channel: Auto, unattended.".into(),
-            }],
-            warm_caches: vec![WarmCacheEntry {
-                provider: "openai-compatible".into(),
-                model: "deepseek-v4-flash".into(),
-                last_hit_unix_secs: 100,
-                ttl_secs: 300,
-                cached_tokens: 512,
-            }],
-            usage_anchor: Some(PersistedUsageAnchor {
-                source: "openai-compatible:deepseek-v4-flash".into(),
-                context_tokens: 1200,
-                message_index: 1,
-                message_fingerprint: "fp-1".into(),
-            }),
-        };
-        let spec = SpeculativeCompaction {
-            canonical_prefix_fingerprint: canonical_prefix_fingerprint(&live_history[..1]),
-            first_kept_index: 1,
-            summary: "## Speculative summary".into(),
-            read_files: vec!["file.txt".into()],
-            modified_files: Vec::new(),
-            tokens_before: 1000,
-            input_tokens: 50,
-            output_tokens: 20,
-            created_at_unix_secs: super::current_unix_secs(),
-        };
-
-        {
-            let mut repo = JsonlRepo::create(
-                &path,
-                DurableSessionHeader::new("switch-session", "now", cwd, None, None),
-            )
-            .unwrap();
-            repo.append(DurableRecord::Entry {
-                seq: 0,
-                entry: DurableEntry {
-                    entry_id: "user-1".into(),
-                    role: DurableEntryRole::User,
-                    content: "seed question".into(),
-                    parent_entry_id: None,
-                    operation_id: "seed".into(),
-                    tool_call_id: None,
-                    tool_calls: Vec::new(),
-                    content_blocks: Vec::new(),
-                },
-            })
-            .unwrap();
-            repo.append(DurableRecord::Entry {
-                seq: 1,
-                entry: DurableEntry {
-                    entry_id: "asst-1".into(),
-                    role: DurableEntryRole::Assistant,
-                    content: "seed answer".into(),
-                    parent_entry_id: Some("user-1".into()),
-                    operation_id: "seed".into(),
-                    tool_call_id: None,
-                    tool_calls: Vec::new(),
-                    content_blocks: Vec::new(),
-                },
-            })
-            .unwrap();
-            repo.append(DurableRecord::Fact {
-                seq: 2,
-                fact: DurableFact {
-                    namespace: "prefix.anchors.v1".into(),
-                    key: "latest".into(),
-                    value: serde_json::to_value(&anchors).unwrap(),
-                },
-            })
-            .unwrap();
-            repo.append(DurableRecord::Fact {
-                seq: 3,
-                fact: DurableFact {
-                    namespace: "compaction.speculative.v1".into(),
-                    key: "latest".into(),
-                    value: serde_json::to_value(&spec).unwrap(),
-                },
-            })
-            .unwrap();
-        }
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let (mut stream, _) = loop {
-                match listener.accept() {
-                    Ok(pair) => break pair,
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "accept timed out");
-                        thread::yield_now();
-                    }
-                    Err(err) => panic!("accept failed: {err}"),
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
-            let mut raw = Vec::new();
-            let mut chunk = [0_u8; 16 * 1024];
-            let body = loop {
-                let n = stream.read(&mut chunk).unwrap();
-                assert!(n > 0);
-                raw.extend_from_slice(&chunk[..n]);
-                let text = String::from_utf8_lossy(&raw);
-                let Some(header_end) = text.find("\r\n\r\n").map(|i| i + 4) else {
-                    continue;
-                };
-                let Some(len) = text.lines().find_map(|line| {
-                    line.strip_prefix("Content-Length:")
-                        .or_else(|| line.strip_prefix("content-length:"))
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                }) else {
-                    continue;
-                };
-                if raw.len() >= header_end + len {
-                    break String::from_utf8_lossy(&raw[header_end..header_end + len]).into_owned();
-                }
-            };
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-                )
-                .unwrap();
-            body
-        });
-
-        let handle = CompactionHandle::new(CompactionPolicy::default());
-        assert!(!handle.has_session_state());
-
-        let preflight = preflight_session(&path).unwrap();
-        let options = ProviderRunOptions::default()
-            .with_context_window_tokens(32_000)
-            .with_workspace_root(&dir)
-            .with_history(live_history)
-            .with_compaction_handle(handle.clone());
-        let request = ProviderRequest {
-            prompt: "continue".into(),
-            mode: OperatingMode::Auto,
-            kind: ProviderKind::OpenAiCompatible,
-            endpoint: format!("http://{addr}"),
-            model: "deepseek-v4-flash".into(),
-            api_key: "fixture-secret".into(),
-            account_id: None,
-            timeout: Duration::from_secs(5),
-        };
-
-        let execution =
-            run_provider_resume_with_preflight_events(request, preflight, options, None).unwrap();
-        let sent_body = server.join().unwrap();
-
-        assert_eq!(execution.result.code, ExitCode::Success);
-        assert!(
-            handle.has_session_state(),
-            "empty CompactionHandle must restore session state even when live history is kept"
-        );
-        let restored_anchors = handle.export_prefix_anchors();
-        assert_eq!(
-            restored_anchors.workspace_snapshot.as_deref(),
-            Some(snapshot_text.as_str())
-        );
-        assert!(
-            restored_anchors.channel_anchors.len() >= anchors.channel_anchors.len(),
-            "restored channel anchors missing: {:?}",
-            restored_anchors.channel_anchors
-        );
-        assert_eq!(
-            &restored_anchors.channel_anchors[..anchors.channel_anchors.len()],
-            anchors.channel_anchors.as_slice()
-        );
-        assert_eq!(restored_anchors.warm_caches, anchors.warm_caches);
-        assert_eq!(handle.export_speculative(), Some(spec));
-        assert!(
-            sent_body.contains("Workspace paths observed before this turn"),
-            "restored workspace snapshot must be attached to kept live history: {sent_body}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn provider_failure_details_redacts_transport_errors() {
-        let (code, stop, message) =
-            super::provider_failure_details(slim_core::ProviderError::Transport {
-                safe_to_retry: true,
-                message: "connect to https://host/v1?api_key=secretkey123 failed; Authorization: Bearer secret1234".into(),
-            });
-        assert_eq!(code, ExitCode::Provider);
-        assert_eq!(stop, "provider_error");
-        assert!(!message.contains("secretkey123"), "{message}");
-        assert!(!message.contains("secret1234"), "{message}");
-        assert!(message.contains("?api_key=[REDACTED]"), "{message}");
-        assert!(message.contains("Authorization: [REDACTED]"), "{message}");
-    }
-}

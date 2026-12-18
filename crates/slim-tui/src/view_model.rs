@@ -351,7 +351,6 @@ pub(crate) fn tool_title(name: &str, lifecycle: BlockLifecycle) -> String {
         "patch" => ("Editando", "Editou"),
         "write" => ("Escrevendo", "Escreveu"),
         "shell" => ("Executando", "Executou"),
-        "code_intel" => ("Analisando", "Analisou"),
         "shell_job" => ("Consultando job", "Consultou job"),
         "codemode" => ("Executando programa", "Executou programa"),
         _ => return name.to_owned(),
@@ -1023,8 +1022,8 @@ mod minimal_footer_tests {
     fn summaries_count_operations_without_claiming_unique_files() {
         assert_eq!(completed_tool_phrase(&["read", "read"]), "2 leituras");
         assert_eq!(
-            completed_tool_phrase(&["read", "list", "code_intel"]),
-            "1 leitura, list, code_intel"
+            completed_tool_phrase(&["read", "list", "glob"]),
+            "1 leitura, list, glob"
         );
         assert_eq!(completed_tool_phrase(&["patch", "patch"]), "2 edições");
         assert_eq!(

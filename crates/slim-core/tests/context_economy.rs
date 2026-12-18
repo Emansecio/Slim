@@ -21,24 +21,10 @@ const BASELINE_TURN1_WIRE_CODE_BYTES: usize = 13_697;
 #[test]
 fn fixed_turn1_overhead_saves_at_least_30_percent_in_auto_and_code_modes() {
     let auto_tools = Runtime::advertised_tool_definitions_for_flags(
-        OperatingMode::Auto,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
+        OperatingMode::Auto, true, true, true, true, true, true,
     );
     let code_tools = Runtime::advertised_tool_definitions_for_flags(
-        OperatingMode::Code,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
+        OperatingMode::Code, true, true, true, true, true, true,
     );
 
     // Every single tool feature remains advertised (zero feature removal).

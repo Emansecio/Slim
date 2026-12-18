@@ -601,38 +601,6 @@ async fn describe_tool_adds_typescript_signatures_in_code_mode() {
     assert!(!auto.contains("signature"), "{auto}");
 }
 
-#[test]
-fn definition_keeps_auto_and_declares_the_slim_api_in_code_mode() {
-    let auto = definition(crate::OperatingMode::Auto, true);
-    assert_eq!(auto["description"], AUTO_DESCRIPTION);
-    let code = definition(crate::OperatingMode::Code, false);
-    let description = code["description"].as_str().unwrap();
-    assert_eq!(code["input_schema"], auto["input_schema"]);
-    assert!(
-        description.contains("declare const slim: {"),
-        "{description}"
-    );
-    for native in ["read(", "list(", "search(", "glob(", "write(", "patch(", "shell("] {
-        assert!(description.contains(native), "{native}: {description}");
-    }
-    assert!(description.contains("declare function finish("));
-    assert!(description.contains("declare function describeTool("));
-    assert!(!description.contains("code_intel("));
-    assert!(!description.contains("background"));
-    // The program chains `await slim.shell(...)` directly: `then_run` is omitted from TS decls.
-    assert!(!description.contains("then_run?:"), "{description}");
-    assert!(!description.contains("final?:"), "{description}");
-    // Compact provider definitions: no legacy read alias.
-    assert!(!description.contains(" lines?:"), "{description}");
-    let with_code_intel = definition(crate::OperatingMode::Code, true);
-    assert!(with_code_intel["description"]
-        .as_str()
-        .unwrap()
-        .contains("code_intel("));
-    // Deterministic, for the prompt cache.
-    assert_eq!(code, definition(crate::OperatingMode::Code, false));
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unawaited_patches_all_run_and_late_failures_are_noted() {
     let workspace = Workspace::new("unawaited");
@@ -700,7 +668,10 @@ async fn auto_runs_read_only_mcp_calls_in_parallel() {
     );
     // Read-only calls overlap: the second call to enter starts while the first is still in flight.
     assert_eq!(
-        probe.entry("start", "one").0.max(probe.entry("start", "two").0),
+        probe
+            .entry("start", "one")
+            .0
+            .max(probe.entry("start", "two").0),
         2
     );
     assert_eq!(runtime.codemode.used_calls, 2);
@@ -1018,7 +989,10 @@ async fn read_calls_do_not_consume_mutating_budget_while_writes_and_mcp_do() {
     .await
     .unwrap();
     let parsed: Value = serde_json::from_str(&output).unwrap();
-    assert!(parsed["blocked"].as_str().unwrap().contains("tool budget exhausted"));
+    assert!(parsed["blocked"]
+        .as_str()
+        .unwrap()
+        .contains("tool budget exhausted"));
     assert_eq!(runtime.codemode.remaining_mutating_calls, Some(0));
     assert_eq!(runtime.codemode.used_calls, 3);
 }
@@ -1105,9 +1079,7 @@ async fn distinct_file_mutations_run_concurrently_while_same_file_patches_serial
         .events()
         .iter()
         .filter_map(|event| match &event.kind {
-            crate::EventKind::ToolStepStarted { step_id, .. } => {
-                Some(("start", step_id.as_str()))
-            }
+            crate::EventKind::ToolStepStarted { step_id, .. } => Some(("start", step_id.as_str())),
             crate::EventKind::ToolStepFinished { step_id, .. } => {
                 Some(("finish", step_id.as_str()))
             }
@@ -1220,10 +1192,7 @@ async fn structured_search_and_list_return_parsed_redacted_objects_and_allow_non
         "{parsed}"
     );
     assert!(
-        parsed["failedDefault"]
-            .as_str()
-            .unwrap()
-            .contains("exit 4"),
+        parsed["failedDefault"].as_str().unwrap().contains("exit 4"),
         "{parsed}"
     );
 }
@@ -1300,29 +1269,6 @@ async fn large_patch_compacts_journal_started_arguments_and_keeps_edit_line_stat
     );
 }
 
-#[test]
-fn definition_for_omits_mcp_and_code_intel_when_disabled() {
-    let local = definition_for(crate::OperatingMode::Code, false, false);
-    let local_desc = local["description"].as_str().unwrap();
-    assert!(!local_desc.contains("listServers("), "{local_desc}");
-    assert!(!local_desc.contains("searchTools("), "{local_desc}");
-    assert!(!local_desc.contains("describeTool("), "{local_desc}");
-    assert!(!local_desc.contains("tools.call("), "{local_desc}");
-    assert!(!local_desc.contains("code_intel"), "{local_desc}");
-    assert!(local_desc.contains("declare function finish("), "{local_desc}");
-
-    let full = definition_for(crate::OperatingMode::Code, true, true);
-    let full_desc = full["description"].as_str().unwrap();
-    assert!(full_desc.contains("listServers("));
-    assert!(full_desc.contains("code_intel("));
-    assert!(
-        local_desc.len() + 400 < full_desc.len(),
-        "local schema ({}) should save substantial tokens vs full ({})",
-        local_desc.len(),
-        full_desc.len()
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allow_non_zero_shell_is_not_held_by_run_guards_on_immediate_repeat() {
     let workspace = Workspace::new("allow-non-zero-repeat");
@@ -1341,8 +1287,14 @@ async fn allow_non_zero_shell_is_not_held_by_run_guards_on_immediate_repeat() {
     .await
     .unwrap();
     let parsed: Value = serde_json::from_str(&output).unwrap();
-    assert!(parsed["first"].as_str().unwrap().contains("exit 2"), "{parsed}");
-    assert!(parsed["second"].as_str().unwrap().contains("exit 2"), "{parsed}");
+    assert!(
+        parsed["first"].as_str().unwrap().contains("exit 2"),
+        "{parsed}"
+    );
+    assert!(
+        parsed["second"].as_str().unwrap().contains("exit 2"),
+        "{parsed}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1610,7 +1562,10 @@ async fn session_read_cache_persists_across_cells_and_invalidates_on_mutation() 
     )
     .await
     .unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&first).unwrap(), json!("v1\n"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&first).unwrap(),
+        json!("v1\n")
+    );
     assert!(!runtime.codemode.session_read_cache.is_empty());
 
     // Same workspace_revision -> second cell reuses session_read_cache.
@@ -1622,7 +1577,10 @@ async fn session_read_cache_persists_across_cells_and_invalidates_on_mutation() 
     )
     .await
     .unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&second).unwrap(), json!("v1\n"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&second).unwrap(),
+        json!("v1\n")
+    );
 
     // Mutating clears session_read_cache and bumps workspace revision; read sees v2.
     let third = eval_in(
@@ -1636,7 +1594,10 @@ async fn session_read_cache_persists_across_cells_and_invalidates_on_mutation() 
     )
     .await
     .unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&third).unwrap(), json!("v2\n"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&third).unwrap(),
+        json!("v2\n")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1650,10 +1611,18 @@ async fn native_write_outside_the_cell_invalidates_only_its_path_in_the_session_
         const [a, b] = await Promise.all([slim.read({ path: 'a.txt' }), slim.read({ path: 'b.txt' })]);
         return { a, b };
     "#;
-    let first = eval_in(&mut runtime, crate::OperatingMode::Code, &workspace.0, read_both)
+    let first = eval_in(
+        &mut runtime,
+        crate::OperatingMode::Code,
+        &workspace.0,
+        read_both,
+    )
         .await
         .unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&first).unwrap(), json!({"a": "a1\n", "b": "b1\n"}));
+    assert_eq!(
+        serde_json::from_str::<Value>(&first).unwrap(),
+        json!({"a": "a1\n", "b": "b1\n"})
+    );
     let cached_names = |runtime: &Runtime| {
         let mut names: Vec<String> = runtime
             .codemode
@@ -1661,7 +1630,10 @@ async fn native_write_outside_the_cell_invalidates_only_its_path_in_the_session_
             .entries
             .values()
             .flat_map(|entry| entry.deps.iter())
-            .filter_map(|dep| dep.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .filter_map(|dep| {
+                dep.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
             .collect();
         names.sort();
         names.dedup();
@@ -1690,13 +1662,28 @@ async fn native_write_outside_the_cell_invalidates_only_its_path_in_the_session_
     );
     assert!(written.success, "{}", written.output);
     assert_eq!(daemon.external_fs_epoch(), external_before);
-    runtime.codemode.session_read_cache.sync_local_writes(Some(&daemon));
-    assert_eq!(cached_names(&runtime), ["b.txt"], "only the written path is dropped");
+    runtime
+        .codemode
+        .session_read_cache
+        .sync_local_writes(Some(&daemon));
+    assert_eq!(
+        cached_names(&runtime),
+        ["b.txt"],
+        "only the written path is dropped"
+    );
 
-    let second = eval_in(&mut runtime, crate::OperatingMode::Code, &workspace.0, read_both)
+    let second = eval_in(
+        &mut runtime,
+        crate::OperatingMode::Code,
+        &workspace.0,
+        read_both,
+    )
         .await
         .unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&second).unwrap(), json!({"a": "a2\n", "b": "b1\n"}));
+    assert_eq!(
+        serde_json::from_str::<Value>(&second).unwrap(),
+        json!({"a": "a2\n", "b": "b1\n"})
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1708,7 +1695,12 @@ async fn codemode_rejects_comment_only_cells_instead_of_returning_null() {
         "/* block comment */",
         "  // line 1\n  /* line 2 */  ",
     ] {
-        let err = eval_in(&mut runtime, crate::OperatingMode::Code, &workspace.0, sample)
+        let err = eval_in(
+            &mut runtime,
+            crate::OperatingMode::Code,
+            &workspace.0,
+            sample,
+        )
             .await
             .expect_err("comment-only cell must fail explicitly");
         assert!(
@@ -1746,8 +1738,16 @@ async fn subagent_spilled_artifact_is_readable_via_artifact_read_and_clamps_cont
             1,
         )
         .unwrap();
-    assert!(result.success, "expected artifact_read to succeed: {}", result.output);
-    assert!(result.output.contains("MATCH_TARGET_HERE"), "{}", result.output);
+    assert!(
+        result.success,
+        "expected artifact_read to succeed: {}",
+        result.output
+    );
+    assert!(
+        result.output.contains("MATCH_TARGET_HERE"),
+        "{}",
+        result.output
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1760,7 +1760,11 @@ async fn structured_read_and_git_tools_return_typed_json() {
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{args:?}: {:?}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{args:?}: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     run_git(&["init"]);
     run_git(&["config", "user.name", "test"]);
@@ -1768,7 +1772,11 @@ async fn structured_read_and_git_tools_return_typed_json() {
     std::fs::write(workspace.0.join("src.rs"), "fn main() {}\n// second\n").unwrap();
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "initial commit"]);
-    std::fs::write(workspace.0.join("src.rs"), "fn main() { println!(\"hi\"); }\n// second\n").unwrap();
+    std::fs::write(
+        workspace.0.join("src.rs"),
+        "fn main() { println!(\"hi\"); }\n// second\n",
+    )
+    .unwrap();
 
     let mut runtime = Runtime::new();
     runtime.codemode.remaining_calls = 10;
@@ -1822,7 +1830,10 @@ async fn atomic_rolls_back_file_writes_on_throw_and_failure_reports_applied_effe
     .await
     .unwrap_err();
     assert!(atomic_err.contains("abort tx"), "{atomic_err}");
-    assert_eq!(std::fs::read_to_string(workspace.0.join("a.txt")).unwrap(), "orig\n");
+    assert_eq!(
+        std::fs::read_to_string(workspace.0.join("a.txt")).unwrap(),
+        "orig\n"
+    );
     assert!(!workspace.0.join("temp.txt").exists());
 
     // Outside atomic: applied_effects summarizes durable mutations before a later failure.
@@ -1861,8 +1872,9 @@ async fn readonly_shell_and_disjoint_read_overlap_and_codemode_subagent_work() {
         fn run(
             &self,
             args: crate::runtime::native_subagent::SubagentRunArgs,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'static>>
-        {
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'static>,
+        > {
             Box::pin(async move { Ok(format!("echo:{}:{}", args.role, args.prompt)) })
         }
     }
@@ -1921,8 +1933,16 @@ async fn session_read_cache_hits_for_glob_and_git_and_batch_primitives_work_in_r
     run_git(&["init"]);
     run_git(&["config", "user.name", "test"]);
     run_git(&["config", "user.email", "test@example.com"]);
-    std::fs::write(canon.join("alpha.rs"), "pub fn compute_total(n: usize) -> usize { n + 1 }\n").unwrap();
-    std::fs::write(canon.join("beta.rs"), "pub fn call_site() -> usize { compute_total(3) }\n").unwrap();
+    std::fs::write(
+        canon.join("alpha.rs"),
+        "pub fn compute_total(n: usize) -> usize { n + 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        canon.join("beta.rs"),
+        "pub fn call_site() -> usize { compute_total(3) }\n",
+    )
+    .unwrap();
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "init"]);
 
@@ -1959,7 +1979,10 @@ async fn session_read_cache_hits_for_glob_and_git_and_batch_primitives_work_in_r
     assert_eq!(v["gl"]["files"].as_array().unwrap().len(), 2);
     assert_eq!(v["st"]["clean"], true);
     assert!(!v["br"]["branches"].as_array().unwrap().is_empty());
-    assert!(v["many"]["alpha.rs"].as_str().unwrap().contains("compute_total"));
+    assert!(v["many"]["alpha.rs"]
+        .as_str()
+        .unwrap()
+        .contains("compute_total"));
     assert_eq!(v["outlines"]["alpha.rs"][0]["name"], "compute_total");
     assert!(!v["grep"]["matches"].as_array().unwrap().is_empty());
     assert!(v["callers"]["callers"]
@@ -2008,13 +2031,7 @@ async fn batch_code_hybrid_runs_in_auto_and_readonly_in_plan() {
         .to_string(),
     };
     let (res_auto, next_seq) = runtime
-        .execute_codemode_with_governor(
-            crate::OperatingMode::Auto,
-            &workspace.0,
-            inv_auto,
-            1,
-            None,
-        )
+        .execute_codemode_with_governor(crate::OperatingMode::Auto, &workspace.0, inv_auto, 1, None)
         .await
         .unwrap();
     assert!(res_auto.success, "{}", res_auto.output);
@@ -2053,13 +2070,20 @@ async fn batch_code_hybrid_runs_in_auto_and_readonly_in_plan() {
     let parsed: Value = serde_json::from_str(&res_plan.output).unwrap();
     assert_eq!(parsed["files"]["created.txt"], "from-batch\n");
     assert_eq!(parsed["writeType"], "undefined");
-    assert!(parsed["refused"].as_str().unwrap().contains("Read-only or Plan"));
+    assert!(parsed["refused"]
+        .as_str()
+        .unwrap()
+        .contains("Read-only or Plan"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grep_index_fallback_short_and_case_insensitive_queries_return_matches() {
     let workspace = Workspace::new("grep-index-fallback");
-    std::fs::write(workspace.0.join("sample.rs"), "pub fn HelloWorld() {}\nlet ok = 1;\n").unwrap();
+    std::fs::write(
+        workspace.0.join("sample.rs"),
+        "pub fn HelloWorld() {}\nlet ok = 1;\n",
+    )
+    .unwrap();
 
     let mut runtime = Runtime::new();
     runtime.codemode.remaining_calls = 10;
@@ -2079,11 +2103,15 @@ async fn grep_index_fallback_short_and_case_insensitive_queries_return_matches()
     let v: Value = serde_json::from_str(&out).unwrap();
     let matches = v["matches"].as_array().unwrap();
     assert!(
-        matches.iter().any(|m| m["query"] == "fn" && m["path"] == "sample.rs" && m["line"] == 1),
+        matches
+            .iter()
+            .any(|m| m["query"] == "fn" && m["path"] == "sample.rs" && m["line"] == 1),
         "short query fallback should match: {v}"
     );
     assert!(
-        matches.iter().any(|m| m["query"] == "helloworld" && m["path"] == "sample.rs" && m["line"] == 1),
+        matches
+            .iter()
+            .any(|m| m["query"] == "helloworld" && m["path"] == "sample.rs" && m["line"] == 1),
         "case_insensitive fallback should match: {v}"
     );
 }
@@ -2094,7 +2122,10 @@ async fn code_mode_structured_read_large_file_lazy_lines_raw_over_1000_and_post_
     let mut big = String::new();
     for i in 1..=1150 {
         use std::fmt::Write as _;
-        let _ = writeln!(big, "pub fn item_{i:04}() -> usize {{ {i} }} // padding line");
+        let _ = writeln!(
+            big,
+            "pub fn item_{i:04}() -> usize {{ {i} }} // padding line"
+        );
     }
     assert!(big.len() > 12 * 1024);
     std::fs::write(workspace.0.join("big.rs"), &big).unwrap();
@@ -2144,7 +2175,11 @@ async fn code_mode_structured_read_large_file_lazy_lines_raw_over_1000_and_post_
 async fn atomic_rollback_syncs_index_and_read_cache_and_batch_primitives_cache() {
     let workspace = Workspace::new("atomic-sync-batch-cache");
     let canon = std::fs::canonicalize(&workspace.0).unwrap();
-    std::fs::write(canon.join("target.rs"), "pub fn orig_token() -> usize { 1 }\n").unwrap();
+    std::fs::write(
+        canon.join("target.rs"),
+        "pub fn orig_token() -> usize { 1 }\n",
+    )
+    .unwrap();
     std::fs::write(canon.join("other.rs"), "pub fn sibling() -> usize { 2 }\n").unwrap();
 
     let daemon = crate::project_index::for_workspace(&canon).unwrap();
@@ -2207,7 +2242,11 @@ async fn validation_green_and_scratchpad_track_codemode_checks_and_mutations() {
     )
     .unwrap();
     std::fs::create_dir_all(workspace.0.join("src")).unwrap();
-    std::fs::write(workspace.0.join("src/lib.rs"), "pub fn v() -> i32 {\n    1\n}\n").unwrap();
+    std::fs::write(
+        workspace.0.join("src/lib.rs"),
+        "pub fn v() -> i32 {\n    1\n}\n",
+    )
+    .unwrap();
 
     let mut runtime = Runtime::new();
     runtime.codemode.remaining_calls = 20;
@@ -2242,7 +2281,11 @@ async fn validation_green_and_scratchpad_track_codemode_checks_and_mutations() {
         .unwrap();
     assert!(res1.success, "{}", res1.output);
     assert!(runtime.codemode.effects_for("c1").had_validation_green);
-    assert!(runtime.scratchpad.touched_files.iter().any(|p| p == "src/lib.rs"));
+    assert!(runtime
+        .scratchpad
+        .touched_files
+        .iter()
+        .any(|p| p == "src/lib.rs"));
     assert!(runtime
         .scratchpad
         .verified_commands
@@ -2285,18 +2328,15 @@ fn code_mode_deduplicates_top_level_subagent_schemas_and_frame_prose() {
     let mut runtime = Runtime::new();
     runtime.set_subagents(crate::runtime::SubagentRegistry::new());
 
-    let code_tools = runtime.workspace_tool_definitions_for(
-        crate::OperatingMode::Code,
-        Path::new("."),
-        false,
-    );
-    let code_names: Vec<_> = code_tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    let code_tools =
+        runtime.workspace_tool_definitions_for(crate::OperatingMode::Code, Path::new("."), false);
+    let code_names: Vec<_> = code_tools
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
     assert!(!code_names.contains(&"subagent"));
     assert!(!code_names.contains(&"subagent_control"));
-    let cm_desc = code_tools
-        .iter()
-        .find(|t| t["name"] == "codemode")
-        .unwrap()["description"]
+    let cm_desc = code_tools.iter().find(|t| t["name"] == "codemode").unwrap()["description"]
         .as_str()
         .unwrap();
     assert!(cm_desc.contains("subagent(") && cm_desc.contains("subagent_control("));
@@ -2307,12 +2347,12 @@ fn code_mode_deduplicates_top_level_subagent_schemas_and_frame_prose() {
     assert!(!code_text.contains("Ad-hoc subagents:"));
     assert!(auto_text.contains("Ad-hoc subagents:"));
 
-    let auto_tools = runtime.workspace_tool_definitions_for(
-        crate::OperatingMode::Auto,
-        Path::new("."),
-        false,
-    );
-    let auto_names: Vec<_> = auto_tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    let auto_tools =
+        runtime.workspace_tool_definitions_for(crate::OperatingMode::Auto, Path::new("."), false);
+    let auto_names: Vec<_> = auto_tools
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
     assert!(auto_names.contains(&"subagent"));
     assert!(auto_names.contains(&"subagent_control"));
 }
@@ -2347,7 +2387,9 @@ async fn code_mode_enhancements_cache_survival_full_read_artifact_and_json_len()
 
     let mut runtime = Runtime::new();
     let store = crate::context::ArtifactStore::new(dir.join("artifacts")).unwrap();
-    let handle = store.put("test-art", b"alpha\nneedle-line\nomega\n").unwrap();
+    let handle = store
+        .put("test-art", b"alpha\nneedle-line\nomega\n")
+        .unwrap();
     runtime.artifact_store = Some(store);
     runtime.restored_artifact_ids.insert(handle.id.clone());
 
@@ -2431,7 +2473,10 @@ async fn atomic_rollback_rejects_queued_calls_without_deadlock_and_preserves_ove
     .unwrap()
     .unwrap();
     assert!(res.contains("abort"), "got {res}");
-    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "original\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+        "original\n"
+    );
 
     // Pre-existing file >8 MiB must be refused inside slim.atomic and never deleted.
     let big_path = dir.join("huge.bin");
@@ -2466,8 +2511,14 @@ async fn atomic_rollback_rejects_queued_calls_without_deadlock_and_preserves_ove
         .await
         .unwrap()
         .unwrap();
-    assert!(out2.contains("8 MiB"), "expected >8 MiB refusal, got {out2}");
-    assert!(big_path.exists(), "huge pre-existing file must never be deleted on rollback");
+    assert!(
+        out2.contains("8 MiB"),
+        "expected >8 MiB refusal, got {out2}"
+    );
+    assert!(
+        big_path.exists(),
+        "huge pre-existing file must never be deleted on rollback"
+    );
     assert_eq!(
         std::fs::metadata(&big_path).unwrap().len(),
         8 * 1024 * 1024 + 64
@@ -2508,7 +2559,14 @@ async fn grep_index_case_insensitive_matches_unicode_and_readonly_helpers_bucket
         Some(1),
         "expected Unicode case-insensitive match, got {out}"
     );
-    for helper in ["glob", "git", "readMany", "outlineMany", "grepIndex", "graph"] {
+    for helper in [
+        "glob",
+        "git",
+        "readMany",
+        "outlineMany",
+        "grepIndex",
+        "graph",
+    ] {
         assert!(
             crate::tool_call_is_read_only(helper),
             "{helper} should be classified as read-only"
@@ -2627,7 +2685,10 @@ async fn bench_codemode_micro() {
             "// module {i}\npub struct Svc{i} {{ pub id: usize }}\nimpl Svc{i} {{\n    pub fn run(&self, x: usize) -> usize {{\n"
         );
         for k in 0..30 {
-            content.push_str(&format!("        let v{k} = x + {} + self.id;\n", k * 7 + i));
+            content.push_str(&format!(
+                "        let v{k} = x + {} + self.id;\n",
+                k * 7 + i
+            ));
         }
         content.push_str("        x\n    }\n}\n");
         std::fs::write(dir.join(format!("src/f_{i:02}.rs")), content).unwrap();
@@ -2750,7 +2811,11 @@ return { hasSig: !!d.signature, s };
     }
 
     println!("\n=== PURE CODEMODE MICROBENCH (release, zero HTTP) ===");
-    println!("  cold_first_cell              : {:8.1} us ({:.2} ms)", cold_us, cold_us / 1000.0);
+    println!(
+        "  cold_first_cell              : {:8.1} us ({:.2} ms)",
+        cold_us,
+        cold_us / 1000.0
+    );
     for (label, data) in [
         ("warm_trivial_cell", &trivial),
         ("ts_annotated_cell", &ts_samples),
@@ -2787,11 +2852,8 @@ async fn turn1_speculative_hit_accepts_zero_to_nonzero_epoch_and_rejects_real_bu
     runtime.codemode.values.insert("k".into(), json!("v1"));
     runtime.codemode.store_rev = 7;
 
-    let expected_fp = crate::tools::hash_fields(&[
-        b"slim-spec-codemode-v1",
-        b"execute_code",
-        args.as_bytes(),
-    ]);
+    let expected_fp =
+        crate::tools::hash_fields(&[b"slim-spec-codemode-v1", b"execute_code", args.as_bytes()]);
     let spec_ctx = super::SpeculativeCodeModeContext {
         artifact_store: runtime.artifact_store.clone(),
         known_artifact_ids: Default::default(),
@@ -2808,7 +2870,6 @@ async fn turn1_speculative_hit_accepts_zero_to_nonzero_epoch_and_rejects_real_bu
             args_clone,
             32,
             tools,
-            None,
             false,
             CancellationToken::new(),
             Vec::new(),
@@ -2848,7 +2909,11 @@ async fn turn1_speculative_hit_accepts_zero_to_nonzero_epoch_and_rejects_real_bu
         )
         .await
         .unwrap();
-    assert!(result.success, "speculative hit should succeed: {}", result.output);
+    assert!(
+        result.success,
+        "speculative hit should succeed: {}",
+        result.output
+    );
     let parsed: Value = serde_json::from_str(&result.output).unwrap();
     assert_eq!(parsed["txt"], "hello world\n");
     assert_eq!(parsed["prev"], "v1");
@@ -2885,7 +2950,10 @@ async fn read_many_merges_duplicate_path_ranges_without_overwriting() {
     assert!(text.contains("line-02"), "first range end missing: {text}");
     assert!(text.contains("line-18"), "second range missing: {text}");
     assert!(text.contains("line-20"), "second range end missing: {text}");
-    assert!(!text.contains("line-10"), "unrequested middle line should not appear: {text}");
+    assert!(
+        !text.contains("line-10"),
+        "unrequested middle line should not appear: {text}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2950,7 +3018,11 @@ async fn grep_index_context_lines_slim_stat_and_shorthand_args_work() {
     assert_eq!(v["statNope"]["exists"], false);
     assert_eq!(v["giCount"], 1);
     let ctx = v["giContext"].as_array().unwrap();
-    assert_eq!(ctx.len(), 2, "context_lines: 1 should include 1 line before and 1 after: {ctx:?}");
+    assert_eq!(
+        ctx.len(),
+        2,
+        "context_lines: 1 should include 1 line before and 1 after: {ctx:?}"
+    );
     assert_eq!(ctx[0]["line"], 2);
     assert_eq!(ctx[0]["text"], "beta");
     assert_eq!(ctx[1]["line"], 4);
@@ -3010,8 +3082,14 @@ async fn patch_many_routes_multi_file_atomically_and_rolls_back_on_mismatch() {
         1,
         "eligible multi-file patchMany should issue 1 atomic slim.patch call"
     );
-    assert_eq!(std::fs::read_to_string(workspace.0.join("p1.txt")).unwrap(), "new1\n");
-    assert_eq!(std::fs::read_to_string(workspace.0.join("p2.txt")).unwrap(), "new2\n");
+    assert_eq!(
+        std::fs::read_to_string(workspace.0.join("p1.txt")).unwrap(),
+        "new1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.0.join("p2.txt")).unwrap(),
+        "new2\n"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3038,7 +3116,10 @@ async fn worker_local_describe_tool_and_buffered_store_survive_error() {
     )
     .await
     .expect_err("program throws intentionally");
-    assert!(err.contains("boom after buffered stores"), "unexpected error: {err}");
+    assert!(
+        err.contains("boom after buffered stores"),
+        "unexpected error: {err}"
+    );
 
     let next = eval_in(
         &mut runtime,
@@ -3051,36 +3132,6 @@ async fn worker_local_describe_tool_and_buffered_store_survive_error() {
     let v: Value = serde_json::from_str(&next).unwrap();
     assert_eq!(v["k1"]["ok"], true);
     assert_eq!(v["k2"], "persisted");
-}
-
-#[test]
-fn native_names_match_native_definitions_across_all_flag_combinations() {
-    for code_intel in [false, true] {
-        for subagents in [false, true] {
-            let defs = super::native_definitions_for(code_intel, subagents);
-            let names = super::native_names_for(code_intel, subagents, true);
-            let def_names: Vec<&str> = defs
-                .iter()
-                .filter_map(|d| d.get("name").and_then(Value::as_str))
-                .collect();
-            assert_eq!(
-                names,
-                def_names.as_slice(),
-                "mismatch for code_intel={code_intel}, subagents={subagents}"
-            );
-        }
-        let ro_defs = super::native_readonly_definitions_for(code_intel);
-        let ro_names = super::native_names_for(code_intel, false, false);
-        let ro_def_names: Vec<&str> = ro_defs
-            .iter()
-            .filter_map(|d| d.get("name").and_then(Value::as_str))
-            .collect();
-        assert_eq!(
-            ro_names,
-            ro_def_names.as_slice(),
-            "readonly mismatch for code_intel={code_intel}"
-        );
-    }
 }
 
 #[tokio::test]
@@ -3201,7 +3252,10 @@ async fn null_store_flood_plus_await_does_not_deadlock_and_stops_cleanly() {
     )
     .await
     .expect("CM-2 null store flood + await must not deadlock");
-    assert!(res.is_err(), "exceeding MAX_HOST_REQUESTS must stop cell instead of silent finish");
+    assert!(
+        res.is_err(),
+        "exceeding MAX_HOST_REQUESTS must stop cell instead of silent finish"
+    );
 
     // Also test returning immediately without awaiting a call after 1025 null stores (CM-9).
     let mut rt2 = Runtime::new();
@@ -3212,7 +3266,10 @@ async fn null_store_flood_plus_await_does_not_deadlock_and_stops_cleanly() {
         "for (let i = 0; i < 1025; i++) store('k', null); return 'done';",
     )
     .await;
-    assert!(res2.is_err(), "1025 null stores must fail instead of truncating silently");
+    assert!(
+        res2.is_err(),
+        "1025 null stores must fail instead of truncating silently"
+    );
 }
 
 #[tokio::test]
@@ -3377,7 +3434,6 @@ async fn speculative_auto_batch_code_sets_speculative_and_codemode_uses_mcp_seri
             .to_string(),
         16,
         tools.clone(),
-        None,
         false,
         CancellationToken::new(),
         Vec::new(),
@@ -3396,7 +3452,6 @@ async fn speculative_auto_batch_code_sets_speculative_and_codemode_uses_mcp_seri
         json!({ "code": "return typeof slim;" }).to_string(),
         16,
         tools,
-        None,
         false,
         CancellationToken::new(),
         Vec::new(),
@@ -3470,7 +3525,10 @@ async fn atomic_rollback_preserves_shell_effects_in_applied_effects() {
     .await
     .unwrap_err();
     assert!(err.contains("boom"), "{err}");
-    assert_eq!(std::fs::read_to_string(ws.0.join("a.txt")).unwrap(), "before\n");
+    assert_eq!(
+        std::fs::read_to_string(ws.0.join("a.txt")).unwrap(),
+        "before\n"
+    );
     assert!(
         !rt.codemode
             .last_applied_effects

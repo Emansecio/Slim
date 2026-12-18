@@ -1,10 +1,7 @@
 use serde::Deserialize;
-use serde_json::Value;
 
-use super::{
-    OpenAiCompatibleAdapter, PreparedProviderRequest, ProviderAdapter, ProviderCapabilities,
-    ProviderConfig, ProviderError, ProviderEvent, ProviderKind, ProviderMessage,
-};
+use super::hosted_chat::{HostedChatAdapter, HostedChatFlavor, HostedModel};
+use super::{ProviderError, ProviderKind};
 
 /// Open Design Cloud's model gateway, in its OpenAI Chat Completions format.
 pub const OPEN_DESIGN_BASE_URL: &str = "https://amr-link.open-design.ai/v1/chat/completions";
@@ -164,9 +161,7 @@ struct CatalogMetadata {
 pub fn parse_open_design_catalog(
     bytes: &[u8],
 ) -> Result<Vec<OpenDesignCatalogEntry>, ProviderError> {
-    let invalid = |message: &str| ProviderError::InvalidResponse {
-        message: format!("Open Design catalog {message}"),
-    };
+    let invalid = |message: &str| ProviderError::invalid(format!("Open Design catalog {message}"));
     if bytes.len() > MAX_CATALOG_BYTES {
         return Err(invalid("exceeds its bound"));
     }
@@ -246,203 +241,30 @@ pub async fn fetch_open_design_catalog(
     parse_open_design_catalog(&bytes)
 }
 
-pub struct OpenDesignAdapter {
-    inner: OpenAiCompatibleAdapter,
-    model_id: String,
-    accepts_images: bool,
-}
+/// Open Design routes bare ids through one Chat Completions gateway; see
+/// [`super::hosted_chat`] for the shared adapter.
+pub struct OpenDesignFlavor;
 
-impl OpenDesignAdapter {
-    pub fn new(
-        endpoint: &str,
-        model: &str,
-        api_key: &str,
-        reasoning_effort: Option<&str>,
-    ) -> Result<Self, ProviderError> {
-        if !is_open_design_model_id(model) {
-            return Err(ProviderError::InvalidResponse {
-                message: format!("unsupported Open Design model: {model}"),
-            });
-        }
-        let accepts_images = open_design_model(model).is_some_and(|m| m.accepts_images);
-        let mut config = ProviderConfig::openai(endpoint, model, api_key);
-        if let Some(effort) = reasoning_effort.filter(|e| !e.is_empty()) {
-            config = config.with_reasoning_effort(effort);
-        }
-        let inner = OpenAiCompatibleAdapter::new(config)?
-            .with_tool_result_images(accepts_images)
-            .with_closing_tool_choice(true)
-            .with_prompt_cache_key(super::is_openai_gpt_model(model))
-            .with_chat_cache_breakpoints(super::is_chat_cache_breakpoint_model(model));
-        Ok(Self {
-            inner,
-            model_id: model.into(),
-            accepts_images,
-        })
-    }
+impl HostedChatFlavor for OpenDesignFlavor {
+    const KIND: ProviderKind = ProviderKind::OpenDesign;
+    const LABEL: &'static str = "Open Design";
+    const PROMPT_CACHE_KEY_FOR_GPT: bool = true;
+    const FAST_COMPACTION_EXCLUDED: &'static [&'static str] = &["flash", "fast", "haiku", "mini"];
+    const FAST_COMPACTION_MODEL: (&'static str, u64) = ("deepseek-v4.1-flash", 1_000_000);
+    const SKIPS_ADAPTIVE_FOR_CLAUDE: bool = true;
 
-    pub fn with_accepts_images(mut self, accepts_images: bool) -> Self {
-        self.accepts_images = accepts_images;
-        self.inner = self.inner.with_tool_result_images(accepts_images);
-        self
-    }
-
-    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
-        self.inner.set_system_prompt(prompt);
-        self
-    }
-
-    pub fn with_response_cache_scope_id(mut self, id: u64) -> Self {
-        self.inner.set_response_cache_scope_id(id);
-        self
-    }
-
-    pub fn with_max_output_tokens(mut self, tokens: u32) -> Self {
-        self.inner.config.max_output_tokens = tokens.max(1);
-        self
-    }
-
-    pub fn with_session_id(mut self, session_id: &str) -> Self {
-        self.inner = self.inner.with_session_id(session_id);
-        self
-    }
-
-    fn is_claude_model(&self) -> bool {
-        self.model_id.to_ascii_lowercase().contains("claude")
-    }
-}
-
-impl ProviderAdapter for OpenDesignAdapter {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::OpenDesign
-    }
-
-    fn wire_kind(&self) -> ProviderKind {
-        ProviderKind::OpenAiCompatible
-    }
-
-    fn fork_conversation(&self) -> Option<Self> {
-        Some(Self {
-            inner: self.inner.fork_conversation()?,
-            model_id: self.model_id.clone(),
-            accepts_images: self.accepts_images,
-        })
-    }
-
-    fn model(&self) -> &str {
-        &self.model_id
-    }
-
-    fn accepts_tool_result_images(&self) -> bool {
-        self.accepts_images
-    }
-    fn capabilities(&self) -> ProviderCapabilities {
-        self.inner.capabilities()
-    }
-
-    fn closing_tool_choice(&self) -> Option<Value> {
-        self.inner.closing_tool_choice()
-    }
-
-    fn compaction_low_effort(&self) -> Option<&'static str> {
-        super::gateway_reasoning_levels(self.kind(), &self.model_id)
-            .contains(&"low")
-            .then_some("low")
-    }
-
-    fn with_adaptive_reasoning_effort(
-        &self,
-        request: PreparedProviderRequest,
-        effort: &str,
-    ) -> PreparedProviderRequest {
-        if self.is_claude_model() {
-            return request;
-        }
-        if super::gateway_reasoning_levels(self.kind(), &self.model_id).contains(&effort) {
-            super::lower_request_reasoning_effort(self, request, effort)
-        } else {
-            request
-        }
-    }
-
-    fn fast_compaction_model(&self) -> Option<(&'static str, u64)> {
-        let lower = self.model_id.to_ascii_lowercase();
-        if lower.contains("flash") || lower.contains("fast") || lower.contains("haiku") || lower.contains("mini") {
+    fn lookup(model_id: &str) -> Option<HostedModel> {
+        if !is_open_design_model_id(model_id) {
             return None;
         }
-        Some(("deepseek-v4.1-flash", 1_000_000))
-    }
-
-    fn materialize_prompt_cache_intent(&self, body: &mut Value) {
-        self.inner.materialize_prompt_cache_intent(body);
-    }
-
-    fn response_cache_scope_id(&self) -> Option<u64> {
-        self.inner.response_cache_scope_id()
-    }
-
-    fn reasoning_scope_fingerprint(&self) -> u64 {
-        self.inner.reasoning_scope_fingerprint()
-    }
-
-    fn system_prompt_for_budget(&self) -> Option<&str> {
-        self.inner.system_prompt_for_budget()
-    }
-
-    fn request_envelope_upper_bound_chars(&self) -> Option<u64> {
-        self.inner.request_envelope_upper_bound_chars()
-    }
-
-    fn sensitive_values(&self) -> Vec<String> {
-        self.inner.sensitive_values()
-    }
-
-    fn build_request(&self, prompt: &str) -> super::HttpRequest {
-        self.inner.build_request(prompt)
-    }
-
-    fn build_messages_request(&self, messages: &[ProviderMessage]) -> super::HttpRequest {
-        self.inner.build_messages_request(messages)
-    }
-
-    fn build_messages_request_with_tools(
-        &self,
-        messages: &[ProviderMessage],
-        tools: &[Value],
-    ) -> super::HttpRequest {
-        self.inner
-            .build_messages_request_with_tools(messages, tools)
-    }
-
-    fn prepare_messages_request_with_tools_checked(
-        &self,
-        messages: &[ProviderMessage],
-        tools: &[Value],
-    ) -> Result<PreparedProviderRequest, ProviderError> {
-        Ok(self
-            .inner
-            .prepare_messages_request_with_tools_checked(messages, tools)?
-            .with_routing_identity(self.kind(), self.wire_kind(), self.model()))
-    }
-
-    fn prepare_compaction_request_checked(
-        &self,
-        messages: &[ProviderMessage],
-    ) -> Result<PreparedProviderRequest, ProviderError> {
-        Ok(self
-            .inner
-            .prepare_compaction_request_checked(messages)?
-            .with_routing_identity(self.kind(), self.wire_kind(), self.model()))
-    }
-
-    fn parse_event(&self, value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
-        self.inner.parse_event(value)
-    }
-
-    fn parse_hot_event(&self, payload: &str) -> Option<Vec<ProviderEvent>> {
-        self.inner.parse_hot_event(payload)
+        Some(HostedModel {
+            accepts_images: open_design_model(model_id)
+                .is_some_and(|model| model.accepts_images),
+        })
     }
 }
+
+pub type OpenDesignAdapter = HostedChatAdapter<OpenDesignFlavor>;
 
 #[cfg(test)]
 mod tests {

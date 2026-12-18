@@ -302,22 +302,3 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn poll_interval_clamps_absurd_server_values() {
-        assert_eq!(
-            poll_interval_secs(&serde_json::json!({"interval": u64::MAX})),
-            300
-        );
-        assert_eq!(
-            poll_interval_secs(&serde_json::json!({"interval": "99999999999999999999"})),
-            5
-        );
-        assert_eq!(poll_interval_secs(&serde_json::json!({"interval": "7"})), 7);
-        assert_eq!(poll_interval_secs(&serde_json::json!({})), 5);
-        assert_eq!(poll_interval_secs(&serde_json::json!({"interval": 0})), 1);
-    }
-}

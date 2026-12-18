@@ -748,6 +748,17 @@ pub enum UiEvent {
         output_tokens: u64,
         reasoning_tokens: u64,
     },
+    ContextUsage {
+        used_tokens: u64,
+        window_tokens: Option<u64>,
+    },
+    CumulativeUsage {
+        uncached_input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        output_tokens: u64,
+        reasoning_tokens: u64,
+    },
     UsageEstimate {
         request_id: u64,
         context_tokens: u64,
@@ -932,6 +943,8 @@ impl UiEvent {
             Self::UsagePartial { .. }
                 | Self::Usage { .. }
                 | Self::UsageBreakdown { .. }
+                | Self::ContextUsage { .. }
+                | Self::CumulativeUsage { .. }
                 | Self::SubagentUsageDelta { .. }
                 | Self::UsageEstimate { .. }
                 | Self::UsageEstimateForRun { .. }
@@ -1224,6 +1237,20 @@ impl UiEvent {
                 })
             }
             slim_core::EventKind::UsageBreakdown { usage } => Some(Self::UsageBreakdown {
+                uncached_input_tokens: usage.uncached_input_tokens,
+                cache_read_tokens: usage.cache_read_tokens,
+                cache_write_tokens: usage.cache_write_tokens,
+                output_tokens: usage.output_tokens,
+                reasoning_tokens: usage.reasoning_tokens,
+            }),
+            slim_core::EventKind::ContextUsage {
+                used_tokens,
+                window_tokens,
+            } => Some(Self::ContextUsage {
+                used_tokens,
+                window_tokens,
+            }),
+            slim_core::EventKind::CumulativeUsage { usage } => Some(Self::CumulativeUsage {
                 uncached_input_tokens: usage.uncached_input_tokens,
                 cache_read_tokens: usage.cache_read_tokens,
                 cache_write_tokens: usage.cache_write_tokens,
@@ -2418,6 +2445,8 @@ impl UiEvent {
                 | Self::UsagePartial { .. }
                 | Self::Usage { .. }
                 | Self::UsageBreakdown { .. }
+                | Self::ContextUsage { .. }
+                | Self::CumulativeUsage { .. }
                 | Self::UsageEstimate { .. }
                 | Self::UsageEstimateForRun { .. }
                 | Self::ContextTelemetry { .. }

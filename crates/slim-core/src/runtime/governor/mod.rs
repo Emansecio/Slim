@@ -250,7 +250,7 @@ impl CausalGovernor {
             evidence_scope,
             spec: Some(spec),
             confidence,
-            diagnostics: prepared.name == "code_intel" && prepared.arguments.is_diagnostics(),
+            diagnostics: false,
             admission_prefix: crate::tools::admission_output_prefix(&prepared.admission_notes),
             tuning: prepared.is_tuning_patch(),
             ..PendingCall::new(
@@ -726,7 +726,10 @@ impl CausalGovernor {
         tool_name: &str,
         call_fingerprint: String,
     ) -> Vec<GovernorObservation> {
-        self.unclassifiable_call(CallIds::named(batch_id, call_id, tool_name), call_fingerprint)
+        self.unclassifiable_call(
+            CallIds::named(batch_id, call_id, tool_name),
+            call_fingerprint,
+        )
             .1
     }
 

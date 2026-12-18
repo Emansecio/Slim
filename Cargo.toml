@@ -3,7 +3,6 @@ members = [
     "crates/slim-core",
     "crates/slim-tui",
     "crates/slim-cli",
-    "crates/slim-lsp",
 ]
 resolver = "2"
 

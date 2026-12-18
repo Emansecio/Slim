@@ -69,11 +69,9 @@ impl Runtime {
                                     Some(Ok(answer)) => {
                                         let output =
                                             serde_json::to_string(&answer).map_err(|error| {
-                                                ProviderError::InvalidResponse {
-                                                    message: format!(
+                                                ProviderError::invalid(format!(
                                                     "failed to serialize question answer: {error}"
-                                                ),
-                                                }
+                                                ))
                                             })?;
                                         push_runtime_event(
                                             &mut self.app,

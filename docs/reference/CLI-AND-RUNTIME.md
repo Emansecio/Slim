@@ -120,40 +120,8 @@ inválidas conservam a ferramenta para reportar o erro. A listagem inclui até
 cinco avisos limitados a 512 caracteres cada; a TUI também os mostra ao carregar
 o workspace, sem repetir na restauração inicial. Nome e descrição vazios são
 inválidos. TODO permanece disponível em Auto. Os schemas são reutilizados
-por perfil; `code_intel` permanece anunciado com um perfil LSP ativo mesmo sem
-marcador de projeto ou binário, para permitir diagnóstico de indisponibilidade.
+por perfil.
 
-LSP é uma integração nativa e automática: a primeira consulta semântica inicia
-rust-analyzer ou TypeScript Language Server, conforme o arquivo. Não exige
-ativação, plugin, flag ou TOML. JS/TS cobre .js, .jsx, .mjs, .cjs, .ts, .tsx,
-.mts e .cts, com Node.js, TypeScript Language Server e TypeScript clássico com
-`lib/tsserver.js` externos já instalados; o Slim não instala essas dependências.
-TypeScript nativo sem esse motor fica fora do contrato. A instância JS/TS usa o
-workspace autorizado canônico, enquanto Rust conserva a descoberta por Cargo.
-Configuração por servidor aceita overrides opcionais de path, args,
-initialization_options e settings completos por seção; `path` relativo é
-resolvido a partir do workspace, como `cwd` do MCP. Esses campos e
-`enabled = true` vindos do `slim.toml` do projeto seguem a mesma confiança dos
-servidores MCP do projeto (`--trust-project` ou `/mcp trust`): sem ela, valem os
-valores globais e um aviso lista os servidores afetados; na TUI, a confiança
-concedida depois vale a partir do próximo início. `enabled = false` do projeto
-só restringe e vale sempre. Desativar somente
-rust-analyzer mantém JS/TS. Status mostra o ID e o motivo de indisponibilidade;
-configurado/disponível não implica processo iniciado: com perfil lançável e
-nenhum processo quente, o estado agregado é `starting`. Na busca pelo PATH,
-entradas relativas ou vazias são ignoradas, e um launcher TS sem layout npm
-suportado não oculta uma instalação válida em entrada posterior. Os defaults JS/TS são
-`hostInfo="slim"` e `tsserver.useSyntaxServer="never"`; initialization options
-explícitas substituem o objeto completo.
-
-O filtro `server` é aceito somente em `code_intel` symbol e diagnostics. Com
-path, o filtro deve corresponder à extensão; sem path, consultas em workspace
-misto exigem um perfil explícito. Schema, admissão, identidade preparada e
-argumentos tipados conservam o filtro até o backend. Símbolos de workspace JS/TS
-abrem uma fonte do snapshot limitado, a mais próxima da raiz, quando disponível,
-antes da consulta fria; se ela não puder ser aberta (tamanho, leitura ou UTF-8),
-as próximas, até oito, são tentadas. A resposta conserva `completeness=unknown`,
-sem certificar o carregamento de todos os projetos.
 Reduzir timeout_secs da fail-fast em rede lenta; reduzir max_turns/max_*_tool_calls encurta turnos longos.
 
 No modo headless, `--recover` não lê stdin: recuperação explícita não aceita
@@ -173,9 +141,9 @@ mantém o pensamento ligado e esconde o texto, e `summarized` o mostra.
 
 | Modo | Acesso | Tools anunciadas ao modelo |
 |---|---|---|
-| Auto (padrão) | total, sem permission engine | nativas uma a uma (`read`, `list`, `search`, `write`, `patch`, `shell`, `code_intel`), `shell_job`, `todo`, `skill`; com MCP, `mcp`, `codemode` e tools `direct` |
-| Read-only | inspeção, sem mutação | `read`, `list`, `search`, `code_intel`; `ask_question` quando interativo |
-| Plan | inspecionar e relatar | `read`, `list`, `search`, `code_intel` |
+| Auto (padrão) | total, sem permission engine | nativas uma a uma (`read`, `list`, `search`, `write`, `patch`, `shell`), `shell_job`, `todo`, `skill`; com MCP, `mcp`, `codemode` e tools `direct` |
+| Read-only | inspeção, sem mutação | `read`, `list`, `search`, `glob`, `git`; `ask_question` quando interativo |
+| Plan | inspecionar e relatar | `read`, `list`, `search`, `glob`, `git` |
 | Code | total, como Auto, exercido por programas | `codemode`, `todo`, `skill`; `artifact_read` com artifact store e `ask_question` quando interativo |
 
 `artifact_read` acompanha qualquer modo quando há artifact store, e `ask_question`
@@ -208,52 +176,12 @@ e reserva duas ações no orçamento. Só executa após a edição bem-sucedida 
 aguarda a conclusão. Se o comando falhar, a chamada falha, informa os dois
 resultados e preserva a edição. Mutação e validação são registradas separadamente.
 Como o comando pode alterar arquivos, uma nova sobrescrita do arquivo editado
-exige `expected` ou nova leitura; o LSP relê o estado após o comando.
-
-Falhas de inicialização do LSP incluem o final do stderr do servidor, limitado
-a 16 KiB. Após encerrar o processo, Slim aguarda a captura por até dois segundos;
-o diagnóstico passa pela redação de valores sensíveis do runtime antes de
-entrar nos resultados e eventos de `code_intel`.
-
-Antes das consultas semânticas, cada instância LSP reconcilia mudanças de fontes
-e inputs no disco, inclusive por shell/editor. Inputs Cargo e, para JS/TS,
-JSON/JSONC e lockfiles renovam a geração e invalidam continuações antigas; o
-processo da geração aposentada é encerrado ao liberar a última lease. A revisão
-do workspace é separada por servidor: mudança vista por um perfil não marca
-como `stale` nem invalida continuações do outro na mesma raiz. Caminhos que
-somem durante a varredura contam como removidos, sem falhar a consulta.
-A nota pós-edição usa apenas instâncias quentes e só entra na conversa quando há
-algo a fazer: erros nos arquivos editados ou uma verificação tentada que não
-concluiu (`no verifiable diagnostics`, limite do lote, falha ao reconciliar o
-workspace). Nesses casos informa cobertura, inclusive arquivos não verificados e
-seus motivos. Lote limpo, linguagem sem servidor (`language not served`),
-servidor inativo (`no active server`) ou arquivo indisponível não geram nota:
-cada nota é uma mensagem a mais no contexto e não diria nada acionável. Lotes mistos têm um prazo global de
-1,5 s e limite total de 12 arquivos únicos elegíveis, com atendimento concorrente
-das instâncias. Publicação ausente ou sem a versão exata não certifica arquivo
-limpo. O TLS real publicou sem `version`, que é opcional no protocolo: a consulta
-explícita exibe a publicação com `completeness=unknown` e `diagnostic_version=null`;
-pós-edição permanece `Unverified`, com motivo `no verifiable diagnostics`, e
-não espera o prazo de 1,5 s quando a última publicação do servidor veio sem versão.
-A versão local do documento não é inventada como versão da publicação.
-Gates reais e versões testadas estão em [release/README.md](../../release/README.md).
-Limites e contrato completos em
-[atualização do workspace e diagnósticos](../RUST-CLI.md#atualização-do-workspace-e-diagnósticos-pós-edição-30092026).
-
-A ferramenta `skill` exige `list` booleano e `script` string quando fornecidos;
-tipos inválidos, inclusive `null`, são rejeitados antes do despacho. Campos
-omitidos mantêm os padrões de listagem e leitura do `SKILL.md`. Chamadas de
-script originadas pelo modelo não recebem trust implícito e retornam erro;
-o invocador direto só executa script com grant explícito. Essa validação não
-acrescenta chamadas ao modelo.
+exige `expected` ou nova leitura.
 
 Revisão de 15/09/2026 (checkout, sem deploy):
 
-- `code_intel.path` com tipo inválido falha antes de consultar o backend; omitido,
-  `null` e string vazia preservam o significado anterior de ausência de caminho.
-- Schemas compartilhados anunciam `query` ou `patterns` em `search` e os campos
-  exigidos por ação em `code_intel`. A admissão continua rejeitando combinações
-  ambíguas. Nomes desconhecidos recebem uma lista das ferramentas nativas
+- Schemas compartilhados anunciam `query` ou `patterns` em `search`. A admissão
+  continua rejeitando combinações ambíguas. Nomes desconhecidos recebem uma lista das ferramentas nativas
   registradas e permitidas no modo atual, sem correção automática do nome nem
   alteração de permissões.
 - Rejeições estruturais anteriores à execução usam a identidade preparada no
@@ -420,7 +348,7 @@ Chaves/valores inválidos recusam a configuração.
   digest e tipo do arquivo; IDs ausentes da sessão e offsets no meio de um
   caractere são rejeitados. O conteúdo é texto; bytes não UTF-8 não são
   convertidos silenciosamente pela leitura.
-  A indicação operacional de símbolos usa `code_intel action=symbol`.
+  A indicação operacional de símbolos usa `outline` em `read`.
 
 Integridade de ferramentas e streaming (13/09/2026):
 
@@ -511,7 +439,7 @@ Revisão das tools nativas (27/09/2026):
   caminhos relativos ao workspace, e não mais a forma canônica absoluta
   (`\\?\C:\Users\…`). O conteúdo de arquivo nas mensagens de recuperação não é
   alterado.
-- `code_intel`: o texto completo e a projeção sob orçamento saem dos mesmos
+- `search`: o texto completo e a projeção sob orçamento saem dos mesmos
   registros e não divergem mais. O corte descarta registros inteiros e mantém
   `[code] (source)` dos diagnósticos, a nota de locais em escopo da definição e
   o aviso de anotações truncadas. Referências mostram `N of total` no
@@ -541,7 +469,7 @@ o runner levou 1.663,919 ms e 1.675,741 ms, respectivamente; o intervalo de
 finalização `wait_complete → handles_closed` levou 0,186 ms e 0,121 ms.
 São capacidades retidas finais e uma amostra de tempo, não pico de memória/RSS
 nem comprovação de ganho global de velocidade ou tokens. Não houve validação
-com provider comercial, LSP externo ou console físico. Deploy não aplicável:
+com provider comercial ou console físico. Deploy não aplicável:
 mudança somente no checkout.
 
 <a id="mcp"></a>
@@ -1180,7 +1108,7 @@ binding `slim`, e `tools.call('slim.…')` falha.
 **Code.** A descrição da ferramenta traz um bloco TypeScript gerado das
 definições nativas que Auto anuncia (compactadas, sem campos legados):
 `declare const slim: { read(…): Promise<string>; list; search; glob; write; patch;
-shell; code_intel }` (`code_intel` só com servidor de linguagem para o
+shell }` (com servidor de linguagem para o
 workspace), além de `declare function finish(answer: string): void` (também acessível
 como `slim.finish`) e das declarações dos helpers. `slim.<nome>(args = {})` é
 `tools.call('slim.<nome>', args)`: `slim.glob` resolve diretamente com objeto JSON
@@ -1217,7 +1145,7 @@ anunciado de início: o programa descobre com os helpers e chama
 **Paralelismo (Code).** `tools.call` devolve uma promise real. O interpretador
 envia a chamada com um ticket e continua o programa; o host executa cada chamada
 em uma task própria (acordado por evento, sem polling) e liquida as promises na
-ordem em que terminam. Leituras (`read`, `list`, `search`, `glob`, `code_intel`)
+ordem em que terminam. Leituras (`read`, `list`, `search`, `glob`)
 e chamadas MCP rodam em paralelo, até 8 de cada vez; leituras de snapshot
 idênticas em voo coalescem numa única execução e leituras completas de arquivo
 sem mutação intermediária reaproveitam um cache intra-célula. `write` e `patch`
@@ -1269,7 +1197,7 @@ no journal e restaurados ao retomar ou ramificar, sem reexecutar código ou MCP.
 Um `store` concluído permanece aplicado mesmo se o restante da célula falhar.
 
 `mcp` e `codemode` são barreiras seriais no bucket mutating. Leituras internas
-(`slim.read`, `slim.list`, `slim.search`, `slim.glob`, `slim.code_intel`)
+(`slim.read`, `slim.list`, `slim.search`, `slim.glob`)
 consomem o limite total da run, enquanto mutações nativas, `slim.shell` e
 chamadas MCP também consomem o limite mutating por turno; a que não cabe falha
 sem ser enviada. O journal (`codemode.call.v1`) grava sem `fsync` por passo
@@ -1769,7 +1697,7 @@ pedido enfileirado.
 
 Após uma escrita ou patch, o escalonador reavalia as consultas cujas dependências
 foram concluídas e usa a concorrência existente, mantendo as barreiras e a
-sincronização LSP. A busca multipadrão reserva espaço para padrões ainda não
+A busca multipadrão reserva espaço para padrões ainda não
 atendidos, distingue ausência de varredura incompleta e limita a varredura
 agregada a 4096 arquivos e aproximadamente 64 MiB (uma leitura de linha pode
 cruzar o limite antes da interrupção).
