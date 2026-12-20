@@ -439,7 +439,10 @@ impl ProviderAdapter for AntigravityCliAdapter {
 
     fn fast_compaction_model(&self) -> Option<(&'static str, u64)> {
         let lower = self.config.model.to_ascii_lowercase();
-        if lower.contains("flash") || lower.contains("haiku") || lower.contains("mini") {
+        if lower.contains("flash")
+            || lower.contains("haiku")
+            || lower.split(['-', '_', '.', '/']).any(|part| part == "mini")
+        {
             return None;
         }
         Some(("gemini-3.8-flash", 1_000_000))
@@ -528,6 +531,7 @@ impl ProviderAdapter for AntigravityCliAdapter {
                 cwd: self.cwd.clone(),
                 session_key: self.session.session_key.clone(),
                 ephemeral: payload.ephemeral,
+                persist_session: !self.session.owned && !payload.ephemeral,
             };
             let result = host::run_acp_step(client, step, events_tx).await;
             let keep_for_retry = acp::keep_pending_for_retry(&result);

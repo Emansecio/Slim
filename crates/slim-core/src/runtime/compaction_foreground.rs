@@ -824,6 +824,7 @@ impl Runtime {
                 .map(|(fast_id, fast_window)| (fast_id.to_owned(), fast_window)),
         };
         let try_in_place = !matches!(policy.summary_model, SummaryModelPolicy::Explicit(_))
+            && adapter.stream_wire() != crate::provider::StreamWire::Acp
             && (warm_cache || fast_model.is_none());
         (try_in_place, fast_model)
     }
@@ -992,10 +993,11 @@ impl Runtime {
         let has_observed_warm_cache = self.compaction_handle.as_ref().is_some_and(|handle| {
             handle.has_warm_cache(provider_name, adapter.model(), current_unix_secs())
         });
-        if !(capabilities.supports_prompt_cache_key
-            || capabilities.supports_explicit_cache_breakpoints
-            || capabilities.supports_prompt_cache_options
-            || has_observed_warm_cache)
+        if adapter.stream_wire() == crate::provider::StreamWire::Acp
+            || !(capabilities.supports_prompt_cache_key
+                || capabilities.supports_explicit_cache_breakpoints
+                || capabilities.supports_prompt_cache_options
+                || has_observed_warm_cache)
         {
             return Ok(None);
         }
@@ -2564,5 +2566,89 @@ mod tests {
         assert!(copy_hist[1].content.contains("[compaction trimmed "));
         assert_eq!(history[1].content, live_snapshot);
         assert_eq!(turn_prefix[0].content, large);
+    }
+
+    #[tokio::test]
+    async fn acp_skips_in_place_compaction_even_with_warm_cache() {
+        let cred = crate::provider::AgyCredential {
+            access: "ya29.test".into(),
+            refresh: String::new(),
+            expires_ms: u64::MAX / 2,
+            email: None,
+            account_id: None,
+        };
+        let policy = CompactionPolicy {
+            enabled: true,
+            reserve_tokens: 1_000,
+            keep_recent_tokens: 100,
+            summary_model: SummaryModelPolicy::Auto,
+            ..CompactionPolicy::default()
+        };
+        let handle = CompactionHandle::new(policy.clone());
+        let now = current_unix_secs();
+        let mut runtime = Runtime::new();
+        runtime.set_compaction_handle(handle.clone());
+        let root = crate::runtime::temp_root::TempRoot::new("acp-no-in-place-compact");
+
+        for (model, expect_fast) in [
+            ("gemini-3.8-flash", false),
+            ("gemini-4-carbon", true),
+        ] {
+            handle.record_warm_cache("antigravity-cli", model, now, 300, 20_000);
+            let adapter = crate::provider::AntigravityCliAdapter::new(
+                ProviderConfig::openai(
+                    crate::provider::ANTIGRAVITY_DEFAULT_BASE_URL,
+                    model,
+                    "",
+                ),
+                cred.clone(),
+                root.to_path_buf(),
+            );
+            let client =
+                HttpProviderClient::new(adapter, std::time::Duration::from_secs(5)).expect("client");
+            let mut messages = vec![
+                ProviderMessage::user("first ".repeat(120)),
+                ProviderMessage::assistant("reply ".repeat(120), Vec::new()),
+                ProviderMessage::user("second ".repeat(120)),
+                ProviderMessage::assistant("reply2 ".repeat(120), Vec::new()),
+            ];
+            let ctx = LoopCtx::new(&client, &[], crate::OperatingMode::Auto, &root, 0);
+            let mut st = LoopState::new(
+                &mut messages,
+                1,
+                AgentLoopConfig {
+                    context_window_tokens: 100_000,
+                    context_reserve_tokens: 1_000,
+                    ..AgentLoopConfig::default()
+                },
+                None,
+                mode::ChannelFrame::default(),
+            );
+            let (try_in_place, fast_model) =
+                runtime.resolve_compaction_routing(ctx.client.adapter(), &st, &policy);
+            assert!(
+                !try_in_place,
+                "ACP model {model} must skip in-place compaction even when cache is warm"
+            );
+            assert_eq!(fast_model.is_some(), expect_fast);
+
+            let prep = prepare_compaction(
+                st.messages,
+                &policy.effective_settings_for_window(100_000),
+                ContextUsage {
+                    anchor: None,
+                    fixed_tokens: 0,
+                },
+            )
+            .expect("compaction prep");
+            let in_place = runtime
+                .summarize_in_place(&ctx, &mut st, &[], &prep, None)
+                .await
+                .expect("summarize_in_place should succeed with None");
+            assert!(
+                in_place.is_none(),
+                "summarize_in_place must return None for ACP model {model}"
+            );
+        }
     }
 }

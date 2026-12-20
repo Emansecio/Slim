@@ -488,16 +488,21 @@ impl AgyServer {
         Ok((id, rx))
     }
 
-    /// Sends a request and waits for its response, removing any timed-out or
-    /// cancelled entry from `routes.responses`.
-    pub async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+    /// Sends a request and waits up to `timeout` for its response, removing any
+    /// timed-out or cancelled entry from `routes.responses`.
+    pub async fn rpc_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let (id, response) = self.request_with_id(method, params)?;
         let mut cleanup = ResponseCleanupGuard {
             routes: Arc::clone(&self.routes),
             id,
             armed: true,
         };
-        let outcome = match tokio::time::timeout(RPC_TIMEOUT, response).await {
+        let outcome = match tokio::time::timeout(timeout, response).await {
             Ok(Ok(result)) => {
                 result.map_err(|message| format!("agy acp `{method}` failed: {message}"))
             }
@@ -507,6 +512,12 @@ impl AgyServer {
         cleanup.armed = false;
         lock(&self.routes).responses.remove(&id);
         outcome
+    }
+
+    /// Sends a request and waits for its response, removing any timed-out or
+    /// cancelled entry from `routes.responses`.
+    pub async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.rpc_with_timeout(method, params, RPC_TIMEOUT).await
     }
 
     pub fn notify(&self, method: &str, params: Value) {

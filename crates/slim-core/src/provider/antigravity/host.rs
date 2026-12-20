@@ -6,18 +6,21 @@
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use super::binary::{agy_gemini_dir, resolve_agy_binary};
 use super::credentials::{
-    agy_credential_key, agy_credential_version, stage_agy_credentials, AgyCredential,
+    agy_credential_key, agy_credential_version, ensure_private_dir, stage_agy_credentials,
+    write_private_file_at, AgyCredential,
 };
 use super::mcp_bridge::{McpToolDefinition, McpToolOutput, ParkedToolCall};
 use super::server::{
@@ -27,7 +30,7 @@ use super::{AntigravityCatalogEntry, AntigravityModel};
 use crate::provider::acp::{
     append_stderr_tail, classify_acp_setup_error, collect_trailing_developer_notes,
     deliver_parked_results, elapsed_ms, extends, extract_config_current_value,
-    extract_config_option_values, has_parked_results, map_acp_stop_reason, message_ids,
+    extract_config_option_values, has_parked_results, hex_lower, map_acp_stop_reason, message_ids,
     skip_parked_calls, transport_error, CancelOnDrop, PrewarmCooldownMap,
 };
 use crate::provider::{ProviderError, ProviderEvent, ProviderPhase, UsageBreakdown};
@@ -62,6 +65,23 @@ const PROMPT_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 /// ~1.8s cold restart or loses server-side KV cache.
 const IDLE_RETIRE: Duration = Duration::from_secs(20 * 60);
 const PREWARM_COOLDOWN: Duration = Duration::from_secs(30);
+const SESSION_LOAD_TIMEOUT: Duration = Duration::from_secs(15);
+const PERSISTED_SESSION_DIR: &str = "slim-sessions";
+const PERSISTED_SESSION_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+const MAX_PERSISTED_SESSIONS: usize = 128;
+const MAX_PERSISTED_DELIVERED: usize = 4_096;
+const MAX_PERSISTED_FILE_BYTES: u64 = 256 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedSession {
+    account_key: String,
+    session_key: String,
+    session_id: String,
+    cwd: String,
+    system_hash: u64,
+    delivered: Vec<u64>,
+    updated_at_ms: u64,
+}
 
 pub struct AcpStepInput {
     pub model: String,
@@ -77,6 +97,9 @@ pub struct AcpStepInput {
     /// Runs the step in a throwaway ACP session (compaction, title/micro calls),
     /// leaving the session of `session_key` and warm spares untouched.
     pub ephemeral: bool,
+    /// Persists the native `agy` `sessionId` across pool eviction and Slim
+    /// restarts (enabled only for shared, non-ephemeral Slim session IDs).
+    pub persist_session: bool,
 }
 
 /// The staged `agy` home of one Google account.
@@ -199,6 +222,48 @@ impl Conversation {
         Ok(conversation)
     }
 
+    async fn load_with_policy(
+        server: Arc<AgyServer>,
+        cwd: &Path,
+        record: &PersistedSession,
+        tools_disabled: bool,
+        allowed_tools: Option<HashSet<String>>,
+    ) -> Result<Self, String> {
+        // `agy` replays the history as updates before it answers; they have
+        // no route yet and are dropped.
+        let loaded = server
+            .rpc_with_timeout(
+                "session/load",
+                json!({
+                    "sessionId": record.session_id,
+                    "cwd": cwd.display().to_string(),
+                    "mcpServers": [],
+                }),
+                SESSION_LOAD_TIMEOUT,
+            )
+            .await?;
+        let streams =
+            server.open_session_with_policy(&record.session_id, tools_disabled, allowed_tools);
+        let mut conversation = Self {
+            server,
+            session_id: record.session_id.clone(),
+            streams,
+            advertised_models: None,
+            configured_model: None,
+            configured_effort: None,
+            system_hash: record.system_hash,
+            delivered: record.delivered.clone(),
+            prompt: None,
+            parked: HashMap::new(),
+            last_completed_cleanly: true,
+            prompt_steps: 0,
+            prompt_usage_updates: 0,
+            last_used: Instant::now(),
+        };
+        conversation.adopt_config(&loaded);
+        Ok(conversation)
+    }
+
     /// Moves the idle session to another process of the account. `agy`
     /// persists sessions on disk, so the new process restores the native
     /// history (and resets model and effort to the session defaults).
@@ -207,13 +272,14 @@ impl Conversation {
         // `agy` replays the history as updates before it answers; they have
         // no route yet and are dropped.
         let loaded = server
-            .rpc(
+            .rpc_with_timeout(
                 "session/load",
                 json!({
                     "sessionId": self.session_id,
                     "cwd": cwd.display().to_string(),
                     "mcpServers": [],
                 }),
+                SESSION_LOAD_TIMEOUT,
             )
             .await?;
         self.streams = server.open_session(&self.session_id);
@@ -605,7 +671,12 @@ async fn attach(
     // Fast path: reuse an already-attached live session without touching the
     // global `ATTACHING` mutex, synchronized against `try_begin_tool_swap` via
     // `pending_attaches` / `tools_swapping` SeqCst barriers (`AG-1`).
-    if let Some(conversation) = slot.as_mut().filter(|c| is_reusable(c)) {
+    // Unprompted sessions on persistent keys bypass this once to check disk for
+    // a resumable native `agy` session via `session/load`.
+    if let Some(conversation) = slot
+        .as_mut()
+        .filter(|c| is_reusable(c) && !(input.persist_session && c.delivered.is_empty()))
+    {
         let _attach_guard = conversation.server.begin_attach();
         if !conversation.server.is_swapping_tools() {
             let matched = if conversation.server.tools_key() == tools_key {
@@ -639,13 +710,17 @@ async fn attach(
     };
 
     // Serialize server selection / tool swap / spawn, then release `ATTACHING`
-    // while `pending_attaches` pins the chosen server across `session/new`.
-    let (server, allowed_tools, _attach_guard) = {
+    // while `pending_attaches` pins the chosen server across `session/new` or
+    // `session/load`.
+    let (server, allowed_tools, _attach_guard, had_live_divergence) = {
         let _attaching = ATTACHING.lock().await;
+        let had_live_divergence = slot.as_ref().is_some_and(|c| {
+            !is_reusable(c) && c.server.is_alive() && !c.delivered.is_empty()
+        });
         if !slot.as_ref().is_some_and(is_reusable) {
             *slot = None;
         }
-        server_with_tools(
+        let (server, allowed_tools, guard) = server_with_tools(
             client,
             account,
             session_cwd,
@@ -654,20 +729,63 @@ async fn attach(
             slot.as_ref().map(|c| c.session_id.as_str()),
             no_tools,
         )
-        .await?
+        .await?;
+        (server, allowed_tools, guard, had_live_divergence)
     };
+    let mut skip_persisted_load = had_live_divergence;
+    if had_live_divergence && input.persist_session {
+        delete_persisted_session_async(account, &input.session_key).await;
+    }
     // Out of the slot while it moves: a move that fails, or that the runtime
     // drops halfway, leaves no half-moved session behind. An unprompted
     // warm spare has no history to preserve, so skip `session/load` and open
-    // fresh on the target server instead.
+    // fresh (or reload the persisted session) on the target server instead.
     if let Some(mut moving) = slot.take_if(|c| !Arc::ptr_eq(&c.server, &server)) {
-        if !moving.delivered.is_empty()
-            && moving
-                .move_to(Arc::clone(&server), session_cwd)
+        if !moving.delivered.is_empty() {
+            match moving.move_to(Arc::clone(&server), session_cwd).await {
+                Ok(()) => *slot = Some(moving),
+                Err(_) => {
+                    skip_persisted_load = true;
+                    if input.persist_session && server.is_alive() {
+                        delete_persisted_session_async(account, &input.session_key).await;
+                    }
+                }
+            }
+        }
+    }
+    if input.persist_session
+        && !skip_persisted_load
+        && slot.as_ref().is_none_or(|c| c.delivered.is_empty())
+    {
+        if let Some(record) = load_persisted_session_async(account, &input.session_key).await {
+            let expected_cwd = session_cwd.display().to_string();
+            let matches = record.cwd == expected_cwd
+                && record.system_hash == system_hash
+                && extends(message_ids, &record.delivered);
+            if matches {
+                match Conversation::load_with_policy(
+                    Arc::clone(&server),
+                    session_cwd,
+                    &record,
+                    no_tools,
+                    allowed_tools.clone(),
+                )
                 .await
-                .is_ok()
-        {
-            *slot = Some(moving);
+                {
+                    Ok(mut loaded) => {
+                        loaded.system_hash = system_hash;
+                        loaded.server.mark_prompted(&loaded.session_id);
+                        *slot = Some(loaded);
+                        return Ok(());
+                    }
+                    Err(_) if server.is_alive() => {
+                        delete_persisted_session_async(account, &input.session_key).await;
+                    }
+                    Err(_) => {}
+                }
+            } else {
+                delete_persisted_session_async(account, &input.session_key).await;
+            }
         }
     }
     let conversation = match slot {
@@ -707,7 +825,10 @@ pub async fn run_acp_step(
     } else {
         shared = conversation_slot(&slot_key(&account.key, &input.session_key));
         held = shared.lock().await;
-        if held.is_none() {
+        if held.is_none()
+            && !(input.persist_session
+                && has_persisted_session_async(&account, &input.session_key).await)
+        {
             *held = claim_spare_conversation(&account, &input.cwd).await;
             claimed_spare = held.is_some();
         }
@@ -865,6 +986,9 @@ async fn run_step(
         conversation.last_completed_cleanly = false;
         conversation.prompt_steps = 1;
         conversation.prompt_usage_updates = 0;
+        if input.persist_session {
+            delete_persisted_session_async(account, &input.session_key).await;
+        }
         let response = conversation
             .server
             .request(
@@ -914,6 +1038,17 @@ async fn run_step(
         conversation.last_completed_cleanly = true;
         conversation.prompt_steps = 0;
         conversation.prompt_usage_updates = 0;
+        if input.persist_session {
+            save_persisted_session_async(
+                account,
+                &input.session_key,
+                &conversation.session_id,
+                &input.cwd,
+                conversation.system_hash,
+                &conversation.delivered,
+            )
+            .await;
+        }
     }
     result
 }
@@ -1974,7 +2109,16 @@ pub fn prewarm_antigravity_host_with_tools(
             None => spare_slot(&account.key, &cwd),
         };
         let mut held = slot.lock().await;
-        if held.is_none() && named_slot_key.is_some() {
+        let warm_server_only = if held.is_none() {
+            if let Some(ref sess_key) = session_key {
+                has_persisted_session_async(&account, sess_key).await
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if held.is_none() && named_slot_key.is_some() && !warm_server_only {
             *held = claim_spare_conversation(&account, &cwd).await;
         }
         if let Some(conv) = held.as_mut() {
@@ -2046,6 +2190,10 @@ pub fn prewarm_antigravity_host_with_tools(
             let guard = server.begin_attach();
             (server, guard)
         };
+        if warm_server_only {
+            release_on_failure.disarm();
+            return;
+        }
         // A process pays its cold start on the first session it opens (~1.2s),
         // then subsequent sessions on the same process open in ~9ms.
         let Ok(mut conversation) = Conversation::open(server, &session_cwd).await else {
@@ -2153,6 +2301,216 @@ fn write_bridge_agent(gemini_dir: &Path) -> Result<(), String> {
     }
     std::fs::write(&path, BRIDGE_AGENT_MD)
         .map_err(|e| format!("Failed to write bridge agent definition: {e}"))
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn persisted_sessions_dir(gemini_dir: &Path) -> PathBuf {
+    gemini_dir.join(PERSISTED_SESSION_DIR)
+}
+
+fn persisted_session_filename(session_key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(session_key.as_bytes());
+    let digest = hasher.finalize();
+    format!("{}.json", hex_lower(&digest))
+}
+
+fn persisted_session_path(gemini_dir: &Path, session_key: &str) -> PathBuf {
+    persisted_sessions_dir(gemini_dir).join(persisted_session_filename(session_key))
+}
+
+fn is_persisted_session_fresh(updated_at_ms: u64, now_ms: u64) -> bool {
+    let ttl_ms = PERSISTED_SESSION_TTL_SECS.saturating_mul(1_000);
+    now_ms.saturating_sub(updated_at_ms) <= ttl_ms
+}
+
+fn load_persisted_session(
+    gemini_dir: &Path,
+    account_key: &str,
+    session_key: &str,
+) -> Option<PersistedSession> {
+    if session_key.trim().is_empty() {
+        return None;
+    }
+    let dir = persisted_sessions_dir(gemini_dir);
+    let dir_meta = std::fs::symlink_metadata(&dir).ok()?;
+    if !dir_meta.is_dir() {
+        return None;
+    }
+    let path = dir.join(persisted_session_filename(session_key));
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_PERSISTED_FILE_BYTES {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let Ok(record) = serde_json::from_slice::<PersistedSession>(&bytes) else {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
+    let valid = record.account_key == account_key
+        && record.session_key == session_key
+        && !record.session_id.is_empty()
+        && !record.cwd.is_empty()
+        && !record.delivered.is_empty()
+        && record.delivered.len() <= MAX_PERSISTED_DELIVERED
+        && is_persisted_session_fresh(record.updated_at_ms, now_unix_ms());
+    if !valid {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(record)
+}
+
+fn prune_persisted_sessions(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let ttl = Duration::from_secs(PERSISTED_SESSION_TTL_SECS);
+    let mut kept: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        if now.duration_since(modified).unwrap_or_default() > ttl {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        kept.push((modified, path));
+    }
+    if kept.len() > MAX_PERSISTED_SESSIONS {
+        kept.sort_by_key(|(modified, _)| *modified);
+        let excess = kept.len() - MAX_PERSISTED_SESSIONS;
+        for (_, path) in kept.into_iter().take(excess) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn save_persisted_session(gemini_dir: &Path, record: &PersistedSession) {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    if record.session_key.trim().is_empty()
+        || record.session_id.is_empty()
+        || record.delivered.is_empty()
+        || record.delivered.len() > MAX_PERSISTED_DELIVERED
+    {
+        return;
+    }
+    let dir = persisted_sessions_dir(gemini_dir);
+    if ensure_private_dir(&dir).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(record) else {
+        return;
+    };
+    if bytes.len() as u64 > MAX_PERSISTED_FILE_BYTES {
+        return;
+    }
+    let path = persisted_session_path(gemini_dir, &record.session_key);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        persisted_session_filename(&record.session_key),
+        std::process::id(),
+        seq
+    ));
+    if write_private_file_at(&tmp, &bytes).is_err() {
+        return;
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    prune_persisted_sessions(&dir);
+}
+
+fn delete_persisted_session(gemini_dir: &Path, session_key: &str) {
+    if session_key.trim().is_empty() {
+        return;
+    }
+    let path = persisted_session_path(gemini_dir, session_key);
+    let _ = std::fs::remove_file(path);
+}
+
+async fn load_persisted_session_async(
+    account: &Account,
+    session_key: &str,
+) -> Option<PersistedSession> {
+    let gemini_dir = account.gemini_dir.clone();
+    let account_key = account.key.clone();
+    let key = session_key.to_owned();
+    tokio::task::spawn_blocking(move || load_persisted_session(&gemini_dir, &account_key, &key))
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn has_persisted_session_async(account: &Account, session_key: &str) -> bool {
+    load_persisted_session_async(account, session_key)
+        .await
+        .is_some()
+}
+
+async fn save_persisted_session_async(
+    account: &Account,
+    session_key: &str,
+    session_id: &str,
+    fallback_cwd: &Path,
+    system_hash: u64,
+    delivered: &[u64],
+) {
+    if session_key.trim().is_empty()
+        || session_id.is_empty()
+        || delivered.is_empty()
+        || delivered.len() > MAX_PERSISTED_DELIVERED
+    {
+        return;
+    }
+    let gemini_dir = account.gemini_dir.clone();
+    let bridge_cwd = account.bridge_cwd();
+    let fallback_cwd = fallback_cwd.to_path_buf();
+    let account_key = account.key.clone();
+    let session_key = session_key.to_owned();
+    let session_id = session_id.to_owned();
+    let delivered = delivered.to_vec();
+    let _ = tokio::task::spawn_blocking(move || {
+        let cwd = if bridge_cwd.is_dir() {
+            bridge_cwd
+        } else {
+            fallback_cwd
+        };
+        let record = PersistedSession {
+            account_key,
+            session_key,
+            session_id,
+            cwd: cwd.display().to_string(),
+            system_hash,
+            delivered,
+            updated_at_ms: now_unix_ms(),
+        };
+        save_persisted_session(&gemini_dir, &record);
+    })
+    .await;
+}
+
+async fn delete_persisted_session_async(account: &Account, session_key: &str) {
+    let gemini_dir = account.gemini_dir.clone();
+    let key = session_key.to_owned();
+    let _ = tokio::task::spawn_blocking(move || delete_persisted_session(&gemini_dir, &key)).await;
 }
 
 pub(crate) fn tools_fingerprint(tools: &[McpToolDefinition]) -> String {
@@ -2431,6 +2789,7 @@ done
             cwd: work_dir.clone(),
             session_key: "unkeyed-session".into(),
             ephemeral: false,
+            persist_session: false,
         };
         let ids = message_ids(&input.messages);
         let mut slot = Some(claimed);
@@ -3319,5 +3678,325 @@ done
             cumulative_usage: false,
         };
         assert!(out.on_message_chunk(safety_banner.into()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persisted_session_reloads_via_session_load_and_invalidates_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique = format!(
+            "slim-agy-persist-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let tmp = std::env::temp_dir().join(&unique);
+        let gemini_dir = tmp.join("gemini");
+        let bridge_dir = gemini_dir.join("bridge_cwd");
+        std::fs::create_dir_all(&bridge_dir).unwrap();
+        let log_file = tmp.join("rpc.log");
+        let fail_load_flag = tmp.join("fail-load");
+        let mock_bin = tmp.join("mock-agy.sh");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      printf 'initialize\n' >> "{log}"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"fresh-sess","configOptions":[{{"id":"model","currentValue":"gemini-4-carbon","options":[{{"value":"gemini-4-carbon"}}]}}]}}}}\n' "$id"
+      printf 'session/new\n' >> "{log}"
+      ;;
+    *'"method":"session/load"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf 'session/load\n' >> "{log}"
+      if [ -f "{fail_flag}" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32000,"message":"session not found"}}}}\n' "$id"
+      else
+        sess=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"%s","configOptions":[{{"id":"model","currentValue":"gemini-4-carbon","options":[{{"value":"gemini-4-carbon"}}]}}]}}}}\n' "$id" "$sess"
+      fi
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf 'session/prompt\n' >> "{log}"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      printf 'session/close\n' >> "{log}"
+      ;;
+  esac
+done
+"#,
+            log = log_file.display(),
+            fail_flag = fail_load_flag.display(),
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_bin, perms).unwrap();
+
+        struct Cleanup {
+            account_key: String,
+            dir: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut p = pool();
+                p.spares.retain(|(acct, _), _| acct != &self.account_key);
+                p.conversations.retain(|k, _| !k.starts_with(&self.account_key));
+                p.servers.retain(|s| s.account_key != self.account_key);
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        let account_key = format!("persist-acct-{unique}");
+        let _cleanup = Cleanup {
+            account_key: account_key.clone(),
+            dir: tmp.clone(),
+        };
+        let account = Account {
+            key: account_key.clone(),
+            gemini_dir: gemini_dir.clone(),
+            credential_version: "v1".into(),
+        };
+        let cred = AgyCredential {
+            access: "ya29.test".into(),
+            refresh: String::new(),
+            expires_ms: u64::MAX / 2,
+            email: None,
+            account_id: None,
+        };
+        let tools = Arc::new(Vec::<McpToolDefinition>::new());
+        let tools_key = tools_fingerprint(&tools);
+        let server = AgyServer::spawn(
+            &mock_bin,
+            &gemini_dir,
+            &bridge_dir,
+            account_key.clone(),
+            "v1".into(),
+            Vec::new(),
+            tools_key.clone(),
+        )
+        .await
+        .unwrap();
+        pool().servers.push(Arc::clone(&server));
+
+        let m1 = Arc::new(json!({ "role": "user", "content": "hello" }));
+        let m2 = Arc::new(json!({ "role": "assistant", "content": "hi" }));
+        let m3 = Arc::new(json!({ "role": "user", "content": "follow up" }));
+        let prev_msgs = vec![Arc::clone(&m1), Arc::clone(&m2)];
+        let prev_ids = message_ids(&prev_msgs);
+        let sys_prompt = "You are Slim.";
+        let sys_hash = crate::provider::fnv1a64(sys_prompt.as_bytes());
+        let sess_key = "sess/../with-slashes";
+        let client = reqwest::Client::new();
+
+        // Save record and verify private Unix permissions + path safety.
+        save_persisted_session_async(
+            &account,
+            sess_key,
+            "persisted-sess-42",
+            &bridge_dir,
+            sys_hash,
+            &prev_ids,
+        )
+        .await;
+        let record_path = persisted_session_path(&gemini_dir, sess_key);
+        assert_eq!(
+            record_path.parent(),
+            Some(persisted_sessions_dir(&gemini_dir).as_path()),
+            "session_key must never traverse outside slim-sessions/"
+        );
+        assert_eq!(
+            std::fs::metadata(persisted_sessions_dir(&gemini_dir))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&record_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Wrong account rejects and removes corrupt/mismatched state cleanly.
+        assert!(load_persisted_session(&gemini_dir, "wrong-acct", sess_key).is_none());
+        save_persisted_session_async(
+            &account,
+            sess_key,
+            "persisted-sess-42",
+            &bridge_dir,
+            sys_hash,
+            &prev_ids,
+        )
+        .await;
+
+        // 1. Cold slot reloads persisted session via `session/load`.
+        let next_input = AcpStepInput {
+            model: "gemini-4-carbon".into(),
+            effort: None,
+            system_prompt: sys_prompt.into(),
+            messages: vec![Arc::clone(&m1), Arc::clone(&m2), Arc::clone(&m3)],
+            precomputed_message_ids: Vec::new(),
+            tools: Arc::clone(&tools),
+            tools_key: tools_key.clone(),
+            credential: cred.clone(),
+            cwd: bridge_dir.clone(),
+            session_key: sess_key.into(),
+            ephemeral: false,
+            persist_session: true,
+        };
+        let next_ids = message_ids(&next_input.messages);
+        let mut slot = None;
+        attach(&client, &account, &next_input, &next_ids, &mut slot)
+            .await
+            .unwrap();
+        let loaded = slot.as_ref().unwrap();
+        assert_eq!(loaded.session_id, "persisted-sess-42");
+        assert_eq!(loaded.delivered, prev_ids);
+        assert!(loaded.last_completed_cleanly);
+
+        // 2. Running a step deletes the persisted record before prompt and re-saves on clean Done.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let res = run_step(
+            &client,
+            &account,
+            &next_input,
+            &mut slot,
+            &tx,
+            Instant::now(),
+            false,
+        )
+        .await;
+        assert!(res.is_ok(), "run_step failed: {res:?}");
+        let refreshed = load_persisted_session(&gemini_dir, &account_key, sess_key)
+            .expect("clean completion must persist updated delivered ids");
+        assert_eq!(refreshed.session_id, "persisted-sess-42");
+        assert_eq!(refreshed.delivered, next_ids);
+        drop(slot);
+
+        // 3. Unprompted warm spare in slot still reloads persisted session.
+        let m3_reply = Arc::new(json!({ "role": "assistant", "content": "done" }));
+        let m4_user = Arc::new(json!({ "role": "user", "content": "another" }));
+        let after_step_input = AcpStepInput {
+            model: "gemini-4-carbon".into(),
+            effort: None,
+            system_prompt: sys_prompt.into(),
+            messages: vec![
+                Arc::clone(&m1),
+                Arc::clone(&m2),
+                Arc::clone(&m3),
+                Arc::clone(&m3_reply),
+                Arc::clone(&m4_user),
+            ],
+            precomputed_message_ids: Vec::new(),
+            tools: Arc::clone(&tools),
+            tools_key: tools_key.clone(),
+            credential: cred.clone(),
+            cwd: bridge_dir.clone(),
+            session_key: sess_key.into(),
+            ephemeral: false,
+            persist_session: true,
+        };
+        let after_step_ids = message_ids(&after_step_input.messages);
+        let spare = Conversation::open(Arc::clone(&server), &bridge_dir)
+            .await
+            .unwrap();
+        let mut spare_slot_val = Some(spare);
+        attach(
+            &client,
+            &account,
+            &after_step_input,
+            &after_step_ids,
+            &mut spare_slot_val,
+        )
+        .await
+        .unwrap();
+        assert_eq!(spare_slot_val.as_ref().unwrap().session_id, "persisted-sess-42");
+        drop(spare_slot_val);
+
+        // 4. Failed `session/load` on a live server clears stale record and falls back to `session/new`.
+        std::fs::write(&fail_load_flag, b"1").unwrap();
+        let m4 = Arc::new(json!({ "role": "assistant", "content": "ok" }));
+        let m5 = Arc::new(json!({ "role": "user", "content": "next" }));
+        let fallback_input = AcpStepInput {
+            messages: vec![Arc::clone(&m1), Arc::clone(&m2), Arc::clone(&m3), m4, m5],
+            ..next_input
+        };
+        let fallback_ids = message_ids(&fallback_input.messages);
+        let mut fallback_slot = None;
+        attach(
+            &client,
+            &account,
+            &fallback_input,
+            &fallback_ids,
+            &mut fallback_slot,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback_slot.as_ref().unwrap().session_id, "fresh-sess");
+        assert!(
+            !record_path.exists(),
+            "stale persisted session must be removed when live session/load fails"
+        );
+        std::fs::remove_file(&fail_load_flag).unwrap();
+
+        // 5. Divergent history / changed system_prompt removes persisted record cleanly.
+        save_persisted_session_async(
+            &account,
+            sess_key,
+            "persisted-sess-99",
+            &bridge_dir,
+            sys_hash,
+            &prev_ids,
+        )
+        .await;
+        let changed_sys_input = AcpStepInput {
+            system_prompt: "Different system prompt".into(),
+            ..fallback_input
+        };
+        let mut changed_slot = None;
+        attach(
+            &client,
+            &account,
+            &changed_sys_input,
+            &fallback_ids,
+            &mut changed_slot,
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed_slot.as_ref().unwrap().session_id, "fresh-sess");
+        assert!(!record_path.exists());
+
+        // 6. Expired record is rejected and deleted.
+        let expired = PersistedSession {
+            account_key: account_key.clone(),
+            session_key: sess_key.into(),
+            session_id: "old-sess".into(),
+            cwd: bridge_dir.display().to_string(),
+            system_hash: sys_hash,
+            delivered: prev_ids.clone(),
+            updated_at_ms: 1,
+        };
+        save_persisted_session(&gemini_dir, &expired);
+        assert!(load_persisted_session(&gemini_dir, &account_key, sess_key).is_none());
+        assert!(!record_path.exists());
+
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        let load_count = log.lines().filter(|l| *l == "session/load").count();
+        assert_eq!(load_count, 3, "expected 2 successful + 1 failing session/load, log:\n{log}");
     }
 }

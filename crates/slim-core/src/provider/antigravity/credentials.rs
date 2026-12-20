@@ -355,7 +355,7 @@ fn find_oauth_token_file(dir: &Path) -> Option<std::path::PathBuf> {
     None
 }
 
-fn ensure_private_dir(path: &Path) -> Result<(), String> {
+pub(super) fn ensure_private_dir(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::fs::DirBuilder;
@@ -391,7 +391,7 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
     }
 }
 
-fn write_private_file_at(tmp: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn write_private_file_at(tmp: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
