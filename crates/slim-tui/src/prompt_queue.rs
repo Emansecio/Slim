@@ -183,6 +183,7 @@ pub(crate) struct PersistentQueue {
     last_saved_snapshot: Option<PromptQueueSnapshot>,
     active: Option<ActivePrompt>,
     initial_prompt: Option<String>,
+    auth_seen: bool,
     bridge: QueueJournalBridge,
     worker: Option<JournalWorker>,
 }
@@ -219,6 +220,7 @@ impl PersistentQueue {
             last_saved_snapshot: None,
             active: None,
             initial_prompt: prompt,
+            auth_seen: false,
             bridge,
             worker: None,
         }
@@ -243,28 +245,11 @@ impl PersistentQueue {
         // queue, the draft, nor the session identity, and emit no prompt
         // command, so there is nothing to journal.
         if matches!(
-            action,
-            Action::SyncClock(_)
-                | Action::Tick(_)
-                | Action::StatusTick(_)
-                | Action::UiEventReceived(
-                    UiEvent::AssistantDelta { .. }
-                        | UiEvent::ThinkingDelta { .. }
-                        | UiEvent::ToolProgress { .. }
-                        | UiEvent::ToolOutput { .. }
-                        | UiEvent::ToolDiff { .. }
-                        | UiEvent::ToolSource { .. }
-                        | UiEvent::UsagePartial { .. }
-                        | UiEvent::Usage { .. }
-                        | UiEvent::UsageBreakdown { .. }
-                        | UiEvent::ContextUsage { .. }
-                        | UiEvent::CumulativeUsage { .. }
-                        | UiEvent::UsageEstimate { .. }
-                        | UiEvent::UsageEstimateForRun { .. }
-                        | UiEvent::ContextTelemetry { .. }
-                        | UiEvent::CacheDriftDetected { .. }
-                        | UiEvent::SpeculativeCompactionReady { .. }
-                )
+            &action,
+            Action::SyncClock(_) | Action::Tick(_) | Action::StatusTick(_)
+        ) || matches!(
+            &action,
+            Action::UiEventReceived(event) if event.skips_prompt_queue()
         ) {
             return Ok(reduce(state, action));
         }
@@ -305,12 +290,25 @@ impl PersistentQueue {
                 UiEvent::SessionSnapshot { .. } | UiEvent::SessionRestored { .. }
             )
         );
+        let auth_event = match &action {
+            Action::UiEventReceived(UiEvent::AuthStateChanged { authenticated, .. }) => {
+                self.auth_seen = true;
+                Some(*authenticated)
+            }
+            _ => None,
+        };
         // Only the events the queue reads below are kept; a streamed delta or
         // a restored session is not copied.
         let prompt_event = match &action {
             Action::UiEventReceived(event) if queue_reads(event) => Some(event.clone()),
             _ => None,
         };
+        let prep_before_prompt_run_started = matches!(
+            prompt_event.as_ref(),
+            Some(UiEvent::PromptRunStarted { .. })
+        )
+        .then(|| state.current_prompt_preparation().cloned())
+        .flatten();
         let was_working = state.working;
         let mut effects = reduce(state, action);
         if session_cleared {
@@ -333,6 +331,26 @@ impl PersistentQueue {
             }
         }
         let Some(session) = &state.session_id else {
+            if let Some(UiEvent::PromptRunStarted {
+                admission, run_id, ..
+            }) = prompt_event.as_ref()
+            {
+                if let Some(active) = self
+                    .active
+                    .as_mut()
+                    .filter(|active| active.admission == Some(*admission))
+                {
+                    active.run_id = Some(*run_id);
+                } else if let Some(prep) = prep_before_prompt_run_started
+                    .filter(|prep| prep.admission == *admission)
+                {
+                    self.active = Some(ActivePrompt {
+                        admission: Some(*admission),
+                        text: prep.prompt,
+                        run_id: Some(*run_id),
+                    });
+                }
+            }
             return Ok(effects);
         };
         let identity = (state.cwd.clone(), session.0.clone());
@@ -432,7 +450,12 @@ impl PersistentQueue {
             self.identity = Some(identity);
         }
 
-        if self.initial_prompt.is_some() && session_event {
+        if self.initial_prompt.is_some()
+            && ((state.authenticated && (session_event || auth_event == Some(true)))
+                || (self.auth_seen
+                    && !state.authenticated
+                    && (session_event || auth_event == Some(false))))
+        {
             let prompt = self.initial_prompt.take().expect("initial prompt present");
             effects.extend(reduce(state, Action::SubmitInitialPrompt(prompt)));
         }
@@ -1778,6 +1801,210 @@ mod tests {
         );
 
         drop(queue);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prompt_run_started_before_session_snapshot_registers_active_run_and_preserves_order() {
+        let root = temp_workspace("prompt-started-before-snapshot");
+        let mut queue = PersistentQueue::default();
+        let mut state = AppState::new();
+        let admission = submit_direct(&mut queue, &mut state, "early prompt");
+        assert!(state.session_id.is_none());
+
+        // Even if PromptRunStarted arrives before SessionSnapshot, active run_id is registered.
+        queue
+            .reduce(
+                &mut state,
+                Action::UiEventReceived(UiEvent::PromptRunStarted {
+                    admission,
+                    run_id: 42,
+                    max_mutating_tool_calls: 8,
+                    max_read_tool_calls: 8,
+                    max_turns: 8,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            queue.active.as_ref().and_then(|active| active.run_id),
+            Some(42)
+        );
+        assert_eq!(
+            queue.active.as_ref().and_then(|active| active.admission),
+            Some(admission)
+        );
+
+        // Drain SessionSnapshot + PromptRunStarted + UserMessageAdded in order on one cycle.
+        let root2 = temp_workspace("same-cycle-snapshot-started-user");
+        let mut queue2 = PersistentQueue::default();
+        let mut state2 = AppState::new();
+        let mut journal = PromptQueueJournal::open(&root2, "s-order").unwrap();
+        journal
+            .save(PromptQueueSnapshot {
+                pending: Vec::new(),
+                in_flight: Some("hello".into()),
+                recovery_draft: None,
+            })
+            .unwrap();
+        queue2.bridge.seed_preopened("s-order".into(), journal);
+        let admission2 = submit_direct(&mut queue2, &mut state2, "hello");
+        for event in [
+            UiEvent::SessionSnapshot {
+                session_id: SessionId("s-order".into()),
+                cwd: root2.to_string_lossy().into(),
+                skill_names: vec![],
+            },
+            UiEvent::PromptRunStarted {
+                admission: admission2,
+                run_id: 9,
+                max_mutating_tool_calls: 8,
+                max_read_tool_calls: 8,
+                max_turns: 8,
+            },
+            UiEvent::UserMessageAdded {
+                text: "hello".into(),
+            },
+        ] {
+            queue2
+                .reduce(&mut state2, Action::UiEventReceived(event))
+                .unwrap();
+        }
+        assert_eq!(
+            queue2.active.as_ref().and_then(|active| active.run_id),
+            Some(9)
+        );
+        assert!(state2.queued_prompts.is_empty());
+        assert!(state2.notifications.is_empty());
+
+        drop(queue);
+        drop(queue2);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(root2);
+    }
+
+    #[test]
+    fn initial_prompt_waits_for_auth_state_in_boot_sequence() {
+        let root = temp_workspace("initial-prompt-boot-auth");
+        // Boot order: AuthStateChanged(true) -> SessionSnapshot submits once authenticated.
+        let mut queue = PersistentQueue::with_initial_prompt_and_bridge(
+            Some("boot prompt".into()),
+            QueueJournalBridge::new(),
+        );
+        let mut state = AppState::new();
+        let effects_auth = queue
+            .reduce(
+                &mut state,
+                Action::UiEventReceived(UiEvent::AuthStateChanged {
+                    provider: None,
+                    authenticated: true,
+                }),
+            )
+            .unwrap();
+        assert!(effects_auth.is_empty() || !effects_auth.iter().any(|e| matches!(e, Effect::Send(UiCommand::PreparePrompt { .. }))));
+        assert!(queue.initial_prompt.is_some());
+        let effects_snap = queue
+            .reduce(&mut state, session_snapshot(&root, "boot-ok"))
+            .unwrap();
+        assert!(effects_snap.iter().any(|e| matches!(
+            e,
+            Effect::Send(UiCommand::PreparePrompt { prompt, .. }) if prompt == "boot prompt"
+        )));
+        assert!(queue.initial_prompt.is_none());
+
+        // Reversed order: SessionSnapshot before AuthStateChanged(true) waits until auth arrives.
+        let mut queue2 = PersistentQueue::with_initial_prompt_and_bridge(
+            Some("late auth prompt".into()),
+            QueueJournalBridge::new(),
+        );
+        let mut state2 = AppState::new();
+        let effects_snap2 = queue2
+            .reduce(&mut state2, session_snapshot(&root, "boot-late"))
+            .unwrap();
+        assert!(!effects_snap2.iter().any(|e| matches!(
+            e,
+            Effect::Send(UiCommand::PreparePrompt { .. })
+        )));
+        assert!(queue2.initial_prompt.is_some());
+        assert!(state2.notifications.is_empty());
+        let effects_auth2 = queue2
+            .reduce(
+                &mut state2,
+                Action::UiEventReceived(UiEvent::AuthStateChanged {
+                    provider: None,
+                    authenticated: true,
+                }),
+            )
+            .unwrap();
+        assert!(effects_auth2.iter().any(|e| matches!(
+            e,
+            Effect::Send(UiCommand::PreparePrompt { prompt, .. }) if prompt == "late auth prompt"
+        )));
+        assert!(queue2.initial_prompt.is_none());
+
+        // Unauthenticated: SessionSnapshot then AuthStateChanged(false) rejects clearly and keeps draft.
+        let mut queue3 = PersistentQueue::with_initial_prompt_and_bridge(
+            Some("unauth prompt".into()),
+            QueueJournalBridge::new(),
+        );
+        let mut state3 = AppState::new();
+        queue3
+            .reduce(&mut state3, session_snapshot(&root, "boot-unauth"))
+            .unwrap();
+        assert!(queue3.initial_prompt.is_some());
+        let effects_unauth = queue3
+            .reduce(
+                &mut state3,
+                Action::UiEventReceived(UiEvent::AuthStateChanged {
+                    provider: None,
+                    authenticated: false,
+                }),
+            )
+            .unwrap();
+        assert!(!effects_unauth.iter().any(|e| matches!(
+            e,
+            Effect::Send(UiCommand::PreparePrompt { .. })
+        )));
+        assert!(queue3.initial_prompt.is_none());
+        assert_eq!(state3.composer.payload(), "unauth prompt");
+        assert!(state3
+            .notifications
+            .iter()
+            .any(|n| n.message.contains("/login")));
+
+        // Unauthenticated new boot order: AuthStateChanged(false) then SessionSnapshot rejects clearly.
+        let mut queue4 = PersistentQueue::with_initial_prompt_and_bridge(
+            Some("unauth boot".into()),
+            QueueJournalBridge::new(),
+        );
+        let mut state4 = AppState::new();
+        queue4
+            .reduce(
+                &mut state4,
+                Action::UiEventReceived(UiEvent::AuthStateChanged {
+                    provider: None,
+                    authenticated: false,
+                }),
+            )
+            .unwrap();
+        assert!(queue4.initial_prompt.is_some());
+        let effects_unauth_boot = queue4
+            .reduce(&mut state4, session_snapshot(&root, "boot-unauth-2"))
+            .unwrap();
+        assert!(!effects_unauth_boot.iter().any(|e| matches!(
+            e,
+            Effect::Send(UiCommand::PreparePrompt { .. })
+        )));
+        assert!(queue4.initial_prompt.is_none());
+        assert_eq!(state4.composer.payload(), "unauth boot");
+        assert!(state4
+            .notifications
+            .iter()
+            .any(|n| n.message.contains("/login")));
+
+        drop(queue);
+        drop(queue2);
+        drop(queue3);
+        drop(queue4);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

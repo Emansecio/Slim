@@ -32,11 +32,11 @@ pub fn summary(state: &AppState) -> String {
         format!("TODO {done}/{total} concluídas")
     };
     if active > 0 {
-        label.push_str(if state.working {
-            " · 1 em andamento"
+        if state.working {
+            label.push_str(&format!(" · {active} em andamento"));
         } else {
-            " · execução parada"
-        });
+            label.push_str(" · execução parada");
+        }
     }
     if blocked > 0 {
         label.push_str(&format!(

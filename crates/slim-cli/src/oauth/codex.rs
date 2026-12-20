@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use serde::Deserialize;
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -11,9 +10,13 @@ use tokio::sync::{mpsc, watch};
 use super::browser::{open_async, BrowserLauncher};
 use super::callback::{await_callback_listeners, bind_loopback_listeners};
 use super::pkce::{generate_pkce, generate_state};
+use super::token::{
+    extract_oauth_error_detail_from_bytes, extract_oauth_error_fields, format_oauth_http_error,
+    parse_oauth_token_response, read_bounded_bytes, TokenParseSpec,
+};
 use super::{
-    now_ms, parse_json_response_bounded, wait_cancelled, OAuthCredential, OAuthEndpoints,
-    OAuthError, OAuthProgress,
+    parse_json_response_bounded, wait_cancelled, OAuthCredential, OAuthEndpoints, OAuthError,
+    OAuthProgress,
 };
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -21,13 +24,6 @@ const CALLBACK_PORT: u16 = 1455;
 const CALLBACK_PATH: &str = "/auth/callback";
 const DEVICE_REDIRECT: &str = "https://auth.openai.com/deviceauth/callback";
 const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
-
-#[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    refresh_token: Option<String>,
-    expires_in: u64,
-}
 
 pub async fn login(
     client: &reqwest::Client,
@@ -108,10 +104,7 @@ async fn device_login(
         .await
         .map_err(|_| OAuthError::Transport("Codex device authorization failed".into()))?;
     if !response.status().is_success() {
-        return Err(OAuthError::InvalidResponse(format!(
-            "Codex device authorization failed ({})",
-            response.status().as_u16()
-        )));
+        return Err(format_oauth_http_error(response, "Codex device authorization failed").await);
     }
     let value: Value =
         parse_json_response_bounded(response, "Codex device response is invalid").await?;
@@ -126,7 +119,7 @@ async fn device_login(
     if *cancel.borrow() {
         return Err(OAuthError::Cancelled);
     }
-    let interval = poll_interval_secs(&value);
+    let mut interval = poll_interval_secs(&value);
     let _ = progress.send(OAuthProgress::AuthUrl {
         url: endpoints.codex_device_verify.clone(),
         user_code: Some(user_code.into()),
@@ -152,14 +145,39 @@ async fn device_login(
             .send()
             .await
             .map_err(|_| OAuthError::Transport("Codex device polling failed".into()))?;
-        if matches!(response.status().as_u16(), 403 | 404) {
+        let status = response.status();
+        if status.as_u16() == 404 {
             continue;
         }
-        if !response.status().is_success() {
-            return Err(OAuthError::InvalidResponse(format!(
-                "Codex device polling failed ({})",
-                response.status().as_u16()
-            )));
+        if status.as_u16() == 403 {
+            let bytes = read_bounded_bytes(response, 4096).await;
+            if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                let (code, desc) = extract_oauth_error_fields(&value);
+                let code_lower = code.as_deref().unwrap_or("").to_ascii_lowercase();
+                let desc_lower = desc.as_deref().unwrap_or("").to_ascii_lowercase();
+                if code_lower == "slow_down" {
+                    interval = interval.saturating_add(5).min(300);
+                    continue;
+                }
+                if code_lower == "authorization_pending"
+                    || code_lower == "deviceauth_authorization_unknown"
+                    || desc_lower.contains("pending")
+                {
+                    continue;
+                }
+                if !code_lower.is_empty() || !desc_lower.is_empty() {
+                    let detail = extract_oauth_error_detail_from_bytes(&bytes);
+                    let message = match detail {
+                        Some(d) => format!("Codex device polling failed (403): {d}"),
+                        None => "Codex device polling failed (403)".into(),
+                    };
+                    return Err(OAuthError::InvalidResponse(message));
+                }
+            }
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format_oauth_http_error(response, "Codex device polling failed").await);
         }
         let value: Value =
             parse_json_response_bounded(response, "Codex device token is invalid").await?;
@@ -235,25 +253,21 @@ async fn parse_token(
     response: reqwest::Response,
     prior_refresh: Option<&str>,
 ) -> Result<OAuthCredential, OAuthError> {
-    if !response.status().is_success() {
-        return Err(OAuthError::InvalidResponse(format!(
-            "Codex OAuth failed ({})",
-            response.status().as_u16()
-        )));
-    }
-    let token: TokenResponse =
-        parse_json_response_bounded(response, "Codex token response is invalid").await?;
-    let account_id = account_id(&token.access_token)?;
-    Ok(OAuthCredential {
-        access: token.access_token,
-        refresh: token
-            .refresh_token
-            .or_else(|| prior_refresh.map(str::to_owned))
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| OAuthError::InvalidResponse("Codex refresh token is missing".into()))?,
-        expires: now_ms().saturating_add(token.expires_in.min(365 * 86_400).saturating_mul(1000)),
-        account_id: Some(account_id),
-    })
+    let mut cred = parse_oauth_token_response(
+        response,
+        TokenParseSpec {
+            provider_name: "Codex",
+            prior_refresh,
+            default_expires_secs: None,
+            max_expires_secs: Some(365 * 86_400),
+            expiry_skew_ms: 0,
+            require_non_blank_access: false,
+        },
+    )
+    .await?;
+    let account_id = account_id(&cred.access)?;
+    cred.account_id = Some(account_id);
+    Ok(cred)
 }
 
 pub fn account_id(access_token: &str) -> Result<String, OAuthError> {

@@ -236,7 +236,7 @@ pub fn redact_credentials_cow(input: &str) -> Cow<'_, str> {
     redact_non_json_cow(input)
 }
 
-fn redact_non_json_cow(input: &str) -> Cow<'_, str> {
+pub(crate) fn redact_non_json_cow(input: &str) -> Cow<'_, str> {
     let after_pem = redact_pem_blocks_cow(input);
     let after_headers = if may_hold_sensitive_header(&after_pem) {
         redact_header_lines_cow(&after_pem)
@@ -573,10 +573,7 @@ fn redact_inline_patterns_cow(input: &str) -> Cow<'_, str> {
                 match_sensitive_query_param(input, i + 1, query_end)
             }
             b'&' if i < query_end => match_sensitive_query_param(input, i + 1, query_end),
-            b's' => match_sk_vendor_key(bytes, input, i),
-            b'g' => match_github_vendor_key(bytes, input, i),
-            b'A' => match_a_vendor_key(bytes, input, i),
-            b'x' => match_slack_vendor_key(bytes, input, i),
+            b's' | b'g' | b'A' | b'x' => match_vendor_key(bytes, input, i),
             _ => None,
         };
         if let Some((replace_start, replace_end)) = replacement {
@@ -866,100 +863,82 @@ fn is_ident_boundary_after(bytes: &[u8], pos: usize) -> bool {
         .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'_')
 }
 
-fn match_sk_vendor_key(bytes: &[u8], text: &str, pos: usize) -> Option<(usize, usize)> {
-    let prefix_len = if bytes[pos..].starts_with(b"sk-ant-") {
-        7
-    } else if bytes[pos..].starts_with(b"sk-proj-") {
-        8
-    } else {
-        return None;
-    };
-    if !has_boundary_before(text, pos, true) {
-        return None;
-    }
-    let tail_start = pos + prefix_len;
-    let mut end = tail_start;
-    while end < bytes.len() && is_jwt_byte(bytes[end]) {
-        end += 1;
-    }
-    if end - tail_start < 16 {
-        return None;
-    }
-    Some((pos, end))
+struct VendorKeyRule {
+    prefixes: &'static [&'static [u8]],
+    tail_byte: fn(u8) -> bool,
+    min_tail: usize,
+    exact_tail: bool,
+    require_after_boundary: bool,
 }
 
-fn match_github_vendor_key(bytes: &[u8], text: &str, pos: usize) -> Option<(usize, usize)> {
-    let (prefix_len, allow_underscore) =
-        if bytes[pos..].starts_with(b"ghp_") || bytes[pos..].starts_with(b"gho_") {
-            (4, false)
-        } else if bytes[pos..].starts_with(b"github_pat_") {
-            (11, true)
-        } else {
-            return None;
-        };
-    if !has_boundary_before(text, pos, true) {
-        return None;
-    }
-    let tail_start = pos + prefix_len;
-    let mut end = tail_start;
-    while end < bytes.len()
-        && (bytes[end].is_ascii_alphanumeric() || (allow_underscore && bytes[end] == b'_'))
-    {
-        end += 1;
-    }
-    if end - tail_start < 20 || !is_ident_boundary_after(bytes, end) {
-        return None;
-    }
-    Some((pos, end))
-}
+const VENDOR_KEY_RULES: &[VendorKeyRule] = &[
+    VendorKeyRule {
+        prefixes: &[b"sk-ant-", b"sk-proj-"],
+        tail_byte: is_jwt_byte,
+        min_tail: 16,
+        exact_tail: false,
+        require_after_boundary: false,
+    },
+    VendorKeyRule {
+        prefixes: &[b"ghp_", b"gho_"],
+        tail_byte: |b| b.is_ascii_alphanumeric(),
+        min_tail: 20,
+        exact_tail: false,
+        require_after_boundary: true,
+    },
+    VendorKeyRule {
+        prefixes: &[b"github_pat_"],
+        tail_byte: |b| b.is_ascii_alphanumeric() || b == b'_',
+        min_tail: 20,
+        exact_tail: false,
+        require_after_boundary: true,
+    },
+    VendorKeyRule {
+        prefixes: &[b"AKIA"],
+        tail_byte: |b| b.is_ascii_digit() || b.is_ascii_uppercase(),
+        min_tail: 16,
+        exact_tail: true,
+        require_after_boundary: true,
+    },
+    VendorKeyRule {
+        prefixes: &[b"AIza"],
+        tail_byte: is_jwt_byte,
+        min_tail: 35,
+        exact_tail: true,
+        require_after_boundary: true,
+    },
+    VendorKeyRule {
+        prefixes: &[b"xoxb-", b"xoxa-", b"xoxp-", b"xoxr-", b"xoxs-"],
+        tail_byte: |b| b.is_ascii_alphanumeric() || b == b'-',
+        min_tail: 16,
+        exact_tail: false,
+        require_after_boundary: true,
+    },
+];
 
-fn match_a_vendor_key(bytes: &[u8], text: &str, pos: usize) -> Option<(usize, usize)> {
-    if !has_boundary_before(text, pos, true) {
-        return None;
-    }
-    if bytes[pos..].starts_with(b"AKIA") {
-        let tail_start = pos + 4;
-        let mut end = tail_start;
-        while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end].is_ascii_uppercase())
-        {
-            end += 1;
-        }
-        if end - tail_start == 16 && is_ident_boundary_after(bytes, end) {
-            return Some((pos, end));
-        }
-        return None;
-    }
-    if bytes[pos..].starts_with(b"AIza") {
-        let tail_start = pos + 4;
-        let mut end = tail_start;
-        while end < bytes.len() && is_jwt_byte(bytes[end]) {
-            end += 1;
-        }
-        if end - tail_start == 35 && is_ident_boundary_after(bytes, end) {
-            return Some((pos, end));
-        }
-    }
-    None
-}
-
-fn match_slack_vendor_key(bytes: &[u8], text: &str, pos: usize) -> Option<(usize, usize)> {
+fn match_vendor_key(bytes: &[u8], text: &str, pos: usize) -> Option<(usize, usize)> {
     let rem = &bytes[pos..];
-    if rem.len() < 21
-        || !rem.starts_with(b"xox")
-        || !matches!(rem[3], b'b' | b'a' | b'p' | b'r' | b's')
-        || rem[4] != b'-'
-    {
-        return None;
-    }
+    let (rule, prefix) = VENDOR_KEY_RULES.iter().find_map(|rule| {
+        rule.prefixes
+            .iter()
+            .find(|prefix| rem.starts_with(prefix))
+            .map(|prefix| (rule, *prefix))
+    })?;
     if !has_boundary_before(text, pos, true) {
         return None;
     }
-    let tail_start = pos + 5;
+    let tail_start = pos + prefix.len();
     let mut end = tail_start;
-    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
+    while end < bytes.len() && (rule.tail_byte)(bytes[end]) {
         end += 1;
     }
-    if end - tail_start < 16 || !is_ident_boundary_after(bytes, end) {
+    let tail_len = end - tail_start;
+    let len_ok = if rule.exact_tail {
+        tail_len == rule.min_tail
+    } else {
+        tail_len >= rule.min_tail
+    };
+    if !len_ok || (rule.require_after_boundary && !is_ident_boundary_after(bytes, end)) {
         return None;
     }
     Some((pos, end))

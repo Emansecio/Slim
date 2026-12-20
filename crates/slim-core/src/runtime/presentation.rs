@@ -194,59 +194,38 @@ impl Runtime {
             .zip(results)
             .map(|(call, result)| {
                 if result.name == "shell" {
-                    let cmd = serde_json::from_str::<Value>(&call.arguments)
+                    serde_json::from_str::<Value>(&call.arguments)
                         .ok()
-                        .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_owned));
-                    cmd.as_deref()
+                        .as_ref()
+                        .and_then(effective_shell_command)
                         .and_then(|command| {
                             super::shell_fold::fold_shell_output(
-                                command,
+                                &command,
                                 &result.output,
                                 result.success,
                             )
                         })
                         .map(|folded| (folded, true))
-                } else if matches!(result.name.as_str(), "codemode" | "batch_code")
-                    && result.success
+                } else if matches!(result.name.as_str(), "patch" | "write")
+                    && result.output.contains("\nthen_run: ")
                 {
-                    let (body, console_tail) = match result.output.split_once("\nconsole:\n") {
-                        Some((body, tail)) => (body, Some(tail)),
-                        None => (result.output.as_str(), None),
+                    let (prefix, shell_body) = match split_then_run_output(&result.output) {
+                        Some(parts) => parts,
+                        None => return None,
                     };
-                    // Unwrap JSON-encoded multiline strings so the model receives
-                    // clean raw text without `\\n`/`\\"` escaping bloat (~20-40% fewer tokens).
-                    let unwrapped_string = if body.len() >= 16
-                        && body.starts_with('"')
-                        && body.ends_with('"')
-                        && (body.contains("\\n") || body.contains("\\\""))
-                    {
-                        serde_json::from_str::<String>(body).ok()
-                    } else {
-                        None
-                    };
-                    let (body_distilled, body_lossy) = if let Some(raw_text) = unwrapped_string {
-                        (Some(raw_text), false)
-                    } else {
-                        match super::distill::distill_json_for_model(body) {
-                            Some(d) => (Some(d.text), true),
-                            None => (None, false),
-                        }
-                    };
-                    let console_distilled =
-                        console_tail.and_then(super::distill::distill_generic_log);
-                    if body_distilled.is_some() || console_distilled.is_some() {
-                        let lossy = body_lossy || console_distilled.is_some();
-                        let out_body = body_distilled.as_deref().unwrap_or(body);
-                        let text = match (console_distilled.as_deref(), console_tail) {
-                            (Some(tail), _) | (None, Some(tail)) => {
-                                format!("{out_body}\nconsole:\n{tail}")
-                            }
-                            (None, None) => out_body.to_owned(),
-                        };
-                        Some((text, lossy))
-                    } else {
-                        None
-                    }
+                    serde_json::from_str::<Value>(&call.arguments)
+                        .ok()
+                        .as_ref()
+                        .and_then(|v| v.get("then_run"))
+                        .and_then(effective_shell_command)
+                        .and_then(|command| {
+                            super::shell_fold::fold_shell_output(
+                                &command,
+                                shell_body,
+                                result.success,
+                            )
+                        })
+                        .map(|folded| (format!("{prefix}{folded}"), true))
                 } else if (result.name == "mcp" || result.name.starts_with("mcp__"))
                     && result.success
                     && result.media.is_empty()
@@ -980,6 +959,43 @@ pub(super) fn largest_fitting_scale<T>(build: impl Fn(usize) -> T, fits: impl Fn
     best
 }
 
+fn effective_shell_command(value: &Value) -> Option<String> {
+    let mut cmd = value.get("command")?.as_str()?.trim().to_owned();
+    if cmd.is_empty() {
+        return None;
+    }
+    if let Some(args) = value.get("args").and_then(Value::as_array) {
+        for arg in args {
+            if let Some(s) = arg.as_str() {
+                cmd.push(' ');
+                cmd.push_str(s);
+            }
+        }
+    }
+    Some(cmd)
+}
+
+fn split_then_run_output(output: &str) -> Option<(&str, &str)> {
+    let start = output.find("\nthen_run: ")?;
+    let mut pos = start + 1;
+    let bytes = output.as_bytes();
+    while pos < bytes.len() {
+        let line_end = output[pos..].find('\n').map_or(bytes.len(), |off| pos + off);
+        let line = &output[pos..line_end];
+        if pos == start + 1 || line.starts_with("[rollback") {
+            pos = if line_end < bytes.len() {
+                line_end + 1
+            } else {
+                bytes.len()
+            };
+        } else {
+            break;
+        }
+    }
+    let body = &output[pos..];
+    (!body.is_empty()).then_some((&output[..pos], body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1066,7 +1082,7 @@ mod tests {
         let config = AgentLoopConfig::default();
         let plan = runtime.presentation_plan(&batch, &[], &config, Path::new("."));
         let presented = runtime.present_batch(&plan, 1000);
-        assert!(presented[0].text.starts_with("exit_code=0\n[cargo summary:"));
+        assert!(presented[0].text.starts_with("exit_code=0\n[cargo: ok;"), "{}", presented[0].text);
         assert!(presented[0].text.len() < raw.len() / 2);
         assert!(
             !presented[0].complete,
@@ -1105,43 +1121,6 @@ mod tests {
     }
 
     #[test]
-    fn codemode_output_is_distilled_and_oversized_preserves_console_tail() {
-        let rows: Vec<Value> = (0..30)
-            .map(|i| serde_json::json!({ "id": i, "path": format!("src/file_{i}.rs"), "line": i + 1 }))
-            .collect();
-        let json_out = format!("{}\nconsole:\nkept tail line", Value::Array(rows));
-        let runtime = Runtime::new();
-        let calls = vec![ProviderToolCall {
-            id: "cm1".into(),
-            name: "codemode".into(),
-            arguments: r#"{"code":"return [];"}"#.into(),
-        }];
-        let results = vec![ToolResult::ok("codemode", json_out.clone())];
-        let batch = PresentationBatch {
-            id: "b1",
-            calls: &calls,
-            results: &results,
-        };
-        let config = AgentLoopConfig::default();
-        let plan = runtime.presentation_plan(&batch, &[], &config, Path::new("."));
-        let presented = runtime.present_batch(&plan, 1000);
-        assert!(presented[0].text.len() < json_out.len());
-        assert!(presented[0].text.contains("console:\nkept tail line"));
-
-        let oversized = format!(
-            "{}\nconsole:\nIMPORTANT_CONSOLE_MARKER",
-            "x".repeat(20_000)
-        );
-        let cut = crate::tools::present_unstructured(
-            "codemode",
-            &oversized,
-            PresentationBudget { max_bytes: 1024 },
-        );
-        assert!(!cut.complete);
-        assert!(cut.text.contains("IMPORTANT_CONSOLE_MARKER"));
-    }
-
-    #[test]
     fn mcp_json_output_is_distilled_and_marked_incomplete_for_artifact_preservation() {
         let rows: Vec<Value> = (0..20)
             .map(|i| {
@@ -1176,63 +1155,6 @@ mod tests {
             presented[0].text.len()
         );
         assert!(!presented[0].complete);
-    }
-
-    #[test]
-    fn codemode_multiline_string_return_is_unwrapped_verbatim_without_escaping() {
-        let raw_code = "fn a() {\n    println!(\"hi\");\n}\n".repeat(20);
-        let json_encoded = serde_json::to_string(&raw_code).unwrap();
-        let runtime = Runtime::new();
-        let calls = vec![ProviderToolCall {
-            id: "cm-str".into(),
-            name: "codemode".into(),
-            arguments: r#"{"code":"return s;"}"#.into(),
-        }];
-        let results = vec![ToolResult::ok("codemode", json_encoded)];
-        let batch = PresentationBatch {
-            id: "b-str",
-            calls: &calls,
-            results: &results,
-        };
-        let config = AgentLoopConfig::default();
-        let plan = runtime.presentation_plan(&batch, &[], &config, Path::new("."));
-        let presented = runtime.present_batch(&plan, 1000);
-        assert_eq!(presented[0].text, raw_code);
-        assert!(
-            presented[0].complete,
-            "lossless multiline string unwrap must stay complete to avoid spurious artifact write"
-        );
-    }
-
-    #[test]
-    fn codemode_lossless_unwrap_marks_incomplete_only_when_console_is_lossy_distilled() {
-        let raw_code = "fn a() {\n    println!(\"hi\");\n}\n".repeat(10);
-        let json_encoded = serde_json::to_string(&raw_code).unwrap();
-        let mut noisy_console = String::new();
-        for i in 0..60 {
-            let _ = writeln!(noisy_console, "[12:00:{:02}] tick worker {i} ok", i % 60);
-        }
-        let combined = format!("{json_encoded}\nconsole:\n{noisy_console}");
-        let runtime = Runtime::new();
-        let calls = vec![ProviderToolCall {
-            id: "cm-str-log".into(),
-            name: "codemode".into(),
-            arguments: r#"{"code":"return s;"}"#.into(),
-        }];
-        let results = vec![ToolResult::ok("codemode", combined)];
-        let batch = PresentationBatch {
-            id: "b-str-log",
-            calls: &calls,
-            results: &results,
-        };
-        let config = AgentLoopConfig::default();
-        let plan = runtime.presentation_plan(&batch, &[], &config, Path::new("."));
-        let presented = runtime.present_batch(&plan, 1000);
-        assert!(presented[0].text.starts_with(&raw_code));
-        assert!(
-            !presented[0].complete,
-            "lossy console log distillation must still mark presentation incomplete"
-        );
     }
 
     #[test]
@@ -1360,5 +1282,66 @@ mod tests {
         let presented = runtime.present_batch(&plan, 1000);
         assert!(presented[0].text.starts_with("[diff vs earlier read of src/a.rs"));
         assert_eq!(presented[1].text, new_b);
+    }
+
+    #[test]
+    fn shell_fold_handles_command_args_and_patch_then_run() {
+        let mut raw_shell = String::from("exit 0\n");
+        for i in 0..35 {
+            raw_shell.push_str(&format!("   Compiling dep-{i} v0.1.0\n"));
+            raw_shell.push_str(&format!("test suite::case_{i} ... ok\n"));
+        }
+        raw_shell.push_str("test result: ok. 35 passed; 0 failed\n");
+
+        let runtime = Runtime::new();
+        let config = AgentLoopConfig::default();
+
+        let shell_calls = vec![ProviderToolCall {
+            id: "sh1".into(),
+            name: "shell".into(),
+            arguments: r#"{"command":"cargo","args":["test","-p","slim-core"]}"#.into(),
+        }];
+        let shell_results = vec![ToolResult::ok("shell", raw_shell.clone())];
+        let shell_batch = PresentationBatch {
+            id: "b-sh",
+            calls: &shell_calls,
+            results: &shell_results,
+        };
+        let shell_plan = runtime.presentation_plan(&shell_batch, &[], &config, Path::new("."));
+        let shell_presented = runtime.present_batch(&shell_plan, 1000);
+        assert!(
+            shell_presented[0].text.contains("[cargo: ok;"),
+            "{}",
+            shell_presented[0].text
+        );
+        assert!(!shell_presented[0].complete);
+
+        let patch_output = format!("patched a.rs; 1 edit applied\nthen_run: passed\n{raw_shell}");
+        let patch_calls = vec![ProviderToolCall {
+            id: "p1".into(),
+            name: "patch".into(),
+            arguments: r#"{"path":"a.rs","edits":[],"then_run":{"command":"cargo","args":["test"]}}"#.into(),
+        }];
+        let patch_results = vec![ToolResult::ok("patch", patch_output)];
+        let patch_batch = PresentationBatch {
+            id: "b-p",
+            calls: &patch_calls,
+            results: &patch_results,
+        };
+        let patch_plan = runtime.presentation_plan(&patch_batch, &[], &config, Path::new("."));
+        let patch_presented = runtime.present_batch(&patch_plan, 1000);
+        assert!(
+            patch_presented[0]
+                .text
+                .starts_with("patched a.rs; 1 edit applied\nthen_run: passed\n"),
+            "{}",
+            patch_presented[0].text
+        );
+        assert!(
+            patch_presented[0].text.contains("[cargo: ok;"),
+            "{}",
+            patch_presented[0].text
+        );
+        assert!(!patch_presented[0].complete);
     }
 }

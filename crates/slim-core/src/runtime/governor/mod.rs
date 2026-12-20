@@ -25,7 +25,7 @@ use evidence::{
 };
 use observation::CallIds;
 pub(super) use observation::{GovernorObservation, PendingCall};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 const MAX_OBSERVED_DEPENDENCIES: usize = 256;
 /// Consecutive tuning-only turns that warn, and that stop the run.
@@ -49,6 +49,8 @@ struct ProgressLedger {
     interaction_epoch: u64,
     internal_epoch: u64,
     observed: BTreeMap<String, ObservedDependency>,
+    observed_order: VecDeque<String>,
+    observed_saturated: bool,
     evidence: HashMap<String, EvidenceRecord>,
     seen_evidence: HashSet<String>,
     validations: HashMap<String, ValidationResult>,
@@ -148,6 +150,9 @@ struct DependencyDelta {
     unexplained: bool,
     /// The receipt is older than what the ledger already observed.
     stale: bool,
+    /// At least one dependency was missing from a saturated ledger, so it may
+    /// have been evicted rather than genuinely new.
+    untracked_when_saturated: bool,
 }
 
 impl CausalGovernor {
@@ -541,7 +546,12 @@ impl CausalGovernor {
                 self.ledger.workspace_revision,
             )];
         }
-        self.observe_evidence(pending, result, EvidenceOutcome::Success)
+        self.observe_evidence_with_saturation(
+            pending,
+            result,
+            EvidenceOutcome::Success,
+            delta.untracked_when_saturated,
+        )
     }
 
     fn observe_mutation(
@@ -615,6 +625,16 @@ impl CausalGovernor {
         result: &ToolResult,
         outcome: EvidenceOutcome,
     ) -> Vec<GovernorObservation> {
+        self.observe_evidence_with_saturation(pending, result, outcome, false)
+    }
+
+    fn observe_evidence_with_saturation(
+        &mut self,
+        pending: PendingCall,
+        result: &ToolResult,
+        outcome: EvidenceOutcome,
+        untracked_when_saturated: bool,
+    ) -> Vec<GovernorObservation> {
         if !evidence_applicable(&pending, outcome) {
             return Vec::new();
         }
@@ -638,6 +658,15 @@ impl CausalGovernor {
             EvidenceRecording::Changed => outcome != EvidenceOutcome::Failure,
         };
         if !is_new_evidence && !changed_evidence {
+            return Vec::new();
+        }
+        // Once the observed-dependency ledger has hit its cap and evicted old
+        // entries, a miss cannot prove new evidence; do not emit `NewEvidence`
+        // and trigger endless recovery-budget resets on large repos.
+        if untracked_when_saturated
+            && outcome == EvidenceOutcome::Success
+            && !pending.diagnostics
+        {
             return Vec::new();
         }
         self.mark_progress();
@@ -788,6 +817,8 @@ impl CausalGovernor {
                     delta.changed = true;
                     delta.unexplained |= source_revision == known.source_revision;
                 }
+            } else if self.ledger.observed_saturated {
+                delta.untracked_when_saturated = true;
             }
             self.store_dependency(key, digest, source_revision);
         }
@@ -803,17 +834,25 @@ impl CausalGovernor {
         {
             return;
         }
-        // A full ledger drops new keys silently: untracked dependencies only
-        // make later reads look new, which is the conservative direction.
-        insert_bounded(
-            &mut self.ledger.observed,
-            key,
-            ObservedDependency {
-                digest,
-                source_revision,
-            },
-            MAX_OBSERVED_DEPENDENCIES,
-        );
+        let value = ObservedDependency {
+            digest,
+            source_revision,
+        };
+        if self.ledger.observed.contains_key(&key) {
+            self.ledger.observed.insert(key, value);
+            return;
+        }
+        if self.ledger.observed.len() >= MAX_OBSERVED_DEPENDENCIES {
+            self.ledger.observed_saturated = true;
+            while self.ledger.observed.len() >= MAX_OBSERVED_DEPENDENCIES {
+                let Some(oldest) = self.ledger.observed_order.pop_front() else {
+                    break;
+                };
+                self.ledger.observed.remove(&oldest);
+            }
+        }
+        self.ledger.observed_order.push_back(key.clone());
+        self.ledger.observed.insert(key, value);
     }
 
     fn prepared_state_digest(
@@ -875,6 +914,7 @@ impl CausalGovernor {
 
 /// Inserts into a size-bounded map. An existing key is always replaced; a new
 /// key is refused (`false`) once the map holds `max` entries.
+#[cfg(test)]
 fn insert_bounded<V>(map: &mut BTreeMap<String, V>, key: String, value: V, max: usize) -> bool {
     if map.len() >= max && !map.contains_key(&key) {
         return false;

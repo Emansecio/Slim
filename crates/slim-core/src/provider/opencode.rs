@@ -26,10 +26,6 @@ pub trait OpenCodeFlavor: 'static {
     const DEFAULT_BASE_URL: &'static str;
     /// Whether models on the Anthropic `messages` API are wired.
     const SUPPORTS_MESSAGES_API: bool;
-    /// When true, a reasoning effort on a model without reasoning levels is
-    /// dropped (a globally configured effort may come from another provider);
-    /// when false, it is rejected like any other unsupported effort.
-    const DROPS_EFFORT_WITHOUT_LEVELS: bool;
 
     fn lookup(model_id: &str) -> Option<OpenCodeModelSpec>;
 }
@@ -70,7 +66,7 @@ impl<F: OpenCodeFlavor> OpenCodeAdapter<F> {
             Some(effort) if model.reasoning_levels.iter().any(|level| level == effort) => {
                 Some(effort)
             }
-            Some(_) if F::DROPS_EFFORT_WITHOUT_LEVELS && model.reasoning_levels.is_empty() => None,
+            Some(_) if model.reasoning_levels.is_empty() => None,
             Some(_) => {
                 return Err(ProviderError::invalid(format!("unsupported {} reasoning effort", F::LABEL)))
             }
@@ -224,6 +220,17 @@ impl<F: OpenCodeFlavor> ProviderAdapter for OpenCodeAdapter<F> {
         })
     }
 
+    fn fork_conversation_for_context(&self) -> Option<Self> {
+        let mut wire = self.wire.fork_conversation_for_context()?;
+        wire.set_session_id(self.session_id.clone());
+        Some(Self {
+            model: self.model.clone(),
+            wire,
+            session_id: self.session_id.clone(),
+            flavor: PhantomData,
+        })
+    }
+
     fn model(&self) -> &str {
         &self.model.id
     }
@@ -232,13 +239,7 @@ impl<F: OpenCodeFlavor> ProviderAdapter for OpenCodeAdapter<F> {
         self.model.accepts_images
     }
 
-    fn capabilities(&self) -> ProviderCapabilities {
-        self.wire.capabilities()
-    }
-
-    fn closing_tool_choice(&self) -> Option<Value> {
-        self.wire.closing_tool_choice()
-    }
+    super::wire::delegate_wire_adapter!(wire);
 
     fn compaction_low_effort(&self) -> Option<&'static str> {
         self.model
@@ -294,28 +295,8 @@ impl<F: OpenCodeFlavor> ProviderAdapter for OpenCodeAdapter<F> {
         }
     }
 
-    fn materialize_prompt_cache_intent(&self, body: &mut Value) {
-        self.wire.materialize_prompt_cache_intent(body);
-    }
-
-    fn response_cache_scope_id(&self) -> Option<u64> {
-        self.wire.response_cache_scope_id()
-    }
-
-    fn reasoning_scope_fingerprint(&self) -> u64 {
-        self.wire.reasoning_scope_fingerprint()
-    }
-
-    fn system_prompt_for_budget(&self) -> Option<&str> {
-        self.wire.system_prompt_for_budget()
-    }
-
     fn request_envelope_upper_bound_chars(&self) -> Option<u64> {
         Some(1_024)
-    }
-
-    fn sensitive_values(&self) -> Vec<String> {
-        self.wire.sensitive_values()
     }
 
     fn build_request(&self, prompt: &str) -> HttpRequest {
@@ -367,14 +348,6 @@ impl<F: OpenCodeFlavor> ProviderAdapter for OpenCodeAdapter<F> {
             .wire
             .prepare_compaction_request_checked(self, messages)?;
         Ok(self.finish(prepared))
-    }
-
-    fn parse_event(&self, value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
-        self.wire.parse_event(value)
-    }
-
-    fn parse_hot_event(&self, payload: &str) -> Option<Vec<ProviderEvent>> {
-        self.wire.parse_hot_event(payload)
     }
 }
 

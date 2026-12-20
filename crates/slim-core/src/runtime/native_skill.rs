@@ -124,6 +124,84 @@ pub(super) fn run_skill_dispatch_with_error(
     ToolResult::fail("skill", format!("skill failed: {error}"))
 }
 
+struct CachedSkillDiscovery {
+    fs_epoch: u64,
+    roots_mtime: [Option<std::time::SystemTime>; 3],
+    built_at: std::time::Instant,
+    result: Result<DiscoveryResult, String>,
+}
+
+const SKILL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+const SKILL_CACHE_MAX_ENTRIES: usize = 32;
+
+static SKILL_DISCOVERY_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, CachedSkillDiscovery>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn dir_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+fn skill_roots_mtime(cwd: &Path) -> [Option<std::time::SystemTime>; 3] {
+    [
+        dir_mtime(cwd),
+        dir_mtime(&cwd.join(".slim/skills")),
+        dir_mtime(&cwd.join(".agents/skills")),
+    ]
+}
+
+/// Process-wide cached `discover_workspace` keyed by canonical cwd, `fs_epoch`,
+/// root/skills directory mtimes, and a 10s TTL.
+pub(super) fn discover_workspace_cached(cwd: &Path) -> Result<DiscoveryResult, String> {
+    let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let daemon = crate::project_index::existing_for_workspace(&canonical);
+    let fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
+    let watcher_active = daemon.as_ref().is_some_and(|d| d.watcher_active());
+    let roots_mtime = skill_roots_mtime(&canonical);
+    let now = std::time::Instant::now();
+    {
+        let cache = SKILL_DISCOVERY_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache.get(&canonical) {
+            let fresh = if watcher_active {
+                entry.fs_epoch == fs_epoch && entry.roots_mtime == roots_mtime
+            } else {
+                entry.fs_epoch == fs_epoch
+                    && entry.roots_mtime == roots_mtime
+                    && now.saturating_duration_since(entry.built_at) <= SKILL_CACHE_TTL
+            };
+            if fresh {
+                return entry.result.clone();
+            }
+        }
+    }
+    let result = discover_workspace(cwd).map_err(|error| error.to_string());
+    let mut cache = SKILL_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() >= SKILL_CACHE_MAX_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(
+        canonical,
+        CachedSkillDiscovery {
+            fs_epoch,
+            roots_mtime,
+            built_at: std::time::Instant::now(),
+            result: result.clone(),
+        },
+    );
+    result
+}
+
+/// Populates the process-wide skill discovery cache off the critical path.
+pub(super) fn prewarm_skill_discovery(cwd: &Path) {
+    if cwd.is_dir() {
+        let _ = discover_workspace_cached(cwd);
+    }
+}
+
 impl Runtime {
     /// Skill discovery memoized for the current loop run, keyed by cwd.
     /// Caches errors too so broken roots are not re-scanned on every tool call.
@@ -134,14 +212,14 @@ impl Runtime {
                 return discovery.clone();
             }
         }
-        match discover_workspace(cwd) {
+        match discover_workspace_cached(cwd) {
             Ok(discovery) => {
                 self.skill_discovery_error = None;
                 self.skill_discovery_cache = Some((cwd.to_path_buf(), Some(discovery.clone())));
                 Some(discovery)
             }
             Err(error) => {
-                self.skill_discovery_error = Some((cwd.to_path_buf(), error.to_string()));
+                self.skill_discovery_error = Some((cwd.to_path_buf(), error));
                 self.skill_discovery_cache = Some((cwd.to_path_buf(), None));
                 None
             }
@@ -160,10 +238,7 @@ impl Runtime {
             }
         }
         let cwd_owned = cwd.to_path_buf();
-        let outcome = tokio::task::spawn_blocking(move || {
-            discover_workspace(&cwd_owned).map_err(|error| error.to_string())
-        })
-        .await;
+        let outcome = tokio::task::spawn_blocking(move || discover_workspace_cached(&cwd_owned)).await;
         match outcome {
             Ok(Ok(discovery)) => {
                 self.skill_discovery_error = None;
@@ -264,6 +339,39 @@ mod tests {
             "must surface read_body error rather than TrustRequired: {}",
             res.output
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_workspace_cached_invalidates_when_skill_added() {
+        let root = std::env::temp_dir().join(format!(
+            "slim-skill-cache-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let skills_dir = root.join(".slim/skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+
+        let first = discover_workspace_cached(&root).expect("initial discovery");
+        assert!(first.active("cached-demo").is_none());
+
+        // Second call hits cache with identical result.
+        let second = discover_workspace_cached(&root).expect("cached discovery");
+        assert!(second.active("cached-demo").is_none());
+
+        // Adding a skill directory updates `.slim/skills` mtime and invalidates cache.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let demo_dir = skills_dir.join("cached-demo");
+        std::fs::create_dir_all(&demo_dir).unwrap();
+        std::fs::write(
+            demo_dir.join("SKILL.md"),
+            "---\nname: cached-demo\ndescription: demo skill\n---\nbody\n",
+        )
+        .unwrap();
+
+        let third = discover_workspace_cached(&root).expect("invalidated discovery");
+        assert!(third.active("cached-demo").is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

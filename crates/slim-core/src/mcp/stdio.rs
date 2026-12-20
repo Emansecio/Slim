@@ -1101,6 +1101,108 @@ impl Drop for StdioConnection {
     }
 }
 
+enum OutboundAction {
+    Skip,
+    Close,
+    Write {
+        request: Option<Arc<RequestState>>,
+        ack: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+}
+
+fn prepare_outbound_frame(
+    message: OutboundMessage,
+    close: &Arc<CloseControl>,
+    frame: &mut Vec<u8>,
+) -> OutboundAction {
+    if close.closed.load(Ordering::Acquire) {
+        return OutboundAction::Close;
+    }
+    let mut written_ack = None;
+    let (message, request) = match message {
+        OutboundMessage::Request(envelope) => {
+            let admitted = {
+                let _admission = lock_mutex(&close.admission_gate);
+                envelope.state.admit_send(
+                    envelope.deadline,
+                    envelope.timeout,
+                    &envelope.cancellation,
+                    &close.closed,
+                )
+            };
+            if !admitted {
+                remove_pending(&close.pending, envelope.id, &envelope.state);
+                return OutboundAction::Skip;
+            }
+            (envelope.message, Some(envelope.state))
+        }
+        OutboundMessage::Notification(message) => (message, None),
+        OutboundMessage::Flushed(message, ack) => {
+            written_ack = Some(ack);
+            (message, None)
+        }
+        OutboundMessage::Close => return OutboundAction::Close,
+    };
+    frame.clear();
+    if serde_json::to_writer(&mut *frame, &message).is_err() {
+        close.close_once();
+        return OutboundAction::Close;
+    }
+    frame.push(b'\n');
+    OutboundAction::Write {
+        request,
+        ack: written_ack,
+    }
+}
+
+fn shrink_frame_buffer(frame: &mut Vec<u8>) {
+    if frame.capacity() > MAX_RETAINED_FRAME {
+        *frame = Vec::with_capacity(4096);
+    }
+}
+
+fn finish_outbound_send(
+    request: Option<Arc<RequestState>>,
+    ack: Option<tokio::sync::oneshot::Sender<()>>,
+) {
+    if let Some(request) = request {
+        request.mark_awaiting();
+    }
+    if let Some(ack) = ack {
+        let _ = ack.send(());
+    }
+}
+
+fn process_inbound_chunk(
+    framer: &mut JsonLineFramer,
+    data: &[u8],
+    close: &CloseControl,
+    context: &Arc<ClientContext>,
+    stdout_noise: &Arc<Mutex<String>>,
+    outbound: &mpsc::Sender<OutboundMessage>,
+) -> bool {
+    // Only the bytes that extend the pending line count against the
+    // cap; what follows its newline starts another message.
+    let extends = data
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap_or(data.len());
+    if framer.pending_bytes() + extends > MAX_MESSAGE_BYTES {
+        return false;
+    }
+    for line in framer.push(data) {
+        match line {
+            FramedLine::Message(message) => {
+                dispatch_inbound(message, &close.pending, context, outbound);
+            }
+            FramedLine::Noise(noise) => {
+                *lock_mutex(stdout_noise) = noise;
+            }
+        }
+    }
+    true
+}
+
 fn spawn_writer<W: AsyncWrite + Unpin + Send + 'static>(
     runtime: &tokio::runtime::Handle,
     mut stdin: W,
@@ -1117,53 +1219,19 @@ fn spawn_writer<W: AsyncWrite + Unpin + Send + 'static>(
                 Some(OutboundMessage::Close) | None => break,
                 Some(message) => message,
             };
-            if close.closed.load(Ordering::Acquire) {
-                break;
-            }
-            let mut written_ack = None;
-            let (message, request) = match message {
-                OutboundMessage::Request(envelope) => {
-                    let admitted = {
-                        let _admission = lock_mutex(&close.admission_gate);
-                        envelope.state.admit_send(
-                            envelope.deadline,
-                            envelope.timeout,
-                            &envelope.cancellation,
-                            &close.closed,
-                        )
-                    };
-                    if !admitted {
-                        remove_pending(&close.pending, envelope.id, &envelope.state);
-                        continue;
+            match prepare_outbound_frame(message, &close, &mut frame) {
+                OutboundAction::Skip => continue,
+                OutboundAction::Close => break,
+                OutboundAction::Write { request, ack } => {
+                    let failed =
+                        stdin.write_all(&frame).await.is_err() || stdin.flush().await.is_err();
+                    shrink_frame_buffer(&mut frame);
+                    if failed {
+                        close.close_once();
+                        break;
                     }
-                    (envelope.message, Some(envelope.state))
+                    finish_outbound_send(request, ack);
                 }
-                OutboundMessage::Notification(message) => (message, None),
-                OutboundMessage::Flushed(message, ack) => {
-                    written_ack = Some(ack);
-                    (message, None)
-                }
-                OutboundMessage::Close => break,
-            };
-            frame.clear();
-            if serde_json::to_writer(&mut frame, &message).is_err() {
-                close.close_once();
-                break;
-            }
-            frame.push(b'\n');
-            let failed = stdin.write_all(&frame).await.is_err() || stdin.flush().await.is_err();
-            if frame.capacity() > MAX_RETAINED_FRAME {
-                frame = Vec::with_capacity(4096);
-            }
-            if failed {
-                close.close_once();
-                break;
-            }
-            if let Some(request) = request {
-                request.mark_awaiting();
-            }
-            if let Some(ack) = written_ack {
-                let _ = ack.send(());
             }
         }
         close.close_once();
@@ -1186,24 +1254,15 @@ fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
                 Ok(0) | Err(_) => break,
                 Ok(read) => read,
             };
-            // Only the bytes that extend the pending line count against the
-            // cap; what follows its newline starts another message.
-            let extends = chunk[..read]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .unwrap_or(read);
-            if framer.pending_bytes() + extends > MAX_MESSAGE_BYTES {
+            if !process_inbound_chunk(
+                &mut framer,
+                &chunk[..read],
+                &close,
+                &context,
+                &stdout_noise,
+                &outbound,
+            ) {
                 break;
-            }
-            for line in framer.push(&chunk[..read]) {
-                match line {
-                    FramedLine::Message(message) => {
-                        dispatch_inbound(message, &close.pending, &context, &outbound);
-                    }
-                    FramedLine::Noise(noise) => {
-                        *lock_mutex(&stdout_noise) = noise;
-                    }
-                }
             }
         }
         close.close_once();
@@ -1225,53 +1284,18 @@ fn spawn_blocking_writer(
                 Some(OutboundMessage::Close) | None => break,
                 Some(message) => message,
             };
-            if close.closed.load(Ordering::Acquire) {
-                break;
-            }
-            let mut written_ack = None;
-            let (message, request) = match message {
-                OutboundMessage::Request(envelope) => {
-                    let admitted = {
-                        let _admission = lock_mutex(&close.admission_gate);
-                        envelope.state.admit_send(
-                            envelope.deadline,
-                            envelope.timeout,
-                            &envelope.cancellation,
-                            &close.closed,
-                        )
-                    };
-                    if !admitted {
-                        remove_pending(&close.pending, envelope.id, &envelope.state);
-                        continue;
+            match prepare_outbound_frame(message, &close, &mut frame) {
+                OutboundAction::Skip => continue,
+                OutboundAction::Close => break,
+                OutboundAction::Write { request, ack } => {
+                    let failed = stdin.write_all(&frame).and_then(|_| stdin.flush()).is_err();
+                    shrink_frame_buffer(&mut frame);
+                    if failed {
+                        close.close_once();
+                        break;
                     }
-                    (envelope.message, Some(envelope.state))
+                    finish_outbound_send(request, ack);
                 }
-                OutboundMessage::Notification(message) => (message, None),
-                OutboundMessage::Flushed(message, ack) => {
-                    written_ack = Some(ack);
-                    (message, None)
-                }
-                OutboundMessage::Close => break,
-            };
-            frame.clear();
-            if serde_json::to_writer(&mut frame, &message).is_err() {
-                close.close_once();
-                break;
-            }
-            frame.push(b'\n');
-            let failed = stdin.write_all(&frame).and_then(|_| stdin.flush()).is_err();
-            if frame.capacity() > MAX_RETAINED_FRAME {
-                frame = Vec::with_capacity(4096);
-            }
-            if failed {
-                close.close_once();
-                break;
-            }
-            if let Some(request) = request {
-                request.mark_awaiting();
-            }
-            if let Some(ack) = written_ack {
-                let _ = ack.send(());
             }
         }
         close.close_once();
@@ -1296,22 +1320,15 @@ fn spawn_blocking_reader(
                 Ok(0) | Err(_) => break,
                 Ok(read) => read,
             };
-            let extends = chunk[..read]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .unwrap_or(read);
-            if framer.pending_bytes() + extends > MAX_MESSAGE_BYTES {
+            if !process_inbound_chunk(
+                &mut framer,
+                &chunk[..read],
+                &close,
+                &context,
+                &stdout_noise,
+                &outbound,
+            ) {
                 break;
-            }
-            for line in framer.push(&chunk[..read]) {
-                match line {
-                    FramedLine::Message(message) => {
-                        dispatch_inbound(message, &close.pending, &context, &outbound);
-                    }
-                    FramedLine::Noise(noise) => {
-                        *lock_mutex(&stdout_noise) = noise;
-                    }
-                }
             }
         }
         close.close_once();

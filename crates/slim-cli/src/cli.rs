@@ -4,11 +4,10 @@ use slim_tui::api::ModelAlias;
 
 use crate::oauth::{OAuthCredential, OAuthProvider, OAuthService};
 use crate::{
-    load_local_images, redact, render_jsonl, render_provider_jsonl, render_provider_text,
+    load_local_images, render_jsonl, render_provider_jsonl, render_provider_text,
     render_provider_verbose_text, render_text, run_fake_headless,
-    run_provider_headless_with_options, run_provider_headless_with_resume_and_options,
-    run_provider_headless_with_session_and_options, ExitCode, HeadlessRequest, HeadlessResult,
-    OutputFormat, ProviderRequest, ProviderRunOptions,
+    run_provider_headless_with_options, run_provider_headless_with_session_and_options, ExitCode,
+    HeadlessRequest, HeadlessResult, OutputFormat, ProviderRequest, ProviderRunOptions,
 };
 use slim_core::session::{
     preflight_session, recover_durable_v2, PreflightStatus, SessionFormat, SessionPreflight,
@@ -35,6 +34,8 @@ Provider:
   --thinking-display MODE  Thinking text: summarized or omitted
   --fast             Enable Codex Fast (higher usage)
   --normal           Use normal Codex speed
+  --anthropic-fast   Enable Anthropic fast mode (higher usage)
+  --adaptive-reasoning  Lower reasoning effort after clean verification
   --endpoint URL     Override the provider endpoint
 
 Input and sessions:
@@ -130,27 +131,28 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, CliOutput> {
     };
     let mut index = 0;
     while index < args.len() {
-        match args[index].as_str() {
-            "--tui" => parsed.tui = true,
-            "--headless" => parsed.headless = true,
-            "--fake" => parsed.fake = true,
-            "--abandon-pending" => parsed.abandon_pending = true,
-            "--fast" => parsed.codex_fast = Some(true),
-            "--normal" => parsed.codex_fast = Some(false),
-            "--anthropic-fast" => parsed.anthropic_fast = true,
-            "--adaptive-reasoning" => parsed.adaptive_reasoning = Some(true),
-            "--verbose" => parsed.verbose = true,
-            "--trust-project" => parsed.trust_project = true,
-            "--jsonl" => parsed.format = OutputFormat::Jsonl,
-            "--prompt" | "--provider" | "--model" | "--endpoint" | "--session" | "--resume"
-            | "--recover" | "--image" | "--effort" | "--thinking-display" | "--experiment-id"
-            | "--task-id" | "--mcp-config" => {
-                let option = args[index].clone();
+        let arg = args[index].as_str();
+        match cli_option_kind(arg) {
+            Some(CliOptionKind::Flag) => match arg {
+                "--tui" => parsed.tui = true,
+                "--headless" => parsed.headless = true,
+                "--fake" => parsed.fake = true,
+                "--abandon-pending" => parsed.abandon_pending = true,
+                "--fast" => parsed.codex_fast = Some(true),
+                "--normal" => parsed.codex_fast = Some(false),
+                "--anthropic-fast" => parsed.anthropic_fast = true,
+                "--adaptive-reasoning" => parsed.adaptive_reasoning = Some(true),
+                "--verbose" => parsed.verbose = true,
+                "--trust-project" => parsed.trust_project = true,
+                "--jsonl" => parsed.format = OutputFormat::Jsonl,
+                _ => unreachable!(),
+            },
+            Some(CliOptionKind::Value) => {
                 index += 1;
                 let value = args.get(index).cloned().ok_or_else(|| {
-                    failure(ExitCode::Internal, &format!("missing value for {option}\n"))
+                    failure(ExitCode::InputRequired, &format!("missing value for {arg}\n"))
                 })?;
-                match option.as_str() {
+                match arg {
                     "--prompt" => parsed.prompt = Some(value),
                     "--provider" => parsed.provider = Some(value),
                     "--model" => parsed.model = Some(value),
@@ -175,13 +177,13 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, CliOutput> {
                     _ => unreachable!(),
                 }
             }
-            value if value.starts_with('-') => {
+            None if arg.starts_with('-') => {
                 return Err(failure(
-                    ExitCode::Internal,
-                    &format!("unknown option: {value}\n"),
+                    ExitCode::InputRequired,
+                    &format!("unknown option: {arg}\n"),
                 ))
             }
-            value => parsed.positional.push(value.to_owned()),
+            None => parsed.positional.push(arg.to_owned()),
         }
         index += 1;
     }
@@ -244,6 +246,22 @@ const FLAG_OPTIONS: &[&str] = &[
     "--adaptive-reasoning",
     "--trust-project",
 ];
+
+#[derive(Clone, Copy)]
+enum CliOptionKind {
+    Flag,
+    Value,
+}
+
+fn cli_option_kind(arg: &str) -> Option<CliOptionKind> {
+    if FLAG_OPTIONS.contains(&arg) {
+        Some(CliOptionKind::Flag)
+    } else if VALUE_OPTIONS.contains(&arg) {
+        Some(CliOptionKind::Value)
+    } else {
+        None
+    }
+}
 
 /// Flag-aware scan of raw CLI arguments so option values (e.g. `--prompt "--help"`)
 /// are never mistaken for flags or positional prompts.
@@ -321,6 +339,7 @@ where
         }
     }
 
+    let raw_format = format_from_args(&args);
     let ParsedArgs {
         mode,
         format,
@@ -349,16 +368,25 @@ where
         mcp_config,
     } = match parse_cli_args(&args) {
         Ok(parsed) => parsed,
-        Err(output) => return output,
+        Err(output) => {
+            return if raw_format == OutputFormat::Jsonl {
+                failure_for_format(raw_format, output.code, &output.stderr, None, None, None)
+            } else {
+                output
+            };
+        }
+    };
+    let fail = |code: ExitCode, message: &str| {
+        failure_for_format(format, code, message, None, None, None)
     };
     if verbose && format == OutputFormat::Jsonl {
-        return failure(
+        return fail(
             ExitCode::InputRequired,
             "--verbose is available only with human text output; remove --jsonl\n",
         );
     }
     if fake && (experiment_id.is_some() || task_id.is_some()) {
-        return failure(
+        return fail(
             ExitCode::InputRequired,
             "--experiment-id and --task-id require a provider-backed run; remove --fake\n",
         );
@@ -382,20 +410,28 @@ where
             || !image_paths.is_empty()
             || mode != OperatingMode::Auto)
     {
-        return failure(
+        return failure_for_format(
+            format,
             ExitCode::InputRequired,
             "--recover is recovery-only; remove prompt, positional input, and provider options\n",
+            None,
+            None,
+            None,
         );
     }
 
     let resume_preflight = if let Some(path) = resume_path.as_deref() {
         if prompt.trim().is_empty() {
-            return failure(
+            return failure_for_format(
+                format,
                 ExitCode::InputRequired,
                 "resume requires an explicit --prompt\n",
+                None,
+                None,
+                None,
             );
         }
-        match validate_resume_path(path) {
+        match validate_resume_path(path, format) {
             Ok(preflight) => Some(preflight),
             Err(output) => return output,
         }
@@ -404,43 +440,90 @@ where
     };
 
     if let Some(path) = recover_path.as_deref() {
-        if let Err(output) = recover_path_explicitly(path, abandon_pending) {
+        if let Err(output) = recover_path_explicitly(path, abandon_pending, format) {
             return output;
         }
         if prompt.trim().is_empty() {
-            return recovery_output(format_from_args(&args), abandon_pending);
+            return recovery_output(format, abandon_pending);
         }
     }
 
+    let active_auth_provider = (!fake && provider.is_none() && environment_provider.is_none())
+        .then(|| {
+            crate::auth::load_auth_snapshot()
+                .ok()
+                .and_then(|snapshot| snapshot.active_provider_key().map(str::to_owned))
+        })
+        .flatten();
     let provider_requested = !fake
         && (provider.is_some()
             || endpoint.is_some()
             || model.is_some()
+            || effort.is_some()
+            || thinking_display.is_some()
+            || adaptive_reasoning.is_some()
+            || codex_fast.is_some()
+            || anthropic_fast
             || session_path.is_some()
             || resume_path.is_some()
             || recover_path.is_some()
             || experiment_id.is_some()
             || task_id.is_some()
             || !image_paths.is_empty()
-            || environment_provider.is_some());
+            || environment_provider.is_some()
+            || active_auth_provider.is_some());
     if provider_requested {
         let provider_name = provider
             .or(environment_provider)
+            .or(active_auth_provider)
             .unwrap_or_else(|| "openai-compatible".into());
         let kind = match parse_provider_kind(&provider_name) {
             Ok(kind) => kind,
-            Err(message) => return failure(ExitCode::Provider, &format!("{message}\n")),
+            Err(message) => {
+                return failure_for_format(
+                    format,
+                    ExitCode::Provider,
+                    &format!("{message}\n"),
+                    None,
+                    Some(&provider_name),
+                    None,
+                )
+            }
         };
+        let provider_key = crate::provider_registry::canonical_key_for_kind(kind);
         let default_endpoint = default_provider_endpoint(kind);
         if codex_fast.is_some() && kind != ProviderKind::OpenAiCodex {
-            return failure(
+            return failure_for_format(
+                format,
                 ExitCode::InputRequired,
                 "--fast/--normal require the openai-codex provider\n",
+                None,
+                Some(provider_key),
+                None,
+            );
+        }
+        if anthropic_fast && kind != ProviderKind::Anthropic {
+            return failure_for_format(
+                format,
+                ExitCode::InputRequired,
+                "--anthropic-fast requires the anthropic provider\n",
+                None,
+                Some(provider_key),
+                None,
             );
         }
         let layered_config = match crate::config::load_layered() {
             Ok(config) => config,
-            Err(error) => return failure(ExitCode::Internal, &format!("config error: {error}\n")),
+            Err(error) => {
+                return failure_for_format(
+                    format,
+                    ExitCode::Internal,
+                    &format!("config error: {error}\n"),
+                    None,
+                    Some(provider_key),
+                    None,
+                )
+            }
         };
         let workspace = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let trusted = if trust_project {
@@ -455,43 +538,63 @@ where
         let run_limits = layered_config.run_limits();
         let compaction_policy = match layered_config.compaction_policy() {
             Ok(policy) => policy,
-            Err(error) => return failure(ExitCode::Internal, &format!("config error: {error}\n")),
+            Err(error) => {
+                return failure_for_format(
+                    format,
+                    ExitCode::Internal,
+                    &format!("config error: {error}\n"),
+                    None,
+                    Some(provider_key),
+                    None,
+                )
+            }
         };
         let credential = match crate::auth::resolve_provider_credential(kind) {
             Ok(Some(credential)) => credential,
             // The Zen free tier authenticates with the literal `public`
             // bearer; the adapter still sends `x-opencode-session`.
-            Ok(None) if kind == ProviderKind::OpenCodeZen => {
-                crate::auth::ProviderCredential {
-                    access: slim_core::provider::OPENCODE_ZEN_PUBLIC_KEY.into(),
-                    account_id: None,
-                    oauth: false,
-                }
-            }
+            Ok(None) if kind == ProviderKind::OpenCodeZen => crate::auth::zen_public_credential(),
             Ok(None) if kind == ProviderKind::QoderCli => {
                 if slim_core::provider::probe_qoder_cli_status_cached()
                     .is_ok_and(|status| status.logged_in)
                 {
-                    crate::auth::ProviderCredential {
-                        access: slim_core::provider::QODER_LOCAL_CLI_SENTINEL.into(),
-                        account_id: None,
-                        oauth: false,
-                    }
+                    crate::auth::qoder_local_credential()
                 } else {
-                    return failure(
+                    return failure_for_format(
+                        format,
                         ExitCode::Auth,
                         "Qoder CLI is not authenticated (run `qodercli login`, set QODER_PERSONAL_ACCESS_TOKEN, or connect in Settings)\n",
+                        None,
+                        Some(provider_key),
+                        None,
                     );
                 }
             }
+            Ok(None)
+                if kind == ProviderKind::GoogleVertex
+                    && slim_core::provider::has_vertex_adc_config() =>
+            {
+                crate::auth::vertex_adc_credential()
+            }
             Ok(None) => {
-                return failure(
+                return failure_for_format(
+                    format,
                     ExitCode::Auth,
                     "provider selected but no API key or OAuth credential was found (SLIM_API_KEY, provider-specific key, or auth.json)\n",
+                    None,
+                    Some(provider_key),
+                    None,
                 )
             }
             Err(error) => {
-                return failure(ExitCode::Auth, &format!("provider auth configuration invalid: {error}\n"))
+                return failure_for_format(
+                    format,
+                    ExitCode::Auth,
+                    &format!("provider auth configuration invalid: {error}\n"),
+                    None,
+                    Some(provider_key),
+                    None,
+                )
             }
         };
         let mut oauth_context = None;
@@ -503,9 +606,13 @@ where
                     refreshed
                 }
                 Err(error) => {
-                    return failure(
+                    return failure_for_format(
+                        format,
                         ExitCode::Auth,
                         &format!("provider auth configuration invalid: {error}\n"),
+                        None,
+                        Some(provider_key),
+                        None,
                     )
                 }
             }
@@ -513,17 +620,19 @@ where
             let api_key = credential.access.clone();
             let account_id = match kind {
                 ProviderKind::OpenAiCodex => {
-                    let from_store = credential
-                        .account_id
-                        .as_deref()
-                        .filter(|id| !id.is_empty())
-                        .map(str::to_owned);
-                    match from_store.or_else(|| crate::oauth::codex_account_id(&api_key).ok()) {
+                    match crate::auth::resolve_codex_account_id(
+                        credential.account_id.as_deref(),
+                        &api_key,
+                    ) {
                         Some(account_id) => Some(account_id),
                         None => {
-                            return failure(
+                            return failure_for_format(
+                                format,
                                 ExitCode::Auth,
                                 "Codex OAuth account id is required; use a ChatGPT access token JWT or TUI /login\n",
+                                None,
+                                Some(provider_key),
+                                None,
                             )
                         }
                     }
@@ -546,7 +655,14 @@ where
             Ok(blocks) => blocks,
             Err(error) => {
                 return finish_output(
-                    failure(ExitCode::InputRequired, &format!("image: {error}\n")),
+                    failure_for_format(
+                        format,
+                        ExitCode::InputRequired,
+                        &format!("image: {error}\n"),
+                        None,
+                        Some(provider_key),
+                        None,
+                    ),
                     oauth_context,
                 )
             }
@@ -559,9 +675,13 @@ where
             .is_some_and(|model| !crate::provider_compatible_model(kind, model))
         {
             return finish_output(
-                failure(
+                failure_for_format(
+                    format,
                     ExitCode::InputRequired,
                     "explicit model is unsupported by the selected provider\n",
+                    None,
+                    Some(provider_key),
+                    explicit_model.as_deref(),
                 ),
                 oauth_context,
             );
@@ -570,8 +690,21 @@ where
             resolve_provider_model(kind, explicit_model.or(layered_config.model).as_deref());
         let timeout = match resolve_timeout_secs(layered_config.timeout_secs) {
             Ok(timeout) => timeout,
-            Err(error) => return finish_output(provider_failure(error), oauth_context),
+            Err(error) => {
+                return finish_output(
+                    failure_for_format(
+                        format,
+                        ExitCode::InputRequired,
+                        &format!("{error}\n"),
+                        Some(&error.diagnostic()),
+                        Some(provider_key),
+                        Some(&model),
+                    ),
+                    oauth_context,
+                )
+            }
         };
+        let model_for_error = model.clone();
         let request = ProviderRequest {
             prompt,
             mode,
@@ -580,6 +713,7 @@ where
             model,
             api_key,
             account_id,
+            oauth: credential.oauth,
             timeout,
         };
         // Reasoning effort: CLI/TUI env override first, then slim.toml
@@ -622,18 +756,20 @@ where
                     request, preflight, options,
                 )
             }
-            None => match recover_path {
-                Some(path) => run_provider_headless_with_resume_and_options(request, path, options),
-                None => match session_path {
-                    Some(path) => {
-                        run_provider_headless_with_session_and_options(request, path, options)
-                    }
-                    None => run_provider_headless_with_options(request, options),
-                },
+            None => match session_path {
+                Some(path) => {
+                    run_provider_headless_with_session_and_options(request, path, options)
+                }
+                None => run_provider_headless_with_options(request, options),
             },
         };
         let output = match provider_result {
-            Err(error) => provider_failure(error),
+            Err(error) => provider_failure_for_format(
+                format,
+                error,
+                Some(provider_key),
+                Some(&model_for_error),
+            ),
             Ok(result) => {
                 let rendered = match format {
                     OutputFormat::Text if verbose => Ok(render_provider_verbose_text(&result)),
@@ -641,7 +777,14 @@ where
                     OutputFormat::Jsonl => render_provider_jsonl(&result),
                 };
                 match rendered {
-                    Err(error) => failure(ExitCode::Internal, &format!("render error: {error}\n")),
+                    Err(error) => failure_for_format(
+                        format,
+                        ExitCode::Internal,
+                        &format!("render error: {error}\n"),
+                        None,
+                        Some(provider_key),
+                        Some(&model_for_error),
+                    ),
                     Ok(rendered) => {
                         let (stdout, stderr) =
                             if format == OutputFormat::Text && result.stop == "provider_error" {
@@ -662,7 +805,7 @@ where
     }
 
     if !fake {
-        return failure(
+        return fail(
             ExitCode::Auth,
             "no provider connected; pass --provider with credentials, or --fake for the offline checkpoint\n",
         );
@@ -702,13 +845,8 @@ impl HeadlessOAuthContext {
 }
 
 fn refresh_headless_oauth(kind: ProviderKind) -> Result<HeadlessOAuthContext, String> {
-    let provider = match kind {
-        ProviderKind::Anthropic => OAuthProvider::Anthropic,
-        ProviderKind::OpenAiCodex => OAuthProvider::OpenAiCodex,
-        ProviderKind::Xai => OAuthProvider::Xai,
-        ProviderKind::AntigravityCli => OAuthProvider::AntigravityCli,
-        _ => return Err("OAuth is not available for this provider".into()),
-    };
+    let provider = crate::auth::oauth_provider_for_kind(kind)
+        .ok_or_else(|| "OAuth is not available for this provider".to_owned())?;
     let oauth = OAuthService::production().map_err(|error| error.to_string())?;
     let stored = oauth
         .credential(provider)
@@ -755,19 +893,12 @@ pub(crate) fn refresh_headless_oauth_with_service(
                 ));
             }
         },
-        OAuthProvider::Anthropic => Some(fresh.credential.account_id.clone().unwrap_or_default()),
+        OAuthProvider::Anthropic => fresh.credential.account_id.clone(),
         OAuthProvider::Xai => None,
         OAuthProvider::AntigravityCli => fresh.credential.account_id.clone(),
     };
     let access = if provider == OAuthProvider::AntigravityCli {
-        serde_json::to_string(&slim_core::provider::AgyCredential {
-            access: fresh.credential.access,
-            refresh: fresh.credential.refresh,
-            expires_ms: fresh.credential.expires,
-            email: fresh.credential.account_id.clone(),
-            account_id: fresh.credential.account_id,
-        })
-        .unwrap_or_default()
+        crate::auth::agy_credential_json(&fresh.credential)
     } else {
         fresh.credential.access
     };
@@ -848,21 +979,7 @@ const UNSUPPORTED_PROVIDER_MESSAGE: &str = "unsupported provider; use openai-com
 /// Maps a provider name (flag, `SLIM_PROVIDER`, stored key) to its kind; the
 /// error is the user-facing refusal shared by the headless and TUI entries.
 pub(crate) fn parse_provider_kind(name: &str) -> Result<ProviderKind, &'static str> {
-    match name.to_ascii_lowercase().as_str() {
-        "openai" | "openai-compatible" | "openai_compatible" => Ok(ProviderKind::OpenAiCompatible),
-        "openai-codex" | "codex" => Ok(ProviderKind::OpenAiCodex),
-        "anthropic" | "claude" => Ok(ProviderKind::Anthropic),
-        "opencode-go" | "opencode_go" | "go" => Ok(ProviderKind::OpenCodeGo),
-        "opencode-zen" | "opencode_zen" | "zen" => Ok(ProviderKind::OpenCodeZen),
-        "clinepass" | "cline-pass" | "cp" => Ok(ProviderKind::ClinePass),
-        "command-code" | "commandcode" | "cmd" => Ok(ProviderKind::CommandCode),
-        "xai" | "grok" => Ok(ProviderKind::Xai),
-        "open-design" | "opendesign" | "od" => Ok(ProviderKind::OpenDesign),
-        "devin" | "devin-agent" | "swe" => Ok(ProviderKind::Devin),
-        "antigravity-cli" | "antigravity" | "agy" => Ok(ProviderKind::AntigravityCli),
-        "qoder-cli" | "qoder" | "qoder_cli" => Ok(ProviderKind::QoderCli),
-        _ => Err(UNSUPPORTED_PROVIDER_MESSAGE),
-    }
+    crate::config::parse_provider_key(name).ok_or(UNSUPPORTED_PROVIDER_MESSAGE)
 }
 
 /// G248: a configured model only applies when it validates against the
@@ -876,36 +993,14 @@ pub(crate) fn resolve_provider_model(kind: ProviderKind, configured: Option<&str
 }
 
 pub(crate) fn default_provider_endpoint(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::OpenAiCompatible => "https://api.openai.com/v1/chat/completions",
-        ProviderKind::OpenAiCodex => slim_core::provider::CODEX_BACKEND_ENDPOINT,
-        ProviderKind::Anthropic => "https://api.anthropic.com/v1/messages",
-        ProviderKind::OpenCodeGo => slim_core::provider::OPENCODE_GO_BASE_URL,
-        ProviderKind::OpenCodeZen => slim_core::provider::OPENCODE_ZEN_BASE_URL,
-        ProviderKind::ClinePass => slim_core::provider::CLINEPASS_BASE_URL,
-        ProviderKind::CommandCode => slim_core::provider::COMMANDCODE_BASE_URL,
-        ProviderKind::Xai => slim_core::provider::XAI_BASE_URL,
-        ProviderKind::OpenDesign => slim_core::provider::OPEN_DESIGN_BASE_URL,
-        ProviderKind::Devin => slim_core::provider::DEVIN_DEFAULT_BASE_URL,
-        ProviderKind::AntigravityCli => slim_core::provider::ANTIGRAVITY_DEFAULT_BASE_URL,
-        ProviderKind::QoderCli => slim_core::provider::QODER_DEFAULT_BASE_URL,
-    }
+    crate::provider_registry::descriptor(kind).default_endpoint
 }
 
 pub(crate) fn default_provider_model(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::OpenAiCompatible => "gpt-4o-mini",
-        ProviderKind::OpenAiCodex => ModelAlias::Sol.id(),
-        ProviderKind::Anthropic => "claude-sonnet-4-6",
-        ProviderKind::OpenCodeGo => slim_core::provider::OPENCODE_GO_DEFAULT_MODEL,
-        ProviderKind::OpenCodeZen => slim_core::provider::OPENCODE_ZEN_DEFAULT_MODEL,
-        ProviderKind::ClinePass => slim_core::provider::CLINEPASS_DEFAULT_MODEL,
-        ProviderKind::CommandCode => slim_core::provider::COMMANDCODE_DEFAULT_MODEL,
-        ProviderKind::Xai => slim_core::provider::XAI_DEFAULT_MODEL,
-        ProviderKind::OpenDesign => slim_core::provider::OPEN_DESIGN_DEFAULT_MODEL,
-        ProviderKind::Devin => slim_core::provider::DEVIN_DEFAULT_MODEL,
-        ProviderKind::AntigravityCli => slim_core::provider::ANTIGRAVITY_DEFAULT_MODEL,
-        ProviderKind::QoderCli => slim_core::provider::QODER_DEFAULT_MODEL,
+    if kind == ProviderKind::OpenAiCodex {
+        ModelAlias::Sol.id()
+    } else {
+        crate::provider_registry::descriptor(kind).default_model
     }
 }
 
@@ -925,45 +1020,67 @@ fn failure(code: ExitCode, stderr: &str) -> CliOutput {
     }
 }
 
-fn provider_failure(error: slim_core::ProviderError) -> CliOutput {
-    let (code, message) = match error {
-        slim_core::ProviderError::Cancelled => {
-            (ExitCode::Cancelled, "provider request cancelled".into())
+fn failure_for_format(
+    format: OutputFormat,
+    code: ExitCode,
+    message: &str,
+    diagnostic: Option<&slim_core::provider::ProviderErrorDiagnostic>,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> CliOutput {
+    if format == OutputFormat::Jsonl {
+        CliOutput {
+            code,
+            stdout: crate::headless::render_cli_error_jsonl(
+                code, message, diagnostic, provider, model,
+            ),
+            stderr: String::new(),
         }
-        slim_core::ProviderError::Transport { message, .. } => (
-            ExitCode::Provider,
-            format!("provider transport failed: {message}"),
-        ),
-        slim_core::ProviderError::MalformedToolCall => (
-            ExitCode::Provider,
-            "provider returned a malformed tool call".into(),
-        ),
-        slim_core::ProviderError::TransientRemote { message }
-        | slim_core::ProviderError::Remote { message }
-        | slim_core::ProviderError::Api { message, .. }
-        | slim_core::ProviderError::Http { message, .. }
-        | slim_core::ProviderError::InvalidResponse { message } => (
-            ExitCode::Provider,
-            format!("provider error: {}", redact(&message)),
-        ),
-    };
-    failure(code, &format!("{message}\n"))
+    } else {
+        failure(code, message)
+    }
 }
 
-fn validate_resume_path(path: &str) -> Result<SessionPreflight, CliOutput> {
+fn provider_failure_for_format(
+    format: OutputFormat,
+    error: slim_core::ProviderError,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> CliOutput {
+    let diag = error.diagnostic();
+    let (code, _, message) = crate::headless::provider_error_details(&error, true);
+    failure_for_format(
+        format,
+        code,
+        &format!("{message}\n"),
+        Some(&diag),
+        provider,
+        model,
+    )
+}
+
+fn validate_resume_path(path: &str, format: OutputFormat) -> Result<SessionPreflight, CliOutput> {
     let report = match preflight_session(path) {
         Ok(report) => report,
         Err(error) => {
-            return Err(failure(
+            return Err(failure_for_format(
+                format,
                 ExitCode::Blocked,
                 &format!("resume preflight failed: {error}\n"),
+                None,
+                None,
+                None,
             ))
         }
     };
     if report.format != Some(SessionFormat::DurableV2) {
-        return Err(failure(
+        return Err(failure_for_format(
+            format,
             ExitCode::Blocked,
             "resume requires durable schema v2; legacy session schema v1 is not migrated\n",
+            None,
+            None,
+            None,
         ));
     }
     if !report.can_resume_v2() {
@@ -981,37 +1098,60 @@ fn validate_resume_path(path: &str) -> Result<SessionPreflight, CliOutput> {
             }
             PreflightStatus::Healthy => "resume rejected durable session preflight",
         };
-        return Err(failure(ExitCode::Blocked, &format!("{message}\n")));
+        return Err(failure_for_format(
+            format,
+            ExitCode::Blocked,
+            &format!("{message}\n"),
+            None,
+            None,
+            None,
+        ));
     }
     if report.summary.pending_count() > 0
         || report.summary.claimed_count() > 0
         || report.summary.suspended_count() > 0
     {
-        return Err(failure(
+        return Err(failure_for_format(
+            format,
             ExitCode::Blocked,
             "resume requires an explicit decision for existing pending, claimed, or suspended durable work; inspect prior effects, then use Slim --headless --recover PATH --abandon-pending to abandon without replay\n",
+            None,
+            None,
+            None,
         ));
     }
     Ok(report)
 }
 
-fn recover_path_explicitly(path: &str, abandon_pending: bool) -> Result<(), CliOutput> {
+fn recover_path_explicitly(
+    path: &str,
+    abandon_pending: bool,
+    format: OutputFormat,
+) -> Result<(), CliOutput> {
     match recover_durable_v2(path) {
         Ok(mut repo) => {
             if abandon_pending {
                 abandon_pending_work(&mut repo).map_err(|error| {
-                    failure(
+                    failure_for_format(
+                        format,
                         ExitCode::Blocked,
                         &format!("pending work recovery rejected: {error}\n"),
+                        None,
+                        None,
+                        None,
                     )
                 })?;
             }
             drop(repo);
             Ok(())
         }
-        Err(error) => Err(failure(
+        Err(error) => Err(failure_for_format(
+            format,
             ExitCode::Blocked,
             &format!("explicit recovery rejected: {error}\n"),
+            None,
+            None,
+            None,
         )),
     }
 }
@@ -1128,11 +1268,22 @@ fn abandon_pending_work(repo: &mut slim_core::session::JsonlRepo) -> std::io::Re
 }
 
 fn format_from_args(args: &[String]) -> OutputFormat {
-    if args.iter().any(|arg| arg == "--jsonl") {
-        OutputFormat::Jsonl
-    } else {
-        OutputFormat::Text
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--jsonl" {
+            return OutputFormat::Jsonl;
+        }
+        if VALUE_OPTIONS.contains(&arg) {
+            index += 2;
+            continue;
+        }
+        index += 1;
     }
+    OutputFormat::Text
 }
 
 fn recovery_output(format: OutputFormat, abandoned: bool) -> CliOutput {

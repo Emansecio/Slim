@@ -324,7 +324,7 @@ pub fn render(state: &AppState, width: u16, height: u16) -> Frame {
         ),
         !state.blocks().is_empty()
             && !crate::view_model::is_trivial_cwd(&state.cwd)
-            && width >= 80
+            && width >= 50
             && height >= 12,
     );
     ViewModel::derive_with_session_rail(state, regions.session_rail.height > 0, width)
@@ -346,8 +346,13 @@ pub(crate) fn prose_row_count(text: &str, width: usize) -> usize {
 /// agent's prose uses.
 pub(crate) const USER_PROMPT_PREFIX_COLS: u16 = 4;
 
+pub(crate) const PROSE_MAX_WIDTH: u16 = 84;
+
 pub(crate) fn user_prompt_text_width(width: u16) -> u16 {
-    width.saturating_sub(USER_PROMPT_PREFIX_COLS).max(1)
+    width
+        .saturating_sub(USER_PROMPT_PREFIX_COLS)
+        .min(PROSE_MAX_WIDTH)
+        .max(1)
 }
 
 /// Cells an open group steps its members in from its own header.
@@ -360,7 +365,7 @@ fn group_member_width(width: u16) -> u16 {
 
 /// Align reasoning text beneath the header after its marker and disclosure glyph.
 pub(crate) fn thinking_body_width(width: u16) -> u16 {
-    width.saturating_sub(4).max(1)
+    width.saturating_sub(4).min(PROSE_MAX_WIDTH).max(1)
 }
 
 /// Agent prose starts in the same text column as the user prompt, tool rows
@@ -1217,11 +1222,17 @@ pub struct WrapCache {
     /// The projected stable prefixes of the body being streamed (capped at 2
     /// slots so alternating between `width` and `width - 1` keeps both warm).
     streaming_prefixes: Vec<StreamingPrefix>,
+    /// Memoized wrapped streaming tails (capped at 2 slots so alternating
+    /// between `width` and `width - 1` stays warm and empty-prefix bodies also hit).
+    streaming_tail_memo: Vec<WrappedTailMemo>,
     /// Built height indexes keyed by (content rev, fold rev, width).
     height_indexes: HashMap<(u64, u64, u16), Arc<HeightIndexMemo>>,
     /// Transcript search results keyed by (query, filter, content rev).
     #[allow(clippy::type_complexity)]
-    search_memo: Option<((String, SearchFilter, u64), Arc<[usize]>)>,
+    search_memo: Option<(
+        (String, SearchFilter, u64),
+        (Arc<[usize]>, Arc<std::collections::HashSet<BlockId>>),
+    )>,
     /// Foldable selected-block probe keyed by (content, fold, scroll mode).
     /// Keyed by (content, fold, scroll mode, whether the wheel set the pin).
     #[allow(clippy::type_complexity)]
@@ -1235,12 +1246,15 @@ pub struct WrapCache {
     slash_memo: Option<((String, u64), Arc<Vec<String>>)>,
     /// Model overlay flattened rows keyed by (filter, collapsed, catalog rev).
     #[allow(clippy::type_complexity)]
-    model_rows_memo: Option<((String, [bool; 7], u64), Arc<Vec<ModelRow>>)>,
+    model_rows_memo: Option<((String, [bool; 10], u64), Arc<Vec<ModelRow>>)>,
     /// Inspector panel lines keyed by (kind, content, status, second, width,
     /// palette). The row count is retained independently of the palette so a
     /// keyboard-only probe can reuse it without rebuilding styled lines.
     #[allow(clippy::type_complexity)]
     inspector_memo: Option<(InspectorMemoKey, Arc<Vec<RatatuiLine<'static>>>)>,
+    /// Cached terminal `Palette` keyed by the active `Capabilities` so steady
+    /// frames skip rebuilding 35+ styles every tick.
+    theme_palette_memo: Option<(crate::theme::Capabilities, crate::runtime::Palette)>,
     /// Command palette matches keyed by the query — the open palette no
     /// longer re-filters the static command list per frame.
     palette_memo: Option<(String, Arc<Vec<&'static str>>)>,
@@ -1257,6 +1271,8 @@ pub struct WrapCache {
     frame_painted: bool,
     modal_was_open: bool,
     modal_opened_ms: Option<u64>,
+    sheet_was_open: bool,
+    sheet_opened_ms: Option<u64>,
     /// Fully-rendered block lines (header + body + boundary) keyed by
     /// [`BlockLinesKey`]. Stable blocks paint into the frame buffer by
     /// reference; only changed or animated blocks re-materialize.
@@ -1341,6 +1357,16 @@ struct StreamingPrefix {
     )>,
 }
 
+struct WrappedTailMemo {
+    identity: u64,
+    generation: u64,
+    width: u16,
+    styles: MarkdownStyles,
+    indent: ratatui::text::Span<'static>,
+    gap: bool,
+    lines: Arc<Vec<RatatuiLine<'static>>>,
+}
+
 const SCRATCH_BODY_SLOTS: usize = 4;
 /// Line memos of blocks being written: the answer, a thought, a tool row
 /// whose clock advances, one generation at a time per block; and stable
@@ -1379,6 +1405,21 @@ fn memoized<K: PartialEq, V>(slot: &mut Option<(K, V)>, key: K, produce: impl Fn
 }
 
 impl WrapCache {
+    /// Returns a cloned [`crate::runtime::Palette`] cached for `capabilities`.
+    pub(crate) fn palette(
+        &mut self,
+        capabilities: crate::theme::Capabilities,
+    ) -> crate::runtime::Palette {
+        if let Some((cached_caps, palette)) = &self.theme_palette_memo {
+            if *cached_caps == capabilities {
+                return palette.clone();
+            }
+        }
+        let palette = crate::runtime::Palette::of(capabilities);
+        self.theme_palette_memo = Some((capabilities, palette.clone()));
+        palette
+    }
+
     /// Height index for the current frame: shares the memoized index content
     /// when (content, fold, width) are unchanged, and otherwise incrementally
     /// rebuilds from the span preceding `dirty_from` when a compatible prior
@@ -1446,6 +1487,20 @@ impl WrapCache {
         self.modal_was_open = modal_open;
         self.frame_painted = true;
         self.modal_opened_ms
+    }
+
+    pub(crate) fn note_sheet_frame(&mut self, sheet_open: bool, now_ms: u64) -> Option<u64> {
+        if !sheet_open {
+            self.sheet_opened_ms = None;
+        } else if self.frame_painted && !self.sheet_was_open {
+            self.sheet_opened_ms = Some(now_ms);
+        }
+        self.sheet_was_open = sheet_open;
+        self.sheet_opened_ms
+    }
+
+    pub(crate) fn sheet_opened_ms(&self) -> Option<u64> {
+        self.sheet_opened_ms
     }
 
     pub(crate) fn modal_opened_ms(&self) -> Option<u64> {
@@ -1563,8 +1618,10 @@ impl WrapCache {
     ) -> (
         Option<Arc<Vec<RatatuiLine<'static>>>>,
         bool,
-        Vec<RatatuiLine<'static>>,
+        Arc<Vec<RatatuiLine<'static>>>,
     ) {
+        let identity = block.cache_identity();
+        let generation = block.content_generation();
         let tail = self.markdown_projection(block, text, width);
         let indent_rows = |rows: Vec<RatatuiLine<'static>>| -> Vec<RatatuiLine<'static>> {
             rows.into_iter()
@@ -1576,57 +1633,99 @@ impl WrapCache {
                 })
                 .collect()
         };
-        let Some(prefix) = self
+        let prefix_arc = if let Some(prefix) = self
             .streaming_prefixes
             .iter_mut()
-            .find(|prefix| prefix.identity == block.cache_identity() && prefix.width == width)
+            .find(|prefix| prefix.identity == identity && prefix.width == width)
             .filter(|prefix| !prefix.lines.is_empty())
-        else {
-            return (
-                None,
-                false,
-                indent_rows(crate::markdown::render_projected(&tail, width, styles)),
-            );
-        };
-        let rebuild = prefix
-            .wrapped
-            .as_ref()
-            .is_none_or(|(rendered, stored_indent, _, _)| {
-                !markdown_styles_equal(rendered, &styles) || stored_indent != &indent
-            });
-        if rebuild {
-            let rendered = indent_rows(crate::markdown::render_projected(
-                &prefix.lines,
-                width,
-                styles,
-            ));
-            prefix.wrapped = Some((
-                styles,
-                indent.clone(),
-                prefix.lines.len(),
-                Arc::new(rendered),
-            ));
-        } else if let Some((_, _, wrapped_lines, wrapped_arc)) = &mut prefix.wrapped {
-            if *wrapped_lines < prefix.lines.len() {
-                let extra = indent_rows(crate::markdown::render_projected(
-                    &prefix.lines[*wrapped_lines..],
+        {
+            let rebuild = prefix
+                .wrapped
+                .as_ref()
+                .is_none_or(|(rendered, stored_indent, _, _)| {
+                    !markdown_styles_equal(rendered, &styles) || stored_indent != &indent
+                });
+            if rebuild {
+                let rendered = indent_rows(crate::markdown::render_projected(
+                    &prefix.lines,
                     width,
                     styles,
                 ));
-                Arc::make_mut(wrapped_arc).extend(extra);
-                *wrapped_lines = prefix.lines.len();
+                prefix.wrapped = Some((
+                    styles,
+                    indent.clone(),
+                    prefix.lines.len(),
+                    Arc::new(rendered),
+                ));
+            } else if let Some((_, _, wrapped_lines, wrapped_arc)) = &mut prefix.wrapped {
+                if *wrapped_lines < prefix.lines.len() {
+                    let extra = indent_rows(crate::markdown::render_projected(
+                        &prefix.lines[*wrapped_lines..],
+                        width,
+                        styles,
+                    ));
+                    Arc::make_mut(wrapped_arc).extend(extra);
+                    *wrapped_lines = prefix.lines.len();
+                }
             }
+            prefix
+                .wrapped
+                .as_ref()
+                .map(|(_, _, _, arc)| Arc::clone(arc))
+        } else {
+            None
+        };
+        if let Some(memo) = self.streaming_tail_memo.iter().find(|memo| {
+            memo.identity == identity
+                && memo.generation == generation
+                && memo.width == width
+                && markdown_styles_equal(&memo.styles, &styles)
+                && memo.indent == indent
+        }) {
+            return (prefix_arc, memo.gap, Arc::clone(&memo.lines));
         }
-        let prefix_arc = prefix
-            .wrapped
-            .as_ref()
-            .map(|(_, _, _, arc)| Arc::clone(arc));
-        if tail.is_empty() {
-            return (prefix_arc, false, Vec::new());
+        let (gap, tail_lines) = if tail.is_empty() && prefix_arc.is_some() {
+            (false, Arc::new(Vec::new()))
+        } else {
+            let gap = if prefix_arc.is_some() {
+                self.streaming_prefixes
+                    .iter()
+                    .find(|prefix| prefix.identity == identity && prefix.width == width)
+                    .is_some_and(|prefix| {
+                        prefix.open_fence.is_none()
+                            && crate::markdown::needs_gap_between(&prefix.lines, &tail)
+                    })
+            } else {
+                false
+            };
+            let rendered =
+                Arc::new(indent_rows(crate::markdown::render_projected(&tail, width, styles)));
+            (gap, rendered)
+        };
+        if let Some(slot) = self
+            .streaming_tail_memo
+            .iter_mut()
+            .find(|memo| memo.identity == identity && memo.width == width)
+        {
+            slot.generation = generation;
+            slot.styles = styles;
+            slot.indent = indent;
+            slot.gap = gap;
+            slot.lines = Arc::clone(&tail_lines);
+        } else {
+            if self.streaming_tail_memo.len() >= 2 {
+                self.streaming_tail_memo.remove(0);
+            }
+            self.streaming_tail_memo.push(WrappedTailMemo {
+                identity,
+                generation,
+                width,
+                styles,
+                indent,
+                gap,
+                lines: Arc::clone(&tail_lines),
+            });
         }
-        let gap =
-            prefix.open_fence.is_none() && crate::markdown::needs_gap_between(&prefix.lines, &tail);
-        let tail_lines = indent_rows(crate::markdown::render_projected(&tail, width, styles));
         (prefix_arc, gap, tail_lines)
     }
 
@@ -1648,7 +1747,7 @@ impl WrapCache {
         if gap {
             lines.push(RatatuiLine::from(vec![indent]));
         }
-        lines.extend(tail);
+        lines.extend(tail.iter().cloned());
         lines
     }
 
@@ -1966,11 +2065,19 @@ impl WrapCache {
         query: &str,
         filter: SearchFilter,
         content_rev: u64,
-    ) -> Arc<[usize]> {
+    ) -> (Arc<[usize]>, Arc<std::collections::HashSet<BlockId>>) {
         memoized(
             &mut self.search_memo,
             (query.to_owned(), filter, content_rev),
-            || crate::inspector::search_match_indices_filtered(blocks, query, filter).into(),
+            || {
+                let indices: Arc<[usize]> =
+                    crate::inspector::search_match_indices_filtered(blocks, query, filter).into();
+                let ids: std::collections::HashSet<BlockId> = indices
+                    .iter()
+                    .filter_map(|index| blocks.get(*index).map(|block| block.id.clone()))
+                    .collect();
+                (indices, Arc::new(ids))
+            },
         )
         .clone()
     }
@@ -2283,7 +2390,7 @@ impl WrapCache {
         cacheable: bool,
         produce: F,
         weight: G,
-    ) -> Vec<RatatuiLine<'static>>
+    ) -> Arc<Vec<RatatuiLine<'static>>>
     where
         F: FnOnce() -> Vec<RatatuiLine<'static>>,
         G: Fn(&[RatatuiLine<'static>]) -> usize,
@@ -2301,25 +2408,19 @@ impl WrapCache {
                 .find(|(stored, _)| *stored == key)
             {
                 self.body_hits = self.body_hits.saturating_add(1);
-                return body.as_ref().clone();
+                return Arc::clone(body);
             }
             self.body_bypasses = self.body_bypasses.saturating_add(1);
             let body = Arc::new(produce());
             if self.scratch_bodies.len() >= SCRATCH_BODY_SLOTS {
                 self.scratch_bodies.remove(0);
             }
-            self.scratch_bodies.push((key, body));
-            return self
-                .scratch_bodies
-                .last()
-                .expect("scratch body inserted")
-                .1
-                .as_ref()
-                .clone();
+            self.scratch_bodies.push((key, Arc::clone(&body)));
+            return body;
         }
         if let Some(body) = self.bodies.get(&key) {
             self.body_hits = self.body_hits.saturating_add(1);
-            return body.as_ref().clone();
+            return Arc::clone(body);
         }
         // A stable body too large for the LRU waits in a scratch slot.
         if let Some((_, body)) = self
@@ -2328,13 +2429,14 @@ impl WrapCache {
             .find(|(stored, _)| *stored == key)
         {
             self.body_hits = self.body_hits.saturating_add(1);
-            return body.as_ref().clone();
+            return Arc::clone(body);
         }
         self.body_misses = self.body_misses.saturating_add(1);
-        let body = produce();
-        let bytes = weight(&body);
+        let produced = produce();
+        let bytes = weight(&produced);
+        let body = Arc::new(produced);
         if bytes <= MAX_CACHED_BODY_BYTES {
-            self.bodies.insert(key, Arc::new(body.clone()), bytes);
+            self.bodies.insert(key, Arc::clone(&body), bytes);
         } else {
             // Too large for the shared budget, but wrapping it again on
             // every frame it is visible costs milliseconds per frame: it
@@ -2343,7 +2445,7 @@ impl WrapCache {
             if self.scratch_bodies.len() >= SCRATCH_BODY_SLOTS {
                 self.scratch_bodies.remove(0);
             }
-            self.scratch_bodies.push((key, Arc::new(body.clone())));
+            self.scratch_bodies.push((key, Arc::clone(&body)));
         }
         body
     }
@@ -2381,6 +2483,7 @@ impl Default for WrapCache {
             scratch_raw_bodies: Vec::new(),
             projections: Vec::new(),
             streaming_prefixes: Vec::new(),
+            streaming_tail_memo: Vec::new(),
             height_indexes: HashMap::new(),
             search_memo: None,
             selected_memo: None,
@@ -2388,6 +2491,7 @@ impl Default for WrapCache {
             composer_memo: None,
             slash_memo: None,
             model_rows_memo: None,
+            theme_palette_memo: None,
             palette_memo: None,
             streaming_blocks_memo: None,
             transition_stamps_memo: None,
@@ -2395,6 +2499,8 @@ impl Default for WrapCache {
             frame_painted: false,
             modal_was_open: false,
             modal_opened_ms: None,
+            sheet_was_open: false,
+            sheet_opened_ms: None,
             block_line_memos: WeightedCache::new(MAX_BLOCK_LINE_MEMOS, MAX_BLOCK_LINE_MEMO_BYTES),
             footer_memo: None,
             inspector_memo: None,
@@ -2425,6 +2531,7 @@ mod height_cache_tests {
             code: Style::default(),
             code_block: Style::default(),
             code_rail: Style::default(),
+            show_code_rail: false,
             code_label: Style::default(),
             diff_add: Style::default(),
             diff_remove: Style::default(),
@@ -2917,6 +3024,7 @@ mod height_cache_tests {
             code: Style::default(),
             code_block: Style::default(),
             code_rail: Style::default(),
+            show_code_rail: false,
             code_label: Style::default(),
             diff_add: Style::default(),
             diff_remove: Style::default(),
@@ -3003,5 +3111,43 @@ mod height_cache_tests {
         assert!(crossed_viewport);
         assert!(alternations >= 5);
         assert_eq!(cache.streaming_prefixes.len(), 2);
+    }
+
+    #[test]
+    fn streaming_body_parts_memoizes_tail_arc_for_unchanged_generation() {
+        use ratatui::style::Style;
+        use ratatui::text::Span;
+        let styles = MarkdownStyles {
+            text: Style::default(),
+            h1: Style::default(),
+            h2: Style::default(),
+            h3: Style::default(),
+            link: Style::default(),
+            code: Style::default(),
+            code_block: Style::default(),
+            code_rail: Style::default(),
+            show_code_rail: false,
+            code_label: Style::default(),
+            diff_add: Style::default(),
+            diff_remove: Style::default(),
+            diff_add_bg: Style::default(),
+            diff_remove_bg: Style::default(),
+            quote: Style::default(),
+        };
+        let indent = Span::styled("    ", Style::default());
+        let mut cache = WrapCache::default();
+        let mut block = Block::new(
+            "tail-memo".to_owned(),
+            BlockKind::Assistant(String::new()),
+            BlockLifecycle::Streaming,
+        );
+        block.append_text("tail text with no blank line yet");
+        let text = match block.kind() {
+            BlockKind::Assistant(text) => text.as_str(),
+            _ => unreachable!(),
+        };
+        let (_, _, first) = cache.streaming_body_parts(&block, text, 40, styles, indent.clone());
+        let (_, _, second) = cache.streaming_body_parts(&block, text, 40, styles, indent);
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

@@ -48,17 +48,12 @@ pub(crate) fn valid_verifier(verifier: &str) -> bool {
 /// `application/x-www-form-urlencoded` encoding of one value (RFC 6749
 /// appendix B), used for the Basic credentials.
 pub(crate) fn form_encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'*' => {
-                out.push(byte as char);
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
+    let mut url = Url::parse("http://x").expect("static URL");
+    url.query_pairs_mut().append_pair("", text);
+    url.query()
+        .and_then(|query| query.strip_prefix('='))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Space-separated scopes of every list, each once, in order.

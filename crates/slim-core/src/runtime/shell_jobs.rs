@@ -198,6 +198,7 @@ struct JobOutput {
     pending: [Vec<u8>; 2],
     suppress: [bool; 2],
     json_value: [bool; 2],
+    in_pem_block: [bool; 2],
     text_pending: [String; 2],
     exact_pending: [String; 2],
     tail: VecDeque<u8>,
@@ -275,6 +276,144 @@ fn hold_partial_header_tail(pending: &str, pending_key: Option<usize>) -> usize 
     }
     end
 }
+fn find_pem_private_key_marker_end_in_line(text: &str, label_start: usize) -> Option<usize> {
+    let line_end = text[label_start..]
+        .find('\n')
+        .map_or(text.len(), |n| label_start + n);
+    let line_slice = &text[label_start..line_end];
+    let suffix_pos = line_slice.find("PRIVATE KEY-----")?;
+    if suffix_pos > 64 {
+        return None;
+    }
+    let prefix = &line_slice[..suffix_pos];
+    if !prefix
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
+    {
+        return None;
+    }
+    Some(label_start + suffix_pos + "PRIVATE KEY-----".len())
+}
+
+fn find_pem_private_key_end_marker(text: &str) -> Option<usize> {
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find("-----END ") {
+        let end_label_start = search_from + rel + "-----END ".len();
+        if let Some(marker_end) = find_pem_private_key_marker_end_in_line(text, end_label_start) {
+            return Some(marker_end);
+        }
+        search_from = end_label_start;
+    }
+    None
+}
+
+fn hold_partial_pem_tail(rem: &str) -> usize {
+    const BEGIN: &str = "-----BEGIN ";
+    let mut end = rem.len();
+    if let Some(rel) = rem.rfind(BEGIN) {
+        let label_start = rel + BEGIN.len();
+        if !rem[label_start..].contains("-----") && rem.len() - label_start <= 80 {
+            end = end.min(rel);
+        }
+    }
+    let bytes = &rem.as_bytes()[..end];
+    let max_prefix = (BEGIN.len() - 1).min(bytes.len());
+    for len in (1..=max_prefix).rev() {
+        if bytes.ends_with(&BEGIN.as_bytes()[..len]) {
+            end = bytes.len() - len;
+            break;
+        }
+    }
+    end
+}
+
+fn redact_chunk_preserving_ending(slice: &str) -> std::borrow::Cow<'_, str> {
+    let (body, ending) = if let Some(b) = slice.strip_suffix("\r\n") {
+        (b, "\r\n")
+    } else if let Some(b) = slice.strip_suffix('\n') {
+        (b, "\n")
+    } else {
+        (slice, "")
+    };
+    match crate::redaction::redact_non_json_cow(body) {
+        std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(slice),
+        std::borrow::Cow::Owned(mut s) => {
+            s.push_str(ending);
+            std::borrow::Cow::Owned(s)
+        }
+    }
+}
+
+fn redact_pem_line_with_state<'a>(in_pem: &mut bool, line: &'a str) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    let (body, ending) = if let Some(b) = line.strip_suffix("\r\n") {
+        (b, "\r\n")
+    } else if let Some(b) = line.strip_suffix('\n') {
+        (b, "\n")
+    } else {
+        (line, "")
+    };
+    if *in_pem {
+        if let Some(end_at) = find_pem_private_key_end_marker(body) {
+            *in_pem = false;
+            let tail = &body[end_at..];
+            if tail.is_empty() {
+                return Cow::Owned(ending.to_owned());
+            }
+            let tail_safe = crate::redaction::redact_credentials_cow(tail);
+            return Cow::Owned(format!("{tail_safe}{ending}"));
+        }
+        return Cow::Owned(ending.to_owned());
+    }
+    if !body.contains("-----BEGIN ") {
+        return match crate::redaction::redact_credentials_cow(body) {
+            Cow::Borrowed(_) => Cow::Borrowed(line),
+            Cow::Owned(mut s) => {
+                s.push_str(ending);
+                Cow::Owned(s)
+            }
+        };
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+    while let Some(rel) = body[cursor..].find("-----BEGIN ") {
+        let begin_start = cursor + rel;
+        let label_start = begin_start + "-----BEGIN ".len();
+        let Some(header_end) = find_pem_private_key_marker_end_in_line(body, label_start) else {
+            out.push_str(&body[cursor..label_start]);
+            cursor = label_start;
+            continue;
+        };
+        changed = true;
+        let prefix_safe = crate::redaction::redact_credentials_cow(&body[cursor..begin_start]);
+        out.push_str(&prefix_safe);
+        out.push_str("[REDACTED]");
+        if let Some(end_rel) = find_pem_private_key_end_marker(&body[header_end..]) {
+            cursor = header_end + end_rel;
+        } else {
+            *in_pem = true;
+            cursor = body.len();
+            break;
+        }
+    }
+    if !changed {
+        return match crate::redaction::redact_credentials_cow(body) {
+            Cow::Borrowed(_) => Cow::Borrowed(line),
+            Cow::Owned(mut s) => {
+                s.push_str(ending);
+                Cow::Owned(s)
+            }
+        };
+    }
+    if cursor < body.len() {
+        let tail_safe = crate::redaction::redact_credentials_cow(&body[cursor..]);
+        out.push_str(&tail_safe);
+    }
+    out.push_str(ending);
+    Cow::Owned(out)
+}
+
 impl JobOutput {
     fn new(cap: usize, secrets: Vec<String>, store: Option<ArtifactStore>) -> Self {
         Self::with_bytes_counter(cap, secrets, store, Arc::new(AtomicU64::new(0)))
@@ -292,6 +431,7 @@ impl JobOutput {
             exact_pending: Default::default(),
             suppress: [false; 2],
             json_value: [false; 2],
+            in_pem_block: [false; 2],
             tail: VecDeque::new(),
             bytes: 0,
             bytes_counter,
@@ -330,12 +470,14 @@ impl JobOutput {
     fn append(&mut self, stream: usize, data: &[u8], eof: bool) -> std::io::Result<()> {
         self.pending[stream].extend_from_slice(data);
         // Decode before cursor/redaction operations; invalid bytes have one stable replacement.
+        let mut decode_cursor = 0usize;
         loop {
-            let raw = &self.pending[stream];
+            let raw = &self.pending[stream][decode_cursor..];
             match std::str::from_utf8(raw) {
                 Ok(text) => {
                     self.text_pending[stream].push_str(text);
                     self.pending[stream].clear();
+                    decode_cursor = 0;
                     break;
                 }
                 Err(error) => {
@@ -344,24 +486,28 @@ impl JobOutput {
                         .push_str(std::str::from_utf8(&raw[..valid]).expect("valid UTF-8 prefix"));
                     if let Some(invalid) = error.error_len() {
                         self.text_pending[stream].push('\u{fffd}');
-                        self.pending[stream].drain(..valid + invalid);
+                        decode_cursor += valid + invalid;
                     } else if eof {
                         self.text_pending[stream].push_str(&String::from_utf8_lossy(&raw[valid..]));
                         self.pending[stream].clear();
+                        decode_cursor = 0;
                         break;
                     } else {
-                        self.pending[stream].drain(..valid);
+                        decode_cursor += valid;
                         break;
                     }
                 }
             }
+        }
+        if decode_cursor > 0 {
+            self.pending[stream].drain(..decode_cursor);
         }
         let mut publish_buf = String::new();
         let mut consumed = 0usize;
         loop {
             let rem = &self.text_pending[stream][consumed..];
             // Fast path: flush clean complete lines from current cursor without per-line drain.
-            if !self.json_value[stream] && !self.suppress[stream] {
+            if !self.json_value[stream] && !self.suppress[stream] && !self.in_pem_block[stream] {
                 let end_opt = if eof && !rem.is_empty() {
                     Some(rem.len())
                 } else {
@@ -371,10 +517,12 @@ impl JobOutput {
                     let slice = &rem[..end];
                     if crate::redaction::job_credential_value_start(slice).is_none()
                         && crate::redaction::job_pending_key_start(slice).is_none()
+                        && !slice.contains("-----BEGIN ")
                     {
+                        let cred_safe = redact_chunk_preserving_ending(slice);
                         let safe = stream_normalizer::take_redacted_stream_chunk_filtered(
                             &mut self.exact_pending[stream],
-                            slice,
+                            &cred_safe,
                             &self.secrets,
                             &self.secret_filter,
                             false,
@@ -388,6 +536,50 @@ impl JobOutput {
             let rem = &self.text_pending[stream][consumed..];
             if rem.is_empty() {
                 break;
+            }
+            if self.in_pem_block[stream] {
+                if let Some(newline) = rem.find('\n').map(|at| at + 1) {
+                    let line = &rem[..newline];
+                    let safe_line = redact_pem_line_with_state(&mut self.in_pem_block[stream], line);
+                    consumed += newline;
+                    let safe = stream_normalizer::take_redacted_stream_chunk_filtered(
+                        &mut self.exact_pending[stream],
+                        &safe_line,
+                        &self.secrets,
+                        &self.secret_filter,
+                        false,
+                    );
+                    publish_buf.push_str(&safe);
+                    continue;
+                } else if eof {
+                    let safe_line = redact_pem_line_with_state(&mut self.in_pem_block[stream], rem);
+                    consumed = self.text_pending[stream].len();
+                    if !safe_line.is_empty() {
+                        let safe = stream_normalizer::take_redacted_stream_chunk_filtered(
+                            &mut self.exact_pending[stream],
+                            &safe_line,
+                            &self.secrets,
+                            &self.secret_filter,
+                            false,
+                        );
+                        publish_buf.push_str(&safe);
+                    }
+                    break;
+                } else {
+                    if let Some(end_at) = find_pem_private_key_end_marker(rem) {
+                        self.in_pem_block[stream] = false;
+                        consumed += end_at;
+                        continue;
+                    }
+                    // Retain only enough tail bytes to recognize a split `-----END ... PRIVATE KEY-----`.
+                    const PEM_END_HOLD_BYTES: usize = 128;
+                    let mut drop_to = rem.len().saturating_sub(PEM_END_HOLD_BYTES);
+                    while drop_to > 0 && !rem.is_char_boundary(drop_to) {
+                        drop_to -= 1;
+                    }
+                    consumed += drop_to;
+                    break;
+                }
             }
             if self.json_value[stream] {
                 let mut parser = serde_json::Deserializer::from_str(rem).into_iter::<Value>();
@@ -449,26 +641,29 @@ impl JobOutput {
                 let safe = if self.suppress[stream] {
                     self.suppress[stream] = false;
                     if text.ends_with("\r\n") {
-                        "\r\n".to_owned()
+                        std::borrow::Cow::Borrowed("\r\n")
                     } else if text.ends_with('\n') {
-                        "\n".to_owned()
+                        std::borrow::Cow::Borrowed("\n")
                     } else {
-                        String::new()
+                        std::borrow::Cow::Borrowed("")
                     }
                 } else if let Some(at) = crate::redaction::job_credential_value_start(text) {
-                    format!(
-                        "{}[REDACTED]{}",
-                        &text[..at],
-                        if text.ends_with("\r\n") {
-                            "\r\n"
-                        } else if text.ends_with('\n') {
-                            "\n"
-                        } else {
-                            ""
-                        }
-                    )
+                    let prefix =
+                        redact_pem_line_with_state(&mut self.in_pem_block[stream], &text[..at]);
+                    let ending = if text.ends_with("\r\n") {
+                        "\r\n"
+                    } else if text.ends_with('\n') {
+                        "\n"
+                    } else {
+                        ""
+                    };
+                    if self.in_pem_block[stream] {
+                        std::borrow::Cow::Owned(format!("{prefix}{ending}"))
+                    } else {
+                        std::borrow::Cow::Owned(format!("{prefix}[REDACTED]{ending}"))
+                    }
                 } else {
-                    text.to_owned()
+                    redact_pem_line_with_state(&mut self.in_pem_block[stream], text)
                 };
                 consumed += count;
                 let safe = stream_normalizer::take_redacted_stream_chunk_filtered(
@@ -484,6 +679,29 @@ impl JobOutput {
                     consumed = self.text_pending[stream].len();
                     break;
                 }
+                if let Some(rel) = rem.find("-----BEGIN ") {
+                    let label_start = rel + "-----BEGIN ".len();
+                    if let Some(header_end) =
+                        find_pem_private_key_marker_end_in_line(rem, label_start)
+                    {
+                        let prefix_safe = crate::redaction::redact_credentials_cow(&rem[..rel]);
+                        let mut combined =
+                            String::with_capacity(prefix_safe.len() + "[REDACTED]".len());
+                        combined.push_str(&prefix_safe);
+                        combined.push_str("[REDACTED]");
+                        let safe = stream_normalizer::take_redacted_stream_chunk_filtered(
+                            &mut self.exact_pending[stream],
+                            &combined,
+                            &self.secrets,
+                            &self.secret_filter,
+                            false,
+                        );
+                        publish_buf.push_str(&safe);
+                        self.in_pem_block[stream] = true;
+                        consumed += header_end;
+                        continue;
+                    }
+                }
                 if let Some(at) = crate::redaction::job_credential_value_start(rem) {
                     let generic = format!("{}[REDACTED]", &rem[..at]);
                     self.suppress[stream] = true;
@@ -498,7 +716,7 @@ impl JobOutput {
                     publish_buf.push_str(&safe);
                     break;
                 }
-                let end = hold_partial_header_tail(rem, pending_key);
+                let end = hold_partial_header_tail(rem, pending_key).min(hold_partial_pem_tail(rem));
                 let text = &rem[..end];
                 let safe = stream_normalizer::take_redacted_stream_chunk_filtered(
                     &mut self.exact_pending[stream],
@@ -1484,9 +1702,16 @@ impl ShellJobs {
                 (outcome.result, Some(outcome.receipt))
             });
             let (mut result, receipt) = tokio::select! {
-                result = &mut task => result,
-                _ = CancellationToken::cancelled_or_pending(parent) => { cancellation.cancel(); task.await }
-            }.unwrap_or_else(|error| (ToolResult::fail("shell", format!("shell worker failed: {error}; side effects unverified")), None));
+                result = &mut task => result
+                    .unwrap_or_else(|error| (ToolResult::fail("shell", format!("shell worker failed: {error}; side effects unverified")), None)),
+                _ = CancellationToken::cancelled_or_pending(parent) => {
+                    cancellation.cancel();
+                    match tokio::time::timeout(Duration::from_secs(5), &mut task).await {
+                        Ok(joined) => joined.unwrap_or_else(|error| (ToolResult::fail("shell", format!("shell worker failed: {error}; side effects unverified")), None)),
+                        Err(_) => (ToolResult::fail("shell", "shell job cancellation timed out waiting for worker; side effects unverified"), None),
+                    }
+                }
+            };
             let job_output_handle = state
                 .jobs()
                 .get(&key)
@@ -1495,7 +1720,16 @@ impl ShellJobs {
                 tokio::task::spawn_blocking(move || {
                     let mut out = crate::tools::lock_mutex(&handle);
                     if let Some(spool) = out.log.as_mut() {
-                        let _ = spool.flush();
+                        if let Err(error) = spool.flush() {
+                            let note = format!("failed to flush shell output log: {error}");
+                            match out.error.as_mut() {
+                                Some(existing) => {
+                                    existing.push('\n');
+                                    existing.push_str(&note);
+                                }
+                                None => out.error = Some(note),
+                            }
+                        }
                     }
                     (
                         out.secrets.clone(),
@@ -1954,6 +2188,7 @@ impl Runtime {
         };
         let until = tokio::time::Instant::now() + Duration::from_millis(yield_ms);
         let shell_jobs = self.shell_jobs.clone();
+        let cancel = self.cancellation.clone();
         loop {
             let notified = shell_jobs.changed_notified();
             tokio::pin!(notified);
@@ -1971,11 +2206,22 @@ impl Runtime {
                 )?;
                 return Ok(Managed::Finished(Box::new(done)));
             }
+            if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                let _ = shell_jobs.control(&id, true);
+                return Err(ProviderError::Cancelled);
+            }
             if tokio::time::Instant::now() >= until || (alone && self.steer_pending()) {
                 let result = shell_jobs.control(&id, false);
                 return Ok(Managed::Yielded { id, result });
             }
-            let _ = tokio::time::timeout_at(until, notified).await;
+            tokio::select! {
+                biased;
+                _ = CancellationToken::cancelled_or_pending(cancel.clone()) => {
+                    let _ = shell_jobs.control(&id, true);
+                    return Err(ProviderError::Cancelled);
+                }
+                _ = tokio::time::timeout_at(until, notified) => {}
+            }
         }
     }
     pub(super) fn deliver_shell_completions(
@@ -3618,5 +3864,82 @@ mod tests {
         .await
         .expect("completion cleanup must not hold jobs lock while clearing contended stdin_slot");
         assert_eq!(listed[0].state, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn run_inline_cancels_promptly_on_cancellation_token() {
+        let mut runtime = Runtime::new();
+        let cancel = CancellationToken::new();
+        runtime.set_cancellation_token(cancel.clone());
+        let prep = runtime.tools.prepare_invocation(
+            crate::OperatingMode::Auto,
+            std::env::temp_dir(),
+            "shell",
+            &json!({"command": SLEEP_8S, "timeout_ms": 15_000, "yield_ms": 5_000}).to_string(),
+        );
+        let inv = invocation();
+        let mut seq = 1u64;
+        let cancel_trigger = cancel.clone();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_trigger.cancel();
+        });
+        let started = std::time::Instant::now();
+        let res = runtime.run_inline(inv, &prep, &mut seq).await;
+        trigger.await.expect("trigger");
+        assert!(
+            matches!(res, Err(ProviderError::Cancelled)),
+            "run_inline must return Err(Cancelled) promptly"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "run_inline waited too long after cancellation: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn spool_log_and_output_redact_split_pem_blocks_and_inline_credentials() {
+        let root = crate::runtime::temp_root::TempRoot::new("job-spool-pem-redact");
+        let store = ArtifactStore::new(root.join("logs")).unwrap();
+        let mut output = JobOutput::new(4096, Vec::new(), Some(store));
+        let chunks = [
+            "prefix Bearer inline_bearer_secret_12345\n",
+            "token=sk-proj-secretvendor1234567890\n",
+            "before -----BEGIN RSA PRI",
+            "VATE KEY-----\nMIIEowIBAAK",
+            "CAQEA_PEM_SECRET_BODY\n",
+            "-----END RSA PRI",
+            "VATE KEY-----\nafter_pem\n",
+        ];
+        for chunk in chunks {
+            output.append(0, chunk.as_bytes(), false).unwrap();
+        }
+        // Oversized PEM block body without newlines must stay bounded and redacted.
+        output
+            .append(0, b"-----BEGIN PRIVATE KEY-----", false)
+            .unwrap();
+        output.append(0, &vec![b'Q'; 8192], false).unwrap();
+        output
+            .append(0, b"-----END PRIVATE KEY-----\ntail_ok\n", false)
+            .unwrap();
+        // Spill into SpoolLog on disk.
+        output.append(0, &"p".repeat(5000).into_bytes(), true).unwrap();
+        assert!(output.log.is_some(), "expected spool log spill");
+
+        let spool_path = output.log.as_ref().unwrap().path().to_path_buf();
+        drop(output.log.as_mut().unwrap().flush_and_clone().unwrap());
+        let on_disk = std::fs::read_to_string(&spool_path).unwrap();
+        let page = output.read(Some(0), None, 16384).unwrap();
+        for text in [&on_disk, &page.text] {
+            assert!(!text.contains("inline_bearer_secret_12345"), "{text}");
+            assert!(!text.contains("sk-proj-secretvendor1234567890"), "{text}");
+            assert!(!text.contains("MIIEowIBAAK"), "{text}");
+            assert!(!text.contains("CAQEA_PEM_SECRET_BODY"), "{text}");
+            assert!(!text.contains("QQQQQQ"), "{text}");
+            assert!(text.contains("[REDACTED]"), "{text}");
+            assert!(text.contains("after_pem"), "{text}");
+            assert!(text.contains("tail_ok"), "{text}");
+        }
     }
 }

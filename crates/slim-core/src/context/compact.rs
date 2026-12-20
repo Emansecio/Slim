@@ -510,11 +510,12 @@ impl CompactionHandle {
         });
     }
 
-    /// How long a provider is assumed to keep a cached prefix after its last hit.
+    /// Default warm-cache TTL when no adapter-specific TTL is provided.
+    /// Callers holding a `ProviderAdapter` should pass
+    /// `adapter.warm_cache_ttl_secs()` to [`Self::record_cold_cache_with_ttl`].
     pub fn warm_cache_ttl_secs(provider: &str) -> u64 {
         match provider {
             "anthropic" => 3600,
-            "openai-compatible" => 24 * 3600,
             _ => 300,
         }
     }
@@ -523,7 +524,25 @@ impl CompactionHandle {
     /// write) stands in for the last hit, recorded only when that window has
     /// already closed, so nothing ever reads it as a warm cache.
     pub fn record_cold_cache(&self, provider: &str, model: &str, last_unix_secs: u64, now_unix_secs: u64) {
-        let ttl_secs = Self::warm_cache_ttl_secs(provider);
+        self.record_cold_cache_with_ttl(
+            provider,
+            model,
+            last_unix_secs,
+            now_unix_secs,
+            Self::warm_cache_ttl_secs(provider),
+        );
+    }
+
+    /// Like [`Self::record_cold_cache`], using the adapter's actual endpoint-aware
+    /// `ttl_secs` instead of inferring TTL from the provider name.
+    pub fn record_cold_cache_with_ttl(
+        &self,
+        provider: &str,
+        model: &str,
+        last_unix_secs: u64,
+        now_unix_secs: u64,
+        ttl_secs: u64,
+    ) {
         if last_unix_secs.saturating_add(ttl_secs) <= now_unix_secs {
             self.record_warm_cache(provider, model, last_unix_secs, ttl_secs, 1);
         }
@@ -1272,7 +1291,11 @@ fn fingerprint_messages<'a>(messages: impl Iterator<Item = &'a ProviderMessage>)
             hasher.update(journaled_text(message.recorded_tool_call_arguments(idx)).as_bytes());
             hasher.update([0xfe]);
         }
-        for block in &message.content_blocks {
+        for block in message
+            .recorded_content_blocks
+            .as_deref()
+            .unwrap_or(&message.content_blocks)
+        {
             hash_content_block(&mut hasher, block, journaled_text);
         }
         hasher.update([0xff]);
@@ -1644,5 +1667,24 @@ a.rs",
         // Without concurrent change, take_partial_speculative consumes spec_b cleanly.
         assert_eq!(handle.take_partial_speculative(&messages, 4), Some(spec_b));
         assert!(handle.export_speculative().is_none());
+    }
+
+    #[test]
+    fn canonical_prefix_fingerprint_prefers_recorded_content_blocks() {
+        let blocks = vec![
+            ProviderContentBlock::text("caption"),
+            ProviderContentBlock::image("image/png", "aW1n"),
+        ];
+        let original = [ProviderMessage::tool("read", "c1", "shot")
+            .with_content_blocks(blocks.clone())];
+        let mut elided = original.clone();
+        elided[0].recorded_content = Some("shot".into());
+        elided[0].content = "shot\n[earlier image elided]".into();
+        elided[0].recorded_content_blocks = Some(blocks);
+        elided[0].content_blocks = vec![ProviderContentBlock::text("caption")];
+        assert_eq!(
+            canonical_prefix_fingerprint(&elided),
+            canonical_prefix_fingerprint(&original)
+        );
     }
 }

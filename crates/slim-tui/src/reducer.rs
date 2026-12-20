@@ -11,7 +11,7 @@ use crate::app::{
 };
 use crate::block::{BlockKind, InteractionRequestKind};
 use crate::composer::ComposerError;
-use crate::input::{classify_enter, cycle_mode, normalize, EnterIntent};
+use crate::input::{classify_enter, normalize, EnterIntent};
 use crate::inspector::{search_match_indices_filtered, InspectorKind, SearchState};
 use crate::picker::{ensure_visible_start, move_selection, PICKER_NOMINAL_CAPACITY};
 use crate::render::ScrollMetrics;
@@ -288,30 +288,103 @@ fn reduce_action(state: &mut AppState, action: Action) -> Vec<Effect> {
                     return vec![Effect::RequestRender];
                 }
             }
-            if state.model_overlay.is_some()
-                || state.effort_overlay.is_some()
+            let single_line_paste = |text: &str| -> String {
+                text.replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(256)
+                    .collect()
+            };
+            if let Some(mut search) = state.search.take() {
+                let sanitized = single_line_paste(&payload);
+                if !sanitized.is_empty() {
+                    search.query.push_str(&sanitized);
+                    search.selected = 0;
+                    let matches = search_match_indices_filtered(
+                        state.blocks(),
+                        &search.query,
+                        search.filter,
+                    );
+                    if let Some(index) = matches.first().copied() {
+                        state.scroll.mode = FollowMode::Pinned(ScrollAnchor {
+                            block_id: state.blocks()[index].id.clone(),
+                            row_offset: 0,
+                        });
+                        state.scroll.pointer = false;
+                        state.revisions.viewport += 1;
+                    }
+                }
+                state.search = Some(search);
+                state.revisions.focus += 1;
+                return vec![Effect::RequestRender];
+            }
+            if let Some(mut query) = state.palette_query.take() {
+                let sanitized = single_line_paste(&payload);
+                if !sanitized.is_empty() {
+                    query.push_str(&sanitized);
+                    state.palette_selected = 0;
+                    state.palette_viewport_start = 0;
+                }
+                state.palette_query = Some(query);
+                state.revisions.focus += 1;
+                return vec![Effect::RequestRender];
+            }
+            if let Some(mut overlay) = state.model_overlay.take() {
+                let sanitized = single_line_paste(&payload);
+                if !sanitized.is_empty() {
+                    overlay.filter.push_str(&sanitized);
+                    reset_model_filter_selection(&mut overlay, &state.model_catalogs());
+                }
+                state.model_overlay = Some(overlay);
+                state.revisions.status += 1;
+                return vec![Effect::RequestRender];
+            }
+            if let Some(mut picker) = state.session_picker.take() {
+                let sanitized = single_line_paste(&payload);
+                if !sanitized.is_empty() {
+                    picker.filter.push_str(&sanitized);
+                    picker.selected = 0;
+                    picker.viewport_start = 0;
+                    picker.clamp_selection();
+                }
+                state.session_picker = Some(picker);
+                state.revisions.focus += 1;
+                return vec![Effect::RequestRender];
+            }
+            if state.effort_overlay.is_some()
                 || state.mcp_overlay.is_some()
                 || state.jobs_overlay.is_some()
                 || state.job_exit_confirm.is_some()
-                || state.session_picker.is_some()
-                || state.search.is_some()
-                || state.palette_query.is_some()
             {
                 return vec![Effect::RequestRender];
             }
-            if let Some(LoginStage::ApiKey(api_key)) = state
+            if let Some(stage) = state
                 .login_overlay
                 .as_mut()
                 .map(|overlay| &mut overlay.stage)
             {
-                if !api_key.push_str_bounded(&payload, 4_096) {
-                    state.push_notification_with_priority(
-                        "Chave de API grande demais (limite de 4096 caracteres).".into(),
-                        NotificationPriority::Warning,
-                    );
+                match stage {
+                    LoginStage::ApiKey(api_key) => {
+                        if !api_key.push_str_bounded(&payload, 4_096) {
+                            state.push_notification_with_priority(
+                                "Chave de API grande demais (limite de 4096 caracteres).".into(),
+                                NotificationPriority::Warning,
+                            );
+                        }
+                        state.revisions.status += 1;
+                        return vec![Effect::RequestRender];
+                    }
+                    LoginStage::ManualCode(code) => {
+                        if !code.push_str_bounded(payload.trim(), 4_096) {
+                            state.push_notification_with_priority(
+                                "Código grande demais (limite de 4096 caracteres).".into(),
+                                NotificationPriority::Warning,
+                            );
+                        }
+                        state.revisions.status += 1;
+                        return vec![Effect::RequestRender];
+                    }
+                    LoginStage::Providers => {}
                 }
-                state.revisions.status += 1;
-                return vec![Effect::RequestRender];
             }
             if paste_blocked(state) {
                 return vec![Effect::RequestRender];
@@ -551,7 +624,6 @@ pub const COMMAND_GROUPS: &[(&str, &[&str])] = &[
         &[
             "/model",
             "/model --default",
-            "/mode",
             "/image",
             "/queue",
             "/retry",
@@ -668,14 +740,13 @@ fn selected_skill_draft(state: &AppState, text: &str) -> bool {
 /// cursor), so the popup works whether the slash ends the draft or sits
 /// mid-sentence. Returns the char span plus the text after `/`.
 fn slash_token_span(composer: &crate::composer::Composer) -> Option<(usize, usize, String)> {
+    if let Some(span) = composer.token_at_cursor('/') {
+        return Some(span);
+    }
     let cursor = composer.cursor();
     if cursor > composer.char_count() {
         return None;
     }
-    // Single pass over the payload: the whitespace-delimited token holding
-    // the cursor, its first char, and the text after `/`. The previous
-    // four-iterator version traversed the whole draft several times per
-    // keystroke — costly once a paste chip grows the draft toward 1 MiB.
     let mut start = 0usize;
     let mut first = None;
     let mut end = None;
@@ -703,36 +774,34 @@ fn slash_token_span(composer: &crate::composer::Composer) -> Option<(usize, usiz
 }
 
 fn replace_slash_token(state: &mut AppState, command: &str) {
+    let Some((start, end, _)) = slash_token_span(&state.composer) else {
+        return;
+    };
     let payload = state.composer.payload();
-    let (start, end) = slash_token_span(&state.composer).map_or_else(
-        || {
-            let cursor = state.composer.cursor().min(payload.chars().count());
-            (cursor, cursor)
-        },
-        |(start, end, _)| (start, end),
-    );
-    // Char indices → byte offsets without materializing a Vec<char>.
     let byte_at = |index: usize| {
         payload
             .char_indices()
             .nth(index)
             .map_or(payload.len(), |(byte, _)| byte)
     };
+    let tail = &payload[byte_at(end)..];
+    let needs_space = tail.is_empty() || !tail.starts_with(char::is_whitespace);
+    let replacement = if needs_space {
+        format!("{command} ")
+    } else {
+        command.to_owned()
+    };
+    // Preserve paste chips and undo history whenever the token sits in normal text.
+    if state.composer.replace_range(start, end, &replacement) {
+        return;
+    }
     let mut rebuilt = String::with_capacity(payload.len() + command.len() + 1);
     rebuilt.push_str(&payload[..byte_at(start)]);
-    rebuilt.push_str(command);
-    let tail = &payload[byte_at(end)..];
-    // At end of draft the trailing space separates the completed command from
-    // the next word; mid-sentence an existing space is reused, never doubled.
-    if tail.is_empty() || !tail.starts_with(char::is_whitespace) {
-        rebuilt.push(' ');
-    }
+    rebuilt.push_str(&replacement);
     rebuilt.push_str(tail);
     state.composer.clear();
     state.composer.insert_text(rebuilt);
-    // Completion types at the end of the token: park the cursor right after
-    // the inserted command (plus its separator) instead of the draft end.
-    let target = start + command.chars().count() + 1;
+    let target = start + replacement.chars().count();
     while state.composer.cursor() > target {
         if !state.composer.move_left() {
             break;
@@ -740,8 +809,18 @@ fn replace_slash_token(state: &mut AppState, command: &str) {
     }
 }
 
+fn has_modal_overlay(state: &AppState) -> bool {
+    state.login_overlay.is_some()
+        || state.effort_overlay.is_some()
+        || state.model_overlay.is_some()
+        || state.mcp_overlay.is_some()
+        || state.jobs_overlay.is_some()
+        || state.job_exit_confirm.is_some()
+        || state.session_picker.is_some()
+}
+
 fn sync_slash_suggestions(state: &mut AppState) {
-    if state.pending_interaction().is_some() {
+    if state.pending_interaction().is_some() || has_modal_overlay(state) {
         state.slash_suggestions = None;
         state.mention_suggestions = None;
         return;
@@ -807,12 +886,20 @@ fn reduce_mention_key(state: &mut AppState, key: KeyEvent) -> Option<Vec<Effect>
     match key.code {
         KeyCode::Up => {
             state.mention_suggestions.as_mut()?.selected = move_selection(selected, total, -1);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
         }
         KeyCode::Down => {
             state.mention_suggestions.as_mut()?.selected = move_selection(selected, total, 1);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
         }
-        KeyCode::Home => state.mention_suggestions.as_mut()?.selected = 0,
-        KeyCode::End => state.mention_suggestions.as_mut()?.selected = total - 1,
+        KeyCode::Home => {
+            state.mention_suggestions.as_mut()?.selected = 0;
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
+        KeyCode::End => {
+            state.mention_suggestions.as_mut()?.selected = total - 1;
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
         KeyCode::Tab | KeyCode::Enter => complete_mention(state),
         _ => return None,
     }
@@ -830,18 +917,22 @@ fn reduce_slash_key(state: &mut AppState, key: KeyEvent) -> Option<Vec<Effect>> 
         KeyCode::Up => {
             state.slash_suggestions.as_mut()?.selected =
                 move_selection(selected, matches.len(), -1);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
             vec![Effect::RequestRender]
         }
         KeyCode::Down => {
             state.slash_suggestions.as_mut()?.selected = move_selection(selected, matches.len(), 1);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
             vec![Effect::RequestRender]
         }
         KeyCode::Home => {
             state.slash_suggestions.as_mut()?.selected = 0;
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
             vec![Effect::RequestRender]
         }
         KeyCode::End => {
             state.slash_suggestions.as_mut()?.selected = matches.len().saturating_sub(1);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
             vec![Effect::RequestRender]
         }
         KeyCode::Tab => {
@@ -967,7 +1058,7 @@ fn paste_blocked(state: &AppState) -> bool {
 
 fn reduce_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
     if let Some(command) = state.job_exit_confirm.clone() {
-        if key.code == KeyCode::Esc {
+        if key.code == KeyCode::Esc || is_ctrl_c(&key) {
             state.job_exit_confirm = None;
             return vec![Effect::RequestRender];
         }
@@ -981,6 +1072,9 @@ fn reduce_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
         return vec![];
     }
     if state.jobs_overlay.is_some() {
+        if is_ctrl_c(&key) {
+            return reduce_jobs_key(state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
         return reduce_jobs_key(state, key);
     }
     // The /mcp sign-in panel owns the keyboard, Ctrl+C included (it cancels
@@ -997,14 +1091,7 @@ fn reduce_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
     // A pending interaction owns the keyboard (G220/§16.4): palette, search,
     // inspector and overlays must not open on top of it.
     let interaction_pending = state.pending_interaction().is_some();
-    let overlays_open = state.login_overlay.is_some()
-        || state.effort_overlay.is_some()
-        || state.model_overlay.is_some()
-        || state.mcp_overlay.is_some()
-        || state.jobs_overlay.is_some()
-        || state.job_exit_confirm.is_some()
-        || state.session_picker.is_some()
-        || interaction_pending;
+    let overlays_open = has_modal_overlay(state) || interaction_pending;
     if is_ctrl_c(&key) && crate::selection::has_copyable_text(&state.selection_text) {
         return vec![
             Effect::CopyToClipboard(state.selection_text.clone()),
@@ -1014,23 +1101,44 @@ fn reduce_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
     if is_ctrl_c(&key) && state.selection.is_some() {
         return vec![Effect::RequestRender];
     }
-    if key.code == KeyCode::Esc && state.prompt_is_busy() {
-        return state.cancel_prompt_preparation().map_or_else(
-            || vec![Effect::RequestRender],
-            |admission| {
-                vec![
-                    Effect::Send(UiCommand::CancelPromptPreparation { admission }),
-                    Effect::RequestRender,
-                ]
-            },
-        );
-    }
     if is_ctrl_v(&key) || is_shift_insert(&key) {
         return vec![Effect::PasteFromClipboard];
     }
     if is_ctrl_c(&key) {
+        if state.palette_query.take().is_some() {
+            state.revisions.focus += 1;
+            return vec![Effect::RequestRender];
+        }
+        if state.search.take().is_some() {
+            state.revisions.focus += 1;
+            return vec![Effect::RequestRender];
+        }
         if state.login_overlay.is_some() {
             return reduce_login_key(state, key);
+        }
+        if state.effort_overlay.take().is_some() {
+            state.revisions.status += 1;
+            return vec![Effect::RequestRender];
+        }
+        if state.model_overlay.take().is_some() {
+            state.revisions.status += 1;
+            return vec![Effect::RequestRender];
+        }
+        if state.mcp_overlay.is_some() {
+            return reduce_mcp_key(state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+        if state.session_picker.take().is_some() {
+            state.revisions.focus += 1;
+            return vec![Effect::RequestRender];
+        }
+        if state.slash_suggestions.take().is_some() || state.mention_suggestions.take().is_some() {
+            state.revisions.focus += 1;
+            return vec![Effect::RequestRender];
+        }
+        if state.inspector.active.is_some() && state.inspector.focused {
+            state.inspector.focused = false;
+            state.revisions.focus += 1;
+            return vec![Effect::RequestRender];
         }
         if state.prompt_is_busy() {
             return state.cancel_prompt_preparation().map_or_else(
@@ -1094,16 +1202,6 @@ fn reduce_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
     if state.search.is_some() {
         return reduce_search_key(state, key);
     }
-    if state.slash_suggestions.is_some() {
-        if let Some(effects) = reduce_slash_key(state, key) {
-            return effects;
-        }
-    }
-    if state.mention_suggestions.is_some() {
-        if let Some(effects) = reduce_mention_key(state, key) {
-            return effects;
-        }
-    }
     if state.login_overlay.is_some() {
         return reduce_login_key(state, key);
     }
@@ -1121,7 +1219,27 @@ fn reduce_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
     if state.session_picker.is_some() {
         return reduce_session_picker_key(state, key);
     }
-    if state.inspector.active.is_some() {
+    if state.slash_suggestions.is_some() {
+        if let Some(effects) = reduce_slash_key(state, key) {
+            return effects;
+        }
+    }
+    if state.mention_suggestions.is_some() {
+        if let Some(effects) = reduce_mention_key(state, key) {
+            return effects;
+        }
+    }
+    if key.code == KeyCode::F(6)
+        && key.modifiers == KeyModifiers::NONE
+        && state.inspector.active.is_some()
+        && !state.inspector.focused
+        && !interaction_pending
+    {
+        state.inspector.focused = true;
+        state.revisions.focus += 1;
+        return vec![Effect::RequestRender];
+    }
+    if state.inspector.active.is_some() && state.inspector.focused {
         if let Some(effects) = reduce_inspector_key(state, key) {
             return effects;
         }
@@ -1187,6 +1305,7 @@ fn reduce_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
         );
     }
     if key.code == KeyCode::Esc && state.inspector.active.take().is_some() {
+        state.inspector.focused = false;
         state.revisions.focus += 1;
         return vec![Effect::RequestRender];
     }
@@ -1219,29 +1338,26 @@ fn reduce_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
             return reduce_todo_key(state, key);
         }
     }
+    if let Some(effects) = reduce_interaction_key(state, key) {
+        return effects;
+    }
+    if key.code == KeyCode::Esc && state.prompt_is_busy() {
+        return state.cancel_prompt_preparation().map_or_else(
+            || vec![Effect::RequestRender],
+            |admission| {
+                vec![
+                    Effect::Send(UiCommand::CancelPromptPreparation { admission }),
+                    Effect::RequestRender,
+                ]
+            },
+        );
+    }
     if key.code == KeyCode::Esc && state.working {
         state.request_cancel_active_run();
         return vec![Effect::Send(UiCommand::CancelRun), Effect::RequestRender];
     }
     if key.code == KeyCode::Esc && state.user_shell.is_some() {
         return vec![Effect::Send(UiCommand::CancelRun), Effect::RequestRender];
-    }
-    if (key.code == KeyCode::BackTab
-        || (key.code == KeyCode::Tab && key.modifiers == KeyModifiers::ALT))
-        && !interaction_pending
-    {
-        if state.working || state.prompt_is_busy() {
-            state.push_notification("Aguarde ou cancele a execução antes de trocar o modo".into());
-            state.revisions.status += 1;
-            return vec![Effect::RequestRender];
-        }
-        return vec![
-            Effect::Send(UiCommand::SetMode(cycle_mode(state.mode))),
-            Effect::RequestRender,
-        ];
-    }
-    if let Some(effects) = reduce_interaction_key(state, key) {
-        return effects;
     }
     if key.code == KeyCode::Enter
         && key.kind == KeyEventKind::Press
@@ -1373,6 +1489,14 @@ fn reduce_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
             state.revisions.focus += 1;
             sync_slash_suggestions(state);
         }
+        KeyCode::Up if state.composer.move_up() => {
+            state.revisions.focus += 1;
+            sync_slash_suggestions(state);
+        }
+        KeyCode::Down if state.composer.move_down() => {
+            state.revisions.focus += 1;
+            sync_slash_suggestions(state);
+        }
         KeyCode::Home if state.composer.move_home() => {
             state.revisions.focus += 1;
             sync_slash_suggestions(state);
@@ -1458,10 +1582,17 @@ fn copyable_block_text(block: &crate::block::Block) -> Option<String> {
 
 fn reduce_inspector_key(state: &mut AppState, key: KeyEvent) -> Option<Vec<Effect>> {
     let kind = state.inspector.active?;
+    if !state.inspector.focused {
+        return None;
+    }
     match key.code {
         KeyCode::Esc => {
             state.inspector.active = None;
+            state.inspector.focused = false;
             state.inspector.scroll.top();
+        }
+        KeyCode::Tab | KeyCode::F(6) if key.modifiers.is_empty() => {
+            state.inspector.focused = false;
         }
         // One Detalhes panel: ←→ move between its tabs.
         KeyCode::Left | KeyCode::Right if key.modifiers.is_empty() => {
@@ -1474,7 +1605,15 @@ fn reduce_inspector_key(state: &mut AppState, key: KeyEvent) -> Option<Vec<Effec
         KeyCode::PageDown => state.inspector.scroll.down(PICKER_NOMINAL_CAPACITY),
         KeyCode::Home => state.inspector.scroll.top(),
         KeyCode::End => state.inspector.scroll.end(),
-        _ => return None,
+        // Global inspector/mode/copy shortcuts pass through; plain typing is
+        // swallowed while the inspector holds focus so it never leaks into the
+        // composer.
+        KeyCode::Char('d' | 'j' | 'r' | 'g' | 'y' | 't' | 'l')
+            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            return None;
+        }
+        _ => return Some(Vec::new()),
     }
     state.revisions.focus += 1;
     Some(vec![Effect::RequestRender])
@@ -1556,8 +1695,9 @@ fn reduce_search_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
             search.selected = 0;
         }
         KeyCode::Char(character)
-            if !key.modifiers.contains(KeyModifiers::CONTROL)
-                || key.modifiers.contains(KeyModifiers::ALT) =>
+            if !character.is_control()
+                && (!key.modifiers.contains(KeyModifiers::CONTROL)
+                    || key.modifiers.contains(KeyModifiers::ALT)) =>
         {
             search.query.push(character);
             search.selected = 0;
@@ -1633,11 +1773,36 @@ fn reduce_interaction_key(state: &mut AppState, key: KeyEvent) -> Option<Vec<Eff
             Some(vec![Effect::Send(command), Effect::RequestRender])
         }
         InteractionRequestKind::Approval { .. }
+            if key.code == KeyCode::Esc && key.modifiers == KeyModifiers::NONE =>
+        {
+            if key.kind != KeyEventKind::Press || !state.approval_content_accessible {
+                return Some(vec![Effect::RequestRender]);
+            }
+            if !state.mark_interaction_response_pending(&interaction.request_id) {
+                return Some(vec![Effect::RequestRender]);
+            }
+            Some(vec![
+                Effect::Send(UiCommand::Reject {
+                    request_id: interaction.request_id,
+                }),
+                Effect::RequestRender,
+            ])
+        }
+        InteractionRequestKind::Approval { .. }
             if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE =>
         {
             Some(vec![Effect::RequestRender])
         }
         InteractionRequestKind::Approval { .. } => Some(Vec::new()),
+        InteractionRequestKind::Question { ref options, .. }
+            if key.code == KeyCode::Esc
+                && key.modifiers == KeyModifiers::NONE
+                && interaction.custom_question_answer
+                && !options.is_empty() =>
+        {
+            state.deactivate_custom_question_answer(&interaction.request_id);
+            Some(vec![Effect::RequestRender])
+        }
         InteractionRequestKind::Question { .. }
             if key.kind == KeyEventKind::Press
                 && key.modifiers == KeyModifiers::NONE
@@ -1770,6 +1935,8 @@ fn open_model_overlay(state: &mut AppState) -> Vec<Effect> {
     // listed; selecting a model of a non-connected provider is
     // rejected by the CLI handler with a notification.
     state.effort_overlay = None;
+    state.slash_suggestions = None;
+    state.mention_suggestions = None;
     let mut overlay =
         ModelOverlay::for_current(&state.model, state.auth_provider, &state.model_catalogs());
     overlay.pending_fast = state.codex_fast;
@@ -1777,13 +1944,36 @@ fn open_model_overlay(state: &mut AppState) -> Vec<Effect> {
     state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
     state.revisions.status += 1;
     vec![
-        Effect::Send(UiCommand::RefreshCodexModels),
-        Effect::Send(UiCommand::RefreshOpenCodeModels),
-        Effect::Send(UiCommand::RefreshClinePassModels),
-        Effect::Send(UiCommand::RefreshCommandCodeModels),
-        Effect::Send(UiCommand::RefreshZenModels),
-        Effect::Send(UiCommand::RefreshOpenDesignModels),
-        Effect::Send(UiCommand::RefreshDevinModels),
+        Effect::Send(UiCommand::RefreshModels {
+            provider: LoginProvider::OpenAiCodex,
+        }),
+        Effect::Send(UiCommand::RefreshModels {
+            provider: LoginProvider::OpenCodeGo,
+        }),
+        Effect::Send(UiCommand::RefreshModels {
+            provider: LoginProvider::ClinePass,
+        }),
+        Effect::Send(UiCommand::RefreshModels {
+            provider: LoginProvider::CommandCode,
+        }),
+        Effect::Send(UiCommand::RefreshModels {
+            provider: LoginProvider::OpenCodeZen,
+        }),
+        Effect::Send(UiCommand::RefreshModels {
+            provider: LoginProvider::OpenDesign,
+        }),
+        Effect::Send(UiCommand::RefreshModels {
+            provider: LoginProvider::Devin,
+        }),
+        Effect::Send(UiCommand::RefreshModels {
+            provider: LoginProvider::AntigravityCli,
+        }),
+        Effect::Send(UiCommand::RefreshModels {
+            provider: LoginProvider::QoderCli,
+        }),
+        Effect::Send(UiCommand::RefreshModels {
+            provider: LoginProvider::GoogleVertex,
+        }),
     ]
 }
 
@@ -2014,12 +2204,30 @@ fn reduce_session_picker_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect>
             state.revisions.focus += 1;
             return vec![Effect::RequestRender];
         }
-        KeyCode::Up => picker.selected = move_selection(picker.selected, total, -1),
-        KeyCode::Down => picker.selected = move_selection(picker.selected, total, 1),
-        KeyCode::PageUp => picker.selected = move_selection(picker.selected, total, -page),
-        KeyCode::PageDown => picker.selected = move_selection(picker.selected, total, page),
-        KeyCode::Home => picker.selected = 0,
-        KeyCode::End => picker.selected = total.saturating_sub(1),
+        KeyCode::Up => {
+            picker.selected = move_selection(picker.selected, total, -1);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
+        KeyCode::Down => {
+            picker.selected = move_selection(picker.selected, total, 1);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
+        KeyCode::PageUp => {
+            picker.selected = move_selection(picker.selected, total, -page);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
+        KeyCode::PageDown => {
+            picker.selected = move_selection(picker.selected, total, page);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
+        KeyCode::Home => {
+            picker.selected = 0;
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
+        KeyCode::End => {
+            picker.selected = total.saturating_sub(1);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
         KeyCode::Backspace => {
             if picker.filter.pop().is_none() {
                 return vec![];
@@ -2029,8 +2237,9 @@ fn reduce_session_picker_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect>
             picker.clamp_selection();
         }
         KeyCode::Char(character)
-            if !key.modifiers.contains(KeyModifiers::CONTROL)
-                || key.modifiers.contains(KeyModifiers::ALT) =>
+            if !character.is_control()
+                && (!key.modifiers.contains(KeyModifiers::CONTROL)
+                    || key.modifiers.contains(KeyModifiers::ALT)) =>
         {
             picker.filter.push(character);
             picker.selected = 0;
@@ -2384,8 +2593,9 @@ fn submit_composer(state: &mut AppState) -> Vec<Effect> {
                                 catalog_effort(&candidate.reasoning_levels, state.effort)
                             });
                         effects.push(Effect::Send(UiCommand::SetModel {
+                            provider: LoginProvider::OpenAiCodex,
                             model: model.id,
-                            effort,
+                            effort: Some(effort),
                             fast: state.codex_fast,
                         }));
                     } else {
@@ -2400,9 +2610,11 @@ fn submit_composer(state: &mut AppState) -> Vec<Effect> {
                         .find(|model| model.id == value)
                     {
                         let effort = catalog_effort(&model.reasoning_levels, state.effort);
-                        effects.push(Effect::Send(UiCommand::SetOpenCodeModel {
+                        effects.push(Effect::Send(UiCommand::SetModel {
+                            provider: LoginProvider::OpenCodeGo,
                             model: model.id.clone(),
-                            effort,
+                            effort: Some(effort),
+                            fast: false,
                         }));
                     } else {
                         state.push_notification(
@@ -2414,9 +2626,11 @@ fn submit_composer(state: &mut AppState) -> Vec<Effect> {
                 Some(LoginProvider::OpenCodeZen) => {
                     if let Some(model) = state.zen_models.iter().find(|model| model.id == value) {
                         let effort = catalog_effort(&model.reasoning_levels, state.effort);
-                        effects.push(Effect::Send(UiCommand::SetZenModel {
+                        effects.push(Effect::Send(UiCommand::SetModel {
+                            provider: LoginProvider::OpenCodeZen,
                             model: model.id.clone(),
-                            effort,
+                            effort: Some(effort),
+                            fast: false,
                         }));
                     } else {
                         state.push_notification(
@@ -2436,7 +2650,12 @@ fn submit_composer(state: &mut AppState) -> Vec<Effect> {
                         found,
                         "Modelo ClinePass desconhecido. Use /models.",
                         EffortTarget::ClinePass,
-                        |model, effort| UiCommand::SetClinePassModel { model, effort },
+                        |model, effort| UiCommand::SetModel {
+                            provider: LoginProvider::ClinePass,
+                            model,
+                            effort: Some(effort),
+                            fast: false,
+                        },
                     );
                 }
                 Some(LoginProvider::CommandCode) => {
@@ -2448,7 +2667,12 @@ fn submit_composer(state: &mut AppState) -> Vec<Effect> {
                         found,
                         "Modelo Command Code desconhecido. Use /models.",
                         EffortTarget::CommandCode,
-                        |model, effort| UiCommand::SetCommandCodeModel { model, effort },
+                        |model, effort| UiCommand::SetModel {
+                            provider: LoginProvider::CommandCode,
+                            model,
+                            effort: Some(effort),
+                            fast: false,
+                        },
                     );
                 }
                 Some(LoginProvider::OpenDesign) => {
@@ -2460,7 +2684,12 @@ fn submit_composer(state: &mut AppState) -> Vec<Effect> {
                         found,
                         "Modelo Open Design desconhecido. Use /models.",
                         EffortTarget::OpenDesign,
-                        |model, effort| UiCommand::SetOpenDesignModel { model, effort },
+                        |model, effort| UiCommand::SetModel {
+                            provider: LoginProvider::OpenDesign,
+                            model,
+                            effort: Some(effort),
+                            fast: false,
+                        },
                     );
                 }
                 Some(LoginProvider::Devin) => {
@@ -2472,7 +2701,63 @@ fn submit_composer(state: &mut AppState) -> Vec<Effect> {
                         found,
                         "Modelo Devin desconhecido. Use /models.",
                         EffortTarget::Devin,
-                        |model, effort| UiCommand::SetDevinModel { model, effort: Some(effort) },
+                        |model, effort| UiCommand::SetModel {
+                            provider: LoginProvider::Devin,
+                            model,
+                            effort: Some(effort),
+                            fast: false,
+                        },
+                    );
+                }
+                Some(LoginProvider::AntigravityCli) => {
+                    let found = catalog_entry(&state.antigravity_models, value);
+                    select_stepped_model(
+                        state,
+                        &mut effects,
+                        &mut keep_draft,
+                        found,
+                        "Modelo Antigravity CLI desconhecido. Use /models.",
+                        EffortTarget::Antigravity,
+                        |model, effort| UiCommand::SetModel {
+                            provider: LoginProvider::AntigravityCli,
+                            model,
+                            effort: Some(effort),
+                            fast: false,
+                        },
+                    );
+                }
+                Some(LoginProvider::QoderCli) => {
+                    let found = catalog_entry(&state.qoder_models, value);
+                    select_stepped_model(
+                        state,
+                        &mut effects,
+                        &mut keep_draft,
+                        found,
+                        "Modelo Qoder CLI desconhecido. Use /models.",
+                        EffortTarget::Qoder,
+                        |model, effort| UiCommand::SetModel {
+                            provider: LoginProvider::QoderCli,
+                            model,
+                            effort: Some(effort),
+                            fast: false,
+                        },
+                    );
+                }
+                Some(LoginProvider::GoogleVertex) => {
+                    let found = catalog_entry(&state.vertex_models, value);
+                    select_stepped_model(
+                        state,
+                        &mut effects,
+                        &mut keep_draft,
+                        found,
+                        "Modelo Google Vertex AI desconhecido. Use /models.",
+                        EffortTarget::Vertex,
+                        |model, effort| UiCommand::SetModel {
+                            provider: LoginProvider::GoogleVertex,
+                            model,
+                            effort: Some(effort),
+                            fast: false,
+                        },
                     );
                 }
                 Some(LoginProvider::Xai) => {
@@ -2606,8 +2891,14 @@ fn login_shortcut(command: &str) -> Option<LoginShortcut> {
         "clinepass" | "cline-pass" => (3, LoginFlow::ApiKey),
         "command-code" | "commandcode" | "cmd" => (4, LoginFlow::ApiKey),
         "open-design" | "opendesign" | "od" => (7, LoginFlow::ApiKey),
+        "devin" => (8, LoginFlow::ApiKey),
         "xai" | "grok" => (5, LoginFlow::Oauth(LoginProvider::Xai)),
         "opencode-zen" | "zen" => (6, LoginFlow::ApiKey),
+        "antigravity" | "antigravity-cli" | "agy" => {
+            (9, LoginFlow::Oauth(LoginProvider::AntigravityCli))
+        }
+        "qoder" | "qoder-cli" | "qodercli" => (10, LoginFlow::Oauth(LoginProvider::QoderCli)),
+        "vertex" | "google-vertex" | "vertex-ai" => (11, LoginFlow::ApiKey),
         _ => return None,
     };
     Some(LoginShortcut { selected, flow })
@@ -2800,6 +3091,22 @@ fn reduce_model_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
             overlay.selected = move_selection(overlay.selected, rows.len(), 1);
             overlay.selection_lost = false;
         }
+        KeyCode::PageUp => {
+            overlay.selected = move_selection(
+                overlay.selected,
+                rows.len(),
+                -(PICKER_NOMINAL_CAPACITY as isize),
+            );
+            overlay.selection_lost = false;
+        }
+        KeyCode::PageDown => {
+            overlay.selected = move_selection(
+                overlay.selected,
+                rows.len(),
+                PICKER_NOMINAL_CAPACITY as isize,
+            );
+            overlay.selection_lost = false;
+        }
         KeyCode::Home => {
             overlay.selected = 0;
             overlay.selection_lost = false;
@@ -2860,8 +3167,9 @@ fn reduce_model_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
             }
         }
         KeyCode::Char(character)
-            if !key.modifiers.contains(KeyModifiers::CONTROL)
-                || key.modifiers.contains(KeyModifiers::ALT) =>
+            if !character.is_control()
+                && (!key.modifiers.contains(KeyModifiers::CONTROL)
+                    || key.modifiers.contains(KeyModifiers::ALT)) =>
         {
             overlay.filter.push(character);
             reset_model_filter_selection(&mut overlay, &state.model_catalogs());
@@ -2894,23 +3202,7 @@ fn reduce_model_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
                 state.revisions.status += 1;
                 return vec![Effect::RequestRender];
             }
-            let command = match choice.target {
-                EffortTarget::Codex(model) => UiCommand::SetModel {
-                    model,
-                    effort,
-                    fast: overlay.pending_fast,
-                },
-                EffortTarget::OpenCodeGo(model) => UiCommand::SetOpenCodeModel { model, effort },
-                EffortTarget::Zen(model) => UiCommand::SetZenModel { model, effort },
-                EffortTarget::ClinePass(model) => UiCommand::SetClinePassModel { model, effort },
-                EffortTarget::CommandCode(model) => {
-                    UiCommand::SetCommandCodeModel { model, effort }
-                }
-                EffortTarget::Xai(model) => UiCommand::SetXaiModel { model, effort },
-                EffortTarget::OpenDesign(model) => UiCommand::SetOpenDesignModel { model, effort },
-                EffortTarget::Devin(model) => UiCommand::SetDevinModel { model, effort: Some(effort) },
-                EffortTarget::Anthropic(model) => UiCommand::SetAnthropicModel { model, effort },
-            };
+            let command = set_model_command(choice.target, effort, overlay.pending_fast);
             state.model_overlay = None;
             return vec![Effect::Send(command), Effect::RequestRender];
         }
@@ -3033,12 +3325,31 @@ fn reduce_jobs_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
                 }));
             }
         }
-        KeyCode::Up => overlay.selected = overlay.selected.saturating_sub(1),
-        KeyCode::Down => {
-            overlay.selected = (overlay.selected + 1).min(state.jobs.len().saturating_sub(1))
+        KeyCode::Up => {
+            overlay.selected = overlay.selected.saturating_sub(1);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
         }
-        KeyCode::Home => overlay.selected = 0,
-        KeyCode::End => overlay.selected = state.jobs.len().saturating_sub(1),
+        KeyCode::Down => {
+            overlay.selected = (overlay.selected + 1).min(state.jobs.len().saturating_sub(1));
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
+        KeyCode::PageUp => {
+            overlay.selected = overlay.selected.saturating_sub(PICKER_NOMINAL_CAPACITY);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
+        KeyCode::PageDown => {
+            overlay.selected = (overlay.selected + PICKER_NOMINAL_CAPACITY)
+                .min(state.jobs.len().saturating_sub(1));
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
+        KeyCode::Home => {
+            overlay.selected = 0;
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
+        KeyCode::End => {
+            overlay.selected = state.jobs.len().saturating_sub(1);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
         _ => {}
     }
     state.jobs_overlay = Some(overlay);
@@ -3099,10 +3410,22 @@ fn reduce_mcp_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
                 Effect::RequestRender,
             ];
         }
-        KeyCode::Up => overlay.selected = move_selection(overlay.selected, count, -1),
-        KeyCode::Down => overlay.selected = move_selection(overlay.selected, count, 1),
-        KeyCode::Home => overlay.selected = 0,
-        KeyCode::End => overlay.selected = count.saturating_sub(1),
+        KeyCode::Up => {
+            overlay.selected = move_selection(overlay.selected, count, -1);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
+        KeyCode::Down => {
+            overlay.selected = move_selection(overlay.selected, count, 1);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
+        KeyCode::Home => {
+            overlay.selected = 0;
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
+        KeyCode::End => {
+            overlay.selected = count.saturating_sub(1);
+            state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+        }
         KeyCode::Enter => {
             if let Some(server) = selected {
                 effects.push(Effect::Send(UiCommand::McpTest { name: server.name }));
@@ -3263,14 +3586,28 @@ fn reduce_effort_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
             // folds were never torn down.
             state.effort_overlay = None;
         }
-        KeyCode::Up => {
+        KeyCode::Up | KeyCode::Left => {
             if let Some(current) = state.effort_overlay.as_mut() {
                 current.selected = current.selected.saturating_sub(1);
+                state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
             }
         }
-        KeyCode::Down => {
+        KeyCode::Down | KeyCode::Right => {
             if let Some(current) = state.effort_overlay.as_mut() {
                 current.selected = (current.selected + 1).min(levels.len().saturating_sub(1));
+                state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+            }
+        }
+        KeyCode::PageUp | KeyCode::Home => {
+            if let Some(current) = state.effort_overlay.as_mut() {
+                current.selected = 0;
+                state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
+            }
+        }
+        KeyCode::PageDown | KeyCode::End => {
+            if let Some(current) = state.effort_overlay.as_mut() {
+                current.selected = levels.len().saturating_sub(1);
+                state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
             }
         }
         // Tab only toggles the Codex service tier; catalog models have no
@@ -3284,29 +3621,36 @@ fn reduce_effort_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
         KeyCode::Enter => {
             let effort = overlay.effort();
             state.effort_overlay = None;
-            let command = match overlay.target {
-                EffortTarget::Codex(model) => UiCommand::SetModel {
-                    model,
-                    effort,
-                    fast: overlay.fast,
-                },
-                EffortTarget::OpenCodeGo(model) => UiCommand::SetOpenCodeModel { model, effort },
-                EffortTarget::Zen(model) => UiCommand::SetZenModel { model, effort },
-                EffortTarget::ClinePass(model) => UiCommand::SetClinePassModel { model, effort },
-                EffortTarget::CommandCode(model) => {
-                    UiCommand::SetCommandCodeModel { model, effort }
-                }
-                EffortTarget::Xai(model) => UiCommand::SetXaiModel { model, effort },
-                EffortTarget::OpenDesign(model) => UiCommand::SetOpenDesignModel { model, effort },
-                EffortTarget::Devin(model) => UiCommand::SetDevinModel { model, effort: Some(effort) },
-                EffortTarget::Anthropic(model) => UiCommand::SetAnthropicModel { model, effort },
-            };
+            let command = set_model_command(overlay.target, effort, overlay.fast);
             return vec![Effect::Send(command), Effect::RequestRender];
         }
         _ => return vec![],
     }
     state.revisions.status += 1;
     vec![Effect::RequestRender]
+}
+
+fn set_model_command(target: EffortTarget, effort: ReasoningEffort, fast: bool) -> UiCommand {
+    let (provider, model, fast) = match target {
+        EffortTarget::Codex(model) => (LoginProvider::OpenAiCodex, model, fast),
+        EffortTarget::OpenCodeGo(model) => (LoginProvider::OpenCodeGo, model, false),
+        EffortTarget::Zen(model) => (LoginProvider::OpenCodeZen, model, false),
+        EffortTarget::ClinePass(model) => (LoginProvider::ClinePass, model, false),
+        EffortTarget::CommandCode(model) => (LoginProvider::CommandCode, model, false),
+        EffortTarget::Xai(model) => (LoginProvider::Xai, model, false),
+        EffortTarget::OpenDesign(model) => (LoginProvider::OpenDesign, model, false),
+        EffortTarget::Devin(model) => (LoginProvider::Devin, model, false),
+        EffortTarget::Antigravity(model) => (LoginProvider::AntigravityCli, model, false),
+        EffortTarget::Qoder(model) => (LoginProvider::QoderCli, model, false),
+        EffortTarget::Vertex(model) => (LoginProvider::GoogleVertex, model, false),
+        EffortTarget::Anthropic(model) => (LoginProvider::Anthropic, model, false),
+    };
+    UiCommand::SetModel {
+        provider,
+        model,
+        effort: Some(effort),
+        fast,
+    }
 }
 
 fn reduce_login_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
@@ -3325,7 +3669,7 @@ fn reduce_login_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
             return vec![Effect::RequestRender];
         }
         let mut effects = Vec::new();
-        if overlay.in_progress {
+        if overlay.in_progress || matches!(overlay.stage, LoginStage::ManualCode(_)) {
             effects.push(Effect::Send(UiCommand::CancelLogin));
         }
         state.login_overlay = None;
@@ -3335,6 +3679,47 @@ fn reduce_login_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
     }
     if overlay.in_progress {
         return vec![];
+    }
+    if let LoginStage::ManualCode(ref code) = overlay.stage {
+        match key.code {
+            KeyCode::Backspace => {
+                if let Some(LoginOverlay {
+                    stage: LoginStage::ManualCode(current),
+                    ..
+                }) = state.login_overlay.as_mut()
+                {
+                    current.pop();
+                }
+            }
+            KeyCode::Char(character)
+                if !character.is_control()
+                    && (!key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::ALT)) =>
+            {
+                if code.char_len() < 4_096 {
+                    if let Some(LoginOverlay {
+                        stage: LoginStage::ManualCode(current),
+                        ..
+                    }) = state.login_overlay.as_mut()
+                    {
+                        current.push(character);
+                    }
+                }
+            }
+            KeyCode::Enter if !code.expose().trim().is_empty() => {
+                if let Some(current) = state.login_overlay.as_mut() {
+                    current.in_progress = true;
+                    current.progress = Some("Concluindo login…".into());
+                }
+                return vec![
+                    Effect::Send(UiCommand::SubmitLoginCode { code: code.clone() }),
+                    Effect::RequestRender,
+                ];
+            }
+            _ => return vec![],
+        }
+        state.revisions.status += 1;
+        return vec![Effect::RequestRender];
     }
     if let LoginStage::ApiKey(ref api_key) = overlay.stage {
         match key.code {
@@ -3348,8 +3733,9 @@ fn reduce_login_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
                 }
             }
             KeyCode::Char(character)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    || key.modifiers.contains(KeyModifiers::ALT) =>
+                if !character.is_control()
+                    && (!key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::ALT)) =>
             {
                 if api_key.char_len() < 4_096 {
                     if let Some(LoginOverlay {
@@ -3361,7 +3747,9 @@ fn reduce_login_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
                     }
                 }
             }
-            KeyCode::Enter if !api_key.is_empty() => {
+            KeyCode::Enter
+                if !api_key.is_empty() || overlay.provider() == LoginProvider::GoogleVertex =>
+            {
                 if let Some(current) = state.login_overlay.as_mut() {
                     current.in_progress = true;
                 }
@@ -3383,21 +3771,25 @@ fn reduce_login_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
         KeyCode::Up => {
             if let Some(current) = state.login_overlay.as_mut() {
                 current.selected = current.selected.saturating_sub(1);
+                state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
             }
         }
         KeyCode::Down => {
             if let Some(current) = state.login_overlay.as_mut() {
-                current.selected = (current.selected + 1).min(8);
+                current.selected = (current.selected + 1).min(11);
+                state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
             }
         }
         KeyCode::Home => {
             if let Some(current) = state.login_overlay.as_mut() {
                 current.selected = 0;
+                state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
             }
         }
         KeyCode::End => {
             if let Some(current) = state.login_overlay.as_mut() {
-                current.selected = 8;
+                current.selected = 11;
+                state.menu_focus_at_ms = Some(state.clock.elapsed_ms);
             }
         }
         KeyCode::Enter
@@ -3405,7 +3797,8 @@ fn reduce_login_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
                 || overlay.provider() == LoginProvider::OpenCodeZen
                 || overlay.provider() == LoginProvider::ClinePass
                 || overlay.provider() == LoginProvider::CommandCode
-                || overlay.provider() == LoginProvider::OpenDesign =>
+                || overlay.provider() == LoginProvider::OpenDesign
+                || overlay.provider() == LoginProvider::GoogleVertex =>
         {
             if let Some(current) = state.login_overlay.as_mut() {
                 current.stage = LoginStage::ApiKey(Default::default());
@@ -3446,6 +3839,20 @@ fn reduce_palette_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
         KeyCode::Down => {
             state.palette_selected = move_selection(state.palette_selected, matches.len(), 1)
         }
+        KeyCode::PageUp => {
+            state.palette_selected = move_selection(
+                state.palette_selected,
+                matches.len(),
+                -(PICKER_NOMINAL_CAPACITY as isize),
+            )
+        }
+        KeyCode::PageDown => {
+            state.palette_selected = move_selection(
+                state.palette_selected,
+                matches.len(),
+                PICKER_NOMINAL_CAPACITY as isize,
+            )
+        }
         KeyCode::Home => state.palette_selected = 0,
         KeyCode::End => state.palette_selected = matches.len().saturating_sub(1),
         KeyCode::Enter => {
@@ -3458,23 +3865,12 @@ fn reduce_palette_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
                 state.revisions.focus += 1;
                 return vec![Effect::RequestRender];
             }
-            if command == "/resume" {
+            if matches!(command, "/rename" | "/image" | "/queue") {
+                state.composer.clear();
+                state.composer.insert_text(format!("{command} "));
+                state.revisions.composer += 1;
                 state.revisions.focus += 1;
-                if state.working {
-                    state.push_notification(
-                        "Há uma execução ativa; aguarde ou cancele antes de retomar".into(),
-                    );
-                    state.revisions.status += 1;
-                    return vec![Effect::RequestRender];
-                }
-                if state.running_jobs() > 0 {
-                    state.job_exit_confirm = Some(UiCommand::ResumePrevious);
-                    return vec![Effect::RequestRender];
-                }
-                return vec![
-                    Effect::Send(UiCommand::ResumePrevious),
-                    Effect::RequestRender,
-                ];
+                return vec![Effect::RequestRender];
             }
             // The palette is a temporary navigation surface. Dispatch through
             // the same slash handler, then restore the exact draft (including
@@ -3489,8 +3885,9 @@ fn reduce_palette_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
             return all;
         }
         KeyCode::Char(character)
-            if !key.modifiers.contains(KeyModifiers::CONTROL)
-                || key.modifiers.contains(KeyModifiers::ALT) =>
+            if !character.is_control()
+                && (!key.modifiers.contains(KeyModifiers::CONTROL)
+                    || key.modifiers.contains(KeyModifiers::ALT)) =>
         {
             query.push(character);
             state.palette_query = Some(query);
@@ -3633,3 +4030,148 @@ mod mention_tests;
 mod picker_tests;
 #[cfg(test)]
 mod shell_tests;
+
+#[cfg(test)]
+mod fix_l9_tests {
+    use super::*;
+    use crate::api::CatalogSource;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
+
+    fn sample_model(id: &str) -> OpenCodeModelView {
+        OpenCodeModelView {
+            id: id.into(),
+            name: id.into(),
+            context_window_tokens: 128_000,
+            max_output_tokens: 8_192,
+            reasoning_levels: vec![ReasoningEffort::Low, ReasoningEffort::High],
+            accepts_images: true,
+        }
+    }
+
+    #[test]
+    fn f38_ctrl_l_over_slash_popup_routes_navigation_and_enter_to_model_overlay() {
+        let mut state = AppState::new();
+        state.auth_provider = Some(LoginProvider::GoogleVertex);
+        state.model = "gemini-alpha".into();
+        state.apply_event(UiEvent::VertexCatalogLoaded {
+            models: vec![sample_model("gemini-alpha"), sample_model("gemini-beta")],
+            source: CatalogSource::Fallback,
+        });
+
+        reduce(&mut state, Action::Key(key(KeyCode::Char('/'))));
+        assert!(state.slash_suggestions.is_some());
+
+        reduce(&mut state, Action::Key(ctrl('l')));
+        assert!(state.model_overlay.is_some());
+        assert!(state.slash_suggestions.is_none());
+        assert!(state.mention_suggestions.is_none());
+
+        // Skills/workspace updates must not reopen slash suggestions beneath a modal.
+        reduce(
+            &mut state,
+            Action::UiEventReceived(UiEvent::WorkspaceChanged {
+                cwd: "/tmp/demo".into(),
+                skill_names: vec!["demo-skill".into()],
+            }),
+        );
+        assert!(state.slash_suggestions.is_none());
+
+        let initial_selected = state.model_overlay.as_ref().unwrap().selected;
+        reduce(&mut state, Action::Key(key(KeyCode::Down)));
+        assert_eq!(
+            state.model_overlay.as_ref().unwrap().selected,
+            initial_selected + 1
+        );
+
+        let effects = reduce(&mut state, Action::Key(key(KeyCode::Enter)));
+        assert!(state.model_overlay.is_none());
+        assert_eq!(state.composer.payload(), "/");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Send(UiCommand::SetModel {
+                provider: LoginProvider::GoogleVertex,
+                model,
+                ..
+            }) if model == "gemini-beta"
+        )));
+    }
+
+    #[test]
+    fn f38_modal_handles_ctrl_c_before_stale_suggestions() {
+        let mut state = AppState::new();
+        state.composer.insert_text("/");
+        sync_slash_suggestions(&mut state);
+        assert!(state.slash_suggestions.is_some());
+
+        state.model_overlay = Some(ModelOverlay::for_current(
+            &state.model,
+            state.auth_provider,
+            &state.model_catalogs(),
+        ));
+        reduce(&mut state, Action::Key(ctrl('c')));
+        assert!(state.model_overlay.is_none());
+        assert!(state.slash_suggestions.is_some());
+    }
+
+    #[test]
+    fn f39_single_line_inputs_reject_newline_control_chars() {
+        let newline = Action::Key(key(KeyCode::Char('\n')));
+
+        let mut search_state = AppState::new();
+        search_state.search = Some(SearchState::default());
+        reduce(&mut search_state, newline.clone());
+        assert_eq!(search_state.search.as_ref().unwrap().query, "");
+
+        let mut picker_state = AppState::new();
+        let _ = picker_state.open_session_picker(PickerKind::Resume);
+        reduce(&mut picker_state, newline.clone());
+        assert_eq!(picker_state.session_picker.as_ref().unwrap().filter, "");
+
+        let mut model_state = AppState::new();
+        model_state.model_overlay = Some(ModelOverlay::for_current(
+            &model_state.model,
+            model_state.auth_provider,
+            &model_state.model_catalogs(),
+        ));
+        reduce(&mut model_state, newline.clone());
+        assert_eq!(model_state.model_overlay.as_ref().unwrap().filter, "");
+
+        let mut api_key_state = AppState::new();
+        api_key_state.login_overlay = Some(LoginOverlay {
+            selected: 0,
+            stage: LoginStage::ApiKey(Default::default()),
+            in_progress: false,
+            ..Default::default()
+        });
+        reduce(&mut api_key_state, newline.clone());
+        assert!(matches!(
+            api_key_state.login_overlay.as_ref().unwrap().stage,
+            LoginStage::ApiKey(ref value) if value.expose().is_empty()
+        ));
+
+        let mut manual_code_state = AppState::new();
+        manual_code_state.login_overlay = Some(LoginOverlay {
+            selected: 0,
+            stage: LoginStage::ManualCode(Default::default()),
+            in_progress: false,
+            ..Default::default()
+        });
+        reduce(&mut manual_code_state, newline.clone());
+        assert!(matches!(
+            manual_code_state.login_overlay.as_ref().unwrap().stage,
+            LoginStage::ManualCode(ref value) if value.expose().is_empty()
+        ));
+
+        let mut palette_state = AppState::new();
+        palette_state.palette_query = Some(String::new());
+        reduce(&mut palette_state, newline);
+        assert_eq!(palette_state.palette_query.as_deref(), Some(""));
+    }
+}

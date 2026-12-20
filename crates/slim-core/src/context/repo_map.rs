@@ -72,75 +72,136 @@ pub fn build_repo_map(
     max_bytes: usize,
     cancellation: Option<&CancellationToken>,
 ) -> Option<String> {
+    build_repo_map_with_daemon(root, max_bytes, cancellation, None)
+}
+
+pub(crate) fn build_repo_map_with_daemon(
+    root: &Path,
+    max_bytes: usize,
+    cancellation: Option<&CancellationToken>,
+    daemon: Option<&crate::project_index::ProjectIndexDaemon>,
+) -> Option<String> {
     if max_bytes < 64 || cancellation.is_some_and(CancellationToken::is_cancelled) {
         return None;
     }
     let canonical = fs::canonicalize(root).ok()?;
-    let mut builder = WalkBuilder::new(&canonical);
-    builder
-        .max_depth(Some(4))
-        .require_git(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .hidden(true)
-        .follow_links(false)
-        .sort_by_file_path(|a, b| a.cmp(b))
-        .filter_entry(|entry| {
-            entry.depth() == 0
-                || (!entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| SKIP_DIR_NAMES.contains(&name))
-                    && entry.file_type().is_some_and(|kind| !kind.is_symlink()))
-        });
+    let owned_daemon = daemon
+        .is_none()
+        .then(|| crate::project_index::existing_for_workspace(&canonical))
+        .flatten();
+    let effective_daemon = daemon.or(owned_daemon.as_deref());
 
-    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
-    for entry in builder.build() {
-        if cancellation.is_some_and(CancellationToken::is_cancelled)
-            || candidates.len() >= MAX_SCAN_FILES
-        {
-            break;
+    let candidates: Vec<(String, PathBuf)> = if let Some(tree) =
+        effective_daemon.and_then(crate::project_index::ProjectIndexDaemon::peek_tree)
+    {
+        let mut raw_candidates: Vec<(&str, PathBuf)> = Vec::new();
+        for rel in &tree.files {
+            if cancellation.is_some_and(CancellationToken::is_cancelled)
+                || raw_candidates.len() >= MAX_SCAN_FILES
+            {
+                break;
+            }
+            if rel.split('/').any(|part| part.starts_with('.'))
+                || rel.bytes().filter(|&b| b == b'/').count() > 3
+            {
+                continue;
+            }
+            let rel_path = Path::new(rel);
+            if !is_source_extension(rel_path) || is_excluded_rel(rel) {
+                continue;
+            }
+            raw_candidates.push((rel.as_str(), canonical.join(rel)));
         }
-        let Ok(entry) = entry else { continue };
-        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-            continue;
+        raw_candidates.sort_by(|a, b| file_priority(a.0).cmp(&file_priority(b.0)));
+        let mut selected = Vec::with_capacity(MAX_SELECTED_FILES);
+        for (rel, path) in raw_candidates {
+            if cancellation.is_some_and(CancellationToken::is_cancelled)
+                || selected.len() >= MAX_SELECTED_FILES
+            {
+                break;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file()
+                || meta.is_symlink()
+                || meta.len() == 0
+                || meta.len() > MAX_FILE_READ_BYTES
+            {
+                continue;
+            }
+            selected.push((rel.to_owned(), path));
         }
-        if !is_source_extension(entry.path()) {
-            continue;
+        selected
+    } else {
+        let mut builder = WalkBuilder::new(&canonical);
+        builder
+            .max_depth(Some(4))
+            .require_git(false)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .hidden(true)
+            .follow_links(false)
+            .sort_by_file_path(|a, b| a.cmp(b))
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || (!entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| SKIP_DIR_NAMES.contains(&name))
+                        && entry.file_type().is_some_and(|kind| !kind.is_symlink()))
+            });
+
+        let mut walked: Vec<(String, PathBuf)> = Vec::new();
+        for entry in builder.build() {
+            if cancellation.is_some_and(CancellationToken::is_cancelled)
+                || walked.len() >= MAX_SCAN_FILES
+            {
+                break;
+            }
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                continue;
+            }
+            if !is_source_extension(entry.path()) {
+                continue;
+            }
+            let Ok(rel_path) = entry.path().strip_prefix(&canonical) else {
+                continue;
+            };
+            let Some(parts) = rel_path
+                .iter()
+                .map(|p| p.to_str())
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let rel = parts.join("/");
+            if is_excluded_rel(&rel) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() == 0 || meta.len() > MAX_FILE_READ_BYTES {
+                continue;
+            }
+            walked.push((rel, entry.path().to_path_buf()));
         }
-        let Ok(rel_path) = entry.path().strip_prefix(&canonical) else {
-            continue;
-        };
-        let Some(parts) = rel_path
-            .iter()
-            .map(|p| p.to_str())
-            .collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
-        let rel = parts.join("/");
-        if is_excluded_rel(&rel) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.len() == 0 || meta.len() > MAX_FILE_READ_BYTES {
-            continue;
-        }
-        candidates.push((rel, entry.path().to_path_buf()));
-    }
+        walked.sort_by(|a, b| file_priority(&a.0).cmp(&file_priority(&b.0)));
+        walked.truncate(MAX_SELECTED_FILES);
+        walked
+    };
     if candidates.is_empty() {
         return None;
     }
 
-    candidates.sort_by(|a, b| file_priority(&a.0).cmp(&file_priority(&b.0)));
-    candidates.truncate(MAX_SELECTED_FILES);
+    let mut candidates = candidates;
     // Re-sort deterministically by relative path for stable prompt cache ordering.
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let daemon = crate::project_index::for_workspace(&canonical).ok();
+    let daemon = effective_daemon;
     let mut entries: Vec<(String, String)> = Vec::new();
     for (rel, path) in candidates {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -223,5 +284,51 @@ mod tests {
         assert!(map.contains("- src/lib.rs: Engine, start_engine"));
         assert!(!map.contains("test_only"));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn warm_daemon_tree_matches_cold_walk_and_filters_hidden_deep_tests_and_symlinks() {
+        let root = std::env::temp_dir().join(format!("slim-repo-map-warm-{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("slim-repo-map-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(root.join("src/a/b/c/d")).unwrap();
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub struct Engine {}\npub fn start_engine() {}\n",
+        )
+        .unwrap();
+        fs::write(root.join(".hidden/secret.rs"), "pub fn hidden_fn() {}\n").unwrap();
+        fs::write(
+            root.join("src/a/b/c/d/deep.rs"),
+            "pub fn too_deep_fn() {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("tests/it.rs"), "pub fn test_only() {}\n").unwrap();
+        fs::write(outside.join("ext.rs"), "pub fn external_fn() {}\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("ext.rs"), root.join("src/link.rs")).unwrap();
+
+        let cold = build_repo_map_with_daemon(&root, DEFAULT_REPO_MAP_BYTES, None, None)
+            .expect("cold map");
+        let canon = fs::canonicalize(&root).unwrap();
+        let daemon = crate::project_index::for_workspace(&canon).unwrap();
+        // Warm the daemon's indexed tree before calling the fast path.
+        let _ = daemon.snapshot_files(100);
+        assert!(daemon.peek_tree().is_some());
+        let warm = build_repo_map_with_daemon(&root, DEFAULT_REPO_MAP_BYTES, None, Some(&daemon))
+            .expect("warm map");
+        assert_eq!(warm, cold);
+        assert!(warm.contains("- src/lib.rs: Engine, start_engine"));
+        assert!(!warm.contains("hidden_fn"));
+        assert!(!warm.contains("too_deep_fn"));
+        assert!(!warm.contains("test_only"));
+        assert!(!warm.contains("external_fn"));
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(outside);
     }
 }

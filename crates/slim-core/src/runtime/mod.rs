@@ -30,7 +30,6 @@
 //! - `governor`: causal progress ledger; `loop_guard`: repeated failed-call detector.
 //! - `native_*`: runtime-executed tools (artifact, ask, mcp, skill, todo);
 //!   `shell_jobs`: run-scoped background shell jobs.
-//! - `codemode`: MCP composition and durable values; `codemode::engine`: isolated JS worker.
 //! - `cancellation`: token and native-work barrier; `capability_bridge`: durable
 //!   task state; `usage`: token accounting; `workspace`: initial path snapshot;
 //!   `mode`: mode names, write projections and the harness channel.
@@ -159,9 +158,9 @@ use crate::interaction::{
 use crate::mcp::{McpCancellation, McpManager, McpRequestOutcome};
 use crate::model::AppHandle;
 use crate::provider::{
-    is_transient_http_status, HttpProviderClient, PreparedProviderRequest, ProviderAdapter,
-    ProviderCallTelemetry, ProviderError, ProviderEvent, ProviderKind, ProviderMessage,
-    ProviderPhase, ProviderRequestComponents, ProviderToolCall, STREAM_ENDED_EARLY_MESSAGE,
+    HttpProviderClient, PreparedProviderRequest, ProviderAdapter, ProviderCallTelemetry,
+    ProviderError, ProviderEvent, ProviderKind, ProviderMessage, ProviderPhase,
+    ProviderRequestComponents, ProviderToolCall,
 };
 use crate::session::{
     AuthorizationGrant, CapabilityCatalog, CapabilityLedgerError, DurableFact, DurableRecord,
@@ -255,6 +254,10 @@ pub struct Runtime {
     /// Direct MCP tool names promoted to full schemas during this session;
     /// applied on the next run when `prepare_loop_capabilities` snapshots them.
     promoted_direct_mcp_tools: std::collections::BTreeSet<String>,
+    /// Deferred MCP tool promotions queued while the prompt cache is warm so a
+    /// rare deferred call does not bust the prefix on the next run. Flushed on
+    /// compaction, cold cache, or a new session without a warm cache.
+    pending_promoted_direct_mcp_tools: std::collections::BTreeSet<String>,
     /// Snapshot of `promoted_direct_mcp_tools` for the active run so mid-run
     /// promotions never mutate `tools` and invalidate the provider prompt cache.
     frozen_promoted_direct_mcp_tools: Option<std::collections::BTreeSet<String>>,
@@ -383,6 +386,7 @@ impl Runtime {
             pause_gate: None,
             frozen_direct_mcp_tools: None,
             promoted_direct_mcp_tools: std::collections::BTreeSet::new(),
+            pending_promoted_direct_mcp_tools: std::collections::BTreeSet::new(),
             frozen_promoted_direct_mcp_tools: None,
             scratchpad: scratchpad::SessionScratchpad::default(),
             prompt_cache_active: false,

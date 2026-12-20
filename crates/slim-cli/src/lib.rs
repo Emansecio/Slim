@@ -18,6 +18,7 @@ pub mod oauth;
 pub mod open_design_catalog;
 pub mod opencode_go_catalog;
 pub mod opencode_zen_catalog;
+mod provider_registry;
 pub mod qoder_catalog;
 mod subagent_client;
 mod tui;
@@ -40,8 +41,7 @@ pub use fast_client::{
 pub use headless::{
     build_in_process_mcp_server, load_local_images, render_jsonl, render_provider_jsonl,
     render_provider_text, render_provider_verbose_text, render_text, run_fake_headless,
-    run_provider_headless, run_provider_headless_with_options, run_provider_headless_with_resume,
-    run_provider_headless_with_resume_and_options, run_provider_headless_with_session,
+    run_provider_headless_with_options, run_provider_headless_with_resume_and_options,
     run_provider_headless_with_session_and_options, shutdown_handles_blocking,
     HeadlessRequest,
     HeadlessResult, InProcessMcpServer, InProcessMcpToolHandler, InProcessMcpToolSpec,
@@ -102,6 +102,7 @@ pub(crate) fn provider_compatible_model(
         ProviderKind::Devin => slim_core::provider::is_devin_model_id(model),
         ProviderKind::AntigravityCli => slim_core::provider::is_antigravity_model_id(model),
         ProviderKind::QoderCli => slim_core::provider::is_qoder_model_id(model),
+        ProviderKind::GoogleVertex => slim_core::provider::is_vertex_model_id(model),
         ProviderKind::Anthropic | ProviderKind::OpenAiCompatible => true,
     }
 }

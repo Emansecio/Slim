@@ -16,6 +16,7 @@ pub enum LoginProvider {
     Devin,
     AntigravityCli,
     QoderCli,
+    GoogleVertex,
 }
 
 impl LoginProvider {
@@ -32,6 +33,7 @@ impl LoginProvider {
             Self::Devin => "Devin — Cognition account",
             Self::AntigravityCli => "Antigravity CLI — Google account (agy acp)",
             Self::QoderCli => "Qoder CLI — qodercli ACP",
+            Self::GoogleVertex => "Google Vertex AI — API key ou gcloud ADC",
         }
     }
 }
@@ -193,11 +195,6 @@ impl ReasoningEffort {
             ModelAlias::Luna => CODEX_LUNA,
         }
     }
-
-    /// Session default, aligned with the user's Codex configuration.
-    pub fn default_for(_model: ModelAlias) -> Self {
-        Self::High
-    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -236,12 +233,6 @@ pub struct TurnListItem {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct BlockId(pub Arc<str>);
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct MessageId(pub Arc<str>);
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct RunId(pub Arc<str>);
 
 /// Identity carried from prompt admission through OAuth preparation and the
 /// resulting run. IDs are local to one TUI process; the journal stores text,
@@ -343,7 +334,8 @@ impl TodoItemStatus {
             Self::Completed => '\u{2713}',
             Self::InProgress => '\u{25CC}',
             Self::Pending => '\u{25CB}',
-            Self::Blocked | Self::Cancelled => '\u{2715}',
+            Self::Blocked => '!',
+            Self::Cancelled => '\u{00D7}',
         }
     }
 }
@@ -357,48 +349,7 @@ pub struct TodoItemView {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OpenCodeCatalogSource {
-    Live,
-    Cache,
-    Fallback,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CodexCatalogSource {
-    Live,
-    Cache,
-    Fallback,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ClinePassCatalogSource {
-    Live,
-    Cache,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CommandCodeCatalogSource {
-    Live,
-    Cache,
-    Fallback,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OpenDesignCatalogSource {
-    Live,
-    Cache,
-    Fallback,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DevinCatalogSource {
-    Live,
-    Cache,
-    Fallback,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ZenCatalogSource {
+pub enum CatalogSource {
     Live,
     Cache,
     Fallback,
@@ -802,31 +753,43 @@ pub enum UiEvent {
     },
     OpenCodeCatalogLoaded {
         models: Vec<OpenCodeModelView>,
-        source: OpenCodeCatalogSource,
+        source: CatalogSource,
     },
     CodexCatalogLoaded {
         models: Vec<OpenCodeModelView>,
-        source: CodexCatalogSource,
+        source: CatalogSource,
     },
     ClinePassCatalogLoaded {
         models: Vec<OpenCodeModelView>,
-        source: ClinePassCatalogSource,
+        source: CatalogSource,
     },
     CommandCodeCatalogLoaded {
         models: Vec<OpenCodeModelView>,
-        source: CommandCodeCatalogSource,
+        source: CatalogSource,
     },
     OpenDesignCatalogLoaded {
         models: Vec<OpenCodeModelView>,
-        source: OpenDesignCatalogSource,
+        source: CatalogSource,
     },
     DevinCatalogLoaded {
         models: Vec<OpenCodeModelView>,
-        source: DevinCatalogSource,
+        source: CatalogSource,
+    },
+    AntigravityCatalogLoaded {
+        models: Vec<OpenCodeModelView>,
+        source: CatalogSource,
+    },
+    QoderCatalogLoaded {
+        models: Vec<OpenCodeModelView>,
+        source: CatalogSource,
+    },
+    VertexCatalogLoaded {
+        models: Vec<OpenCodeModelView>,
+        source: CatalogSource,
     },
     ZenCatalogLoaded {
         models: Vec<OpenCodeModelView>,
-        source: ZenCatalogSource,
+        source: CatalogSource,
     },
     EffortChanged {
         effort: ReasoningEffort,
@@ -959,6 +922,36 @@ impl UiEvent {
         self.is_accounting_telemetry() || matches!(self, Self::AssistantEnded)
     }
 
+    /// Events that cannot affect prompt queue state, draft text, session
+    /// identity, or run lifecycle boundaries (inverted whitelist complement).
+    pub fn skips_prompt_queue(&self) -> bool {
+        !matches!(
+            self,
+            Self::SessionSnapshot { .. }
+                | Self::SessionRestored { .. }
+                | Self::SessionCleared { .. }
+                | Self::WorkspaceChanged { .. }
+                | Self::AuthStateChanged { .. }
+                | Self::RestoreDraft { .. }
+                | Self::QueuedUserAdded { .. }
+                | Self::PromptPreparationCancelled { .. }
+                | Self::PromptPreparationFailed { .. }
+                | Self::PromptPreparationHandled { .. }
+                | Self::PromptRunStarted { .. }
+                | Self::PromptRunCompleted { .. }
+                | Self::PromptRunStopped { .. }
+                | Self::PromptRunCancelled { .. }
+                | Self::PromptRunFailed { .. }
+                | Self::RunStarted { .. }
+                | Self::RunCompleted { .. }
+                | Self::RunStopped { .. }
+                | Self::RunCancelled { .. }
+                | Self::RunFailed { .. }
+                | Self::FatalError { .. }
+                | Self::Shutdown
+        )
+    }
+
     /// Events that are part of an already-emitted causal suffix must not be
     /// discarded when cancellation interrupts projector backpressure.
     pub fn survives_cancellation(&self) -> bool {
@@ -976,7 +969,6 @@ impl UiEvent {
                     | Self::InputRequired { .. }
                     | Self::QuestionRequired { .. }
                     | Self::InteractionAcknowledged { .. }
-                    | Self::RequestCompleted { .. }
             )
     }
 
@@ -987,6 +979,10 @@ impl UiEvent {
                 | Self::RunStopped { .. }
                 | Self::RunCancelled { .. }
                 | Self::RunFailed { .. }
+                | Self::PromptRunCompleted { .. }
+                | Self::PromptRunStopped { .. }
+                | Self::PromptRunCancelled { .. }
+                | Self::PromptRunFailed { .. }
         )
     }
 
@@ -1017,22 +1013,18 @@ impl UiEvent {
                 let label = match phase {
                     slim_core::ProviderPhase::Compacting => detail
                         .filter(|text| !text.trim().is_empty())
-                        .unwrap_or_else(|| "Compacting context".to_owned()),
+                        .unwrap_or_else(|| "Compactando contexto".to_owned()),
                     slim_core::ProviderPhase::Connecting => detail
                         .filter(|text| !text.trim().is_empty())
-                        .unwrap_or_else(|| "Connecting to provider".to_owned()),
-                    slim_core::ProviderPhase::HeadersReceived => {
-                        "Waiting for first byte".to_owned()
-                    }
-                    slim_core::ProviderPhase::FirstByte => {
-                        "Stream open · waiting for content".to_owned()
-                    }
+                        .unwrap_or_else(|| "Conectando ao provedor".to_owned()),
+                    slim_core::ProviderPhase::HeadersReceived
+                    | slim_core::ProviderPhase::FirstByte => "Aguardando resposta".to_owned(),
                     slim_core::ProviderPhase::FirstSemantic => detail
                         .filter(|text| !text.trim().is_empty())
-                        .unwrap_or_else(|| "Provider responding".to_owned()),
+                        .unwrap_or_else(|| "Respondendo".to_owned()),
                     slim_core::ProviderPhase::PreparingTool => detail.map_or_else(
-                        || "Preparing tool".to_owned(),
-                        |name| format!("Preparing tool · {name}"),
+                        || "Preparando ferramenta".to_owned(),
+                        |name| format!("Preparando ferramenta · {name}"),
                     ),
                 };
                 Some(Self::ProviderPhaseChanged {
@@ -1050,7 +1042,7 @@ impl UiEvent {
                 attempt,
                 limit,
                 wait_ms,
-                reason: reason.map(|value| bounded_first_line(&value, 4 * 1024)),
+                reason: reason.map(|value| bounded_text(&value, 4 * 1024)),
             }),
             slim_core::EventKind::AssistantEnded { .. } => Some(Self::AssistantEnded),
             slim_core::EventKind::UsagePartial {
@@ -1611,6 +1603,15 @@ fn bounded_first_line(output: &str, limit: usize) -> String {
     preview
 }
 
+fn bounded_text(output: &str, limit: usize) -> String {
+    let mut chars = output.chars();
+    let mut preview = chars.by_ref().take(limit).collect::<String>();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    preview
+}
+
 fn projected_interaction_id(value: &str) -> Option<InteractionRequestId> {
     let trimmed = value.trim();
     (!trimmed.is_empty()
@@ -1695,64 +1696,23 @@ pub enum UiCommand {
         provider: LoginProvider,
         api_key: SensitiveText,
     },
+    SubmitLoginCode {
+        code: SensitiveText,
+    },
     CancelLogin,
     Logout,
     SetMode(OperatingMode),
-    /// Applies a Codex model id; the picker's ids come from the account
-    /// catalog, so the command carries the slug rather than an alias.
+    /// Applies a model id and reasoning effort for `provider`; `fast` is used
+    /// only by Codex.
     SetModel {
+        provider: LoginProvider,
         model: String,
-        effort: ReasoningEffort,
+        effort: Option<ReasoningEffort>,
         fast: bool,
     },
-    RefreshCodexModels,
-    RefreshOpenCodeModels,
-    RefreshZenModels,
-    RefreshClinePassModels,
-    RefreshCommandCodeModels,
-    RefreshOpenDesignModels,
-    RefreshDevinModels,
-    SetOpenCodeModel {
-        model: String,
-        effort: ReasoningEffort,
-    },
-    SetZenModel {
-        model: String,
-        effort: ReasoningEffort,
-    },
-    SetClinePassModel {
-        model: String,
-        effort: ReasoningEffort,
-    },
-    SetCommandCodeModel {
-        model: String,
-        effort: ReasoningEffort,
-    },
-    SetXaiModel {
-        model: String,
-        effort: ReasoningEffort,
-    },
-    SetOpenDesignModel {
-        model: String,
-        effort: ReasoningEffort,
-    },
-    SetDevinModel {
-        model: String,
-        effort: Option<ReasoningEffort>,
-    },
-    SetAntigravityModel {
-        model: String,
-        effort: Option<ReasoningEffort>,
-    },
-    SetQoderModel {
-        model: String,
-        effort: Option<ReasoningEffort>,
-    },
-    /// Applies an Anthropic model id and effort on the live worker (activating
-    /// the saved Anthropic OAuth or API-key login when switching providers).
-    SetAnthropicModel {
-        model: String,
-        effort: ReasoningEffort,
+    /// Refreshes the live/cached model catalog for `provider`.
+    RefreshModels {
+        provider: LoginProvider,
     },
     /// Updates thinking display preference on the live worker without tearing
     /// down MCP connections, LSP or in-memory prefix caches.
@@ -2409,6 +2369,7 @@ impl UiEvent {
             self,
             Self::RunStarted { .. }
                 | Self::PromptRunStarted { .. }
+                | Self::SessionSnapshot { .. }
                 | Self::SessionRestored { .. }
                 | Self::SessionCleared { .. }
                 | Self::JobsChanged { .. }
@@ -2929,12 +2890,12 @@ mod tests {
             (
                 slim_core::ProviderPhase::Compacting,
                 None,
-                "Compacting context",
+                "Compactando contexto",
             ),
             (
                 slim_core::ProviderPhase::Connecting,
                 None,
-                "Connecting to provider",
+                "Conectando ao provedor",
             ),
             (
                 slim_core::ProviderPhase::Connecting,
@@ -2949,17 +2910,17 @@ mod tests {
             (
                 slim_core::ProviderPhase::Connecting,
                 Some(" ".to_owned()),
-                "Connecting to provider",
+                "Conectando ao provedor",
             ),
             (
                 slim_core::ProviderPhase::PreparingTool,
                 Some("read".to_owned()),
-                "Preparing tool · read",
+                "Preparando ferramenta · read",
             ),
             (
                 slim_core::ProviderPhase::FirstByte,
                 None,
-                "Stream open · waiting for content",
+                "Aguardando resposta",
             ),
         ];
         for (phase, detail, expected) in cases {
@@ -3311,6 +3272,161 @@ mod output_preview_tests {
         assert_eq!(
             tool_output_preview("read", "[admission: note]\n"),
             "[admission: note]"
+        );
+    }
+
+    #[test]
+    fn skips_prompt_queue_whitelist_keeps_lifecycle_and_skips_non_queue_events() {
+        use super::{
+            PromptAdmission, PromptGeneration, PromptId, PromptOrigin, SessionId, ToolBatchId,
+            ToolCallId, UiEvent,
+        };
+        let skipped = [
+            UiEvent::AssistantDelta { text: "hi".into() },
+            UiEvent::ThinkingStarted,
+            UiEvent::ToolStarted {
+                batch_id: ToolBatchId("b1".into()),
+                call_id: ToolCallId("c1".into()),
+                name: "read".into(),
+                arguments_summary: "a.rs".into(),
+            },
+            UiEvent::ToolEnded {
+                batch_id: ToolBatchId("b1".into()),
+                call_id: ToolCallId("c1".into()),
+                name: "read".into(),
+                success: true,
+                duration_ms: 5,
+            },
+            UiEvent::Notification {
+                message: "ok".into(),
+            },
+            UiEvent::ActivityChanged {
+                label: "Thinking".into(),
+            },
+            UiEvent::Usage {
+                input_tokens: 1,
+                output_tokens: 2,
+            },
+            UiEvent::ModelChanged {
+                model: "m".into(),
+            },
+        ];
+        for event in &skipped {
+            assert!(event.skips_prompt_queue(), "expected skip for {event:?}");
+        }
+        let admission = PromptAdmission {
+            id: PromptId(1),
+            generation: PromptGeneration(1),
+            origin: PromptOrigin::Direct,
+        };
+        let kept = [
+            UiEvent::SessionSnapshot {
+                session_id: SessionId("s1".into()),
+                cwd: ".".into(),
+                skill_names: Vec::new(),
+            },
+            UiEvent::SessionRestored {
+                session_id: SessionId("s1".into()),
+                cwd: ".".into(),
+                messages: Vec::new(),
+                skill_names: Vec::new(),
+            },
+            UiEvent::SessionCleared {
+                cwd: ".".into(),
+                skill_names: Vec::new(),
+            },
+            UiEvent::WorkspaceChanged {
+                cwd: ".".into(),
+                skill_names: Vec::new(),
+            },
+            UiEvent::RestoreDraft {
+                text: "/skill ".into(),
+            },
+            UiEvent::QueuedUserAdded {
+                text: "next".into(),
+                position: 0,
+            },
+            UiEvent::PromptPreparationHandled {
+                admission,
+                restore_draft: None,
+            },
+            UiEvent::PromptRunStarted {
+                admission,
+                run_id: 1,
+                max_mutating_tool_calls: 1,
+                max_read_tool_calls: 1,
+                max_turns: 1,
+            },
+            UiEvent::RunCompleted { run_id: 1 },
+            UiEvent::AuthStateChanged {
+                provider: None,
+                authenticated: false,
+            },
+            UiEvent::FatalError {
+                run_id: None,
+                message: "boom".into(),
+            },
+            UiEvent::Shutdown,
+        ];
+        for event in &kept {
+            assert!(
+                !event.skips_prompt_queue(),
+                "expected queue visit for {event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_run_terminals_and_session_snapshot_lane_classification() {
+        use super::{PromptAdmission, PromptGeneration, PromptId, PromptOrigin, SessionId, UiEvent};
+        let admission = PromptAdmission {
+            id: PromptId(7),
+            generation: PromptGeneration(2),
+            origin: PromptOrigin::Direct,
+        };
+        for terminal in [
+            UiEvent::RunCompleted { run_id: 1 },
+            UiEvent::RunStopped {
+                run_id: 1,
+                message: "stop".into(),
+            },
+            UiEvent::RunCancelled { run_id: 1 },
+            UiEvent::RunFailed {
+                run_id: Some(1),
+                message: "fail".into(),
+            },
+            UiEvent::PromptRunCompleted {
+                admission,
+                run_id: 1,
+            },
+            UiEvent::PromptRunStopped {
+                admission,
+                run_id: 1,
+                message: "stop".into(),
+            },
+            UiEvent::PromptRunCancelled {
+                admission,
+                run_id: 1,
+            },
+            UiEvent::PromptRunFailed {
+                admission,
+                run_id: Some(1),
+                message: "fail".into(),
+            },
+        ] {
+            assert!(
+                terminal.is_run_terminal(),
+                "expected terminal for {terminal:?}"
+            );
+        }
+        assert!(
+            !UiEvent::SessionSnapshot {
+                session_id: SessionId("s1".into()),
+                cwd: ".".into(),
+                skill_names: Vec::new(),
+            }
+            .is_control(),
+            "SessionSnapshot must share the ordered data lane with PromptRunStarted"
         );
     }
 }

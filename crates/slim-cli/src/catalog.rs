@@ -198,19 +198,33 @@ pub(crate) fn write_atomic(
 #[cfg(windows)]
 pub(crate) fn replace_file(source: &Path, destination: &Path) -> Result<(), DiskError> {
     use std::os::windows::ffi::OsStrExt;
+    use std::time::Instant;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
     let src: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
     let dst: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
-    let ok = unsafe {
-        MoveFileExW(
-            src.as_ptr(),
-            dst.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 { Err(DiskError::Io) } else { Ok(()) }
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut backoff_ms = 2u64;
+    loop {
+        let ok = unsafe {
+            MoveFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(5 | 32 | 33)) || Instant::now() >= deadline {
+            return Err(DiskError::Io);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(Duration::from_millis(backoff_ms).min(remaining));
+        backoff_ms = (backoff_ms * 2).min(20);
+    }
 }
 
 #[cfg(not(windows))]

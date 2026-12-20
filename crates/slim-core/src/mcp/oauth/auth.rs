@@ -132,7 +132,7 @@ pub struct McpAuth {
     secure_server: bool,
     cache: Mutex<Cache>,
     /// One refresh at a time in this process.
-    gate: tokio::sync::Mutex<()>,
+    gate: Arc<tokio::sync::Mutex<()>>,
     challenge: Mutex<Option<Challenge>>,
     secrets_generation: AtomicU64,
 }
@@ -183,7 +183,7 @@ impl McpAuth {
                 allow_loopback_http: loopback,
             },
             cache: Mutex::new(Cache::default()),
-            gate: tokio::sync::Mutex::new(()),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
             challenge: Mutex::new(None),
             secrets_generation: AtomicU64::new(0),
         });
@@ -457,7 +457,7 @@ impl McpAuth {
         stale: Option<String>,
         challenge: Option<Challenge>,
     ) -> Result<(), McpOAuthError> {
-        let _flight = self.gate.lock().await;
+        let flight = Arc::clone(&self.gate).lock_owned().await;
         let current = self.bearer();
         if current.is_some() && current != stale {
             return Ok(());
@@ -465,9 +465,19 @@ impl McpAuth {
         let guard = self
             .blocking(|this| this.store.lock_refresh().map_err(McpOAuthError::Failed))
             .await?;
-        let result = self.refresh_locked(stale, challenge).await;
-        drop(guard);
-        result
+        // Run refresh + persist + adopt on a detached task holding both locks
+        // so cancelling the caller never drops a rotated refresh_token before
+        // it is saved or releases the locks early.
+        let this = Arc::clone(self);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let result = this.refresh_locked(stale, challenge).await;
+            drop(guard);
+            drop(flight);
+            let _ = tx.send(result);
+        });
+        rx.await
+            .map_err(|_| McpOAuthError::Failed("OAuth refresh task failed".into()))?
     }
 
     async fn refresh_locked(
@@ -1092,5 +1102,148 @@ mod tests {
             Some("tok-fresh")
         );
         assert_eq!(saved.pending_scope.as_deref(), Some("read admin"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelling_execute_mid_refresh_still_persists_rotated_refresh_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://{addr}");
+        let mcp_url = format!("{base_url}/mcp");
+
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits_srv = Arc::clone(&token_hits);
+        let (token_entered_tx, token_entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_token_tx, release_token_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            let read_request = |stream: &std::net::TcpStream| -> (String, String) {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).expect("request line");
+                let mut line = String::new();
+                let mut content_length = 0usize;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).expect("body");
+                (request_line, String::from_utf8_lossy(&body).into_owned())
+            };
+
+            let (mut stream1, _) = listener.accept().expect("accept mcp");
+            let (req1, _) = read_request(&stream1);
+            assert!(
+                req1.starts_with("POST /mcp "),
+                "unexpected first request: {req1}"
+            );
+            let _ = write!(
+                stream1,
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            drop(stream1);
+
+            let (mut stream2, _) = listener.accept().expect("accept token");
+            let (req2, body2) = read_request(&stream2);
+            assert!(
+                req2.starts_with("POST /token "),
+                "unexpected second request: {req2}"
+            );
+            assert!(
+                body2.contains("refresh_token=ref-old"),
+                "unexpected body: {body2}"
+            );
+            token_hits_srv.fetch_add(1, Ordering::AcqRel);
+            let _ = token_entered_tx.send(());
+            release_token_rx.recv().expect("release token response");
+            let reply = r#"{"access_token":"tok-new","token_type":"Bearer","refresh_token":"ref-new","expires_in":3600}"#;
+            let _ = write!(
+                stream2,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            drop(stream2);
+        });
+
+        let initial = McpOAuthState {
+            server_url: mcp_url.clone(),
+            client: Some(OAuthClient {
+                client_id: "cid".into(),
+                client_secret: None,
+                redirect_uris: vec!["http://127.0.0.1:4321/cb".into()],
+                token_endpoint_auth_method: Some("none".into()),
+            }),
+            tokens: Some(OAuthTokens {
+                access_token: "tok-old".into(),
+                refresh_token: Some("ref-old".into()),
+                scope: Some("read".into()),
+                expires_at_ms: Some(now_ms().saturating_add(3_600_000)),
+            }),
+            discovery: Some(DiscoveryState {
+                authorization_server_url: base_url.clone(),
+                metadata: AuthServerMetadata {
+                    issuer: base_url.clone(),
+                    authorization_endpoint: format!("{base_url}/authorize"),
+                    token_endpoint: format!("{base_url}/token"),
+                    registration_endpoint: None,
+                    scopes_supported: vec![],
+                    response_types_supported: vec!["code".into()],
+                    token_endpoint_auth_methods_supported: vec![],
+                    code_challenge_methods_supported: Some(vec!["S256".into()]),
+                    authorization_response_iss_parameter_supported: false,
+                },
+                resource: mcp_url.clone(),
+                resource_scopes: vec![],
+            }),
+            pending_scope: None,
+        };
+        let store = Arc::new(TrackingOAuthStore::new(Some(initial)));
+        let auth = McpAuth::new("srv", &mcp_url, McpOAuthSpec::default(), store.clone()).unwrap();
+        let auth_exec = Arc::clone(&auth);
+        let client = reqwest::Client::new();
+
+        let cancelled = tokio::select! {
+            _ = auth_exec.execute(|| {
+                client
+                    .post(&mcp_url)
+                    .bearer_auth(auth_exec.bearer().unwrap_or_default())
+            }) => false,
+            res = token_entered_rx => {
+                res.expect("token request entered");
+                true
+            }
+        };
+        assert!(cancelled, "execute() must be cancelled mid-refresh");
+        assert!(
+            auth.gate.try_lock().is_err(),
+            "detached refresh must keep gate locked after caller cancellation"
+        );
+        assert_eq!(
+            store.active_locks.load(Ordering::Acquire),
+            1,
+            "detached refresh must keep store lock held after caller cancellation"
+        );
+
+        release_token_tx.send(()).expect("send release");
+        let _ = tokio::time::timeout(Duration::from_secs(5), auth.gate.lock())
+            .await
+            .expect("detached refresh must complete and release gate");
+
+        server.join().expect("token server");
+        assert_eq!(token_hits.load(Ordering::Acquire), 1);
+        assert_eq!(store.active_locks.load(Ordering::Acquire), 0);
+        assert_eq!(auth.bearer().as_deref(), Some("tok-new"));
+        let saved = store.snapshot().expect("state persisted");
+        let tokens = saved.tokens.expect("tokens persisted");
+        assert_eq!(tokens.access_token, "tok-new");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("ref-new"));
     }
 }

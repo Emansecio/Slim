@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::provider::acp;
 use super::credentials::agy_credential_env;
 use super::mcp_bridge::{McpBridge, McpToolDefinition, McpToolOutput, ParkedToolCall};
 
@@ -145,7 +146,88 @@ pub(super) struct AgyServer {
     serial_mcp_dispatch: AtomicBool,
     /// Last time a session was opened, closed, or prompted here.
     last_session_change: Mutex<Instant>,
-    _child: Child,
+    stderr_tail: Arc<Mutex<String>>,
+    stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    write_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    read_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    route_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    #[cfg(unix)]
+    pgid: Mutex<Option<i32>>,
+    child: Mutex<Option<Child>>,
+}
+
+impl AgyServer {
+    fn abort_tasks(&self) {
+        for slot in [
+            &self.write_task,
+            &self.read_task,
+            &self.route_task,
+            &self.stderr_task,
+        ] {
+            if let Some(task) = lock(slot).take() {
+                task.abort();
+            }
+        }
+    }
+
+    pub async fn shutdown_now(&self) {
+        {
+            let mut routes = lock(&self.routes);
+            routes.exited = true;
+            routes.responses.clear();
+            routes.sessions.clear();
+        }
+        self.bridge.close();
+        #[cfg(unix)]
+        let pgid = lock(&self.pgid).take();
+        #[cfg(unix)]
+        if let Some(pgid) = pgid {
+            let _ = crate::process::terminate_process_tree(pgid as u32);
+        }
+        let child = lock(&self.child).take();
+        if let Some(mut c) = child {
+            let _ = c.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = pgid {
+            crate::process::live_groups::unregister(pgid);
+        }
+        self.abort_tasks();
+    }
+}
+
+impl Drop for AgyServer {
+    fn drop(&mut self) {
+        self.bridge.close();
+        #[cfg(unix)]
+        let pgid = lock(&self.pgid).take();
+        #[cfg(unix)]
+        if let Some(pgid) = pgid {
+            let _ = crate::process::terminate_process_tree(pgid as u32);
+        }
+        if let Some(mut child) = lock(&self.child).take() {
+            let _ = child.start_kill();
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = pgid {
+            crate::process::live_groups::unregister(pgid);
+        }
+        self.abort_tasks();
+    }
+}
+
+#[cfg(unix)]
+struct LiveGroupGuard(Option<i32>);
+
+#[cfg(unix)]
+impl Drop for LiveGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            let _ = crate::process::terminate_process_tree(pgid as u32);
+            crate::process::live_groups::unregister(pgid);
+        }
+    }
 }
 
 impl AgyServer {
@@ -161,8 +243,7 @@ impl AgyServer {
     ) -> Result<Arc<Self>, String> {
         if !has_nc_on_path() {
             return Err(
-                "Antigravity CLI precisa de `nc` (netcat) no PATH para a ponte de ferramentas MCP"
-                    .into(),
+                "Antigravity CLI requires `nc` (netcat) on PATH for the MCP tool bridge".into(),
             );
         }
         let home_dir = gemini_dir.join("home");
@@ -206,16 +287,26 @@ impl AgyServer {
             .env("XDG_DATA_HOME", home_dir.join(".local/share"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(windows)]
         cmd.env("USERPROFILE", &home_dir);
         for (k, v) in agy_credential_env() {
             cmd.env(k, v);
         }
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn agy acp ({}): {e}", binary.display()))?;
+        #[cfg(unix)]
+        let mut pgid_guard = {
+            let pgid = child.id().map(|id| id as i32);
+            if let Some(pgid) = pgid {
+                crate::process::live_groups::register(pgid);
+            }
+            LiveGroupGuard(pgid)
+        };
         let stdin = child
             .stdin
             .take()
@@ -224,12 +315,19 @@ impl AgyServer {
             .stdout
             .take()
             .ok_or_else(|| "agy acp stdout unavailable".to_owned())?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "agy acp stderr unavailable".to_owned())?;
 
         let routes = Arc::new(Mutex::new(Routes::default()));
         let (outbox, outbox_rx) = mpsc::unbounded_channel();
-        tokio::spawn(write_loop(stdin, outbox_rx));
-        tokio::spawn(read_loop(stdout, Arc::clone(&routes), outbox.clone()));
-        tokio::spawn(route_tool_calls(call_rx, Arc::clone(&routes)));
+        let (stderr_tail, stderr_task) = acp::spawn_stderr_tail(stderr);
+        let write_task = tokio::spawn(acp::write_loop(stdin, outbox_rx));
+        let read_task = tokio::spawn(read_loop(stdout, Arc::clone(&routes), outbox.clone()));
+        let route_task = tokio::spawn(route_tool_calls(call_rx, Arc::clone(&routes)));
+        #[cfg(unix)]
+        let pgid = pgid_guard.0.take();
 
         let server = Arc::new(Self {
             account_key,
@@ -245,7 +343,14 @@ impl AgyServer {
             tools_swapping: AtomicUsize::new(0),
             serial_mcp_dispatch: AtomicBool::new(false),
             last_session_change: Mutex::new(Instant::now()),
-            _child: child,
+            stderr_tail,
+            stderr_task: Mutex::new(Some(stderr_task)),
+            write_task: Mutex::new(Some(write_task)),
+            read_task: Mutex::new(Some(read_task)),
+            route_task: Mutex::new(Some(route_task)),
+            #[cfg(unix)]
+            pgid: Mutex::new(pgid),
+            child: Mutex::new(Some(child)),
         });
         server
             .rpc(
@@ -262,6 +367,14 @@ impl AgyServer {
 
     pub fn is_alive(&self) -> bool {
         !lock(&self.routes).exited
+    }
+
+    pub(super) fn stderr_tail(&self) -> &Mutex<String> {
+        &self.stderr_tail
+    }
+
+    pub(super) fn with_stderr(&self, msg: String) -> String {
+        acp::append_stderr_tail(msg, &self.stderr_tail)
     }
 
     pub fn tools_key(&self) -> String {
@@ -358,7 +471,7 @@ impl AgyServer {
         {
             let mut routes = lock(&self.routes);
             if routes.exited {
-                return Err(EXITED.into());
+                return Err(self.with_stderr(EXITED.into()));
             }
             routes.responses.insert(id, tx);
         }
@@ -388,7 +501,7 @@ impl AgyServer {
             Ok(Ok(result)) => {
                 result.map_err(|message| format!("agy acp `{method}` failed: {message}"))
             }
-            Ok(Err(_)) => Err(format!("agy acp exited during `{method}`")),
+            Ok(Err(_)) => Err(self.with_stderr(format!("agy acp exited during `{method}`"))),
             Err(_) => Err(format!("agy acp `{method}` timed out")),
         };
         cleanup.armed = false;
@@ -403,7 +516,7 @@ impl AgyServer {
     fn send(&self, message: &Value) -> Result<(), String> {
         let mut line = message.to_string();
         line.push('\n');
-        self.outbox.send(line).map_err(|_| EXITED.to_owned())
+        self.outbox.send(line).map_err(|_| self.with_stderr(EXITED.to_owned()))
     }
 
     /// Starts routing the session's updates and tool calls to the returned streams.
@@ -511,14 +624,6 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-async fn write_loop(mut stdin: ChildStdin, mut outbox: mpsc::UnboundedReceiver<String>) {
-    while let Some(line) = outbox.recv().await {
-        if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
-            break;
-        }
-    }
 }
 
 #[derive(serde::Deserialize)]
@@ -629,17 +734,7 @@ async fn read_loop(
 }
 
 fn response_result(message: &mut Value) -> RpcResult {
-    if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
-        return Err(error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("ACP error")
-            .to_owned());
-    }
-    Ok(message
-        .get_mut("result")
-        .map(Value::take)
-        .unwrap_or(Value::Null))
+    acp::response_result(message, "ACP error")
 }
 
 fn route_update(routes: &Mutex<Routes>, message: &mut Value) {
@@ -664,22 +759,11 @@ fn route_update(routes: &Mutex<Routes>, message: &mut Value) {
 /// `agy` never needs the host's permission (`--dangerously-skip-permissions`),
 /// and Slim implements no other client-side ACP method.
 fn server_request_reply(id: &Value, method: &str) -> String {
-    let mut line = if method == "session/request_permission" {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": { "outcome": { "outcome": "cancelled" } },
-        })
+    if method == "session/request_permission" {
+        acp::permission_cancelled_reply(id)
     } else {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("Unsupported method: {method}") },
-        })
+        acp::unsupported_method_reply(id, format!("Unsupported method: {method}"))
     }
-    .to_string();
-    line.push('\n');
-    line
 }
 
 async fn route_tool_calls(
@@ -688,6 +772,17 @@ async fn route_tool_calls(
 ) {
     while let Some(call) = calls.recv().await {
         let routes = lock(&routes);
+        if let Some(id) = call.session_id.as_deref() {
+            if let Some(route) = routes.sessions.get(id) {
+                if !route.prompted {
+                    let _ = call.reply.send(McpToolOutput::text(
+                        "Session is not prompted.",
+                        true,
+                    ));
+                    continue;
+                }
+            }
+        }
         // A call with no route is dropped: the bridge answers it as cancelled.
         if let Some(route) = session_route(&routes.sessions, call.session_id.as_deref()) {
             if route.tools_disabled {
@@ -711,16 +806,15 @@ async fn route_tool_calls(
     }
 }
 
-/// The session a tool call belongs to. A call `agy` did not stamp is only
-/// unambiguous while the process hosts a single session, or a single prompted
-/// tool-enabled session alongside unprompted spares/probes.
+/// The session a tool call belongs to. Never routes to an unprompted session;
+/// a call `agy` did not stamp is only unambiguous while the process hosts a
+/// single prompted tool-enabled session alongside unprompted spares/probes.
 fn session_route<'a>(
     sessions: &'a HashMap<String, SessionRoute>,
     session_id: Option<&str>,
 ) -> Option<&'a SessionRoute> {
     match session_id {
-        Some(id) => sessions.get(id),
-        None if sessions.len() == 1 => sessions.values().next(),
+        Some(id) => sessions.get(id).filter(|route| route.prompted),
         None => {
             let mut active = sessions
                 .values()
@@ -768,7 +862,14 @@ pub(super) async fn test_dummy_server() -> (Arc<AgyServer>, mpsc::UnboundedRecei
         tools_swapping: AtomicUsize::new(0),
         serial_mcp_dispatch: AtomicBool::new(false),
         last_session_change: Mutex::new(Instant::now()),
-        _child: child,
+        stderr_tail: Arc::new(Mutex::new(String::new())),
+        stderr_task: Mutex::new(None),
+        write_task: Mutex::new(None),
+        read_task: Mutex::new(None),
+        route_task: Mutex::new(None),
+        #[cfg(unix)]
+        pgid: Mutex::new(None),
+        child: Mutex::new(Some(child)),
     });
     (server, outbox_rx)
 }
@@ -791,7 +892,7 @@ mod tests {
             SessionRoute {
                 updates,
                 calls,
-                prompted: false,
+                prompted: true,
                 tools_disabled: false,
                 allowed_tools: None,
             },
@@ -1063,5 +1164,145 @@ mod tests {
             },
         );
         assert!(session_route(&sessions, None).is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unprompted_session_never_receives_tool_calls() {
+        let (updates, _) = mpsc::unbounded_channel();
+        let (calls, mut calls_rx) = mpsc::unbounded_channel();
+        let routes = Arc::new(Mutex::new(Routes::default()));
+        lock(&routes).sessions.insert(
+            "spare".into(),
+            SessionRoute {
+                updates,
+                calls,
+                prompted: false,
+                tools_disabled: false,
+                allowed_tools: None,
+            },
+        );
+        {
+            let guard = lock(&routes);
+            assert!(session_route(&guard.sessions, None).is_none());
+            assert!(session_route(&guard.sessions, Some("spare")).is_none());
+        }
+
+        let (call_tx, call_rx) = mpsc::unbounded_channel();
+        let router = tokio::spawn(route_tool_calls(call_rx, Arc::clone(&routes)));
+        let (reply_tx, reply_rx) = oneshot::channel();
+        call_tx
+            .send(ParkedToolCall {
+                session_id: Some("spare".into()),
+                call_id: "c-unprompted".into(),
+                name: "read".into(),
+                arguments: json!({}),
+                reply: reply_tx,
+            })
+            .unwrap();
+        let out = reply_rx.await.unwrap();
+        assert!(out.is_error);
+        assert!(calls_rx.try_recv().is_err());
+
+        // Single prompted but tools_disabled session must not match unstamped calls either.
+        lock(&routes).sessions.get_mut("spare").unwrap().prompted = true;
+        lock(&routes)
+            .sessions
+            .get_mut("spare")
+            .unwrap()
+            .tools_disabled = true;
+        assert!(session_route(&lock(&routes).sessions, None).is_none());
+
+        drop(call_tx);
+        let _ = router.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_kills_grandchild_process_group_and_aborts_tasks() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "slim-agy-grandchild-{}-{}.pid",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!("sleep 30 & echo $! > '{}' && wait", pid_file.display()),
+        ])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let child = cmd.spawn().unwrap();
+        let pgid = child.id().unwrap() as i32;
+        crate::process::live_groups::register(pgid);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let grandchild_pid = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "grandchild pid not written");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let _ = std::fs::remove_file(&pid_file);
+
+        let routes = Arc::new(Mutex::new(Routes::default()));
+        let (outbox, _outbox_rx) = mpsc::unbounded_channel();
+        let bridge = McpBridge::start(Vec::new(), mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        let pending_write = tokio::spawn(std::future::pending::<()>());
+        let pending_read = tokio::spawn(std::future::pending::<()>());
+        let pending_route = tokio::spawn(std::future::pending::<()>());
+        let write_abort = pending_write.abort_handle();
+        let read_abort = pending_read.abort_handle();
+        let route_abort = pending_route.abort_handle();
+        let server = AgyServer {
+            account_key: "acct".into(),
+            credential_version: "v1".into(),
+            tools_key: Mutex::new("k".into()),
+            advertised_tools: Mutex::new(HashMap::new()),
+            advertised_models: Mutex::new(None),
+            bridge,
+            outbox,
+            routes,
+            next_id: AtomicU64::new(1),
+            pending_attaches: AtomicUsize::new(0),
+            tools_swapping: AtomicUsize::new(0),
+            serial_mcp_dispatch: AtomicBool::new(false),
+            last_session_change: Mutex::new(Instant::now()),
+            stderr_tail: Arc::new(Mutex::new(String::new())),
+            stderr_task: Mutex::new(None),
+            write_task: Mutex::new(Some(pending_write)),
+            read_task: Mutex::new(Some(pending_read)),
+            route_task: Mutex::new(Some(pending_route)),
+            pgid: Mutex::new(Some(pgid)),
+            child: Mutex::new(Some(child)),
+        };
+
+        server.shutdown_now().await;
+        tokio::task::yield_now().await;
+        assert!(write_abort.is_finished());
+        assert!(read_abort.is_finished());
+        assert!(route_abort.is_finished());
+
+        let dead_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < dead_deadline,
+                "grandchild process {grandchild_pid} survived AgyServer::shutdown_now"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }

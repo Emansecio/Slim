@@ -7,13 +7,12 @@ use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::provider::acp::is_executable_file;
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
 pub const QODER_LOCAL_CLI_SENTINEL: &str = "qoder-cli-local";
 const STATUS_TIMEOUT: Duration = Duration::from_secs(25);
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(300);
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct QoderCliStatus {
@@ -44,6 +43,7 @@ struct CachedStatus {
 
 static STATUS_CACHE: OnceLock<Mutex<Option<CachedStatus>>> = OnceLock::new();
 
+#[cfg(test)]
 pub fn invalidate_qoder_cli_status_cache() {
     let mut guard = STATUS_CACHE
         .get_or_init(|| Mutex::new(None))
@@ -97,24 +97,6 @@ pub fn resolve_qoder_cli_binary() -> Result<PathBuf, String> {
     }
 
     Err("qodercli binary not found in PATH or standard install directories".to_owned())
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 /// Builds a child environment with `127.0.0.1,localhost,::1` merged into both
@@ -264,14 +246,16 @@ pub fn probe_qoder_cli_status_cached() -> Result<QoderCliStatus, String> {
 }
 
 fn parse_status_json(stdout: &str, stderr: &str, success: bool) -> Result<QoderCliStatus, String> {
-    if let Some(start) = stdout.find('{') {
-        let candidate = &stdout[start..];
-        if let Ok(parsed) = serde_json::from_str::<QoderCliStatus>(candidate) {
-            return Ok(parsed);
-        }
-        if let Some(end) = candidate.rfind('}') {
-            if let Ok(parsed) = serde_json::from_str::<QoderCliStatus>(&candidate[..=end]) {
+    if success {
+        if let Some(start) = stdout.find('{') {
+            let candidate = &stdout[start..];
+            if let Ok(parsed) = serde_json::from_str::<QoderCliStatus>(candidate) {
                 return Ok(parsed);
+            }
+            if let Some(end) = candidate.rfind('}') {
+                if let Ok(parsed) = serde_json::from_str::<QoderCliStatus>(&candidate[..=end]) {
+                    return Ok(parsed);
+                }
             }
         }
     }
@@ -282,90 +266,11 @@ fn parse_status_json(stdout: &str, stderr: &str, success: bool) -> Result<QoderC
     };
     if detail.is_empty() {
         Err(format!(
-            "qodercli status returned invalid JSON (ok={success})"
+            "qodercli status failed (ok={success})"
         ))
     } else {
         Err(format!("qodercli status failed: {detail}"))
     }
-}
-
-/// Runs `qodercli login` interactively in a subprocess, then verifies session
-/// state via `qodercli status -o json`.
-pub async fn run_qoder_cli_login(
-    cancel_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<QoderCliStatus, String> {
-    let bin = resolve_qoder_cli_binary()?;
-    run_qoder_cli_login_with_bin(&bin, cancel_rx).await
-}
-
-async fn run_qoder_cli_login_with_bin(
-    bin: &Path,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<QoderCliStatus, String> {
-    if *cancel_rx.borrow() {
-        return Err("Qoder CLI login cancelled".to_owned());
-    }
-    let env = sanitize_qoder_env(None);
-    let mut cmd = Command::new(bin);
-    cmd.arg("login")
-        .current_dir(std::env::temp_dir())
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to launch qodercli login: {e}"))?;
-
-    let deadline = tokio::time::sleep(LOGIN_TIMEOUT);
-    tokio::pin!(deadline);
-
-    let exit_status = loop {
-        tokio::select! {
-            res = child.wait() => {
-                break res.map_err(|e| format!("qodercli login wait failed: {e}"))?;
-            }
-            _ = &mut deadline => {
-                let _ = child.kill().await;
-                return Err("Qoder CLI login timed out after 5 minutes".to_owned());
-            }
-            changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    let _ = child.kill().await;
-                    return Err("Qoder CLI login cancelled".to_owned());
-                }
-            }
-        }
-    };
-
-    if !exit_status.success() {
-        return Err(format!("qodercli login exited with {exit_status}"));
-    }
-
-    invalidate_qoder_cli_status_cache();
-    let probe_bin = bin.to_path_buf();
-    let mut probe =
-        tokio::task::spawn_blocking(move || probe_qoder_cli_status_sync_with_bin(&probe_bin));
-    let status = tokio::select! {
-        res = &mut probe => {
-            res.map_err(|e| format!("failed checking Qoder status after login: {e}"))??
-        }
-        changed = cancel_rx.changed() => {
-            if changed.is_err() || *cancel_rx.borrow() {
-                return Err("Qoder CLI login cancelled".to_owned());
-            }
-            probe
-                .await
-                .map_err(|e| format!("failed checking Qoder status after login: {e}"))??
-        }
-    };
-    if status.logged_in {
-        return Ok(status);
-    }
-    Err("qodercli login finished, but account is still not logged in".to_owned())
 }
 
 #[cfg(test)]
@@ -388,6 +293,13 @@ mod tests {
     }
 
     #[test]
+    fn parse_status_json_rejects_nonzero_exit_with_error_json() {
+        let out = r#"{"error":"boom"}"#;
+        let err = parse_status_json(out, "", false).expect_err("nonzero exit must fail");
+        assert!(err.contains("boom"), "expected error detail, got: {err}");
+    }
+
+    #[test]
     fn cached_status_respects_invalidation_and_timeout_budget() {
         assert!(STATUS_TIMEOUT >= Duration::from_secs(20));
         assert!(STATUS_CACHE_TTL >= Duration::from_secs(300));
@@ -395,41 +307,4 @@ mod tests {
         assert!(cached_qoder_cli_status().is_none());
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn run_qoder_cli_login_handles_precancel_and_nonzero_exit_without_status_probe() {
-        use std::os::unix::fs::PermissionsExt;
-        static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "slim-qoder-login-test-{}-{}",
-            std::process::id(),
-            NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("fake-qodercli.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nif [ \"$1\" = \"status\" ]; then\n  sleep 30\n  exit 0\nfi\nexit 2\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let (tx_precancel, rx_precancel) = tokio::sync::watch::channel(true);
-        let _ = &tx_precancel;
-        let err = run_qoder_cli_login_with_bin(&script, rx_precancel)
-            .await
-            .unwrap_err();
-        assert!(err.contains("cancelled"), "unexpected error: {err}");
-
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        let _ = &tx;
-        let started = Instant::now();
-        let err = run_qoder_cli_login_with_bin(&script, rx).await.unwrap_err();
-        assert!(err.contains("exited with"), "unexpected error: {err}");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "non-zero login exit must fail fast without probing status"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

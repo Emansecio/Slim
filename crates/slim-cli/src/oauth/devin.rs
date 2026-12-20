@@ -4,12 +4,12 @@ use std::time::Duration;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::Deserialize;
-use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
 use super::browser::{open_async, BrowserLauncher};
-use super::callback::await_callback;
-use super::pkce::generate_pkce;
+use super::callback::{await_callback_listeners, bind_loopback_listeners};
+use super::pkce::{generate_pkce, generate_state};
+use super::token::format_oauth_http_error;
 use super::{
     now_ms, parse_json_response_bounded, OAuthCredential, OAuthEndpoints, OAuthError,
     OAuthProgress,
@@ -33,14 +33,14 @@ pub async fn login(
     cancel: watch::Receiver<bool>,
 ) -> Result<OAuthCredential, OAuthError> {
     let pkce = generate_pkce()?;
-    let state = generate_uuid()?;
-    let listener = match TcpListener::bind(("127.0.0.1", CALLBACK_PORT)).await {
-        Ok(l) => l,
-        Err(_) => TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .map_err(|_| OAuthError::Callback("OAuth callback port is unavailable".into()))?,
+    let state = generate_state()?;
+    let listeners = match bind_loopback_listeners(CALLBACK_PORT).await {
+        Ok(listeners) => listeners,
+        Err(_) => bind_loopback_listeners(0).await?,
     };
-    let port = listener
+    let port = listeners
+        .first()
+        .ok_or_else(|| OAuthError::Callback("OAuth callback port is unavailable".into()))?
         .local_addr()
         .map_err(|_| OAuthError::Callback("OAuth callback port is unavailable".into()))?
         .port();
@@ -60,8 +60,8 @@ pub async fn login(
         user_code: None,
     });
     let _ = open_async(browser, url).await;
-    let code = await_callback(
-        listener,
+    let code = await_callback_listeners(
+        listeners,
         CALLBACK_PATH,
         &state,
         cancel,
@@ -82,10 +82,7 @@ pub async fn login(
         .await
         .map_err(|_| OAuthError::Transport("Devin token exchange failed".into()))?;
     if !response.status().is_success() {
-        return Err(OAuthError::InvalidResponse(format!(
-            "Devin OAuth failed ({})",
-            response.status().as_u16()
-        )));
+        return Err(format_oauth_http_error(response, "Devin OAuth failed").await);
     }
     let token: TokenResponse =
         parse_json_response_bounded(response, "Devin token response is invalid").await?;
@@ -100,23 +97,6 @@ pub async fn login(
         access: token.token,
         account_id: None,
     })
-}
-
-fn generate_uuid() -> Result<String, OAuthError> {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|_| OAuthError::InvalidResponse("secure random generation failed".into()))?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    ))
 }
 
 fn token_expiry_ms(token: &str, now_ms: u64) -> u64 {

@@ -5,6 +5,7 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
 
 use super::browser::{open_async, validate_browser_url, BrowserLauncher};
+use super::token::{format_oauth_http_error, parse_oauth_token_response, TokenParseSpec};
 use super::{
     now_ms, parse_json_response_bounded, wait_cancelled, OAuthCredential, OAuthEndpoints,
     OAuthError, OAuthProgress,
@@ -13,13 +14,6 @@ use super::{
 const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 const SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";
 const EXPIRY_SKEW_MS: u64 = 300_000;
-
-#[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    refresh_token: Option<String>,
-    expires_in: Option<u64>,
-}
 
 pub async fn login(
     client: &reqwest::Client,
@@ -35,10 +29,7 @@ pub async fn login(
         .await
         .map_err(|_| OAuthError::Transport("xAI device authorization failed".into()))?;
     if !response.status().is_success() {
-        return Err(OAuthError::InvalidResponse(format!(
-            "xAI device authorization failed ({})",
-            response.status().as_u16()
-        )));
+        return Err(format_oauth_http_error(response, "xAI device authorization failed").await);
     }
     if *cancel.borrow() {
         return Err(OAuthError::Cancelled);
@@ -51,14 +42,15 @@ pub async fn login(
         validate_browser_url(uri_complete)
             .map_err(|_| OAuthError::InvalidResponse("xAI verification URI is invalid".into()))?;
     }
+    let browser_url = device
+        .verification_uri_complete
+        .clone()
+        .unwrap_or_else(|| device.verification_uri.clone());
     let _ = progress.send(OAuthProgress::AuthUrl {
-        url: device
-            .verification_uri_complete
-            .clone()
-            .unwrap_or_else(|| device.verification_uri.clone()),
+        url: browser_url.clone(),
         user_code: Some(device.user_code.clone()),
     });
-    let _ = open_async(browser, device.verification_uri.clone()).await;
+    let _ = open_async(browser, browser_url).await;
     let deadline = now_ms().saturating_add(device.expires_in.clamp(1, 3600).saturating_mul(1000));
     let mut interval = device.interval.clamp(1, 300);
     let mut consecutive_transient = 0usize;
@@ -160,35 +152,18 @@ async fn parse_token(
     response: reqwest::Response,
     prior_refresh: Option<&str>,
 ) -> Result<OAuthCredential, OAuthError> {
-    if !response.status().is_success() {
-        return Err(OAuthError::InvalidResponse(format!(
-            "xAI OAuth failed ({})",
-            response.status().as_u16()
-        )));
-    }
-    let token: TokenResponse =
-        parse_json_response_bounded(response, "xAI token response is invalid").await?;
-    if token.access_token.trim().is_empty() {
-        return Err(OAuthError::InvalidResponse(
-            "xAI access token is missing".into(),
-        ));
-    }
-    let expires_ms = token
-        .expires_in
-        .unwrap_or(3600)
-        .min(365 * 86_400)
-        .saturating_mul(1000);
-    let skew = EXPIRY_SKEW_MS.min(expires_ms / 10);
-    Ok(OAuthCredential {
-        access: token.access_token,
-        refresh: token
-            .refresh_token
-            .or_else(|| prior_refresh.map(str::to_owned))
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| OAuthError::InvalidResponse("xAI refresh token is missing".into()))?,
-        expires: now_ms().saturating_add(expires_ms).saturating_sub(skew),
-        account_id: None,
-    })
+    parse_oauth_token_response(
+        response,
+        TokenParseSpec {
+            provider_name: "xAI",
+            prior_refresh,
+            default_expires_secs: Some(3600),
+            max_expires_secs: Some(365 * 86_400),
+            expiry_skew_ms: EXPIRY_SKEW_MS,
+            require_non_blank_access: true,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]

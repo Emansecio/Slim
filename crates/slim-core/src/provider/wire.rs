@@ -80,14 +80,25 @@ impl ResponsesWire {
         })
     }
 
+    /// Forks for a `fork_context` subagent, inheriting `conversation_key` so
+    /// Turn 1 hits the parent's prompt cache while per-run turn state stays isolated.
+    pub(super) fn fork_conversation_for_context(&self) -> Option<Self> {
+        let mut parser = self.parser.fork_conversation_for_context()?;
+        parser.clear_session_id();
+        Some(Self {
+            parser,
+            endpoint: self.endpoint.clone(),
+            api_key: self.api_key.clone(),
+            max_output_tokens: self.max_output_tokens,
+            extra_headers: self.extra_headers.clone(),
+            conversation_key: self.conversation_key.clone(),
+            conversation_header: self.conversation_header,
+            store_responses: self.store_responses,
+        })
+    }
+
     pub(super) fn scope_prompt_cache_key(&self, body: &mut Value) {
-        let Some(conversation) = &self.conversation_key else {
-            return;
-        };
-        if let Some(key) = body.get("prompt_cache_key").and_then(Value::as_str) {
-            body["prompt_cache_key"] =
-                Value::String(super::scope_prompt_cache_key_bounded(key, conversation));
-        }
+        super::scope_prompt_cache_key_field(body, self.conversation_key.as_deref());
     }
 
     pub(super) fn set_max_output_tokens(&mut self, max_output_tokens: u32) {
@@ -233,6 +244,14 @@ impl WireAdapter {
         }
     }
 
+    pub(super) fn fork_conversation_for_context(&self) -> Option<Self> {
+        match self {
+            Self::Chat(adapter) => adapter.fork_conversation_for_context().map(Self::Chat),
+            Self::Messages(adapter) => adapter.fork_conversation_for_context().map(Self::Messages),
+            Self::Responses(wire) => wire.fork_conversation_for_context().map(Self::Responses),
+        }
+    }
+
     pub(super) fn capabilities(&self) -> ProviderCapabilities {
         match self {
             Self::Chat(adapter) => adapter.capabilities(),
@@ -367,3 +386,47 @@ impl WireAdapter {
         }
     }
 }
+
+/// Forwards the common `ProviderAdapter` metadata and streaming hooks to a
+/// `WireAdapter` or inner `OpenAiCompatibleAdapter` field.
+macro_rules! delegate_wire_adapter {
+    ($field:ident) => {
+        fn capabilities(&self) -> ProviderCapabilities {
+            self.$field.capabilities()
+        }
+
+        fn closing_tool_choice(&self) -> Option<Value> {
+            self.$field.closing_tool_choice()
+        }
+
+        fn materialize_prompt_cache_intent(&self, body: &mut Value) {
+            self.$field.materialize_prompt_cache_intent(body);
+        }
+
+        fn response_cache_scope_id(&self) -> Option<u64> {
+            self.$field.response_cache_scope_id()
+        }
+
+        fn reasoning_scope_fingerprint(&self) -> u64 {
+            self.$field.reasoning_scope_fingerprint()
+        }
+
+        fn system_prompt_for_budget(&self) -> Option<&str> {
+            self.$field.system_prompt_for_budget()
+        }
+
+        fn sensitive_values(&self) -> Vec<String> {
+            self.$field.sensitive_values()
+        }
+
+        fn parse_event(&self, value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
+            self.$field.parse_event(value)
+        }
+
+        fn parse_hot_event(&self, payload: &str) -> Option<Vec<ProviderEvent>> {
+            self.$field.parse_hot_event(payload)
+        }
+    };
+}
+
+pub(super) use delegate_wire_adapter;

@@ -447,9 +447,11 @@ fn zen_model_with_levels_adjusts_effort_inline_before_sending() {
 
     let effects = reduce(&mut state, Action::Key(enter()));
 
-    assert!(effects.contains(&Effect::Send(UiCommand::SetZenModel {
+    assert!(effects.contains(&Effect::Send(UiCommand::SetModel {
+        provider: LoginProvider::OpenCodeZen,
         model: "muse-spark-1.3-contributor-free".into(),
-        effort: ReasoningEffort::XHigh,
+        effort: Some(ReasoningEffort::XHigh),
+        fast: false,
     })));
     assert!(state.model_overlay.is_none());
 }
@@ -465,9 +467,11 @@ fn zen_model_without_levels_skips_the_effort_step() {
 
     assert!(state.effort_overlay.is_none(), "no step without levels");
     assert!(state.model_overlay.is_none(), "selection closes the picker");
-    assert!(effects.contains(&Effect::Send(UiCommand::SetZenModel {
+    assert!(effects.contains(&Effect::Send(UiCommand::SetModel {
+        provider: LoginProvider::OpenCodeZen,
         model: "big-pickle".into(),
-        effort: ReasoningEffort::High,
+        effort: Some(ReasoningEffort::High),
+        fast: false,
     })));
 }
 
@@ -481,9 +485,11 @@ fn textual_model_command_selects_clinepass_model() {
     state.composer.insert_text("/model cline-pass/kimi-k3");
     let effects = reduce(&mut state, Action::Key(enter()));
     assert!(
-        effects.contains(&Effect::Send(UiCommand::SetClinePassModel {
+        effects.contains(&Effect::Send(UiCommand::SetModel {
+            provider: LoginProvider::ClinePass,
             model: "cline-pass/kimi-k3".into(),
-            effort: ReasoningEffort::High,
+            effort: Some(ReasoningEffort::High),
+            fast: false,
         }))
     );
 }
@@ -496,9 +502,11 @@ fn textual_model_command_rejects_unknown_clinepass_model_and_preserves_draft() {
     state.composer.insert_text("/model not-a-model");
     let effects = reduce(&mut state, Action::Key(enter()));
     assert!(
-        !effects.contains(&Effect::Send(UiCommand::SetClinePassModel {
+        !effects.contains(&Effect::Send(UiCommand::SetModel {
+            provider: LoginProvider::ClinePass,
             model: "not-a-model".into(),
-            effort: ReasoningEffort::High,
+            effort: Some(ReasoningEffort::High),
+            fast: false,
         }))
     );
     assert!(effects.contains(&Effect::RequestRender));
@@ -588,9 +596,11 @@ fn textual_model_command_selects_open_design_model() {
     );
     let effects = reduce(&mut state, Action::Key(enter()));
     assert!(
-        effects.contains(&Effect::Send(UiCommand::SetOpenDesignModel {
+        effects.contains(&Effect::Send(UiCommand::SetModel {
+            provider: LoginProvider::OpenDesign,
             model: "deepseek-v4.1-flash".into(),
-            effort: ReasoningEffort::Max,
+            effort: Some(ReasoningEffort::Max),
+            fast: false,
         }))
     );
 }
@@ -670,16 +680,11 @@ fn gateway_picker_preserves_effort_and_escape_discards_inline_choice() {
             _ => false,
         });
         let effects = reduce(&mut state, Action::Key(enter()));
-        let command = if provider == LoginProvider::ClinePass {
-            UiCommand::SetClinePassModel {
-                model: id.into(),
-                effort: ReasoningEffort::Max,
-            }
-        } else {
-            UiCommand::SetCommandCodeModel {
-                model: id.into(),
-                effort: ReasoningEffort::Max,
-            }
+        let command = UiCommand::SetModel {
+            provider,
+            model: id.into(),
+            effort: Some(ReasoningEffort::Max),
+            fast: false,
         };
         assert!(effects.contains(&Effect::Send(command)));
     }
@@ -698,9 +703,11 @@ fn textual_xai_selection_uses_model_specific_effort() {
     assert_eq!(overlay.effort(), ReasoningEffort::Low);
     assert!(overlay.levels().contains(&ReasoningEffort::XHigh));
     let effects = reduce(&mut state, Action::Key(enter()));
-    assert!(effects.contains(&Effect::Send(UiCommand::SetXaiModel {
+    assert!(effects.contains(&Effect::Send(UiCommand::SetModel {
+        provider: LoginProvider::Xai,
         model: "grok-4.6".into(),
-        effort: ReasoningEffort::Low,
+        effort: Some(ReasoningEffort::Low),
+        fast: false,
     })));
 }
 
@@ -751,7 +758,9 @@ fn ctrl_l_opens_model_overlay() {
         state.model_overlay.is_some(),
         "Ctrl+L must open the model overlay"
     );
-    assert!(effects.contains(&Effect::Send(UiCommand::RefreshOpenCodeModels)));
+    assert!(effects.contains(&Effect::Send(UiCommand::RefreshModels {
+        provider: LoginProvider::OpenCodeGo,
+    })));
 }
 
 #[test]
@@ -785,8 +794,9 @@ fn model_command_confirms_model_and_effort_together() {
     );
     let effects = reduce(&mut state, Action::Key(enter()));
     assert!(effects.contains(&Effect::Send(UiCommand::SetModel {
+        provider: LoginProvider::OpenAiCodex,
         model: ModelAlias::Terra.id().into(),
-        effort: ReasoningEffort::High,
+        effort: Some(ReasoningEffort::High),
         fast: false,
     })));
 }
@@ -1047,7 +1057,7 @@ fn login_providers_esc_closes_overlay() {
 }
 
 #[test]
-fn ctrl_c_on_model_overlay_still_exits_when_idle() {
+fn ctrl_c_on_model_overlay_closes_overlay_before_exiting() {
     let mut state = AppState::new();
     state.authenticated = true;
     state.auth_provider = Some(LoginProvider::OpenAiCodex);
@@ -1055,12 +1065,13 @@ fn ctrl_c_on_model_overlay_still_exits_when_idle() {
     reduce(&mut state, Action::Key(enter()));
     assert!(state.model_overlay.is_some());
     let effects = reduce(&mut state, Action::Key(ctrl_c()));
-    assert!(state.shutdown);
-    assert!(effects.contains(&Effect::Send(UiCommand::Shutdown)));
+    assert!(state.model_overlay.is_none());
+    assert!(!state.shutdown);
+    assert!(!effects.contains(&Effect::Send(UiCommand::Shutdown)));
 }
 
 #[test]
-fn ctrl_c_on_palette_still_exits_when_idle() {
+fn ctrl_c_on_palette_closes_palette_before_exiting() {
     let mut state = AppState::new();
     reduce(
         &mut state,
@@ -1068,8 +1079,24 @@ fn ctrl_c_on_palette_still_exits_when_idle() {
     );
     assert!(state.palette_query.is_some());
     let effects = reduce(&mut state, Action::Key(ctrl_c()));
-    assert!(state.shutdown);
-    assert!(effects.contains(&Effect::Send(UiCommand::Shutdown)));
+    assert!(state.palette_query.is_none());
+    assert!(!state.shutdown);
+    assert!(!effects.contains(&Effect::Send(UiCommand::Shutdown)));
+}
+
+#[test]
+fn paste_targets_active_search_and_filter_overlays() {
+    let mut state = AppState::new();
+    state.search = Some(crate::inspector::SearchState::default());
+    reduce(&mut state, Action::Paste("err\nline".into()));
+    assert_eq!(state.search.as_ref().unwrap().query, "err line");
+    assert!(state.composer.is_empty());
+
+    state.search = None;
+    state.palette_query = Some(String::new());
+    reduce(&mut state, Action::Paste("res\nume".into()));
+    assert_eq!(state.palette_query.as_deref(), Some("res ume"));
+    assert!(state.composer.is_empty());
 }
 
 #[test]
@@ -1137,10 +1164,6 @@ fn model_picker_survives_an_empty_result() {
     assert!(!effects.iter().any(|effect| matches!(
         effect,
         Effect::Send(UiCommand::SetModel { .. })
-            | Effect::Send(UiCommand::SetOpenCodeModel { .. })
-            | Effect::Send(UiCommand::SetZenModel { .. })
-            | Effect::Send(UiCommand::SetClinePassModel { .. })
-            | Effect::Send(UiCommand::SetCommandCodeModel { .. })
     )));
 
     // Esc still leaves: the interface never sticks.
@@ -1284,8 +1307,9 @@ fn mode_command_via_alias_sends_set_model() {
     state.composer.insert_text("/model luna");
     let effects = reduce(&mut state, Action::Key(enter()));
     assert!(effects.contains(&Effect::Send(UiCommand::SetModel {
+        provider: LoginProvider::OpenAiCodex,
         model: ModelAlias::Luna.id().into(),
-        effort: ReasoningEffort::High,
+        effort: Some(ReasoningEffort::High),
         fast: false,
     })));
     assert!(state.composer.payload().is_empty());
@@ -2100,4 +2124,153 @@ fn approval_decision_waits_until_runtime_marks_content_accessible() {
     assert!(approved
         .iter()
         .any(|effect| matches!(effect, Effect::Send(UiCommand::Approve { request_id: id }) if id == &request_id)));
+}
+
+#[test]
+fn login_and_model_overlays_expose_antigravity_qoder_and_vertex() {
+    use crate::api::CatalogSource;
+
+    let mut state = AppState::new();
+    for (selected, expected) in [
+        (9, LoginProvider::AntigravityCli),
+        (10, LoginProvider::QoderCli),
+        (11, LoginProvider::GoogleVertex),
+    ] {
+        state.login_overlay = Some(crate::app::LoginOverlay {
+            selected,
+            ..Default::default()
+        });
+        assert_eq!(state.login_overlay.as_ref().unwrap().provider(), expected);
+    }
+
+    // Pressing Enter on Google Vertex AI opens the key/ADC prompt and accepts empty Enter.
+    let open_key = reduce(&mut state, Action::Key(enter()));
+    assert!(open_key.iter().all(|e| !matches!(e, Effect::Send(_))));
+    assert!(matches!(
+        state.login_overlay.as_ref().unwrap().stage,
+        crate::app::LoginStage::ApiKey(_)
+    ));
+    let submit_empty = reduce(&mut state, Action::Key(enter()));
+    assert!(submit_empty.iter().any(|e| matches!(
+        e,
+        Effect::Send(UiCommand::SaveApiKey {
+            provider: LoginProvider::GoogleVertex,
+            ..
+        })
+    )));
+
+    // `/login <alias>` shortcuts jump straight to each provider.
+    for (cmd, expected) in [
+        ("/login antigravity", LoginProvider::AntigravityCli),
+        ("/login qoder", LoginProvider::QoderCli),
+        ("/login vertex", LoginProvider::GoogleVertex),
+    ] {
+        let mut s = AppState::new();
+        s.composer.insert_text(cmd);
+        reduce(&mut s, Action::Key(enter()));
+        assert_eq!(
+            s.login_overlay.as_ref().expect(cmd).provider(),
+            expected,
+            "{cmd}"
+        );
+    }
+
+    // Catalog events update groups 7, 8, and 9 in ModelCatalogs.
+    let sample = |id: &str| OpenCodeModelView {
+        id: id.into(),
+        name: id.into(),
+        context_window_tokens: 128_000,
+        max_output_tokens: 8_192,
+        reasoning_levels: vec![ReasoningEffort::Low, ReasoningEffort::High],
+        accepts_images: true,
+    };
+    state.apply_event(UiEvent::AntigravityCatalogLoaded {
+        models: vec![sample("agy-test")],
+        source: CatalogSource::Fallback,
+    });
+    state.apply_event(UiEvent::QoderCatalogLoaded {
+        models: vec![sample("qoder-test")],
+        source: CatalogSource::Fallback,
+    });
+    state.apply_event(UiEvent::VertexCatalogLoaded {
+        models: vec![sample("gemini-4-neon")],
+        source: CatalogSource::Fallback,
+    });
+    let groups = state.model_catalogs().groups();
+    assert_eq!(groups[7][0].id, "agy-test");
+    assert_eq!(groups[8][0].id, "qoder-test");
+    assert_eq!(groups[9][0].id, "gemini-4-neon");
+}
+
+#[test]
+fn antigravity_manual_code_login_flow_pastes_submits_and_cancels() {
+    let mut state = AppState::new();
+    state.login_overlay = Some(crate::app::LoginOverlay {
+        selected: 9,
+        ..Default::default()
+    });
+    let start = reduce(&mut state, Action::Key(enter()));
+    assert!(start.iter().any(|e| matches!(
+        e,
+        Effect::Send(UiCommand::StartLogin(LoginProvider::AntigravityCli))
+    )));
+
+    state.apply_event(UiEvent::LoginUrl {
+        url: "https://accounts.google.com/o/oauth2/auth?x=1"
+            .to_owned()
+            .into(),
+        user_code: Some("__MANUAL_CODE__".to_owned().into()),
+    });
+    let overlay = state.login_overlay.as_ref().unwrap();
+    assert!(!overlay.in_progress);
+    assert!(overlay.user_code.is_none());
+    assert!(matches!(overlay.stage, LoginStage::ManualCode(_)));
+
+    let _ = reduce(&mut state, Action::Paste(" 4/0test-code \n".into()));
+    match &state.login_overlay.as_ref().unwrap().stage {
+        LoginStage::ManualCode(code) => assert_eq!(code.expose(), "4/0test-code"),
+        other => panic!("expected ManualCode stage, got {other:?}"),
+    }
+
+    let submit = reduce(&mut state, Action::Key(enter()));
+    assert!(state.login_overlay.as_ref().unwrap().in_progress);
+    assert!(submit.iter().any(|e| matches!(
+        e,
+        Effect::Send(UiCommand::SubmitLoginCode { code }) if code.expose() == "4/0test-code"
+    )));
+
+    // Esc from ManualCode sends CancelLogin and closes the overlay.
+    let mut cancel_state = AppState::new();
+    cancel_state.login_overlay = Some(crate::app::LoginOverlay {
+        selected: 9,
+        stage: LoginStage::ManualCode(Default::default()),
+        in_progress: false,
+        ..Default::default()
+    });
+    let cancel_effects = reduce(
+        &mut cancel_state,
+        Action::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+    );
+    assert!(cancel_state.login_overlay.is_none());
+    assert!(cancel_effects
+        .iter()
+        .any(|e| matches!(e, Effect::Send(UiCommand::CancelLogin))));
+
+    // LoginFailed from ManualCode returns cleanly to Providers.
+    let mut fail_state = AppState::new();
+    fail_state.login_overlay = Some(crate::app::LoginOverlay {
+        selected: 9,
+        stage: LoginStage::ManualCode(Default::default()),
+        auth_url: Some("https://accounts.google.com/o/oauth2/auth".to_owned().into()),
+        in_progress: true,
+        ..Default::default()
+    });
+    fail_state.apply_event(UiEvent::LoginFailed {
+        message: "invalid code".into(),
+    });
+    let failed = fail_state.login_overlay.as_ref().unwrap();
+    assert!(!failed.in_progress);
+    assert!(failed.auth_url.is_none());
+    assert!(failed.user_code.is_none());
+    assert!(matches!(failed.stage, LoginStage::Providers));
 }

@@ -14,7 +14,7 @@ use slim_core::mcp::{
 use slim_tui::api::{UiCommand, UiEvent};
 
 use super::{mcp_server_views, mcp_workspace, redact_mcp_text, reload_mcp, EventSink, TuiStartup};
-use crate::config::{self, FileMcpServerConfig};
+use crate::config::{self, McpConfigLayer};
 
 /// How long the startup notice waits for background connections to settle
 /// before listing what already failed.
@@ -34,28 +34,28 @@ fn publish(manager: &McpManager, seen_revision: &AtomicU64, sink: &EventSink) {
     });
 }
 
-/// The config file that defines `name`: the workspace's project file when it
-/// does, else the global one. Returns the path and how to name it to the
-/// user.
-fn defining_file(workspace: &Path, name: &str) -> Result<(PathBuf, &'static str), String> {
-    defining_file_in(workspace, config::global_config_path(), name)
-}
-
 fn defining_file_in(
     workspace: &Path,
     global: Option<PathBuf>,
     name: &str,
-) -> Result<(PathBuf, &'static str), String> {
-    let project = config::project_config_path(workspace);
-    if config::mcp_server_defined_in(&project, name)? {
-        return Ok((project, "slim.toml do projeto"));
-    }
-    if let Some(global) = global {
-        if config::mcp_server_defined_in(&global, name)? {
-            return Ok((global, "slim.toml global"));
+) -> Result<(McpConfigLayer, PathBuf, &'static str), String> {
+    match config::defining_mcp_file(workspace, global.as_deref(), name)? {
+        Some((layer, path)) => {
+            let label = match layer {
+                McpConfigLayer::Project => "slim.toml do projeto",
+                McpConfigLayer::Global => "slim.toml global",
+            };
+            Ok((layer, path, label))
         }
+        None => Err("não está definido em nenhum slim.toml (nada a gravar)".into()),
     }
-    Err("não está definido em nenhum slim.toml (nada a gravar)".into())
+}
+
+fn defining_file(
+    workspace: &Path,
+    name: &str,
+) -> Result<(McpConfigLayer, PathBuf, &'static str), String> {
+    defining_file_in(workspace, config::global_config_path(), name)
 }
 
 /// What a run in progress answers to `/mcp` actions that change servers.
@@ -98,25 +98,18 @@ pub(super) async fn set_enabled(
     name: &str,
     enabled: bool,
 ) {
+    let name_owned = name.to_owned();
     let workspace = mcp_workspace(startup);
     let verb = if enabled { "ativado" } else { "desativado" };
-    let message = match defining_file(&workspace, name).and_then(|(path, layer)| {
-        // A project entry that only disables a global server is lifted by
-        // deleting it: `enabled = true` would make it a project definition
-        // that needs the workspace to be trusted.
-        if enabled
-            && path == config::project_config_path(&workspace)
-            && config::clear_mcp_disable_override_to(&path, name)?
-        {
-            return Ok(layer);
-        }
-        let update = FileMcpServerConfig {
-            enabled: Some(enabled),
-            ..FileMcpServerConfig::default()
-        };
-        config::upsert_mcp_server_to(&path, name, &update).map(|()| layer)
-    }) {
-        Ok(layer) => match reload_mcp(startup, mcp_manager).await {
+    let message = match tokio::task::spawn_blocking(move || {
+        defining_file(&workspace, &name_owned).and_then(|(config_layer, path, label)| {
+            config::write_mcp_server_enabled(config_layer, &path, &name_owned, enabled)
+                .map(|_| label)
+        })
+    })
+    .await
+    {
+        Ok(Ok(layer)) => match reload_mcp(startup, mcp_manager).await {
             Ok(load) => {
                 let mut message = format!("mcp {name}: {verb} (gravado no {layer})");
                 if enabled && load.untrusted.contains(&name.to_owned()) && !load.denied {
@@ -128,7 +121,8 @@ pub(super) async fn set_enabled(
                 "mcp {name}: {verb} no {layer}, mas recarregar a configuração falhou: {error}"
             ),
         },
-        Err(error) => format!("mcp {name}: {error}"),
+        Ok(Err(error)) => format!("mcp {name}: {error}"),
+        Err(error) => format!("mcp {name}: falha ao gravar configuração: {error}"),
     };
     if let Some(manager) = mcp_manager.as_ref() {
         publish(manager, seen_revision, sink);

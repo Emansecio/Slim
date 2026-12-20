@@ -26,6 +26,7 @@ momento em que foram produzidos.
 ## Validação e estudos
 
 - [Sugestões do Pi para o Slim (2026-09-22)](../analysis_outputs/2026-09-22-SUGESTOES-PI-PARA-SLIM.md): propostas por prioridade e riscos.
+- [`QUICK-WINS-NATIVOS-PERF-TOKENS.md`](QUICK-WINS-NATIVOS-PERF-TOKENS.md): 10 quick wins nativos (agnósticos a provedor/modelo) para performance e economia de tokens.
 - [`../tests/README.md`](../tests/README.md): seleção de testes, limites de carga e timings locais.
 - [`VALIDACAO-VIABILIDADE-RATATUI-GROK-BUILD.md`](VALIDACAO-VIABILIDADE-RATATUI-GROK-BUILD.md): POCs e viabilidade.
 - [`INSIGHTS-MINI-SWE-AGENT-GROK-BUILD.md`](INSIGHTS-MINI-SWE-AGENT-GROK-BUILD.md): estudo histórico.

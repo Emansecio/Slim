@@ -4,7 +4,7 @@
 //! pass that warms the trigram index (or incrementally from FSEvents / local
 //! writes), and persisted atomically to `~/.slim/cache/graphs/<hex>.v1.bin`.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -15,8 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::trigram::{cache_subdir_path, is_binary_bytes, MAX_INDEXED_FILE_BYTES};
 use crate::tools::outline::{extract_outline_lines, OutlineLang};
 
-const GRAPH_MAGIC: &[u8; 8] = b"SLIMGRP1";
-const MAX_CALLEES_PER_SYMBOL: usize = 48;
+const GRAPH_MAGIC: &[u8; 8] = b"SLIMGRP2";
 const MAX_GRAPH_NODES: usize = 12_000;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -39,27 +38,6 @@ pub struct FileGraphNode {
     pub is_test_file: bool,
     pub symbols: Vec<GraphSymbol>,
     pub raw_imports: Vec<String>,
-    pub calls_by_symbol: Vec<Vec<String>>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct GraphEdgeHit {
-    pub rel_path: String,
-    pub symbol: String,
-    pub kind: String,
-    pub start_line: usize,
-    pub end_line: usize,
-    pub exported: bool,
-    pub is_test: bool,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ImpactReport {
-    pub target: String,
-    pub definitions: Vec<GraphEdgeHit>,
-    pub importers: Vec<String>,
-    pub callers: Vec<GraphEdgeHit>,
-    pub tests_covering: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,13 +48,11 @@ struct GraphSnapshotDisk {
 #[derive(Debug, Default)]
 pub struct SemanticGraph {
     nodes: HashMap<String, FileGraphNode>,
-    symbol_index: HashMap<String, Vec<(String, usize)>>,
     symbol_lower_index: HashMap<String, Vec<(String, usize)>>,
     importers_index: HashMap<String, Vec<String>>,
     importers_outgoing: HashMap<String, Vec<String>>,
     by_stem: HashMap<String, Vec<String>>,
     by_index_dir: HashMap<String, Vec<String>>,
-    callers_index: HashMap<String, Vec<(String, usize)>>,
     test_files: HashSet<String>,
     node_search_meta: HashMap<String, (String, String)>,
     total_symbols: usize,
@@ -270,180 +246,7 @@ impl SemanticGraph {
         true
     }
 
-    pub fn definitions(&self, symbol: &str, limit: usize) -> Vec<GraphEdgeHit> {
-        let query = symbol.trim();
-        if query.is_empty() || limit == 0 {
-            return Vec::new();
-        }
-        let mut hits = Vec::new();
-        if let Some(entries) = self.symbol_index.get(query) {
-            self.push_symbol_hits(entries, &mut hits);
-        }
-        if hits.is_empty() {
-            let lower = query.to_ascii_lowercase();
-            if let Some(entries) = self.symbol_lower_index.get(&lower) {
-                self.push_symbol_hits(entries, &mut hits);
-            }
-        }
-        hits.sort_by(|a, b| {
-            b.exported
-                .cmp(&a.exported)
-                .then_with(|| a.is_test.cmp(&b.is_test))
-                .then_with(|| a.rel_path.cmp(&b.rel_path))
-                .then_with(|| a.start_line.cmp(&b.start_line))
-        });
-        hits.truncate(limit);
-        hits
-    }
-
-    pub fn file_symbols(&self, rel_path: &str) -> Vec<GraphSymbol> {
-        self.nodes
-            .get(rel_path)
-            .map(|n| n.symbols.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn imports_and_importers(&self, rel_path: &str) -> (Vec<String>, Vec<String>) {
-        let imports = self
-            .nodes
-            .get(rel_path)
-            .map(|n| n.raw_imports.clone())
-            .unwrap_or_default();
-        let importers = self
-            .importers_index
-            .get(rel_path)
-            .cloned()
-            .unwrap_or_default();
-        (imports, importers)
-    }
-
-    pub fn callers(&self, symbol: &str, limit: usize) -> Vec<GraphEdgeHit> {
-        let query = symbol.trim();
-        if query.is_empty() || limit == 0 {
-            return Vec::new();
-        }
-        let short = query.rsplit("::").next().unwrap_or(query);
-        let short = short.rsplit('.').next().unwrap_or(short);
-
-        // Identify defining files so we can prioritize callers that also import them.
-        let mut defining_importers: HashSet<&str> = HashSet::new();
-        if let Some(defs) = self.symbol_index.get(short) {
-            for (def_rel, _) in defs {
-                if let Some(imps) = self.importers_index.get(def_rel) {
-                    for imp in imps {
-                        defining_importers.insert(imp.as_str());
-                    }
-                }
-            }
-        }
-
-        let Some(entries) = self.callers_index.get(short) else {
-            return Vec::new();
-        };
-        let mut ranked: Vec<(bool, GraphEdgeHit)> = Vec::with_capacity(entries.len());
-        let mut seen: HashSet<(&str, usize)> = HashSet::new();
-        for (rel, sym_idx) in entries {
-            if !seen.insert((rel.as_str(), *sym_idx)) {
-                continue;
-            }
-            let Some(node) = self.nodes.get(rel) else {
-                continue;
-            };
-            let Some(sym) = node.symbols.get(*sym_idx) else {
-                continue;
-            };
-            let imports_def = defining_importers.contains(rel.as_str());
-            ranked.push((
-                imports_def,
-                GraphEdgeHit {
-                    rel_path: rel.clone(),
-                    symbol: sym.qualified.clone(),
-                    kind: sym.kind.clone(),
-                    start_line: sym.start_line,
-                    end_line: sym.end_line,
-                    exported: sym.exported,
-                    is_test: sym.is_test,
-                },
-            ));
-        }
-        ranked.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.is_test.cmp(&b.1.is_test))
-                .then_with(|| a.1.rel_path.cmp(&b.1.rel_path))
-                .then_with(|| a.1.start_line.cmp(&b.1.start_line))
-        });
-        ranked.into_iter().take(limit).map(|(_, hit)| hit).collect()
-    }
-
-    pub fn callees(&self, rel_path: &str, symbol: &str, limit: usize) -> Vec<GraphEdgeHit> {
-        let Some(node) = self.nodes.get(rel_path) else {
-            return Vec::new();
-        };
-        let query = symbol.trim();
-        let sym_idx = node
-            .symbols
-            .iter()
-            .position(|s| s.qualified == query || s.name == query)
-            .or_else(|| {
-                let lower = query.to_ascii_lowercase();
-                node.symbols
-                    .iter()
-                    .position(|s| s.name.to_ascii_lowercase() == lower)
-            });
-        let Some(sym_idx) = sym_idx else {
-            return Vec::new();
-        };
-        let Some(callees) = node.calls_by_symbol.get(sym_idx) else {
-            return Vec::new();
-        };
-
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for callee in callees {
-            let mut resolved = false;
-            if let Some(defs) = self.symbol_index.get(callee) {
-                for (def_rel, def_idx) in defs {
-                    if let Some(def_node) = self.nodes.get(def_rel) {
-                        if let Some(sym) = def_node.symbols.get(*def_idx) {
-                            let key = (def_rel.clone(), sym.start_line);
-                            if seen.insert(key) {
-                                out.push(GraphEdgeHit {
-                                    rel_path: def_rel.clone(),
-                                    symbol: sym.qualified.clone(),
-                                    kind: sym.kind.clone(),
-                                    start_line: sym.start_line,
-                                    end_line: sym.end_line,
-                                    exported: sym.exported,
-                                    is_test: sym.is_test,
-                                });
-                                resolved = true;
-                            }
-                        }
-                    }
-                    if out.len() >= limit {
-                        return out;
-                    }
-                }
-            }
-            if !resolved && seen.insert((String::new(), out.len() + 100_000)) {
-                out.push(GraphEdgeHit {
-                    rel_path: String::new(),
-                    symbol: callee.clone(),
-                    kind: "call".to_owned(),
-                    start_line: 0,
-                    end_line: 0,
-                    exported: false,
-                    is_test: false,
-                });
-                if out.len() >= limit {
-                    return out;
-                }
-            }
-        }
-        out
-    }
-
-    pub fn tests_covering(&self, rel_path: &str, limit: usize) -> Vec<String> {
+    fn tests_covering(&self, rel_path: &str, limit: usize) -> Vec<String> {
         if limit == 0 {
             return Vec::new();
         }
@@ -470,124 +273,8 @@ impl SemanticGraph {
                     }
                 }
             }
-            for sym in &node.symbols {
-                if !sym.exported || sym.is_test {
-                    continue;
-                }
-                if let Some(callers) = self.callers_index.get(&sym.name) {
-                    for (caller_rel, caller_idx) in callers {
-                        if let Some(caller_node) = self.nodes.get(caller_rel) {
-                            let is_test = caller_node.is_test_file
-                                || caller_node
-                                    .symbols
-                                    .get(*caller_idx)
-                                    .is_some_and(|s| s.is_test);
-                            if is_test {
-                                tests.insert(caller_rel.clone());
-                            }
-                        }
-                    }
-                }
-            }
         }
         tests.into_iter().take(limit).collect()
-    }
-
-    pub fn impact(&self, target: &str, depth: usize, limit: usize) -> ImpactReport {
-        let depth = depth.clamp(1, 2);
-        let target_trimmed = target.trim();
-        let mut report = ImpactReport {
-            target: target_trimmed.to_owned(),
-            ..ImpactReport::default()
-        };
-        if target_trimmed.is_empty() || limit == 0 {
-            return report;
-        }
-
-        let mut seed_files: Vec<String> = Vec::new();
-        let mut seed_symbols: Vec<String> = Vec::new();
-
-        if self.nodes.contains_key(target_trimmed) {
-            seed_files.push(target_trimmed.to_owned());
-            if let Some(node) = self.nodes.get(target_trimmed) {
-                for sym in node.symbols.iter().filter(|s| s.exported && !s.is_test).take(8) {
-                    seed_symbols.push(sym.name.clone());
-                    report.definitions.push(GraphEdgeHit {
-                        rel_path: target_trimmed.to_owned(),
-                        symbol: sym.qualified.clone(),
-                        kind: sym.kind.clone(),
-                        start_line: sym.start_line,
-                        end_line: sym.end_line,
-                        exported: sym.exported,
-                        is_test: sym.is_test,
-                    });
-                }
-            }
-        } else {
-            let defs = self.definitions(target_trimmed, limit);
-            for d in &defs {
-                if !seed_files.contains(&d.rel_path) {
-                    seed_files.push(d.rel_path.clone());
-                }
-            }
-            seed_symbols.push(target_trimmed.to_owned());
-            report.definitions = defs;
-        }
-
-        // BFS over importers up to `depth` hops.
-        let mut visited_files: HashSet<String> = seed_files.iter().cloned().collect();
-        let mut queue: VecDeque<(String, usize)> =
-            seed_files.iter().cloned().map(|f| (f, 0)).collect();
-        let mut importers_out = Vec::new();
-        let mut tests_set: BTreeSet<String> = BTreeSet::new();
-        for f in &seed_files {
-            for t in self.tests_covering(f, limit) {
-                tests_set.insert(t);
-            }
-        }
-        while let Some((file, d)) = queue.pop_front() {
-            if d >= depth {
-                continue;
-            }
-            if let Some(imps) = self.importers_index.get(&file) {
-                for imp in imps {
-                    if visited_files.insert(imp.clone()) {
-                        if self.nodes.get(imp).is_some_and(|n| n.is_test_file) {
-                            tests_set.insert(imp.clone());
-                        } else if importers_out.len() < limit {
-                            importers_out.push(imp.clone());
-                        }
-                        if d + 1 < depth {
-                            queue.push_back((imp.clone(), d + 1));
-                        }
-                    }
-                }
-            }
-        }
-        report.importers = importers_out;
-
-        let mut callers_out = Vec::new();
-        let mut seen_callers = HashSet::new();
-        for sym in seed_symbols {
-            for hit in self.callers(&sym, limit) {
-                if hit.is_test {
-                    tests_set.insert(hit.rel_path.clone());
-                    continue;
-                }
-                if seen_callers.insert((hit.rel_path.clone(), hit.start_line)) {
-                    callers_out.push(hit);
-                    if callers_out.len() >= limit {
-                        break;
-                    }
-                }
-            }
-            if callers_out.len() >= limit {
-                break;
-            }
-        }
-        report.callers = callers_out;
-        report.tests_covering = tests_set.into_iter().take(limit).collect();
-        report
     }
 
     /// Generates a compact, strictly budgeted Query-Aware Context Hint for Turn 1.
@@ -869,24 +556,6 @@ impl SemanticGraph {
         Ok(graph)
     }
 
-    fn push_symbol_hits(&self, entries: &[(String, usize)], hits: &mut Vec<GraphEdgeHit>) {
-        for (rel, sym_idx) in entries {
-            if let Some(node) = self.nodes.get(rel) {
-                if let Some(sym) = node.symbols.get(*sym_idx) {
-                    hits.push(GraphEdgeHit {
-                        rel_path: rel.clone(),
-                        symbol: sym.qualified.clone(),
-                        kind: sym.kind.clone(),
-                        start_line: sym.start_line,
-                        end_line: sym.end_line,
-                        exported: sym.exported,
-                        is_test: sym.is_test,
-                    });
-                }
-            }
-        }
-    }
-
     fn add_to_indexes(&mut self, node: &FileGraphNode) {
         let rel = &node.rel_path;
         let stem_lower = Path::new(rel)
@@ -905,31 +574,15 @@ impl SemanticGraph {
             if sym.kind == "impl" {
                 continue;
             }
-            self.symbol_index
-                .entry(sym.name.clone())
-                .or_default()
-                .push((rel.clone(), idx));
             self.symbol_lower_index
                 .entry(sym.name.to_ascii_lowercase())
                 .or_default()
                 .push((rel.clone(), idx));
             if sym.qualified != sym.name {
-                self.symbol_index
-                    .entry(sym.qualified.clone())
-                    .or_default()
-                    .push((rel.clone(), idx));
                 self.symbol_lower_index
                     .entry(sym.qualified.to_ascii_lowercase())
                     .or_default()
                     .push((rel.clone(), idx));
-            }
-            if let Some(calls) = node.calls_by_symbol.get(idx) {
-                for callee in calls {
-                    self.callers_index
-                        .entry(callee.clone())
-                        .or_default()
-                        .push((rel.clone(), idx));
-                }
             }
         }
     }
@@ -944,24 +597,17 @@ impl SemanticGraph {
             if sym.kind == "impl" {
                 continue;
             }
-            prune_rel_entries(&mut self.symbol_index, &sym.name, rel_path);
             prune_rel_entries(
                 &mut self.symbol_lower_index,
                 &sym.name.to_ascii_lowercase(),
                 rel_path,
             );
             if sym.qualified != sym.name {
-                prune_rel_entries(&mut self.symbol_index, &sym.qualified, rel_path);
                 prune_rel_entries(
                     &mut self.symbol_lower_index,
                     &sym.qualified.to_ascii_lowercase(),
                     rel_path,
                 );
-            }
-        }
-        for calls in &old.calls_by_symbol {
-            for callee in calls {
-                prune_rel_entries(&mut self.callers_index, callee, rel_path);
             }
         }
     }
@@ -1134,7 +780,7 @@ fn graph_snapshot_path_for(canonical_root: &Path) -> io::Result<PathBuf> {
 fn matches_test_stem(cand_rel: &str, stem: &str) -> bool {
     for suffix in ["_test", ".test", ".spec"] {
         if let Some(pos) = cand_rel.find(suffix) {
-            if pos >= stem.len() && &cand_rel[pos - stem.len()..pos] == stem {
+            if cand_rel[..pos].ends_with(stem) {
                 return true;
             }
         }
@@ -1250,7 +896,6 @@ fn parse_file_node(
     };
 
     let mut symbols = Vec::with_capacity(outline.len());
-    let mut calls_by_symbol = Vec::with_capacity(outline.len());
 
     // Stack of (container_name, end_line) to construct qualified names.
     let mut parents: Vec<(String, usize)> = Vec::new();
@@ -1293,14 +938,6 @@ fn parse_file_node(
             || has_test_marker(lang, &lines, sym.start_line, &sym.name);
         let exported = !is_test && is_symbol_exported(lang, &sym.signature, &sym.name, rel_path);
 
-        let calls = if matches!(sym.kind, "fn" | "method") {
-            let start_idx = sym.start_line.saturating_sub(1);
-            let end_idx = sym.end_line.min(lines.len());
-            extract_calls(&lines[start_idx..end_idx], &sym.name)
-        } else {
-            Vec::new()
-        };
-
         symbols.push(GraphSymbol {
             kind: sym.kind.to_owned(),
             name: sym.name.clone(),
@@ -1310,7 +947,6 @@ fn parse_file_node(
             exported,
             is_test,
         });
-        calls_by_symbol.push(calls);
 
         if !container_name.is_empty() {
             parents.push((container_name, sym.end_line));
@@ -1325,7 +961,6 @@ fn parse_file_node(
         is_test_file,
         symbols,
         raw_imports,
-        calls_by_symbol,
     })
 }
 
@@ -1463,127 +1098,6 @@ fn extract_imports(lang: OutlineLang, lines: &[&str]) -> Vec<String> {
     out
 }
 
-fn is_noisy_ident(ident: &str) -> bool {
-    matches!(
-        ident,
-        "if" | "for"
-            | "while"
-            | "match"
-            | "switch"
-            | "return"
-            | "sizeof"
-            | "typeof"
-            | "fn"
-            | "func"
-            | "def"
-            | "class"
-            | "struct"
-            | "enum"
-            | "Some"
-            | "None"
-            | "Ok"
-            | "Err"
-            | "new"
-            | "get"
-            | "set"
-            | "len"
-            | "is_empty"
-            | "clone"
-            | "default"
-            | "to_string"
-            | "to_owned"
-            | "into"
-            | "from"
-            | "unwrap"
-            | "expect"
-            | "ok"
-            | "err"
-            | "iter"
-            | "into_iter"
-            | "map"
-            | "filter"
-            | "collect"
-            | "push"
-            | "pop"
-            | "insert"
-            | "remove"
-            | "contains"
-            | "as_str"
-            | "as_ref"
-            | "format"
-            | "println"
-            | "eprintln"
-            | "vec"
-            | "log"
-            | "warn"
-            | "error"
-            | "debug"
-            | "info"
-            | "assert"
-            | "assert_eq"
-            | "assert_ne"
-    )
-}
-
-fn extract_calls(body_lines: &[&str], own_name: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for line in body_lines {
-        let trimmed = line.trim();
-        if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("/*") {
-            continue;
-        }
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        let mut in_quote: Option<u8> = None;
-        while i < bytes.len() {
-            if let Some(q) = in_quote {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    in_quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-                break;
-            }
-            if bytes[i] == b'"' || bytes[i] == b'`' {
-                in_quote = Some(bytes[i]);
-                i += 1;
-                continue;
-            }
-            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-                let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                let mut k = i;
-                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                if bytes.get(k) == Some(&b'(') {
-                    let ident = &line[start..i];
-                    if ident != own_name && ident.len() >= 3 && !is_noisy_ident(ident) {
-                        if seen.insert(ident.to_owned()) {
-                            out.push(ident.to_owned());
-                            if out.len() >= MAX_CALLEES_PER_SYMBOL {
-                                return out;
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            i += 1;
-        }
-    }
-    out
-}
-
 fn is_stopword(lower: &str) -> bool {
     matches!(
         lower,
@@ -1714,7 +1228,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_definitions_imports_callers_callees_tests_and_impact() {
+    fn extracts_importers_and_tests_covering_for_query_hint() {
         let mut graph = SemanticGraph::default();
         let engine_src = r#"
 pub struct Planner {
@@ -1770,28 +1284,21 @@ fn integration_builds_plan() {
         );
         graph.mark_ready();
 
-        let defs = graph.definitions("build_plan", 8);
-        assert_eq!(defs.len(), 1);
-        assert_eq!(defs[0].rel_path, "src/engine.rs");
-        assert_eq!(defs[0].symbol, "Planner::build_plan");
-        assert!(defs[0].exported);
-
-        let callers = graph.callers("build_plan", 8);
-        assert!(callers.iter().any(|c| c.rel_path == "src/runner.rs" && c.symbol == "execute_turn"));
-
-        let callees = graph.callees("src/engine.rs", "build_plan", 8);
-        assert!(callees.iter().any(|c| c.symbol == "helper_compute" && c.rel_path == "src/engine.rs"));
-
-        let (_imports, importers) = graph.imports_and_importers("src/engine.rs");
-        assert!(importers.contains(&"src/runner.rs".to_owned()));
+        assert!(graph
+            .importers_index
+            .get("src/engine.rs")
+            .is_some_and(|imps| imps.contains(&"src/runner.rs".to_owned())));
 
         let tests = graph.tests_covering("src/engine.rs", 8);
         assert!(tests.contains(&"src/engine.rs".to_owned()));
         assert!(tests.contains(&"tests/engine_test.rs".to_owned()));
 
-        let impact = graph.impact("src/engine.rs", 2, 16);
-        assert!(impact.importers.contains(&"src/runner.rs".to_owned()));
-        assert!(impact.tests_covering.contains(&"tests/engine_test.rs".to_owned()));
+        let hint = graph
+            .query_context_hint("build_plan", |_| None, Path::new("."), 1_100)
+            .expect("query hint");
+        assert!(hint.contains("src/engine.rs"));
+        assert!(hint.contains("importers: src/runner.rs"));
+        assert!(hint.contains("tests:"));
     }
 
     #[test]
@@ -1813,6 +1320,16 @@ fn integration_builds_plan() {
         reloaded.mark_ready();
         assert_eq!(reloaded.file_count(), 1);
         assert_eq!(reloaded.symbol_count(), 1);
+
+        // Legacy SLIMGRP1 snapshots must be rejected so they are rebuilt.
+        let path = graph_snapshot_path_for(&canon).unwrap();
+        let mut legacy = Vec::from(&b"SLIMGRP1"[..]);
+        legacy.extend_from_slice(br#"{"nodes":[]}"#);
+        fs::write(&path, legacy).unwrap();
+        assert_eq!(
+            SemanticGraph::load_snapshot(&canon).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
 
         // Noisy chat prompt without technical identifiers must yield None.
         assert!(reloaded
@@ -1841,26 +1358,33 @@ fn integration_builds_plan() {
             0,
             new_body.as_bytes(),
         );
-        assert!(reloaded.definitions("poll_changes", 4).is_empty());
-        assert_eq!(reloaded.definitions("refresh_cycle", 4).len(), 1);
+        assert!(!reloaded.symbol_lower_index.contains_key("poll_changes"));
+        assert!(reloaded.symbol_lower_index.contains_key("refresh_cycle"));
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn remove_rel_cleans_symbol_and_caller_indexes() {
+    fn remove_rel_cleans_symbol_lower_index() {
         let mut graph = SemanticGraph::default();
         let src = "pub fn orphan_fn() {}\npub fn caller_fn() { orphan_fn(); }\n";
         graph.upsert_bytes("src/mod_a.rs", src.len() as u64, 1, 0, src.as_bytes());
         graph.mark_ready();
         assert_eq!(graph.symbol_count(), 2);
-        assert_eq!(graph.definitions("orphan_fn", 4).len(), 1);
-        assert_eq!(graph.callers("orphan_fn", 4).len(), 1);
+        assert!(graph.symbol_lower_index.contains_key("orphan_fn"));
 
         assert!(graph.remove_rel("src/mod_a.rs"));
         assert_eq!(graph.symbol_count(), 0);
-        assert!(graph.definitions("orphan_fn", 4).is_empty());
-        assert!(graph.definitions("ORPHAN_FN", 4).is_empty());
-        assert!(graph.callers("orphan_fn", 4).is_empty());
+        assert!(!graph.symbol_lower_index.contains_key("orphan_fn"));
+        assert!(!graph.node_search_meta.contains_key("src/mod_a.rs"));
+    }
+
+    #[test]
+    fn matches_test_stem_handles_multibyte_utf8_paths() {
+        assert!(!matches_test_stem("tests/café_test.rs", "a"));
+        assert!(matches_test_stem("tests/café_test.rs", "café"));
+        assert!(!matches_test_stem("ação.test.ts", "a"));
+        assert!(!matches_test_stem("ação.test.ts", "ao"));
+        assert!(matches_test_stem("ação.test.ts", "ação"));
     }
 }

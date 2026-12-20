@@ -167,7 +167,13 @@ fn inspector_shortcuts_toggle_truthful_responsive_panels() {
     // One Detalhes panel: every tab is named, the open one first in mind.
     assert!(wide.contains("Alterações 1/4"), "{wide}");
     let normalized = wide
-        .replace('│', " ")
+        .lines()
+        .filter_map(|line| {
+            let start = line.find('╭').or_else(|| line.find('│'))?;
+            Some(line[start..].replace('│', " "))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -373,19 +379,21 @@ fn wide_transcript_uses_terminal_width_without_automatic_inspector() {
         "automatic inspector must stay absent\n{wide}"
     );
     assert!(
-        wide.lines().any(|row| row.starts_with("▏ ● Slim ─")),
+        wide.lines()
+            .any(|row| row.trim_start().starts_with("● Slim")),
         "assistant must retain its explicit role label\n{wide}"
     );
     assert!(wide.contains("assistant-tail-marker"), "{wide}");
 
     let user_line = wide
         .lines()
-        .find(|line| line.contains("● Revise"))
+        .find(|line| line.contains("❯ Revise"))
         .expect("user prompt");
+    // Full-width transcript keeps the 2-cell left inset directly from column 0.
     assert_eq!(
-        column_of(user_line, "●"),
+        column_of(user_line, "❯"),
         Some(2),
-        "140-column transcript starts at the terminal inset\n{wide}"
+        "140-column transcript uses full width\n{wide}"
     );
 }
 
@@ -397,15 +405,15 @@ fn below_default_breakpoint_uses_full_width_single_column_without_run_inspector(
         assert!(!narrow.contains(" Run "), "width {width}\n{narrow}");
         let user_line = narrow
             .lines()
-            .find(|line| line.contains("● Revise"))
+            .find(|line| line.contains("❯ Revise"))
             .expect("user prompt");
         assert_eq!(
-            column_of(user_line, "●"),
+            column_of(user_line, "❯"),
             Some(2),
-            "width {width} transcript should use the full terminal width\n{narrow}"
+            "width {width} transcript uses full width\n{narrow}"
         );
         assert!(
-            narrow.lines().any(|row| row.starts_with("▏ ● Slim ─")),
+            narrow.lines().any(|row| row.contains("● Slim")),
             "assistant role must remain visible at width {width}\n{narrow}"
         );
         assert!(
@@ -427,7 +435,8 @@ fn error_color_is_reserved_for_the_failure_marker() {
 
     assert_eq!(cell_at_token(&buffer, "✕").fg, error);
     assert_ne!(cell_at_token(&buffer, "provider failed").fg, error);
-    assert_eq!(visible_cells_with_foreground(&buffer, error), 1);
+    // Error rail (▏) and failure marker (✕) carry the error color; body stays default text.
+    assert_eq!(visible_cells_with_foreground(&buffer, error), 2);
 }
 
 #[test]

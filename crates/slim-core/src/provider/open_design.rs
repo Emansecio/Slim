@@ -8,9 +8,7 @@ pub const OPEN_DESIGN_BASE_URL: &str = "https://amr-link.open-design.ai/v1/chat/
 pub const OPEN_DESIGN_MODELS_URL: &str = "https://amr-link.open-design.ai/v1/models";
 pub const OPEN_DESIGN_DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
 
-use super::catalog_fetch::MAX_CATALOG_BYTES;
-const MAX_CATALOG_ENTRIES: usize = 256;
-const MAX_MODEL_ID_BYTES: usize = 128;
+use super::catalog_fetch::{parse_catalog_list, validate_model_id, MAX_CATALOG_ENTRIES};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OpenDesignModel {
@@ -98,11 +96,7 @@ pub fn open_design_model(id: &str) -> Option<&'static OpenDesignModel> {
 
 /// The gateway lists bare ids; any well-formed one may be routed.
 pub fn is_open_design_model_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_MODEL_ID_BYTES
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'))
+    validate_model_id(id, false)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -114,13 +108,6 @@ pub struct OpenDesignCatalogEntry {
     pub accepts_images: bool,
     /// The gateway's own default model.
     pub default: bool,
-}
-
-#[derive(Deserialize)]
-struct CatalogDocument {
-    #[serde(default)]
-    object: Option<String>,
-    data: Vec<CatalogEntry>,
 }
 
 #[derive(Deserialize)]
@@ -162,24 +149,13 @@ pub fn parse_open_design_catalog(
     bytes: &[u8],
 ) -> Result<Vec<OpenDesignCatalogEntry>, ProviderError> {
     let invalid = |message: &str| ProviderError::invalid(format!("Open Design catalog {message}"));
-    if bytes.len() > MAX_CATALOG_BYTES {
-        return Err(invalid("exceeds its bound"));
-    }
-    let document: CatalogDocument =
-        serde_json::from_slice(bytes).map_err(|_| invalid("schema is invalid"))?;
-    if document
-        .object
-        .as_deref()
-        .is_some_and(|object| object != "list")
-    {
-        return Err(invalid("schema is invalid"));
-    }
-    if document.data.len() > MAX_CATALOG_ENTRIES {
+    let entries: Vec<CatalogEntry> = parse_catalog_list(bytes, "Open Design", false)?;
+    if entries.len() > MAX_CATALOG_ENTRIES {
         return Err(invalid("exceeds its model bound"));
     }
     let mut models = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for entry in document.data {
+    for entry in entries {
         if !entry.enabled || !is_open_design_model_id(&entry.id) {
             continue;
         }

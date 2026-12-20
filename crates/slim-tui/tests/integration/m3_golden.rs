@@ -1,6 +1,4 @@
-use slim_core::OperatingMode;
-use slim_tui::input::cycle_mode;
-use slim_tui::inspector::{CommandPalette, InspectorKind, InspectorState};
+use slim_tui::inspector::{InspectorKind, InspectorState};
 use slim_tui::theme::{glyph, resolve_theme, Capabilities, ColorDepth};
 
 
@@ -20,7 +18,7 @@ fn inspectors_toggle_and_capabilities_degrade_safely() {
         reduced_motion: false,
     };
     assert_eq!(glyph(caps, '✓', '+'), '+');
-    assert_eq!(resolve_theme(caps).foreground, (255, 255, 255));
+    assert_eq!(resolve_theme(caps).foreground, (232, 229, 219));
     assert_eq!(resolve_theme(caps).background, (0x00, 0x00, 0x00));
 }
 

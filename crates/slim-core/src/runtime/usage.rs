@@ -25,6 +25,10 @@ pub struct RequestUsage {
     pub model: String,
     pub uncached_input_tokens: u64,
     pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub cache_write_5m_tokens: u64,
+    #[serde(default)]
+    pub cache_write_1h_tokens: u64,
     pub cache_read_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
@@ -92,6 +96,10 @@ pub struct UsageTotals {
     pub requests: Vec<RequestUsage>,
     pub uncached_input_tokens: u64,
     pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub cache_write_5m_tokens: u64,
+    #[serde(default)]
+    pub cache_write_1h_tokens: u64,
     pub cache_read_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
@@ -115,6 +123,10 @@ pub struct UsageTotals {
     pub duplicate_evidence_bytes_avoided: u64,
     pub compaction_input_tokens: u64,
     pub compaction_output_tokens: u64,
+    #[serde(default)]
+    pub compaction_cache_read_tokens: u64,
+    #[serde(default)]
+    pub compaction_cache_write_tokens: u64,
     pub compaction_tokens_saved: u64,
     pub post_compaction_reacquisitions: u64,
     pub estimation_error_tokens: i64,
@@ -141,6 +153,14 @@ impl OpenRequest {
         match kind {
             EventKind::UsageBreakdown { usage } => {
                 self.saw_breakdown = true;
+                if !usage.usage_unknown {
+                    if usage.total_input_tokens() > 0 {
+                        self.input_usage_known = true;
+                    }
+                    if usage.output_tokens > 0 {
+                        self.output_usage_known = true;
+                    }
+                }
                 sum!(
                     self.usage, usage, overflowed;
                     uncached_input_tokens, cache_write_tokens, cache_read_tokens,
@@ -177,7 +197,8 @@ impl OpenRequest {
                 output_tokens,
             } => {
                 self.add_fallback(*input_tokens, *output_tokens, overflowed);
-                if !self.saw_partial_usage {
+                let non_sentinel = *input_tokens > 0 || *output_tokens > 0;
+                if !self.saw_partial_usage || non_sentinel {
                     self.input_usage_known = true;
                     self.output_usage_known = true;
                 }
@@ -210,6 +231,23 @@ impl OpenRequest {
                 self.usage.queued_tool_continuation = true;
             }
             _ => {}
+        }
+    }
+
+    /// Records Anthropic cache-creation TTL breakdown (`5m` vs `1h`) on this request.
+    /// Not double-counted in `total_input_tokens()`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn apply_cache_write_ttl(
+        &mut self,
+        ephemeral_5m_tokens: Option<u64>,
+        ephemeral_1h_tokens: Option<u64>,
+        overflowed: &mut bool,
+    ) {
+        if let Some(tokens) = ephemeral_5m_tokens {
+            add(&mut self.usage.cache_write_5m_tokens, tokens, overflowed);
+        }
+        if let Some(tokens) = ephemeral_1h_tokens {
+            add(&mut self.usage.cache_write_1h_tokens, tokens, overflowed);
         }
     }
 
@@ -495,6 +533,16 @@ impl UsageTotals {
         self.checked_input_tokens().0
     }
 
+    /// Fraction of input tokens served from prompt cache (`0.0` when input is zero).
+    pub fn cache_hit_ratio(&self) -> f64 {
+        let total = self.total_input_tokens();
+        if total == 0 {
+            0.0
+        } else {
+            self.cache_read_tokens as f64 / total as f64
+        }
+    }
+
     fn checked_input_tokens(&self) -> (u64, bool) {
         input_token_total(
             self.uncached_input_tokens,
@@ -534,7 +582,8 @@ impl UsageTotals {
         }
         sum!(
             self, usage, &mut self.overflowed;
-            uncached_input_tokens, cache_write_tokens, cache_read_tokens, output_tokens,
+            uncached_input_tokens, cache_write_tokens, cache_write_5m_tokens,
+            cache_write_1h_tokens, cache_read_tokens, output_tokens,
             reasoning_tokens, system_bytes, tool_schema_bytes, history_bytes,
             tool_result_bytes, provider_latency_ms
         );
@@ -551,6 +600,8 @@ impl UsageTotals {
     fn push_compaction_request(&mut self, request: RequestUsage) {
         bump!(self, compaction_input_tokens, request.total_input_tokens());
         bump!(self, compaction_output_tokens, request.output_tokens);
+        bump!(self, compaction_cache_read_tokens, request.cache_read_tokens);
+        bump!(self, compaction_cache_write_tokens, request.cache_write_tokens);
         self.fold_outcome(&request);
         self.requests.push(request);
     }
@@ -764,5 +815,119 @@ mod budget_meter_tests {
         assert!(totals.requests[0].cumulative_usage);
         assert!(!totals.requests[0].usable_for_calibration());
         assert_eq!(totals.requests[0].estimation_error_tokens, 0);
+    }
+
+    #[test]
+    fn usage_totals_tracks_cache_ttl_buckets_compaction_cache_and_hit_ratio() {
+        let mut totals = UsageTotals::default();
+        assert_eq!(totals.cache_hit_ratio(), 0.0);
+
+        let mut open = OpenRequest::default();
+        let mut overflowed = false;
+        open.usage.request_kind = RequestKind::ProviderTurn;
+        open.usage.uncached_input_tokens = 250;
+        open.usage.cache_write_tokens = 150;
+        open.usage.cache_read_tokens = 600;
+        open.apply_cache_write_ttl(Some(100), Some(50), &mut overflowed);
+        open.saw_breakdown = true;
+        open.saw_terminal_usage = true;
+        open.input_usage_known = true;
+        open.output_usage_known = true;
+        totals.finish_request(open);
+
+        assert!(!overflowed);
+        assert_eq!(totals.cache_write_5m_tokens, 100);
+        assert_eq!(totals.cache_write_1h_tokens, 50);
+        assert!((totals.cache_hit_ratio() - 0.6).abs() < 1e-9);
+
+        let events: Vec<SessionEvent> = vec![
+            snapshot(RequestKind::Compaction),
+            breakdown(200, 40, 160, 50),
+            EventKind::RequestCompleted {
+                provider_latency_ms: 10,
+                cancelled: false,
+                failed: false,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(seq, kind)| SessionEvent::new(seq as u64, kind))
+        .collect();
+        let compacted = UsageTotals::from_events(&events, false);
+        assert_eq!(compacted.compaction_cache_read_tokens, 160);
+        assert_eq!(compacted.compaction_cache_write_tokens, 40);
+        assert_eq!(compacted.cache_read_tokens, 0);
+        assert_eq!(compacted.cache_write_tokens, 0);
+    }
+
+    #[test]
+    fn vertex_multichunk_partial_then_breakdown_and_usage_resolves_known() {
+        let events: Vec<SessionEvent> = vec![
+            snapshot(RequestKind::ProviderTurn),
+            EventKind::UsagePartial {
+                input_tokens: 100,
+                output_tokens: 15,
+                input_known: false,
+                output_known: false,
+            },
+            EventKind::UsageBreakdown {
+                usage: crate::UsageBreakdown {
+                    uncached_input_tokens: 60,
+                    cache_write_tokens: 0,
+                    cache_read_tokens: 40,
+                    output_tokens: 20,
+                    reasoning_tokens: 8,
+                    usage_unknown: false,
+                },
+            },
+            EventKind::Usage {
+                input_tokens: 100,
+                output_tokens: 20,
+            },
+            EventKind::RequestCompleted {
+                provider_latency_ms: 25,
+                cancelled: false,
+                failed: false,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(seq, kind)| SessionEvent::new(seq as u64, kind))
+        .collect();
+        let totals = UsageTotals::from_events(&events, false);
+        assert!(!totals.usage_unknown);
+        assert_eq!(totals.uncached_input_tokens, 60);
+        assert_eq!(totals.cache_read_tokens, 40);
+        assert_eq!(totals.output_tokens, 20);
+        assert_eq!(totals.reasoning_tokens, 8);
+    }
+
+    #[test]
+    fn anthropic_missing_message_start_with_zero_sentinel_stays_usage_unknown() {
+        let events: Vec<SessionEvent> = vec![
+            snapshot(RequestKind::ProviderTurn),
+            breakdown(0, 0, 0, 7),
+            EventKind::UsagePartial {
+                input_tokens: 0,
+                output_tokens: 7,
+                input_known: false,
+                output_known: true,
+            },
+            EventKind::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+            },
+            EventKind::RequestCompleted {
+                provider_latency_ms: 25,
+                cancelled: false,
+                failed: false,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(seq, kind)| SessionEvent::new(seq as u64, kind))
+        .collect();
+        let totals = UsageTotals::from_events(&events, false);
+        assert!(totals.usage_unknown);
     }
 }

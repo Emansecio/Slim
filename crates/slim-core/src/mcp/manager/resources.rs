@@ -229,19 +229,27 @@ fn offers_resources(entry: &ServerEntry) -> bool {
         .is_none_or(|handshake| handshake.has_resources())
 }
 
-/// Single-line, length-capped form of server text.
-pub(crate) fn clean_text(text: &str, max_chars: usize) -> String {
-    let cleaned: String = text
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect();
-    let cleaned = cleaned.trim();
+/// Single-line or stripped, length-capped form of server text.
+pub(crate) fn clean_text_bounded(
+    text: &str,
+    max_chars: usize,
+    replace_control: bool,
+) -> String {
+    let cleaned: String = if replace_control {
+        text.chars()
+            .map(|character| if character.is_control() { ' ' } else { character })
+            .collect()
+    } else {
+        text.chars()
+            .filter(|character| !character.is_control())
+            .take(max_chars + 1)
+            .collect()
+    };
+    let cleaned = if replace_control {
+        cleaned.trim()
+    } else {
+        cleaned.as_str()
+    };
     if cleaned.chars().count() > max_chars {
         let mut shortened: String = cleaned.chars().take(max_chars).collect();
         shortened.push('…');
@@ -249,6 +257,11 @@ pub(crate) fn clean_text(text: &str, max_chars: usize) -> String {
     } else {
         cleaned.to_owned()
     }
+}
+
+/// Single-line, length-capped form of server text.
+pub(crate) fn clean_text(text: &str, max_chars: usize) -> String {
+    clean_text_bounded(text, max_chars, true)
 }
 
 fn clean_optional(value: Option<&Value>, max_chars: usize) -> Option<String> {

@@ -21,7 +21,7 @@ use crate::sync::{lock_mutex, read_lock, write_lock};
 
 mod discovery;
 mod resources;
-pub(crate) use resources::clean_text;
+pub(crate) use resources::{clean_text, clean_text_bounded};
 pub use resources::{
     is_mcp_app_resource, McpResourceCounts, McpResourceItem, McpResourceListing, McpResourcePage,
     McpResourceTargets,
@@ -95,17 +95,6 @@ const MCP_READONLY_CACHE_MAX_ENTRIES: usize = 256;
 const MCP_READONLY_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const MCP_READONLY_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static MCP_READONLY_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
-static MCP_READONLY_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
-
-/// Process-wide (hits, misses) for the shared MCP read-only call cache.
-pub fn read_only_cache_stats() -> (u64, u64) {
-    (
-        MCP_READONLY_CACHE_HITS.load(Ordering::Relaxed),
-        MCP_READONLY_CACHE_MISSES.load(Ordering::Relaxed),
-    )
-}
-
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct McpCallCacheKey {
     server: String,
@@ -166,7 +155,6 @@ impl McpToolCallCache {
         let clock = self.clock;
         if let Some(entry) = self.entries.get_mut(key) {
             entry.last_used = clock;
-            MCP_READONLY_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             return Some(entry.value.clone());
         }
         None
@@ -1352,7 +1340,6 @@ impl McpManager {
             if let Some(cached) = lock_mutex(&self.tool_call_cache).get(&key) {
                 return McpRequestOutcome::Completed(Ok(cached));
             }
-            MCP_READONLY_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
             Some((key, mutation_epoch))
         } else {
             if !is_session_overlay {
@@ -2371,10 +2358,9 @@ fn hash_canonical_json(value: &Value) -> [u8; 32] {
             Value::Object(map) => {
                 hasher.update(b"O");
                 hasher.update((map.len() as u64).to_le_bytes());
-                let mut entries: Vec<(&str, &Value)> =
-                    map.iter().map(|(k, val)| (k.as_str(), val)).collect();
-                entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-                for (k, val) in entries {
+                // `serde_json` does not enable `preserve_order`, so `Map` is a
+                // `BTreeMap` and already iterates keys in canonical sorted order.
+                for (k, val) in map {
                     hasher.update((k.len() as u64).to_le_bytes());
                     hasher.update(k.as_bytes());
                     feed(hasher, val);
@@ -2667,7 +2653,6 @@ mod tests {
             })
         };
 
-        let (hits_before, _) = read_only_cache_stats();
         let first = manager
             .call_with_progress(
                 "docs",
@@ -2698,8 +2683,6 @@ mod tests {
         assert_eq!(second, first);
         assert_eq!(conn.calls.load(Ordering::Acquire), 1);
         assert_eq!(progress_count.load(Ordering::Acquire), 1);
-        let (hits_after, _) = read_only_cache_stats();
-        assert!(hits_after > hits_before, "expected cache hit count to grow");
 
         // A mutating call on the same server invalidates cached entries.
         let _ = manager

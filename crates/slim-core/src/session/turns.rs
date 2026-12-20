@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -257,30 +257,44 @@ pub struct SessionPeek {
 pub fn peek_session(path: &Path, max_head_bytes: usize) -> io::Result<SessionPeek> {
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
-    let mut head = Vec::new();
-    file.take(max_head_bytes as u64).read_to_end(&mut head)?;
-    let window_cut = (head.len() as u64) < file_len;
-    let complete_end = if window_cut || head.ends_with(b"\n") {
-        head.iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |index| index + 1)
-    } else {
-        head.len()
-    };
-    let mut first_prompt = head[..complete_end]
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
-        .filter(|value| value.get("type").and_then(serde_json::Value::as_str) == Some("entry"))
-        .filter_map(|value| {
-            let entry = value.get("entry")?;
-            if entry.get("role")?.as_str()? != "user" {
-                return None;
+    let mut reader = BufReader::new(file.take(max_head_bytes as u64));
+    let mut line = Vec::new();
+    let mut total_read = 0usize;
+    let mut first_prompt = None;
+
+    while total_read < max_head_bytes {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        total_read += read;
+        let cut_by_window = !line.ends_with(b"\n") && (total_read as u64) < file_len;
+        // Pre-filter before building a full `serde_json::Value`: most lines in
+        // a journal are header, operation, or tool/assistant records.
+        if !line.windows(6).any(|window| window == b"\"user\"") {
+            continue;
+        }
+        if cut_by_window {
+            first_prompt = extract_truncated_user_prompt(&line);
+            break;
+        }
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) {
+            if value.get("type").and_then(serde_json::Value::as_str) == Some("entry") {
+                if let Some(entry) = value.get("entry") {
+                    if entry.get("role").and_then(serde_json::Value::as_str) == Some("user") {
+                        if let Some(content) =
+                            entry.get("content").and_then(serde_json::Value::as_str)
+                        {
+                            first_prompt = prompt_preview(content);
+                            if first_prompt.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            prompt_preview(entry.get("content")?.as_str()?)
-        })
-        .next();
-    if first_prompt.is_none() && window_cut {
-        first_prompt = extract_truncated_user_prompt(&head[complete_end..]);
+        }
     }
     Ok(SessionPeek {
         first_prompt,
@@ -889,6 +903,79 @@ mod tests {
             Some(expected_long.as_str())
         );
 
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn peek_session_stops_on_first_user_prompt_and_skips_non_user_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-peek-stream-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("stream.jsonl");
+        let header = DurableSessionHeader::new("s-stream", "now", "/tmp", None, None);
+        let mut repo = JsonlRepo::create(&path, header).expect("create repo");
+        repo.append(DurableRecord::Entry {
+            seq: 0,
+            entry: DurableEntry {
+                entry_id: "e-0".into(),
+                role: DurableEntryRole::Assistant,
+                content: "assistant preamble".into(),
+                parent_entry_id: None,
+                operation_id: "op-0".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                content_blocks: Vec::new(),
+            },
+        })
+        .expect("append assistant");
+        repo.append(DurableRecord::Entry {
+            seq: 1,
+            entry: DurableEntry {
+                entry_id: "e-1".into(),
+                role: DurableEntryRole::User,
+                content: "first user prompt".into(),
+                parent_entry_id: None,
+                operation_id: "op-1".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                content_blocks: Vec::new(),
+            },
+        })
+        .expect("append user 1");
+        repo.append(DurableRecord::Entry {
+            seq: 2,
+            entry: DurableEntry {
+                entry_id: "e-2".into(),
+                role: DurableEntryRole::User,
+                content: "second user prompt".into(),
+                parent_entry_id: None,
+                operation_id: "op-2".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                content_blocks: Vec::new(),
+            },
+        })
+        .expect("append user 2");
+        drop(repo);
+        // Append invalid JSON after the first user prompt: streaming peek stops before reaching it.
+        use std::io::Write;
+        let mut raw = fs::OpenOptions::new().append(true).open(&path).expect("open");
+        writeln!(raw, "{{not valid json").expect("append bad line");
+        drop(raw);
+
+        assert_eq!(
+            peek_session(&path, 64 * 1024)
+                .expect("stream peek")
+                .first_prompt
+                .as_deref(),
+            Some("first user prompt")
+        );
         fs::remove_dir_all(dir).expect("cleanup");
     }
 }

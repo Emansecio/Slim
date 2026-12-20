@@ -22,6 +22,69 @@ const DELTA_READ_MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_DELIVERED_SNAPSHOTS: usize = 128;
 const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_READ_PAGE_BYTES: usize = 1024 * 1024;
+const MAX_READ_LINE_BYTES: usize = 1024;
+const READ_LINE_HEAD_BYTES: usize = 400;
+const READ_LINE_TAIL_BYTES: usize = 120;
+
+/// Clips an isolated giant line (minified JS, base64, single-line JSON) when
+/// its body exceeds `MAX_READ_LINE_BYTES`, preserving UTF-8 boundaries and the
+/// original line ending. Returns `None` for normal lines.
+pub(crate) fn clip_giant_line(chunk: &str) -> Option<String> {
+    let (body, ending) = if let Some(b) = chunk.strip_suffix("\r\n") {
+        (b, "\r\n")
+    } else if let Some(b) = chunk.strip_suffix('\n') {
+        (b, "\n")
+    } else {
+        (chunk, "")
+    };
+    if body.len() <= MAX_READ_LINE_BYTES {
+        return None;
+    }
+    let head_end = super::execution::utf8_floor_boundary(body, READ_LINE_HEAD_BYTES);
+    let tail_start = super::execution::utf8_ceil_boundary(
+        body,
+        body.len().saturating_sub(READ_LINE_TAIL_BYTES),
+    );
+    if head_end >= tail_start {
+        return None;
+    }
+    let omitted = tail_start - head_end;
+    Some(format!(
+        "{} ... [line truncated: {omitted}B omitted; pass raw:true for full line] ... {}{ending}",
+        &body[..head_end],
+        &body[tail_start..]
+    ))
+}
+
+/// Resolves positive `[start, end]` and negative `[-N, -M]` (from EOF) line
+/// ranges against `total_lines`, returning merged 1-based inclusive ranges.
+pub(crate) fn resolve_read_ranges(
+    ranges: &[(isize, isize)],
+    total_lines: usize,
+) -> Vec<(usize, usize)> {
+    let mut resolved = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges {
+        if start > 0 && end > 0 {
+            resolved.push((start as usize, end as usize));
+        } else if start < 0 && end < 0 {
+            if total_lines == 0 {
+                continue;
+            }
+            let map_bound = |b: isize| {
+                total_lines
+                    .saturating_add_signed(b)
+                    .saturating_add(1)
+                    .clamp(1, total_lines)
+            };
+            let s = map_bound(start);
+            let e = map_bound(end);
+            if s <= e {
+                resolved.push((s, e));
+            }
+        }
+    }
+    super::outline::merge_line_ranges(resolved)
+}
 pub(super) const DIRECTORY_PATH_MESSAGE: &str = "path is a directory; use list to see its entries";
 const CHECKPOINT_INTERVAL_LINES: usize = 256;
 const MAX_CHECKPOINTS_PER_FILE: usize = 4096;
@@ -158,34 +221,84 @@ impl ReadService {
         numbered: bool,
         cancellation: Option<&CancellationToken>,
     ) -> Result<ReadPage, ToolExecutionError> {
-        self.read_file_range_inner(canonical, start_line, max_lines, numbered, true, cancellation)
-    }
-
-    /// Reads a line range without updating `complete_digest` (used by `ranges`).
-    pub(crate) fn read_file_range_no_digest(
-        &self,
-        canonical: &Path,
-        start_line: usize,
-        max_lines: usize,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<ReadPage, ToolExecutionError> {
         self.read_file_range_inner(
             canonical,
             start_line,
-            Some(max_lines),
-            false,
+            max_lines,
+            numbered,
+            true,
             false,
             cancellation,
         )
     }
 
+    pub(crate) fn read_file_range_resolved_with_clip(
+        &self,
+        canonical: &Path,
+        start_line: usize,
+        max_lines: Option<usize>,
+        numbered: bool,
+        clip_long_lines: bool,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<ReadPage, ToolExecutionError> {
+        self.read_file_range_inner(
+            canonical,
+            start_line,
+            max_lines,
+            numbered,
+            true,
+            clip_long_lines,
+            cancellation,
+        )
+    }
+
+    /// Counts lines in `canonical` (fast slab hit, streaming disk fallback).
+    pub(crate) fn count_file_lines(
+        &self,
+        canonical: &Path,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<usize, ToolExecutionError> {
+        if let Some(cached) = try_read_via_slab(canonical) {
+            return Ok(cached.line_count());
+        }
+        ensure_not_special_file(canonical)?;
+        let file =
+            std::fs::File::open(canonical).map_err(|error| read_path_error(canonical, error))?;
+        super::execution::verify_opened_path(&file, canonical)?;
+        let metadata = file.metadata()?;
+        if metadata.is_dir() {
+            return Err(directory_read_error());
+        }
+        let mut reader = BufReader::new(file);
+        let mut buf = [0u8; 8192];
+        let mut lines = 0usize;
+        let mut last_byte = None::<u8>;
+        let mut saw_any = false;
+        loop {
+            check_cancellation(cancellation)?;
+            let n = std::io::Read::read(&mut reader, &mut buf)
+                .map_err(|error| read_path_error(canonical, error))?;
+            if n == 0 {
+                break;
+            }
+            saw_any = true;
+            lines = lines.saturating_add(buf[..n].iter().filter(|&&b| b == b'\n').count());
+            last_byte = Some(buf[n - 1]);
+        }
+        if saw_any && last_byte != Some(b'\n') {
+            lines = lines.saturating_add(1);
+        }
+        Ok(lines)
+    }
+
     /// Reads multiple line ranges without updating `complete_digest` (used by `ranges`),
     /// reusing a single slab lookup or single opened/verified file across ranges.
-    pub(crate) fn read_file_ranges_no_digest(
+    pub(crate) fn read_file_ranges_no_digest_with_clip(
         &self,
         canonical: &Path,
         ranges: &[(usize, usize)],
         max_lines_cap: usize,
+        clip_long_lines: bool,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Vec<ReadPage>, ToolExecutionError> {
         if ranges.len() <= 1 {
@@ -195,10 +308,13 @@ impl ReadService {
                     .saturating_sub(start)
                     .saturating_add(1)
                     .min(max_lines_cap);
-                out.push(self.read_file_range_no_digest(
+                out.push(self.read_file_range_inner(
                     canonical,
                     start,
-                    count,
+                    Some(count),
+                    false,
+                    false,
+                    clip_long_lines,
                     cancellation,
                 )?);
             }
@@ -218,6 +334,7 @@ impl ReadService {
                     Some(count),
                     false,
                     false,
+                    clip_long_lines,
                     cancellation,
                 )?);
             }
@@ -274,6 +391,7 @@ impl ReadService {
                 Some(count),
                 false,
                 false,
+                clip_long_lines,
                 cancellation,
             )?);
         }
@@ -340,6 +458,7 @@ impl ReadService {
         Ok((content, dependency, bytes_read))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_file_range_inner(
         &self,
         canonical: &Path,
@@ -347,6 +466,7 @@ impl ReadService {
         max_lines: Option<usize>,
         numbered: bool,
         record_digest: bool,
+        clip_long_lines: bool,
         cancellation: Option<&CancellationToken>,
     ) -> Result<ReadPage, ToolExecutionError> {
         if let Some(cached) = try_read_via_slab(canonical) {
@@ -357,6 +477,7 @@ impl ReadService {
                 max_lines,
                 numbered,
                 record_digest,
+                clip_long_lines,
                 cancellation,
             );
         }
@@ -407,6 +528,7 @@ impl ReadService {
             max_lines,
             numbered,
             record_digest,
+            clip_long_lines,
             cancellation,
         )
     }
@@ -424,6 +546,7 @@ impl ReadService {
         max_lines: Option<usize>,
         numbered: bool,
         record_digest: bool,
+        clip_long_lines: bool,
         cancellation: Option<&CancellationToken>,
     ) -> Result<ReadPage, ToolExecutionError> {
         let requested_first = start_line.max(1);
@@ -478,8 +601,8 @@ impl ReadService {
             );
         }
 
-        let mut output = String::new();
-        let mut records = Vec::new();
+        let mut page =
+            ReadPageBuilder::new(requested_first, numbered, record_digest, clip_long_lines);
         let mut returned = 0usize;
         let mut content_hasher = if !record_digest || (max_lines == 0 && file_len > 0) {
             None
@@ -492,7 +615,7 @@ impl ReadService {
                 .filter(|progress| progress.next_line == requested_first)
                 .map(|progress| progress.hasher.clone())
         };
-        while returned < max_lines {
+        while page.returned < max_lines {
             check_cancellation(cancellation)
                 .map_err(|error| observed_read_error(error, dependency, bytes_read))?;
             let Some(chunk) = read_utf8_line(
@@ -508,37 +631,9 @@ impl ReadService {
             if let Some(hasher) = content_hasher.as_mut() {
                 hasher.update(chunk.as_bytes());
             }
-            let rendered_bytes = if numbered {
-                decimal_digits(current_line)
-                    .saturating_add(3)
-                    .saturating_add(strip_line_ending(chunk).len())
-            } else {
-                chunk.len()
-            };
-            if output.len().saturating_add(rendered_bytes) > MAX_READ_PAGE_BYTES {
-                return Err(page_too_large(
-                    dependency,
-                    bytes_read,
-                    if returned == 0 {
-                        long_line_hint(canonical, current_line)
-                    } else {
-                        SMALLER_PAGE_HINT.into()
-                    },
-                ));
-            }
-            if numbered {
-                let record = format!("{current_line}: {}", strip_line_ending(chunk));
-                records.push(record.clone());
-                writeln!(&mut output, "{record}").expect("writing to String cannot fail");
-            } else {
-                // Keep the exact chunk (including its line ending) so a later
-                // model-facing projection cannot rewrite CRLF or the final
-                // newline while selecting complete records.
-                records.push(chunk.to_owned());
-                output.push_str(chunk);
-            }
-            returned = returned.saturating_add(1);
-            current_line = current_line.saturating_add(1);
+            page.push_line(canonical, dependency, bytes_read, chunk)?;
+            returned = page.returned;
+            current_line = page.current_line;
             record_checkpoint(
                 &mut discovered,
                 current_line,
@@ -579,22 +674,7 @@ impl ReadService {
         } else {
             false
         };
-        if has_more && record_digest {
-            let first = requested_first;
-            let last = current_line.saturating_sub(1);
-            let footer = format!(
-                "\n[showing lines {first}-{last}; more content available; pass \"offset\": {} for the next page]",
-                last.saturating_add(1)
-            );
-            if output.len().saturating_add(footer.len()) > MAX_READ_PAGE_BYTES {
-                return Err(page_too_large(
-                    dependency,
-                    bytes_read,
-                    SMALLER_PAGE_HINT.into(),
-                ));
-            }
-            output.push_str(&footer);
-        }
+        page.append_more_footer(has_more, dependency, bytes_read)?;
         if let Some(hasher) = content_hasher {
             let mut cache = lock_mutex(&self.cache);
             if let Some(index) = cache.entries.get_mut(canonical) {
@@ -604,8 +684,11 @@ impl ReadService {
                             next_line: current_line,
                             hasher,
                         });
-                    } else if returned > 0 || file_len == 0 {
+                    } else if (returned > 0 || file_len == 0) && !page.clipped_any_line {
                         index.complete_digest = Some(hasher.finalize().into());
+                        index.read_progress = None;
+                    } else if page.clipped_any_line {
+                        index.complete_digest = None;
                         index.read_progress = None;
                     }
                 }
@@ -614,16 +697,9 @@ impl ReadService {
 
         self.merge_checkpoints(canonical, version.clone(), discovered);
         if returned == 0 && !numbered {
-            output = empty_page_note(file_len, requested_first, current_line - 1);
+            page.output = empty_page_note(file_len, requested_first, current_line - 1);
         }
-        Ok(ReadPage {
-            output,
-            first_line: requested_first,
-            records,
-            next_offset: has_more.then_some(current_line),
-            dependency: dependency.clone(),
-            bytes_read,
-        })
+        Ok(page.finish(has_more, dependency.clone(), bytes_read))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -635,6 +711,7 @@ impl ReadService {
         max_lines: Option<usize>,
         numbered: bool,
         record_digest: bool,
+        clip_long_lines: bool,
         cancellation: Option<&CancellationToken>,
     ) -> Result<ReadPage, ToolExecutionError> {
         let dependency = dependency_from_cached(canonical, cached);
@@ -677,66 +754,22 @@ impl ReadService {
             });
         }
 
-        let mut output = String::new();
-        let mut records = Vec::new();
-        let mut returned = 0usize;
+        let mut page =
+            ReadPageBuilder::new(requested_first, numbered, record_digest, clip_long_lines);
         let mut bytes_read = 0u64;
-        let mut current_line = requested_first;
 
-        while returned < max_lines && current_line <= total_lines {
+        while page.returned < max_lines && page.current_line <= total_lines {
             check_cancellation(cancellation)
                 .map_err(|error| observed_read_error(error, &dependency, bytes_read))?;
-            let line = cached.line_slice(current_line, current_line);
+            let line = cached.line_slice(page.current_line, page.current_line);
             bytes_read = bytes_read.saturating_add(line.len() as u64);
-            let rendered_bytes = if numbered {
-                decimal_digits(current_line)
-                    .saturating_add(3)
-                    .saturating_add(strip_line_ending(line).len())
-            } else {
-                line.len()
-            };
-            if output.len().saturating_add(rendered_bytes) > MAX_READ_PAGE_BYTES {
-                return Err(page_too_large(
-                    &dependency,
-                    bytes_read,
-                    if returned == 0 {
-                        long_line_hint(canonical, current_line)
-                    } else {
-                        SMALLER_PAGE_HINT.into()
-                    },
-                ));
-            }
-            if numbered {
-                let record = format!("{current_line}: {}", strip_line_ending(line));
-                records.push(record.clone());
-                writeln!(&mut output, "{record}").expect("writing to String cannot fail");
-            } else {
-                records.push(line.to_owned());
-                output.push_str(line);
-            }
-            returned = returned.saturating_add(1);
-            current_line = current_line.saturating_add(1);
+            page.push_line(canonical, &dependency, bytes_read, line)?;
         }
 
-        let has_more = returned == max_lines && returned > 0 && current_line <= total_lines;
-        if has_more && record_digest {
-            let first = requested_first;
-            let last = current_line.saturating_sub(1);
-            let footer = format!(
-                "\n[showing lines {first}-{last}; more content available; pass \"offset\": {} for the next page]",
-                last.saturating_add(1)
-            );
-            if output.len().saturating_add(footer.len()) > MAX_READ_PAGE_BYTES {
-                return Err(page_too_large(
-                    &dependency,
-                    bytes_read,
-                    SMALLER_PAGE_HINT.into(),
-                ));
-            }
-            output.push_str(&footer);
-        }
+        let has_more = page.returned == max_lines && page.returned > 0 && page.current_line <= total_lines;
+        page.append_more_footer(has_more, &dependency, bytes_read)?;
         if record_digest && (max_lines > 0 || cached.version.len == 0) {
-            let eof_reached = !has_more && current_line > total_lines;
+            let eof_reached = !has_more && page.current_line > total_lines;
             let mut cache = lock_mutex(&self.cache);
             if let Some(index) = cache.entries.get_mut(canonical) {
                 if index.version == version {
@@ -747,10 +780,14 @@ impl ReadService {
                             .as_ref()
                             .is_some_and(|progress| progress.next_line == requested_first);
                     if continuous {
-                        if has_more {
-                            index.cached_digest_progress = Some(current_line);
-                        } else if eof_reached {
+                        if has_more && !page.clipped_any_line {
+                            index.cached_digest_progress = Some(page.current_line);
+                        } else if eof_reached && !page.clipped_any_line {
                             index.complete_digest = Some(cached.sha256);
+                            index.cached_digest_progress = None;
+                            index.read_progress = None;
+                        } else if page.clipped_any_line {
+                            index.complete_digest = None;
                             index.cached_digest_progress = None;
                             index.read_progress = None;
                         }
@@ -758,14 +795,7 @@ impl ReadService {
                 }
             }
         }
-        Ok(ReadPage {
-            output,
-            first_line: requested_first,
-            records,
-            next_offset: has_more.then_some(current_line),
-            dependency,
-            bytes_read,
-        })
+        Ok(page.finish(has_more, dependency, bytes_read))
     }
 
     pub(crate) fn invalidate(&self, path: &Path) {
@@ -787,28 +817,53 @@ impl ReadService {
         if super::outline::OutlineLang::from_path(canonical).is_none() {
             return Ok(None);
         }
-        let file_len = try_read_via_slab(canonical)
-            .map(|cached| cached.version.len)
-            .unwrap_or_else(|| std::fs::metadata(canonical).map(|m| m.len()).unwrap_or(0));
-        if file_len <= SMART_READ_OUTLINE_BYTES {
-            return Ok(None);
-        }
-        let (content, dependency, bytes_read) =
-            self.read_full_utf8_for_outline(canonical, cancellation)?;
-        let syms = super::outline::extract_outline(canonical, &content);
-        if syms.is_empty() {
-            return Ok(None);
-        }
-        let lines: Vec<&str> = content.split_inclusive('\n').collect();
-        let total_lines = lines.len();
-        if total_lines <= SMART_READ_OUTLINE_LINES {
-            return Ok(None);
-        }
-        let preview_end = SMART_READ_PREVIEW_LINES.min(total_lines);
-        let preview_records: Vec<String> = lines[..preview_end]
-            .iter()
-            .map(|l| (*l).to_owned())
-            .collect();
+        let (syms, total_lines, preview_records, dependency, bytes_read) =
+            if let Some(cached) = try_read_via_slab(canonical).filter(|c| !c.has_nul) {
+                if cached.version.len <= SMART_READ_OUTLINE_BYTES {
+                    return Ok(None);
+                }
+                check_cancellation(cancellation)?;
+                let total_lines = cached.line_count();
+                if total_lines <= SMART_READ_OUTLINE_LINES {
+                    return Ok(None);
+                }
+                let syms = cached.outline();
+                if syms.is_empty() {
+                    return Ok(None);
+                }
+                let preview_end = SMART_READ_PREVIEW_LINES.min(total_lines);
+                let preview_records: Vec<String> = (1..=preview_end)
+                    .map(|line| cached.line_slice(line, line).to_owned())
+                    .collect();
+                let dependency = dependency_from_cached(canonical, &cached);
+                let bytes_read = cached.version.len;
+                (syms, total_lines, preview_records, dependency, bytes_read)
+            } else {
+                let file_len = std::fs::metadata(canonical).map(|m| m.len()).unwrap_or(0);
+                if file_len <= SMART_READ_OUTLINE_BYTES {
+                    return Ok(None);
+                }
+                let (content, dependency, bytes_read) =
+                    self.read_full_utf8_for_outline(canonical, cancellation)?;
+                let syms = Arc::<[super::outline::OutlineSymbol]>::from(
+                    super::outline::extract_outline(canonical, &content),
+                );
+                if syms.is_empty() {
+                    return Ok(None);
+                }
+                let lines: Vec<&str> = content.split_inclusive('\n').collect();
+                let total_lines = lines.len();
+                if total_lines <= SMART_READ_OUTLINE_LINES {
+                    return Ok(None);
+                }
+                let preview_end = SMART_READ_PREVIEW_LINES.min(total_lines);
+                let preview_records: Vec<String> = lines[..preview_end]
+                    .iter()
+                    .map(|l| (*l).to_owned())
+                    .collect();
+                (syms, total_lines, preview_records, dependency, bytes_read)
+            };
+        let preview_end = preview_records.len();
         let version = FileVersion::from_fast_stamp(&dependency.stamp);
         self.record_delivered_snapshot(canonical, version, 1, None, false, &preview_records);
         let outline_text = super::outline::format_outline(&syms, total_lines);
@@ -1367,6 +1422,128 @@ fn strip_line_ending(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
+struct ReadPageBuilder {
+    requested_first: usize,
+    current_line: usize,
+    numbered: bool,
+    record_digest: bool,
+    clip_long_lines: bool,
+    clipped_any_line: bool,
+    output: String,
+    records: Vec<String>,
+    returned: usize,
+}
+
+impl ReadPageBuilder {
+    fn new(
+        requested_first: usize,
+        numbered: bool,
+        record_digest: bool,
+        clip_long_lines: bool,
+    ) -> Self {
+        Self {
+            requested_first,
+            current_line: requested_first,
+            numbered,
+            record_digest,
+            clip_long_lines,
+            clipped_any_line: false,
+            output: String::new(),
+            records: Vec::new(),
+            returned: 0,
+        }
+    }
+
+    fn push_line(
+        &mut self,
+        canonical: &Path,
+        dependency: &DependencyObservation,
+        bytes_read: u64,
+        chunk: &str,
+    ) -> Result<(), ToolExecutionError> {
+        let clipped = if self.clip_long_lines {
+            clip_giant_line(chunk)
+        } else {
+            None
+        };
+        let effective = match &clipped {
+            Some(c) => {
+                self.clipped_any_line = true;
+                c.as_str()
+            }
+            None => chunk,
+        };
+        let rendered_bytes = if self.numbered {
+            decimal_digits(self.current_line)
+                .saturating_add(3)
+                .saturating_add(strip_line_ending(effective).len())
+        } else {
+            effective.len()
+        };
+        if self.output.len().saturating_add(rendered_bytes) > MAX_READ_PAGE_BYTES {
+            return Err(page_too_large(
+                dependency,
+                bytes_read,
+                if self.returned == 0 {
+                    long_line_hint(canonical, self.current_line)
+                } else {
+                    SMALLER_PAGE_HINT.into()
+                },
+            ));
+        }
+        if self.numbered {
+            let record = format!("{}: {}", self.current_line, strip_line_ending(effective));
+            self.records.push(record.clone());
+            writeln!(&mut self.output, "{record}").expect("writing to String cannot fail");
+        } else {
+            // Keep the exact chunk (including its line ending) so a later
+            // model-facing projection cannot rewrite CRLF or the final
+            // newline while selecting complete records.
+            self.records.push(effective.to_owned());
+            self.output.push_str(effective);
+        }
+        self.returned = self.returned.saturating_add(1);
+        self.current_line = self.current_line.saturating_add(1);
+        Ok(())
+    }
+
+    fn append_more_footer(
+        &mut self,
+        has_more: bool,
+        dependency: &DependencyObservation,
+        bytes_read: u64,
+    ) -> Result<(), ToolExecutionError> {
+        if has_more && self.record_digest {
+            let first = self.requested_first;
+            let last = self.current_line.saturating_sub(1);
+            let footer = format!(
+                "\n[showing lines {first}-{last}; more content available; pass \"offset\": {} for the next page]",
+                last.saturating_add(1)
+            );
+            if self.output.len().saturating_add(footer.len()) > MAX_READ_PAGE_BYTES {
+                return Err(page_too_large(
+                    dependency,
+                    bytes_read,
+                    SMALLER_PAGE_HINT.into(),
+                ));
+            }
+            self.output.push_str(&footer);
+        }
+        Ok(())
+    }
+
+    fn finish(self, has_more: bool, dependency: DependencyObservation, bytes_read: u64) -> ReadPage {
+        ReadPage {
+            output: self.output,
+            first_line: self.requested_first,
+            records: self.records,
+            next_offset: has_more.then_some(self.current_line),
+            dependency,
+            bytes_read,
+        }
+    }
+}
+
 fn decimal_digits(mut value: usize) -> usize {
     let mut digits = 1;
     while value >= 10 {
@@ -1716,6 +1893,26 @@ mod tests {
         assert!(overview.contains("    arg + 1\n"));
         assert!(!overview.contains("    arg + 200\n"));
         assert_eq!(service.complete_digest(&canonical), None);
+        // Warm slab path must produce byte-identical overview output.
+        let root_dir = std::env::temp_dir().join(format!("slim-read-smart-slab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        std::fs::create_dir_all(&root_dir).expect("mkdir");
+        let slab_file = root_dir.join("big.rs");
+        std::fs::write(&slab_file, &content).expect("write slab");
+        let canon_slab = slab_file.canonicalize().expect("canon slab");
+        let (cold_out, _, _) = service
+            .smart_unbounded_overview(&canon_slab, None)
+            .expect("cold")
+            .expect("cold some");
+        let daemon = crate::project_index::for_workspace(&root_dir.canonicalize().unwrap())
+            .expect("daemon");
+        daemon.read_file_cached(&canon_slab).expect("warm slab");
+        let (warm_out, _, _) = service
+            .smart_unbounded_overview(&canon_slab, None)
+            .expect("warm")
+            .expect("warm some");
+        assert_eq!(warm_out, cold_out);
+        let _ = std::fs::remove_dir_all(&root_dir);
         let _ = std::fs::remove_file(path);
     }
 
@@ -1899,5 +2096,58 @@ mod tests {
         assert!(service.complete_digest(&canon_empty).is_some());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn giant_line_is_clipped_when_not_raw_and_suppresses_complete_digest() {
+        let root = std::env::temp_dir().join(format!("slim-giant-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("bundle.min.js");
+        let giant = format!("var start={};\nshort\n", "x".repeat(2000));
+        std::fs::write(&file, &giant).unwrap();
+        let canon = file.canonicalize().unwrap();
+
+        let clipped_service = ReadService::default();
+        let clipped = clipped_service
+            .read_file_range_resolved_with_clip(&canon, 1, None, false, true, None)
+            .unwrap();
+        assert!(
+            clipped.output.contains("[line truncated:") && clipped.output.contains("raw:true"),
+            "{}",
+            clipped.output
+        );
+        assert!(
+            clipped.output.len() < giant.len(),
+            "clipped {} >= raw {}",
+            clipped.output.len(),
+            giant.len()
+        );
+        assert!(
+            clipped_service.complete_digest(&canon).is_none(),
+            "clipped read must not authorize full overwrite"
+        );
+
+        let raw_service = ReadService::default();
+        let full = raw_service
+            .read_file_range_resolved_with_clip(&canon, 1, None, false, false, None)
+            .unwrap();
+        assert_eq!(full.output, giant);
+        assert!(raw_service.complete_digest(&canon).is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_read_ranges_handles_negative_and_mixed_ranges() {
+        assert_eq!(
+            resolve_read_ranges(&[(1, 3), (-3, -1)], 20),
+            vec![(1, 3), (18, 20)]
+        );
+        assert_eq!(
+            resolve_read_ranges(&[(1, 5), (-20, -1)], 10),
+            vec![(1, 10)]
+        );
+        assert_eq!(resolve_read_ranges(&[(-5, -1)], 0), Vec::new());
     }
 }

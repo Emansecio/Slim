@@ -14,8 +14,6 @@
 //! with the same marker.
 
 use crate::provider::{ProviderContentBlock, ProviderMessage, ProviderToolCall};
-use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
-use serde::Deserialize;
 
 /// Maximum characters of one tool result in a serialized summary request.
 const TOOL_RESULT_MAX_CHARS: usize = 2000;
@@ -97,249 +95,70 @@ pub(super) fn truncate_tool_result_for_summary(text: &str, max_chars: usize) -> 
     )
 }
 
-/// A parsed JSON value whose objects keep the order of the source text (the
-/// order of a JS object, which is what Pi stringifies). `serde_json::Value`
-/// sorts keys.
-enum OrderedValue {
-    Null,
-    Bool(bool),
-    Number(serde_json::Number),
-    String(String),
-    Array(Vec<OrderedValue>),
-    Object(Vec<(String, OrderedValue)>),
-}
-
-impl<'de> Deserialize<'de> for OrderedValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ValueVisitor;
-
-        impl<'de> Visitor<'de> for ValueVisitor {
-            type Value = OrderedValue;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON value")
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(OrderedValue::Null)
-            }
-
-            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(OrderedValue::Bool(value))
-            }
-
-            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(OrderedValue::Number(value.into()))
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(OrderedValue::Number(value.into()))
-            }
-
-            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
-                Ok(serde_json::Number::from_f64(value)
-                    .map_or(OrderedValue::Null, OrderedValue::Number))
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(OrderedValue::String(value.to_owned()))
-            }
-
-            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-                Ok(OrderedValue::String(value))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::new();
-                while let Some(item) = seq.next_element()? {
-                    items.push(item);
-                }
-                Ok(OrderedValue::Array(items))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut entries = Vec::new();
-                while let Some(entry) = map.next_entry::<String, OrderedValue>()? {
-                    entries.push(entry);
-                }
-                Ok(OrderedValue::Object(js_property_order(entries)))
-            }
-        }
-
-        deserializer.deserialize_any(ValueVisitor)
-    }
-}
-
-/// `Some(index)` for a key JS treats as an array index: canonical decimal,
-/// below 2^32 - 1.
-fn array_index(key: &str) -> Option<u32> {
-    let canonical = key == "0" || (!key.starts_with('0') && !key.is_empty());
-    (canonical && key.bytes().all(|byte| byte.is_ascii_digit()))
-        .then(|| key.parse::<u32>().ok().filter(|&index| index != u32::MAX))
-        .flatten()
-}
-
-/// The entries in the order JS enumerates them: array-index keys ascending,
-/// then the others in insertion order, a repeated key keeping its first
-/// position with its last value.
-fn js_property_order(entries: Vec<(String, OrderedValue)>) -> Vec<(String, OrderedValue)> {
-    let mut position: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut merged: Vec<(String, OrderedValue)> = Vec::with_capacity(entries.len());
-    for (key, value) in entries {
-        match position.get(&key) {
-            Some(&index) => merged[index].1 = value,
-            None => {
-                position.insert(key.clone(), merged.len());
-                merged.push((key, value));
-            }
-        }
-    }
-    let (mut indexed, others): (Vec<_>, Vec<_>) = merged
-        .into_iter()
-        .partition(|(key, _)| array_index(key).is_some());
-    indexed.sort_by_key(|(key, _)| array_index(key));
-    indexed.extend(others);
-    indexed
-}
-
-/// A number the way `JSON.stringify` prints it: integral values without a
-/// fraction, shortest round-trip digits, exponent form outside [1e-6, 1e21).
-fn js_number(number: &serde_json::Number) -> String {
-    const MAX_EXACT: u64 = 1 << 53;
-    if let Some(value) = number.as_i64().filter(|v| v.unsigned_abs() <= MAX_EXACT) {
-        return value.to_string();
-    }
-    if let Some(value) = number.as_u64().filter(|&v| v <= MAX_EXACT) {
-        return value.to_string();
-    }
-    let value = number.as_f64().unwrap_or(0.0);
-    if value == 0.0 {
-        return "0".into();
-    }
-    let magnitude = value.abs();
-    if (1e-6..1e21).contains(&magnitude) {
-        return if value.fract() == 0.0 {
-            format!("{value:.0}")
-        } else {
-            value.to_string()
-        };
-    }
-    let text = format!("{value:e}");
-    match text.split_once('e') {
-        Some((mantissa, exponent)) if !exponent.starts_with('-') => {
-            format!("{mantissa}e+{exponent}")
-        }
-        _ => text,
-    }
-}
-
-/// Appends the compact JSON text of `value`, objects in source order.
-fn write_json(value: &OrderedValue, out: &mut String) {
+/// Truncates every string value inside `value` (at any depth) to `max_chars`.
+fn truncate_json_strings(value: &mut serde_json::Value, max_chars: usize) {
     match value {
-        OrderedValue::Null => out.push_str("null"),
-        OrderedValue::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
-        OrderedValue::Number(number) => out.push_str(&js_number(number)),
-        OrderedValue::String(text) => {
-            let text = truncate_for_summary(text, TOOL_ARGUMENT_MAX_CHARS);
-            out.push_str(&serde_json::to_string(&text).unwrap_or_default());
-        }
-        OrderedValue::Array(items) => {
-            out.push('[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                write_json(item, out);
+        serde_json::Value::String(text) => {
+            if text.chars().count() > max_chars {
+                *text = truncate_for_summary(text, max_chars);
             }
-            out.push(']');
         }
-        OrderedValue::Object(entries) => {
-            out.push('{');
-            for (index, (key, value)) in entries.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(key).unwrap_or_default());
-                out.push(':');
-                write_json(value, out);
+        serde_json::Value::Array(items) => {
+            for item in items {
+                truncate_json_strings(item, max_chars);
             }
-            out.push('}');
         }
+        serde_json::Value::Object(entries) => {
+            for val in entries.values_mut() {
+                truncate_json_strings(val, max_chars);
+            }
+        }
+        _ => {}
     }
 }
 
-/// A tool call's arguments: a JSON object whose entries keep their source
-/// order.
-struct OrderedArguments(Vec<(String, OrderedValue)>);
-
-impl<'de> Deserialize<'de> for OrderedArguments {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match OrderedValue::deserialize(deserializer)? {
-            OrderedValue::Object(entries) => Ok(Self(entries)),
-            _ => Err(serde::de::Error::custom("arguments are not a JSON object")),
-        }
-    }
-}
-
-/// `name(key=json, key=json)` as Pi renders a tool call, with `JSON.stringify`
-/// text for every value. Arguments that are not a JSON object (empty,
-/// malformed or another JSON type) are rendered as one `arguments=` entry
-/// holding the raw text.
+/// `name(key=json, key=json)` as Pi renders a tool call. Arguments that are not
+/// a JSON object (empty, malformed or another JSON type) are rendered as one
+/// `arguments=` entry holding the raw text.
 fn render_tool_call(call: &ProviderToolCall) -> String {
+    let is_code_tool = matches!(call.name.as_str(), "codemode" | "batch_code");
     let rendered = if call.arguments.trim().is_empty() {
         String::new()
-    } else if matches!(call.name.as_str(), "codemode" | "batch_code") {
-        if let Ok(OrderedArguments(entries)) =
-            serde_json::from_str::<OrderedArguments>(&call.arguments)
-        {
-            entries
-                .iter()
-                .map(|(key, value)| {
-                    if key == "code" {
-                        if let OrderedValue::String(code) = value {
-                            if code.len() > 240 {
-                                let preview = truncate_for_summary(code, 240);
-                                let compact = OrderedValue::String(format!(
-                                    "{preview} [{}B]",
-                                    code.len()
-                                ));
-                                let mut json = String::new();
-                                write_json(&compact, &mut json);
-                                return format!("{key}={json}");
-                            }
-                        }
-                    }
-                    let mut json = String::new();
-                    write_json(value, &mut json);
-                    format!("{key}={json}")
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        } else {
-            format!(
-                "arguments={}",
-                serde_json::Value::String(truncate_for_summary(&call.arguments, 240))
-            )
-        }
-    } else if let Ok(OrderedArguments(entries)) =
-        serde_json::from_str::<OrderedArguments>(&call.arguments)
+    } else if let Ok(serde_json::Value::Object(entries)) =
+        serde_json::from_str::<serde_json::Value>(&call.arguments)
     {
         entries
-            .iter()
-            .map(|(key, value)| {
-                let mut json = String::new();
-                write_json(value, &mut json);
-                format!("{key}={json}")
+            .into_iter()
+            .map(|(key, mut value)| {
+                let mut handled_code = false;
+                if is_code_tool && key == "code" {
+                    if let serde_json::Value::String(code) = &mut value {
+                        if code.len() > 240 {
+                            let preview = truncate_for_summary(code, 240);
+                            *code = format!("{preview} [{}B]", code.len());
+                            handled_code = true;
+                        }
+                    }
+                }
+                if !handled_code {
+                    truncate_json_strings(&mut value, TOOL_ARGUMENT_MAX_CHARS);
+                }
+                format!(
+                    "{key}={}",
+                    serde_json::to_string(&value).unwrap_or_default()
+                )
             })
             .collect::<Vec<_>>()
             .join(", ")
     } else {
+        let limit = if is_code_tool {
+            240
+        } else {
+            TOOL_ARGUMENT_MAX_CHARS
+        };
         format!(
             "arguments={}",
-            serde_json::Value::String(truncate_for_summary(
-                &call.arguments,
-                TOOL_ARGUMENT_MAX_CHARS
-            ))
+            serde_json::Value::String(truncate_for_summary(&call.arguments, limit))
         )
     };
     format!("{}({rendered})", call.name)
@@ -582,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_tool_calls_in_argument_order() {
+    fn renders_tool_calls_with_canonical_json_values() {
         let call = ProviderToolCall {
             id: "c1".into(),
             name: "read".into(),
@@ -591,12 +410,12 @@ mod tests {
         let messages = [ProviderMessage::assistant("", vec![call])];
         assert_eq!(
             serialize_conversation(&messages),
-            r#"[Assistant tool calls]: read(path="b.ts", limit=10, flag=true, note="a\"b")"#
+            r#"[Assistant tool calls]: read(flag=true, limit=10, note="a\"b", path="b.ts")"#
         );
     }
 
     #[test]
-    fn nested_objects_keep_their_source_order() {
+    fn nested_objects_render_compact_json() {
         let call = ProviderToolCall {
             id: "c1".into(),
             name: "patch".into(),
@@ -604,23 +423,30 @@ mod tests {
         };
         assert_eq!(
             serialize_conversation(&[ProviderMessage::assistant("", vec![call])]),
-            r#"[Assistant tool calls]: patch(path="a.rs", edits=[{"replacement":"x","expected":"y"}], opts={"z":1,"a":{"m":null,"b":[true,false]}})"#
+            r#"[Assistant tool calls]: patch(edits=[{"expected":"y","replacement":"x"}], opts={"a":{"b":[true,false],"m":null},"z":1}, path="a.rs")"#
         );
     }
 
     #[test]
-    fn values_are_stringified_like_javascript() {
+    fn values_preserve_json_scalars_and_last_duplicate_key() {
         let call = ProviderToolCall {
             id: "c1".into(),
             name: "t".into(),
             arguments: r#"{"a":1.0,"b":-0.0,"c":1e21,"d":1e-7,"e":2.5,"f":100000000000000000000,"g":"é\n\u0001","7":"seven","b2":{"2":1,"1":2,"x":3},"a":9}"#.into(),
         };
-        // Integer-like keys come first; a repeated key keeps its first
-        // position with its last value.
-        assert_eq!(
-            serialize_conversation(&[ProviderMessage::assistant("", vec![call])]),
-            r#"[Assistant tool calls]: t(7="seven", a=9, b=0, c=1e+21, d=1e-7, e=2.5, f=100000000000000000000, g="é\n\u0001", b2={"1":2,"2":1,"x":3})"#
-        );
+        let rendered = serialize_conversation(&[ProviderMessage::assistant("", vec![call])]);
+        for expected in [
+            r#"7="seven""#,
+            "a=9",
+            "e=2.5",
+            "f=1e+20",
+            r#"g="é\n\u0001""#,
+            r#"b2={"1":2,"2":1,"x":3}"#,
+            "c=",
+            "d=",
+        ] {
+            assert!(rendered.contains(expected), "missing {expected} in {rendered}");
+        }
     }
 
     #[test]

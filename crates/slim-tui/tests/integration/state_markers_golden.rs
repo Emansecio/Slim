@@ -8,7 +8,6 @@ use ratatui::backend::TestBackend;
 use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
 
-use slim_core::OperatingMode;
 use slim_tui::api::{LoginProvider, ToolBatchId, ToolCallId, UiEvent};
 use slim_tui::app::{AppState, FrameClock};
 use slim_tui::block::{Block, BlockKind, BlockLifecycle};
@@ -424,49 +423,58 @@ fn the_streaming_caret_blinks_and_dims_when_the_provider_goes_quiet() {
         text: "resposta em curso".into(),
     });
     let mut text_column = None;
-    // (frame, elapsed, expected caret color; None means the cell is blank)
-    let phases = [
-        (0, 0, Some(GREEN)),
-        (5, 415, Some(GREEN)),
-        (6, 498, None),
-        (11, 913, None),
-        (12, 996, Some(GREEN)),
-        (18, 1_494, None),
-        // Two seconds without content: steady and dim, whatever the phase.
-        (30, 2_490, Some(MUTED)),
-        (36, 2_988, Some(MUTED)),
-    ];
-    for (frame, elapsed_ms, expected) in phases {
+    // TrueColor streaming caret breathes smoothly (never vanishes) and dims when stalled.
+    let mut active_colors = Vec::new();
+    for (frame, elapsed_ms) in [(0, 0), (6, 300), (12, 600), (18, 900)] {
         tick(&mut state, frame, elapsed_ms);
         let rendered = render_with(&state, 80, moving(ColorDepth::TrueColor));
         let row = rendered.row("resposta em curso");
-        match expected {
-            Some(color) => {
-                let column = rendered.caret_column(row).unwrap_or_else(|| {
-                    panic!("caret missing at frame {frame}: {:?}", rendered.rows[row])
-                });
-                assert_eq!(rendered.foreground[row][column], color, "frame {frame}");
-            }
-            None => assert!(
-                rendered.caret_column(row).is_none(),
-                "frame {frame}: {:?}",
-                rendered.rows[row]
-            ),
-        }
+        let column = rendered.caret_column(row).unwrap_or_else(|| {
+            panic!("caret missing at frame {frame}: {:?}", rendered.rows[row])
+        });
+        active_colors.push(rendered.foreground[row][column]);
         // The cell is reserved in every phase: text never moves or rewraps.
         let start = rendered.rows[row].find("resposta").unwrap();
         assert_eq!(*text_column.get_or_insert(start), start, "frame {frame}");
     }
+    assert!(
+        active_colors.iter().any(|c| *c != active_colors[0]),
+        "breathing caret changes shade across frames: {active_colors:?}"
+    );
+    // Two seconds without content: calm 2.4s low-amplitude pulse near MUTED.
+    for (frame, elapsed_ms) in [(50, 2_500), (62, 3_100)] {
+        tick(&mut state, frame, elapsed_ms);
+        let rendered = render_with(&state, 80, moving(ColorDepth::TrueColor));
+        let row = rendered.row("resposta em curso");
+        let column = rendered.caret_column(row).unwrap_or_else(|| {
+            panic!("caret missing at frame {frame}: {:?}", rendered.rows[row])
+        });
+        let c = rendered.foreground[row][column];
+        let Color::Rgb(r, g, b) = c else {
+            panic!("expected Rgb, got {c:?}");
+        };
+        let Color::Rgb(mr, mg, mb) = MUTED else {
+            unreachable!();
+        };
+        assert!(
+            r.abs_diff(mr) <= 8 && g.abs_diff(mg) <= 12 && b.abs_diff(mb) <= 8,
+            "stalled caret stays calm near MUTED at frame {frame}: {c:?}"
+        );
+    }
 
-    // New content brings the bright caret back.
-    tick(&mut state, 36, 3_000);
+    // New content brings the breathing caret back above MUTED.
+    tick(&mut state, 60, 3_000);
     state.apply_event(UiEvent::AssistantDelta {
         text: " e continua".into(),
     });
     let resumed = render_with(&state, 80, moving(ColorDepth::TrueColor));
     let row = resumed.row("e continua");
     let column = resumed.caret_column(row).expect("caret back");
-    assert_eq!(resumed.foreground[row][column], GREEN);
+    assert!(
+        luma(resumed.foreground[row][column]) > luma(MUTED),
+        "resumed caret should breathe brightly: {:?}",
+        resumed.foreground[row][column]
+    );
 }
 
 #[test]
@@ -485,12 +493,12 @@ fn the_caret_blinks_without_color_too_and_reduced_motion_removes_it() {
     };
     tick(&mut state, 0, 0);
     assert!(has_caret(&state, moving(ColorDepth::None)));
-    tick(&mut state, 6, 498);
+    tick(&mut state, 10, 500);
     assert!(!has_caret(&state, moving(ColorDepth::None)));
-    tick(&mut state, 12, 996);
+    tick(&mut state, 20, 1_000);
     assert!(has_caret(&state, moving(ColorDepth::None)));
-    for frame in [0, 6, 12] {
-        tick(&mut state, frame, frame * 83);
+    for frame in [0, 10, 20] {
+        tick(&mut state, frame, frame * 50);
         assert!(!has_caret(&state, caps(ColorDepth::None)), "reduced motion");
         assert!(
             !has_caret(&state, caps(ColorDepth::TrueColor)),
@@ -569,7 +577,7 @@ fn the_thinking_label_rests_in_the_reasoning_hue_with_no_sweep() {
     let mut state = thinking("plano");
     // The runtime clock: one motion frame every 83 ms.
     let label = |state: &mut AppState, elapsed_ms: u64, capabilities: Capabilities| {
-        tick(state, elapsed_ms / 83, elapsed_ms);
+        tick(state, elapsed_ms / 50, elapsed_ms);
         state.last_provider_content_ms = Some(elapsed_ms.saturating_sub(1_000));
         let rendered = render_with(state, 80, capabilities);
         let row = rendered.row("Pensando");
@@ -579,18 +587,22 @@ fn the_thinking_label_rests_in_the_reasoning_hue_with_no_sweep() {
         (label, text, rendered.modifiers[row][4..12].to_vec())
     };
 
-    // The spinner beside the label is the row's only motion: whatever the
-    // frame, the label and its clock keep the plain reasoning hue.
-    for elapsed_ms in [4_648, 4_814, 4_897, 5_146, 5_644] {
-        for capabilities in [moving(ColorDepth::TrueColor), caps(ColorDepth::TrueColor)] {
-            let (label, text, _) = label(&mut state, elapsed_ms, capabilities);
-            assert!(
-                label.iter().all(|color| *color == VIOLET),
-                "{elapsed_ms} ms: {label:?}"
-            );
-            assert!(text.starts_with("Pensando · "), "{text}");
+    // Active shimmer lifts luma during the sweep; reduced motion stays flat VIOLET.
+    let mut saw_lift = false;
+    for elapsed_ms in [4_600, 4_650, 4_700, 4_800, 5_000, 5_200] {
+        let (colors, text, _) = label(&mut state, elapsed_ms, moving(ColorDepth::TrueColor));
+        if colors.iter().any(|color| luma(*color) > luma(VIOLET)) {
+            saw_lift = true;
         }
+        assert!(text.starts_with("Pensando · "), "{text}");
+
+        let (still_colors, _, _) = label(&mut state, elapsed_ms, caps(ColorDepth::TrueColor));
+        assert!(
+            still_colors.iter().all(|color| *color == VIOLET),
+            "reduced motion must stay flat VIOLET at {elapsed_ms} ms: {still_colors:?}"
+        );
     }
+    assert!(saw_lift, "expected shimmer sweep to lift Pensando luma");
 
     // Without color nothing takes weight in turns either.
     for elapsed_ms in [4_648, 5_146] {
@@ -700,7 +712,10 @@ fn prompt_sent() -> AppState {
 
 fn header_rows(rendered: &Rendered) -> Vec<usize> {
     (0..rendered.rows.len())
-        .filter(|row| rendered.rows[*row].starts_with("▏ ● Slim ─"))
+        .filter(|row| {
+            let r = &rendered.rows[*row];
+            r.starts_with("▏ ● Slim") || r.starts_with("  ● Slim")
+        })
         .collect()
 }
 
@@ -708,7 +723,7 @@ fn header_rows(rendered: &Rendered) -> Vec<usize> {
 fn the_agent_header_waits_under_the_prompt_before_any_agent_output() {
     let state = prompt_sent();
     let rendered = render_with(&state, 80, caps(ColorDepth::TrueColor));
-    let prompt = rendered.row("● oi");
+    let prompt = rendered.row("❯ oi");
     // The prompt beside its marker, the breathing row, then the agent's header.
     assert_eq!(
         header_rows(&rendered),
@@ -726,7 +741,7 @@ fn the_pending_header_becomes_the_first_blocks_header_without_moving_anything() 
     let mut state = prompt_sent();
     let before = render_with(&state, 80, caps(ColorDepth::TrueColor));
     let rows_before = HeightIndex::build(state.blocks(), 80, &mut WrapCache::default()).total_rows;
-    let prompt_before = before.row("● oi");
+    let prompt_before = before.row("❯ oi");
     let header_offset = header_rows(&before)[0] - prompt_before;
 
     state.apply_event(UiEvent::ThinkingStarted);
@@ -736,7 +751,7 @@ fn the_pending_header_becomes_the_first_blocks_header_without_moving_anything() 
     let after = render_with(&state, 80, caps(ColorDepth::TrueColor));
     // The screen is anchored to the bottom, so absolute rows shift as content
     // grows; the header stays the same distance under its prompt.
-    let prompt_after = after.row("● oi");
+    let prompt_after = after.row("❯ oi");
     assert_eq!(
         header_rows(&after),
         vec![prompt_after + header_offset],
@@ -894,7 +909,7 @@ fn a_turn_that_changed_files_ends_with_a_receipt() {
     let row = receipt_row(&rendered).expect("receipt row");
     assert_eq!(
         rendered.rows[row].trim_end(),
-        "▏ ✓ 2 arquivos · +2 -4   Ctrl+D diff"
+        "  ✓ 2 arquivos · +2 -4   Ctrl+D diff"
     );
     // The receipt sits in the text column, set apart from the prose above it.
     assert!(
@@ -991,7 +1006,7 @@ fn a_narrow_receipt_drops_pieces_from_the_right_and_never_overflows() {
             unicode_width::UnicodeWidthStr::width(text) <= usize::from(width),
             "{width}: {text:?}"
         );
-        assert!(text.starts_with("▏ ✓ 1 arquivo"), "{width}: {text:?}");
+        assert!(text.starts_with("  ✓ 1 arquivo"), "{width}: {text:?}");
     }
     let wide = render_with(&state, 100, caps(ColorDepth::TrueColor));
     assert!(wide.rows[receipt_row(&wide).unwrap()].contains("Ctrl+D"));

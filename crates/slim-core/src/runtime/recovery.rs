@@ -225,15 +225,7 @@ const OVERFLOW_RECOVERY_FAILED_SUFFIX: &str = "; context overflow recovery faile
 // HTTP layer (`safe_to_retry: false`) but are safe to reissue here when no tool
 // effects exist.
 pub(super) fn recoverable_provider_error(error: &ProviderError) -> bool {
-    match error {
-        ProviderError::Transport { .. } => true,
-        ProviderError::Http { status, .. } => is_transient_http_status(*status),
-        ProviderError::InvalidResponse { message } => matches!(
-            message.as_str(),
-            STREAM_ENDED_EARLY_MESSAGE | NO_STOP_REASON_MESSAGE
-        ),
-        other => other.is_explicit_transient(),
-    }
+    error.is_recoverable_for_retry()
 }
 
 pub(super) const MAX_AUTOMATIC_RECOVERIES: u32 = 8;
@@ -246,11 +238,7 @@ pub(super) const EMPTY_RESPONSE_MESSAGE: &str =
     "provider completed without assistant text or tool calls";
 
 pub(super) fn is_empty_provider_response(error: &ProviderError) -> bool {
-    matches!(
-        error,
-        ProviderError::InvalidResponse { message }
-            if message == EMPTY_RESPONSE_MESSAGE
-    )
+    error.diagnostic().kind == crate::provider::ProviderErrorKind::EmptyResponse
 }
 
 pub(super) fn annotate_provider_recovery_error(
@@ -713,7 +701,9 @@ impl Runtime {
                 wait: delay,
             },
         )?;
-        self.sleep_or_cancel(delay).await;
+        if self.sleep_or_cancel(delay).await {
+            return Err(ProviderError::Cancelled);
+        }
         Ok(ProviderAttempt::Retry)
     }
 
@@ -857,5 +847,36 @@ mod tests {
             messages[2].content.len()
         );
         assert!(step >= 3, "step must persist past step 0 and 2: {step}");
+    }
+
+    #[tokio::test]
+    async fn settle_transport_retry_cancels_immediately_when_sleep_or_cancel_fires() {
+        let mut runtime = Runtime::new();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        runtime.set_cancellation_token(cancel);
+        let mut messages = vec![ProviderMessage::user("go")];
+        let mut st = LoopState::new(
+            &mut messages,
+            1,
+            AgentLoopConfig {
+                provider_recovery_backoff: std::time::Duration::from_millis(50),
+                ..AgentLoopConfig::default()
+            },
+            None,
+            super::super::mode::ChannelFrame::default(),
+        );
+        let attempt = AttemptCtx { event_start: 0 };
+        let error = ProviderError::Transport {
+            safe_to_retry: true,
+            message: "connection reset".into(),
+        };
+        let outcome = runtime
+            .settle_transport_retry(&error, &mut st, &attempt)
+            .await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "cancelled wait must return Err(Cancelled) instead of retrying"
+        );
     }
 }

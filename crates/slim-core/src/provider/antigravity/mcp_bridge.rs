@@ -6,8 +6,8 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -17,6 +17,25 @@ use tokio::sync::{mpsc, oneshot, Mutex, Notify, RwLock};
 const PROTOCOL_VERSION: &str = "2025-06-18";
 /// `tools/call` `_meta` key where `agy` stamps the ACP session that made the call.
 const CONVERSATION_ID_META: &str = "antigravity.google/conversation_id";
+const MAX_BRIDGE_CONNECTIONS: usize = 8;
+
+fn lock_std<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn next_call_id(id: &Value) -> String {
+    static GLOBAL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+    static PROCESS_NONCE: OnceLock<u64> = OnceLock::new();
+    let nonce = *PROCESS_NONCE.get_or_init(|| {
+        let pid = u64::from(std::process::id());
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_nanos() as u64);
+        (pid << 32) ^ nanos
+    });
+    let seq = GLOBAL_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("agy_call_{nonce:x}_{seq}_{}", id_fragment(id))
+}
 
 #[derive(Clone, Debug)]
 pub struct McpToolDefinition {
@@ -73,21 +92,26 @@ pub struct ParkedToolCall {
 
 type SharedWriter = Arc<Mutex<tokio::net::tcp::OwnedWriteHalf>>;
 
-struct BridgeToolsState {
-    known: HashSet<String>,
-    listed_json: Arc<String>,
+pub(crate) struct BridgeToolsState {
+    pub(crate) known: HashSet<String>,
+    pub(crate) listed_json: Arc<String>,
 }
 
 impl BridgeToolsState {
-    fn from_definitions(tools: Vec<McpToolDefinition>) -> Self {
+    pub(crate) fn from_definitions(tools: &[McpToolDefinition]) -> Self {
         let mut known = HashSet::with_capacity(tools.len());
         let mut listed = Vec::with_capacity(tools.len());
         for t in tools {
             known.insert(t.name.clone());
+            let schema = if t.input_schema.is_object() {
+                t.input_schema.clone()
+            } else {
+                json!({ "type": "object", "properties": {} })
+            };
             listed.push(json!({
                 "name": t.name,
                 "description": t.description,
-                "inputSchema": t.input_schema,
+                "inputSchema": schema,
             }));
         }
         let listed_json = serde_json::to_string(&listed).unwrap_or_else(|_| "[]".to_owned());
@@ -98,9 +122,28 @@ impl BridgeToolsState {
     }
 }
 
+struct BridgeTasks {
+    closed: bool,
+    accept: Option<tokio::task::JoinHandle<()>>,
+    connections: Vec<tokio::task::JoinHandle<()>>,
+    calls: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Default for BridgeTasks {
+    fn default() -> Self {
+        Self {
+            closed: false,
+            accept: None,
+            connections: Vec::new(),
+            calls: Vec::new(),
+        }
+    }
+}
+
 pub struct McpBridge {
     port: u16,
-    shutdown: Option<oneshot::Sender<()>>,
+    shutdown: StdMutex<Option<oneshot::Sender<()>>>,
+    tasks: Arc<StdMutex<BridgeTasks>>,
     tools_state: Arc<RwLock<BridgeToolsState>>,
     writers: Arc<Mutex<Vec<Weak<Mutex<tokio::net::tcp::OwnedWriteHalf>>>>>,
     tools_list_count: Arc<AtomicU64>,
@@ -120,30 +163,49 @@ impl McpBridge {
             .map_err(|e| format!("Failed to read MCP bridge port: {e}"))?
             .port();
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-        let tools_state = Arc::new(RwLock::new(BridgeToolsState::from_definitions(tools)));
+        let tasks = Arc::new(StdMutex::new(BridgeTasks::default()));
+        let tools_state = Arc::new(RwLock::new(BridgeToolsState::from_definitions(&tools)));
         let writers: Arc<Mutex<Vec<Weak<Mutex<tokio::net::tcp::OwnedWriteHalf>>>>> =
             Arc::new(Mutex::new(Vec::new()));
         let tools_list_count = Arc::new(AtomicU64::new(0));
         let tools_list_notify = Arc::new(Notify::new());
+        let accept_tasks = Arc::clone(&tasks);
         let accept_tools = Arc::clone(&tools_state);
         let accept_writers = Arc::clone(&writers);
         let accept_list_count = Arc::clone(&tools_list_count);
         let accept_list_notify = Arc::clone(&tools_list_notify);
-        tokio::spawn(async move {
+        let accept_handle = tokio::spawn(async move {
             loop {
                 let accept = tokio::select! {
                     _ = &mut shutdown_rx => break,
                     res = listener.accept() => res,
                 };
                 let Ok((stream, _)) = accept else { break };
+                if !stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
+                    drop(stream);
+                    continue;
+                }
+                let mut guard = lock_std(&accept_tasks);
+                if guard.closed {
+                    drop(stream);
+                    break;
+                }
+                guard.connections.retain(|h| !h.is_finished());
+                guard.calls.retain(|h| !h.is_finished());
+                if guard.connections.len() >= MAX_BRIDGE_CONNECTIONS {
+                    drop(stream);
+                    continue;
+                }
+                let conn_tasks = Arc::clone(&accept_tasks);
                 let tools_state = Arc::clone(&accept_tools);
                 let writers = Arc::clone(&accept_writers);
                 let call_tx = call_tx.clone();
                 let list_count = Arc::clone(&accept_list_count);
                 let list_notify = Arc::clone(&accept_list_notify);
-                tokio::spawn(async move {
+                let conn_handle = tokio::spawn(async move {
                     handle_connection(
                         stream,
+                        conn_tasks,
                         tools_state,
                         writers,
                         call_tx,
@@ -152,11 +214,14 @@ impl McpBridge {
                     )
                     .await;
                 });
+                guard.connections.push(conn_handle);
             }
         });
+        lock_std(&tasks).accept = Some(accept_handle);
         Ok(Self {
             port,
-            shutdown: Some(shutdown_tx),
+            shutdown: StdMutex::new(Some(shutdown_tx)),
+            tasks,
             tools_state,
             writers,
             tools_list_count,
@@ -196,7 +261,7 @@ impl McpBridge {
     async fn update_tools_inner(&self, tools: Vec<McpToolDefinition>) -> usize {
         {
             let mut state = self.tools_state.write().await;
-            *state = BridgeToolsState::from_definitions(tools);
+            *state = BridgeToolsState::from_definitions(&tools);
         }
         let active: Vec<SharedWriter> = {
             let mut guard = self.writers.lock().await;
@@ -217,9 +282,20 @@ impl McpBridge {
         count
     }
 
-    pub fn close(&mut self) {
-        if let Some(tx) = self.shutdown.take() {
+    pub fn close(&self) {
+        if let Some(tx) = lock_std(&self.shutdown).take() {
             let _ = tx.send(());
+        }
+        let mut guard = lock_std(&self.tasks);
+        guard.closed = true;
+        if let Some(accept) = guard.accept.take() {
+            accept.abort();
+        }
+        for handle in guard.connections.drain(..) {
+            handle.abort();
+        }
+        for handle in guard.calls.drain(..) {
+            handle.abort();
         }
     }
 }
@@ -232,6 +308,7 @@ impl Drop for McpBridge {
 
 async fn handle_connection(
     stream: tokio::net::TcpStream,
+    tasks: Arc<StdMutex<BridgeTasks>>,
     tools_state: Arc<RwLock<BridgeToolsState>>,
     writers: Arc<Mutex<Vec<Weak<Mutex<tokio::net::tcp::OwnedWriteHalf>>>>>,
     call_tx: mpsc::UnboundedSender<ParkedToolCall>,
@@ -247,7 +324,7 @@ async fn handle_connection(
         guard.push(Arc::downgrade(&writer));
     }
     let mut lines = BufReader::with_capacity(64 * 1024, reader).lines();
-    let mut seq = 0u64;
+    let mut initialized = false;
 
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
@@ -263,6 +340,7 @@ async fn handle_connection(
         let id = msg.get("id").cloned();
         match method {
             "initialize" => {
+                initialized = true;
                 if let Some(id) = id {
                     let resp = json!({
                         "jsonrpc": "2.0",
@@ -302,6 +380,15 @@ async fn handle_connection(
             }
             "tools/call" => {
                 let Some(id) = id else { continue };
+                if !initialized {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32002, "message": "Server not initialized" }
+                    });
+                    send_json(&writer, &resp).await;
+                    continue;
+                }
                 let params = msg.get("params").and_then(Value::as_object);
                 let name = params
                     .and_then(|p| p.get("name"))
@@ -330,8 +417,7 @@ async fn handle_connection(
                     send_json(&writer, &resp).await;
                     continue;
                 }
-                seq = seq.saturating_add(1);
-                let call_id = format!("agy_call_{seq}_{}", id_fragment(&id));
+                let call_id = next_call_id(&id);
                 let (reply_tx, reply_rx) = oneshot::channel();
                 let parked = ParkedToolCall {
                     session_id,
@@ -353,7 +439,12 @@ async fn handle_connection(
                     continue;
                 }
                 let writer = Arc::clone(&writer);
-                tokio::spawn(async move {
+                let mut guard = lock_std(&tasks);
+                if guard.closed {
+                    break;
+                }
+                guard.calls.retain(|h| !h.is_finished());
+                let call_handle = tokio::spawn(async move {
                     let output = reply_rx
                         .await
                         .unwrap_or_else(|_| McpToolOutput::text("Tool call cancelled.", true));
@@ -379,6 +470,7 @@ async fn handle_connection(
                     });
                     send_json(&writer, &resp).await;
                 });
+                guard.calls.push(call_handle);
             }
             _ => {
                 if let Some(id) = id {
@@ -418,7 +510,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn tools_call_serializes_image_and_text_content_blocks() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut bridge = McpBridge::start(
+        let bridge = McpBridge::start(
             vec![McpToolDefinition {
                 name: "read".into(),
                 description: "Read".into(),
@@ -434,6 +526,19 @@ mod tests {
             .unwrap();
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
+
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        });
+        writer
+            .write_all(format!("{init}\n").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
 
         let req = json!({
             "jsonrpc": "2.0",
@@ -471,7 +576,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn update_tools_and_sync_waits_for_client_tools_list() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut bridge = McpBridge::start(Vec::new(), tx).await.unwrap();
+        let bridge = McpBridge::start(Vec::new(), tx).await.unwrap();
         let stream = tokio::net::TcpStream::connect(("127.0.0.1", bridge.port()))
             .await
             .unwrap();
@@ -512,5 +617,157 @@ mod tests {
         );
         client_task.await.unwrap();
         bridge.close();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tools_call_is_rejected_before_initialize() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let bridge = McpBridge::start(
+            vec![McpToolDefinition {
+                name: "read".into(),
+                description: "Read".into(),
+                input_schema: json!({"type": "object"}),
+            }],
+            tx,
+        )
+        .await
+        .unwrap();
+
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", bridge.port()))
+            .await
+            .unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "read", "arguments": {} }
+        });
+        writer
+            .write_all(format!("{call}\n").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        let err_line = lines.next_line().await.unwrap().unwrap();
+        let err_resp: Value = serde_json::from_str(&err_line).unwrap();
+        assert_eq!(err_resp["id"], 1);
+        assert_eq!(err_resp["error"]["code"], -32002);
+        assert!(rx.try_recv().is_err());
+
+        writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+
+        writer
+            .write_all(format!("{call}\n").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let parked = rx.recv().await.expect("call accepted after initialize");
+        let _ = parked.reply.send(McpToolOutput::text("ok", false));
+        let ok_resp: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(ok_resp["result"]["content"][0]["text"], "ok");
+        bridge.close();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_connections_emit_unique_call_ids() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let bridge = McpBridge::start(
+            vec![McpToolDefinition {
+                name: "read".into(),
+                description: "Read".into(),
+                input_schema: json!({"type": "object"}),
+            }],
+            tx,
+        )
+        .await
+        .unwrap();
+
+        let mut call_ids = HashSet::new();
+        for _ in 0..3 {
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", bridge.port()))
+                .await
+                .unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            writer
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+                )
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            let _ = lines.next_line().await.unwrap().unwrap();
+            writer
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{}}}\n",
+                )
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            let parked = rx.recv().await.unwrap();
+            assert!(
+                call_ids.insert(parked.call_id.clone()),
+                "duplicate call_id across connections: {}",
+                parked.call_id
+            );
+            let _ = parked.reply.send(McpToolOutput::text("ok", false));
+            let _ = lines.next_line().await.unwrap().unwrap();
+        }
+        bridge.close();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn connection_cap_and_drop_abort_active_tasks() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let bridge = McpBridge::start(Vec::new(), tx).await.unwrap();
+        let port = bridge.port();
+        let mut streams = Vec::new();
+        for _ in 0..MAX_BRIDGE_CONNECTIONS {
+            streams.push(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        }
+        // Give accept loop ticks to register all MAX_BRIDGE_CONNECTIONS handlers.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while lock_std(&bridge.tasks).connections.len() < MAX_BRIDGE_CONNECTIONS
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(lock_std(&bridge.tasks).connections.len(), MAX_BRIDGE_CONNECTIONS);
+
+        // One extra connection must be dropped immediately.
+        let extra = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (reader, mut writer) = extra.into_split();
+        let _ = writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+            .await;
+        let _ = writer.flush().await;
+        let mut extra_lines = BufReader::new(reader).lines();
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_millis(500), extra_lines.next_line()).await,
+                Ok(Ok(None)) | Ok(Err(_))
+            ),
+            "connection past MAX_BRIDGE_CONNECTIONS must be closed"
+        );
+
+        let tasks = Arc::clone(&bridge.tasks);
+        drop(bridge);
+        tokio::task::yield_now().await;
+        let guard = lock_std(&tasks);
+        assert!(guard.closed);
+        assert!(guard.accept.is_none());
+        assert!(guard.connections.is_empty());
+        assert!(guard.calls.is_empty());
     }
 }

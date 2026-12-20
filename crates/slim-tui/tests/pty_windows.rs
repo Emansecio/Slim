@@ -182,6 +182,7 @@ fn marker_paste_reaching_the_composer_never_sends_a_prompt() {
     assert_eq!(state.composer.payload(), "first line\nsecond line\nthird");
 }
 
+#[cfg(windows)]
 #[test]
 fn unmarked_paste_burst_turns_newlines_into_draft_text_not_submits() {
     let mut decoder = PasteStreamDecoder::default();
@@ -213,6 +214,7 @@ fn unmarked_paste_burst_turns_newlines_into_draft_text_not_submits() {
     assert_eq!(text, "line one\nline two");
 }
 
+#[cfg(windows)]
 #[test]
 fn conpty_crlf_does_not_duplicate_composer_newlines() {
     let mut decoder = PasteStreamDecoder::default();

@@ -1,4 +1,5 @@
 mod execution;
+pub(crate) use execution::line_aligned_head_tail_bounds;
 mod list;
 pub mod outline;
 mod patch;
@@ -1077,13 +1078,41 @@ impl ToolRegistry {
     }
 
     /// Registers an out-of-workspace image file observed in an MCP tool result
-    /// into the session allowlist if it exists as a regular file whose 16-byte
-    /// magic header identifies a supported image (PNG, JPEG, GIF, WebP).
+    /// into the session allowlist if it lies under a system temp root (`/tmp`,
+    /// `$TMPDIR`), exists as a regular file, and its 16-byte magic header
+    /// identifies a supported image (PNG, JPEG, GIF, WebP).
+    #[cfg(test)]
     pub(crate) fn allow_mcp_image_path(&self, candidate: &Path) -> Option<PathBuf> {
-        use std::io::Read as _;
+        let temp_roots = system_temp_roots();
+        self.allow_mcp_image_path_in_roots(candidate, None, &temp_roots)
+    }
+
+    /// Like [`Self::allow_mcp_image_path`], also admitting images whose
+    /// canonical path lies under `workspace_root`.
+    pub(crate) fn allow_mcp_image_path_in_roots(
+        &self,
+        candidate: &Path,
+        workspace_root: Option<&Path>,
+        temp_roots: &[PathBuf],
+    ) -> Option<PathBuf> {
         let canonical = fs::canonicalize(candidate).ok()?;
-        if !fs::metadata(&canonical).is_ok_and(|meta| meta.is_file()) {
-            return None;
+        self.allow_canonical_mcp_image_path_in_roots(canonical, workspace_root, temp_roots)
+    }
+
+    fn allow_canonical_mcp_image_path_in_roots(
+        &self,
+        canonical: PathBuf,
+        workspace_root: Option<&Path>,
+        temp_roots: &[PathBuf],
+    ) -> Option<PathBuf> {
+        use std::io::Read as _;
+        if !is_under_system_temp_root(&canonical, temp_roots) {
+            let under_workspace = workspace_root
+                .and_then(|root| fs::canonicalize(root).ok())
+                .is_some_and(|root| canonical.starts_with(&root));
+            if !under_workspace {
+                return None;
+            }
         }
         let mut file = fs::File::open(&canonical).ok()?;
         let metadata = file.metadata().ok()?;
@@ -1100,6 +1129,82 @@ impl ToolRegistry {
 
     pub(crate) fn is_allowed_mcp_image_path(&self, canonical: &Path) -> bool {
         lock_mutex(&self.services.mcp_image_allowlist).contains(canonical)
+    }
+
+    /// Registers image files under system temp roots (`/tmp`, `$TMPDIR`) that
+    /// were explicitly named in a shell command or its output. Reuses the
+    /// session image allowlist so `read` still enforces magic-byte verification,
+    /// rejects non-images/text options, and blocks every other path on disk.
+    pub(crate) fn allow_shell_temp_image_paths(&self, command: &str, output: &str) {
+        let roots = system_temp_roots();
+        if roots.is_empty() {
+            return;
+        }
+        let mut seen_candidates = HashSet::new();
+        let mut scanned_dirs = HashSet::new();
+        for source in [output, command] {
+            for candidate in collect_image_candidates(source) {
+                if seen_candidates.len() >= 128 {
+                    return;
+                }
+                if !seen_candidates.insert(candidate.clone()) {
+                    continue;
+                }
+                let path = Path::new(&candidate);
+                let is_pattern = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(['%', '*', '?', '{', '$']));
+                if is_pattern {
+                    let Some(parent) = path.parent() else {
+                        continue;
+                    };
+                    let Ok(parent_canon) = fs::canonicalize(parent) else {
+                        continue;
+                    };
+                    if !is_under_system_temp_root(&parent_canon, &roots)
+                        || !scanned_dirs.insert(parent_canon.clone())
+                    {
+                        continue;
+                    }
+                    let Ok(entries) = fs::read_dir(&parent_canon) else {
+                        continue;
+                    };
+                    for entry in entries.take(64).flatten() {
+                        let entry_path = entry.path();
+                        let Some(name_str) = entry_path.to_str() else {
+                            continue;
+                        };
+                        if !has_image_extension(name_str) {
+                            continue;
+                        }
+                        let Ok(entry_canon) = fs::canonicalize(&entry_path) else {
+                            continue;
+                        };
+                        if entry_canon.starts_with(&parent_canon)
+                            && is_under_system_temp_root(&entry_canon, &roots)
+                        {
+                            let _ = self.allow_canonical_mcp_image_path_in_roots(
+                                entry_canon,
+                                None,
+                                &roots,
+                            );
+                        }
+                    }
+                } else {
+                    let Ok(canonical) = fs::canonicalize(path) else {
+                        continue;
+                    };
+                    if is_under_system_temp_root(&canonical, &roots) {
+                        let _ = self.allow_canonical_mcp_image_path_in_roots(
+                            canonical,
+                            None,
+                            &roots,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn prepare_invocation(
@@ -1952,6 +2057,7 @@ impl ToolRegistry {
             raw,
             ranges,
             symbols,
+            references,
         } = &prepared.arguments
         else {
             return Err(mismatched_arguments("read"));
@@ -1963,6 +2069,7 @@ impl ToolRegistry {
                 || max_lines.is_some()
                 || *raw
                 || *outline
+                || *references
                 || !ranges.is_empty()
                 || !symbols.is_empty())
         {
@@ -2065,7 +2172,7 @@ impl ToolRegistry {
             let dependency = loaded.dependency;
             let bytes_read = loaded.bytes_read;
             let mut combined = outline::find_symbol_ranges(extracted, symbols);
-            combined.extend(ranges.iter().copied());
+            combined.extend(read::resolve_read_ranges(ranges, loaded.line_count));
             let merged = outline::merge_line_ranges(combined);
             if merged.is_empty() {
                 let sample: Vec<&str> =
@@ -2096,10 +2203,90 @@ impl ToolRegistry {
                 if idx > 0 {
                     out.push('\n');
                 }
-                let slice: String = file_lines[*start - 1..actual_end].concat();
+                let slice: String = file_lines[*start - 1..actual_end]
+                    .iter()
+                    .map(|line| {
+                        if !*raw {
+                            read::clip_giant_line(line)
+                                .unwrap_or_else(|| (*line).to_owned())
+                        } else {
+                            (*line).to_owned()
+                        }
+                    })
+                    .collect();
                 out.push_str(&format!("[lines {start}-{actual_end}]\n{slice}"));
                 if !out.ends_with('\n') {
                     out.push('\n');
+                }
+            }
+            if *references {
+                if crate::project_index::existing_for_workspace(&prepared.canonical_workspace)
+                    .is_none()
+                {
+                    let _ = crate::project_index::for_workspace(&prepared.canonical_workspace);
+                }
+                let ref_page = self.services.search.page_in(
+                    &prepared.canonical_workspace,
+                    symbols.clone(),
+                    search::SearchPageOptions {
+                        offset: 1,
+                        max_hits: 30,
+                        context_lines: 0,
+                        files_only: false,
+                        max_per_file: Some(5),
+                    },
+                    None,
+                    cancellation,
+                    None,
+                );
+                match ref_page {
+                    Ok(page) => {
+                        let mut external_lines = Vec::new();
+                        for matched in &page.hits {
+                            let same_file = matched.hit.path == path;
+                            let inside_decl = same_file
+                                && merged
+                                    .iter()
+                                    .any(|&(s, e)| matched.hit.line >= s && matched.hit.line <= e);
+                            if inside_decl {
+                                continue;
+                            }
+                            let rel = workspace_display(
+                                &matched.hit.path,
+                                &prepared.canonical_workspace,
+                            );
+                            external_lines.push(format!(
+                                "{}:{}: {}",
+                                rel.display(),
+                                matched.hit.line,
+                                matched.hit.text
+                            ));
+                        }
+                        if external_lines.is_empty() {
+                            out.push_str("\n[references: none outside declaration]\n");
+                        } else {
+                            let shown = external_lines.len();
+                            if page.total > page.hits.len() || page.capped {
+                                let plus = if page.capped { "+" } else { "" };
+                                out.push_str(&format!(
+                                    "\n[references ({shown} of {}{plus})]\n",
+                                    page.total
+                                ));
+                            } else {
+                                out.push_str(&format!("\n[references ({shown})]\n"));
+                            }
+                            for line in external_lines {
+                                out.push_str(&line);
+                                out.push('\n');
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        out.push_str(&format!(
+                            "\n[references unavailable: {}]\n",
+                            tool_error_message(err.error)
+                        ));
+                    }
                 }
             }
             return Ok(ExecutedTool {
@@ -2110,15 +2297,41 @@ impl ToolRegistry {
             });
         }
         if !ranges.is_empty() {
+            let needs_line_count = ranges.iter().any(|&(s, e)| s < 0 || e < 0);
+            let total_lines = if needs_line_count {
+                self.services
+                    .read
+                    .count_file_lines(&path, cancellation)
+                    .map_err(map_read_err)?
+            } else {
+                0
+            };
+            let resolved_ranges = read::resolve_read_ranges(ranges, total_lines);
+            if resolved_ranges.is_empty() {
+                return Ok(ExecutedTool {
+                    dependencies: Vec::new(),
+                    bytes_read: 0,
+                    presentation: None,
+                    ..ExecutedTool::output("[ranges empty/beyond EOF]\n".to_owned(), true)
+                });
+            }
             let pages = self
                 .services
                 .read
-                .read_file_ranges_no_digest(&path, ranges, MAX_READ_LINES_CAP, cancellation)
+                .read_file_ranges_no_digest_with_clip(
+                    &path,
+                    &resolved_ranges,
+                    MAX_READ_LINES_CAP,
+                    !*raw,
+                    cancellation,
+                )
                 .map_err(map_read_err)?;
             let mut out = String::new();
             let mut deps = Vec::new();
             let mut total_bytes_read = 0u64;
-            for (idx, (&(start, end), page)) in ranges.iter().zip(pages.into_iter()).enumerate() {
+            for (idx, (&(start, end), page)) in
+                resolved_ranges.iter().zip(pages.into_iter()).enumerate()
+            {
                 total_bytes_read = total_bytes_read.saturating_add(page.bytes_read);
                 if idx == 0 {
                     deps.push(page.dependency);
@@ -2174,7 +2387,14 @@ impl ToolRegistry {
         let page = self
             .services
             .read
-            .read_file_range_resolved(&path, *offset, effective_max_lines, false, cancellation)
+            .read_file_range_resolved_with_clip(
+                &path,
+                *offset,
+                effective_max_lines,
+                false,
+                !*raw,
+                cancellation,
+            )
             .map_err(map_read_err)?;
         let delta = self.services.read.maybe_compact_delta(
             &path,
@@ -2270,6 +2490,8 @@ impl ToolRegistry {
             max_hits,
             cursor,
             glob,
+            files_only,
+            max_per_file,
         } = &prepared.arguments
         else {
             return Err(mismatched_arguments("search"));
@@ -2287,6 +2509,8 @@ impl ToolRegistry {
                 offset: *offset,
                 max_hits: *max_hits,
                 context_lines: *context_lines,
+                files_only: *files_only,
+                max_per_file: *max_per_file,
             },
             cursor.as_deref(),
             cancellation,
@@ -2457,6 +2681,13 @@ impl ToolRegistry {
             );
             let written_files = vec![(path.clone(), None, content.written_digest)];
             let before_digest = content.before_digest;
+            let model_diff = (!content.partial && !content.hunks.is_empty()).then(|| {
+                format_patch_diff_for_model(
+                    &content.hunks,
+                    content.hunks_truncated,
+                    PATCH_MODEL_DIFF_MAX_CHARS,
+                )
+            });
             let edit_diff = (!content.hunks.is_empty()).then(|| crate::ToolEditDiff {
                 path: workspace_display(&path, &prepared.canonical_workspace)
                     .display()
@@ -2469,6 +2700,12 @@ impl ToolRegistry {
                 .take()
                 .map(|orig| vec![(path.clone(), orig)])
                 .unwrap_or_default();
+            if let Some(diff) = model_diff {
+                if !diff.is_empty() {
+                    content.summary.push('\n');
+                    content.summary.push_str(&diff);
+                }
+            }
             if content.partial && then_run.is_some() {
                 content
                     .summary
@@ -2551,6 +2788,29 @@ impl ToolRegistry {
                 rollback_snapshots.push((item.path.clone(), orig));
             }
         }
+        let mut diff_budget = PATCH_MODEL_DIFF_MAX_CHARS;
+        let mut multi_diffs = String::new();
+        for item in &outcomes {
+            if item.content.hunks.is_empty() || diff_budget == 0 {
+                continue;
+            }
+            let rel = workspace_display(&item.path, &prepared.canonical_workspace);
+            let header = format!("\n[{}]\n", rel.display());
+            if header.len() >= diff_budget {
+                multi_diffs.push_str("\n...[diff truncated]");
+                break;
+            }
+            let diff = format_patch_diff_for_model(
+                &item.content.hunks,
+                item.content.hunks_truncated,
+                diff_budget.saturating_sub(header.len()),
+            );
+            if !diff.is_empty() {
+                multi_diffs.push_str(&header);
+                multi_diffs.push_str(&diff);
+                diff_budget = diff_budget.saturating_sub(header.len() + diff.len());
+            }
+        }
         let mut outcomes_iter = outcomes.into_iter();
         let mut first = outcomes_iter.next().expect("multi-file patch non-empty");
         let mut written_files = Vec::with_capacity(mutations.len());
@@ -2573,7 +2833,7 @@ impl ToolRegistry {
             edit_diff,
             success: true,
             output: format!(
-                "atomic multi-file patch ({} files):\n{}",
+                "atomic multi-file patch ({} files):\n{}{multi_diffs}",
                 summaries.len(),
                 summaries.join("\n")
             ),
@@ -2619,7 +2879,7 @@ impl ToolRegistry {
         path: &Path,
         canonical_workspace: &Path,
         outline: bool,
-        ranges: &[(usize, usize)],
+        ranges: &[(isize, isize)],
         symbols: &[String],
     ) -> Result<Option<ExecutedTool>, ToolExecutionError> {
         use std::io::Read as _;
@@ -2780,6 +3040,11 @@ impl ToolRegistry {
                 args.as_deref(),
             ) {
                 validation_cache::ValidationPreCheck::Hit(hit) => {
+                    let effective_command = match args {
+                        Some(a) if !a.is_empty() => format!("{command} {}", a.join(" ")),
+                        _ => command.clone(),
+                    };
+                    self.allow_shell_temp_image_paths(&effective_command, &hit.output);
                     return Ok(ExecutedTool::output(hit.output, true));
                 }
                 validation_cache::ValidationPreCheck::Miss(pre) => {
@@ -2993,7 +3258,7 @@ impl ToolRegistry {
                             )
                         )
                     })
-                    .unwrap_or_else(|| crate::runtime::redact_values(&self.sensitive_values, &log));
+                    .unwrap_or_else(|| redact_shell_text(&self.sensitive_values, &log));
                 match store.put("shell-log", redacted.as_bytes()) {
                     Ok(handle) => Some(handle),
                     Err(error) => {
@@ -3018,7 +3283,7 @@ impl ToolRegistry {
             && result.stderr_discarded_bytes == 0
             && self.workspace_revision() == pre_run_revision
         {
-            let redacted = crate::runtime::redact_values(&self.sensitive_values, &output);
+            let redacted = redact_shell_text(&self.sensitive_values, &output);
             validation_cache::record_success_if_unchanged(
                 &prepared.canonical_workspace,
                 command,
@@ -3028,11 +3293,168 @@ impl ToolRegistry {
                 pre_run_validation.as_ref(),
             );
         }
+        if !result.cancelled {
+            self.allow_shell_temp_image_paths(&effective_command, &output);
+        }
         let process = Some(result.execution_facts());
         let mut executed = ExecutedTool::output(output, success).with_process(process);
         executed.artifact = artifact;
         Ok(executed)
     }
+}
+
+fn redact_shell_text(sensitive_values: &[String], text: &str) -> String {
+    crate::redaction::redact_credentials(&crate::runtime::redact_values(sensitive_values, text))
+}
+
+pub(crate) fn system_temp_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(canon) = fs::canonicalize(std::env::temp_dir()) {
+        roots.push(canon);
+    }
+    #[cfg(unix)]
+    if let Ok(canon) = fs::canonicalize("/tmp") {
+        if !roots.contains(&canon) {
+            roots.push(canon);
+        }
+    }
+    roots
+}
+
+pub(crate) fn is_under_system_temp_root(canonical: &Path, roots: &[PathBuf]) -> bool {
+    roots
+        .iter()
+        .any(|root| canonical.starts_with(root) && canonical != root)
+}
+
+fn has_image_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("gif")
+                || ext.eq_ignore_ascii_case("webp")
+                || ext.eq_ignore_ascii_case("bmp")
+        })
+}
+
+/// Extracts candidate absolute local file paths or `file://` URIs whose
+/// extension matches a supported image format, without touching the filesystem.
+pub(crate) fn collect_image_candidates(output: &str) -> Vec<String> {
+    if (!output.contains('/') && !output.contains('\\') && !output.contains("file://"))
+        || !output.contains('.')
+    {
+        return Vec::new();
+    }
+    let mut candidates = HashSet::new();
+    let mut consider = |raw: &str| {
+        if candidates.len() >= 128 {
+            return;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 4096 {
+            return;
+        }
+        let path_str = decode_file_uri_path(trimmed).unwrap_or_else(|| trimmed.to_owned());
+        if Path::new(&path_str).is_absolute() && has_image_extension(&path_str) {
+            candidates.insert(path_str);
+            return;
+        }
+        let cleaned = trimmed.trim_end_matches(['.', ':']);
+        if cleaned != trimmed
+            && Path::new(cleaned).is_absolute()
+            && has_image_extension(cleaned)
+        {
+            candidates.insert(cleaned.to_owned());
+        }
+    };
+
+    for quote in ['"', '\'', '`'] {
+        let mut rest = output;
+        while let Some(start) = rest.find(quote) {
+            let after_start = &rest[start + quote.len_utf8()..];
+            let Some(end) = after_start.find(quote) else {
+                break;
+            };
+            let inner = &after_start[..end];
+            if !inner.contains('\n') && !inner.contains('\r') {
+                if quote == '"' && inner.contains('\\') {
+                    if let Ok(unescaped) = serde_json::from_str::<String>(&format!("\"{inner}\"")) {
+                        consider(&unescaped);
+                    }
+                }
+                consider(inner);
+            }
+            rest = &after_start[end + quote.len_utf8()..];
+        }
+    }
+
+    let mut rest = output;
+    while let Some(idx) = rest.find("file://") {
+        let slice = &rest[idx..];
+        let end = slice
+            .find(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '"' | '\'' | '`' | '<' | '>' | '[' | ']' | '{' | '}' | ',' | ';'
+                    )
+            })
+            .unwrap_or(slice.len());
+        consider(&slice[..end]);
+        rest = &slice[end.max(7)..];
+    }
+
+    for token in output.split(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+            )
+    }) {
+        consider(token);
+    }
+
+    candidates.into_iter().collect()
+}
+
+fn decode_file_uri_path(raw: &str) -> Option<String> {
+    let rest = raw
+        .strip_prefix("file://localhost")
+        .or_else(|| raw.strip_prefix("file://"))?;
+    let path_part = rest.split(['?', '#']).next()?;
+    if !path_part.starts_with('/') {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(path_part.len());
+    let raw_bytes = path_part.as_bytes();
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%' && i + 2 < raw_bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (raw_bytes[i + 1] as char).to_digit(16),
+                (raw_bytes[i + 2] as char).to_digit(16),
+            ) {
+                bytes.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(raw_bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    #[cfg(windows)]
+    {
+        let stripped = decoded.strip_prefix('/').unwrap_or(&decoded);
+        if stripped.as_bytes().get(1) == Some(&b':') {
+            return Some(stripped.to_owned());
+        }
+    }
+    Some(decoded)
 }
 
 /// Windows PowerShell rejects the whole script at parse time, before the
@@ -3187,6 +3609,112 @@ fn clean_shell_stream(raw: &[u8], previously_discarded_bytes: usize) -> String {
     clean_shell_stream_with_cap(raw, previously_discarded_bytes, SHELL_STREAM_CAP_BYTES)
 }
 
+const PATCH_MODEL_DIFF_MAX_CHARS: usize = 3_000;
+const MAX_SHELL_LINE_BYTES: usize = 1024;
+const SHELL_LINE_HEAD_BYTES: usize = 400;
+const SHELL_LINE_TAIL_BYTES: usize = 120;
+
+fn format_patch_diff_for_model(
+    hunks: &[crate::ToolEditHunk],
+    truncated: bool,
+    max_chars: usize,
+) -> String {
+    const TRUNC_NOTE: &str = "...[diff truncated]";
+    let mut out = String::new();
+    let mut cut = truncated;
+    let soft_limit = max_chars.saturating_sub(TRUNC_NOTE.len() + 1);
+    'outer: for hunk in hunks {
+        let header = if out.is_empty() {
+            format!("@@ L{}", hunk.start_line)
+        } else {
+            format!("\n@@ L{}", hunk.start_line)
+        };
+        if out.len().saturating_add(header.len()) > soft_limit {
+            cut = true;
+            break;
+        }
+        out.push_str(&header);
+        for line in &hunk.removed {
+            let entry = format!("\n-{line}");
+            if out.len().saturating_add(entry.len()) > soft_limit {
+                let room = soft_limit.saturating_sub(out.len() + 5); // `\n-` + `...`
+                if room >= 24 {
+                    let end = execution::utf8_floor_boundary(line, room);
+                    if end > 0 {
+                        out.push_str("\n-");
+                        out.push_str(&line[..end]);
+                        out.push_str("...");
+                    }
+                }
+                cut = true;
+                break 'outer;
+            }
+            out.push_str(&entry);
+        }
+        for line in &hunk.added {
+            let entry = format!("\n+{line}");
+            if out.len().saturating_add(entry.len()) > soft_limit {
+                let room = soft_limit.saturating_sub(out.len() + 5); // `\n+` + `...`
+                if room >= 24 {
+                    let end = execution::utf8_floor_boundary(line, room);
+                    if end > 0 {
+                        out.push_str("\n+");
+                        out.push_str(&line[..end]);
+                        out.push_str("...");
+                    }
+                }
+                cut = true;
+                break 'outer;
+            }
+            out.push_str(&entry);
+        }
+    }
+    if cut {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(TRUNC_NOTE);
+    }
+    out
+}
+
+fn cap_giant_shell_lines(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.lines().count() < 2
+        || !text
+            .split('\n')
+            .any(|line| line.len() > MAX_SHELL_LINE_BYTES)
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len().min(SHELL_STREAM_CAP_BYTES * 2));
+    for segment in text.split_inclusive('\n') {
+        let (body, ending) = if let Some(b) = segment.strip_suffix('\n') {
+            (b, "\n")
+        } else {
+            (segment, "")
+        };
+        if body.len() > MAX_SHELL_LINE_BYTES {
+            let head_end = execution::utf8_floor_boundary(body, SHELL_LINE_HEAD_BYTES);
+            let tail_start = execution::utf8_ceil_boundary(
+                body,
+                body.len().saturating_sub(SHELL_LINE_TAIL_BYTES),
+            );
+            if head_end < tail_start {
+                let omitted = tail_start - head_end;
+                out.push_str(&body[..head_end]);
+                out.push_str(&format!(
+                    " ... [line truncated: {omitted}B omitted] ... "
+                ));
+                out.push_str(&body[tail_start..]);
+                out.push_str(ending);
+                continue;
+            }
+        }
+        out.push_str(segment);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn clean_shell_stream_with_cap(
     raw: &[u8],
     previously_discarded_bytes: usize,
@@ -3195,57 +3723,75 @@ fn clean_shell_stream_with_cap(
     if previously_discarded_bytes == 0 {
         let text = String::from_utf8_lossy(raw);
         let cleaned = normalize_shell_text(&text);
-        if cleaned == text {
+        let line_capped = cap_giant_shell_lines(&cleaned);
+        if cleaned == text && matches!(line_capped, std::borrow::Cow::Borrowed(_)) {
             return cap_shell_bytes(raw, 0, "", cap_bytes);
         }
-        return cap_shell_bytes(cleaned.as_bytes(), 0, CLEANED_BASIS, cap_bytes);
+        return cap_shell_bytes(line_capped.as_bytes(), 0, CLEANED_BASIS, cap_bytes);
     }
     let (head, tail) = raw.split_at(raw.len().div_ceil(2));
     let (head, tail, boundary_bytes) = utf8_edges(head, tail);
     let (head, tail) = (String::from_utf8_lossy(head), String::from_utf8_lossy(tail));
     let (cleaned_head, cleaned_tail) = (normalize_shell_text(&head), normalize_shell_text(&tail));
-    if cleaned_head == head && cleaned_tail == tail {
+    let capped_head = cap_giant_shell_lines(&cleaned_head);
+    let capped_tail = cap_giant_shell_lines(&cleaned_tail);
+    if cleaned_head == head
+        && cleaned_tail == tail
+        && matches!(capped_head, std::borrow::Cow::Borrowed(_))
+        && matches!(capped_tail, std::borrow::Cow::Borrowed(_))
+    {
         return cap_shell_bytes(raw, previously_discarded_bytes, "", cap_bytes);
     }
     cap_shell_gap(
-        &cleaned_head,
-        &cleaned_tail,
+        &capped_head,
+        &capped_tail,
         previously_discarded_bytes.saturating_add(boundary_bytes),
         cap_bytes,
     )
 }
 
-/// Caps a cleaned capture head and tail to `cap_bytes` in total,
-/// trimming at the gap (end of head, start of tail) and reporting the gap's
+/// Caps a cleaned capture head and tail to `cap_bytes` in total (1/3 head,
+/// 2/3 tail, snapped to line boundaries when practical), reporting the gap's
 /// `omitted_bytes` plus what the trim removed.
 fn cap_shell_gap(head: &str, tail: &str, omitted_bytes: usize, cap_bytes: usize) -> String {
-    let head_share = cap_bytes.div_ceil(2);
-    let tail_share = cap_bytes - head_share;
+    let head_share = cap_bytes / 3;
+    let tail_share = cap_bytes.saturating_sub(head_share);
     let head_limit = if tail.len() < tail_share {
-        cap_bytes - tail.len()
+        cap_bytes.saturating_sub(tail.len())
     } else {
         head_share
     };
     let tail_limit = if head.len() < head_share {
-        cap_bytes - head.len()
+        cap_bytes.saturating_sub(head.len())
     } else {
         tail_share
     };
-    let mut head_end = head.len().min(head_limit);
-    while !head.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = tail.len() - tail.len().min(tail_limit);
-    while !tail.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
+    let head_end = if head.len() <= head_limit {
+        head.len()
+    } else {
+        let raw_head_end = execution::utf8_floor_boundary(head, head_limit);
+        match head[..raw_head_end].rfind('\n') {
+            Some(pos) if pos + 1 >= head_limit / 2 => pos + 1,
+            _ => raw_head_end,
+        }
+    };
+    let tail_start = if tail.len() <= tail_limit {
+        0
+    } else {
+        let raw_tail_start =
+            execution::utf8_ceil_boundary(tail, tail.len().saturating_sub(tail_limit));
+        match tail[raw_tail_start..].find('\n') {
+            Some(rel) if rel <= tail_limit / 2 => raw_tail_start + rel + 1,
+            _ => raw_tail_start,
+        }
+    };
     let omitted = omitted_bytes
-        .saturating_add(head.len() - head_end)
+        .saturating_add(head.len().saturating_sub(head_end))
         .saturating_add(tail_start);
     format!(
         "{}\n[truncated {omitted} bytes; kept first {head_end} and last {} bytes of this stream{CLEANED_BASIS}]\n{}",
         &head[..head_end],
-        tail.len() - tail_start,
+        tail.len().saturating_sub(tail_start),
         &tail[tail_start..],
     )
 }
@@ -3264,13 +3810,37 @@ fn cap_shell_bytes(
     if raw.len() <= cap_bytes && previously_discarded_bytes == 0 {
         return String::from_utf8_lossy(raw).into_owned();
     }
+    if previously_discarded_bytes == 0 {
+        if let Ok(text) = std::str::from_utf8(raw) {
+            let (head_end, tail_start, line_info) =
+                execution::line_aligned_head_tail_bounds(text, cap_bytes);
+            let tail_bytes = text.len().saturating_sub(tail_start);
+            let discarded_bytes = text
+                .len()
+                .saturating_sub(head_end.saturating_add(tail_bytes));
+            let lines_part = match line_info {
+                Some((first, last, total)) => format!(" (lines {first}-{last} of {total})"),
+                None => String::new(),
+            };
+            let sep = if head_end > 0 && !text[..head_end].ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            return format!(
+                "{}{sep}[truncated {discarded_bytes} bytes{lines_part}; kept first {head_end} and last {tail_bytes} bytes of this stream{basis}]\n{}",
+                &text[..head_end],
+                &text[tail_start..],
+            );
+        }
+    }
     let retained_bytes = raw.len().min(cap_bytes);
     let head_bytes = retained_bytes / 2 + retained_bytes % 2;
-    let tail_bytes = retained_bytes - head_bytes;
-    let tail_start = raw.len() - tail_bytes;
+    let tail_bytes = retained_bytes.saturating_sub(head_bytes);
+    let tail_start = raw.len().saturating_sub(tail_bytes);
     let (head, tail, boundary_bytes) = utf8_edges(&raw[..head_bytes], &raw[tail_start..]);
     let discarded_bytes = previously_discarded_bytes
-        .saturating_add(raw.len() - retained_bytes)
+        .saturating_add(raw.len().saturating_sub(retained_bytes))
         .saturating_add(boundary_bytes);
     format!(
         "{}\n[truncated {discarded_bytes} bytes; kept first {} and last {} bytes of this stream{basis}]\n{}",
@@ -3324,8 +3894,9 @@ fn tool_definition(name: &str) -> Value {
                 "lines": {"type": "integer", "minimum": 1, "maximum": MAX_READ_LINES_CAP, "description": "Alias for `max_lines`."},
                 "offset": {"type": "integer", "minimum": 1, "description": "First line (1-based); omit for line 1."},
                 "outline": {"type": "boolean", "description": "Return compact structural symbol outline with line ranges."},
-                "ranges": {"type": "array", "maxItems": 8, "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 1}}, "description": "Inclusive 1-based [start, end] line ranges."},
+                "ranges": {"type": "array", "maxItems": 8, "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer"}}, "description": "1-based [start,end] or negative [-N,-M] from EOF."},
                 "symbols": {"type": "array", "maxItems": 8, "items": {"type": "string"}, "description": "Extract declarations matching these symbol names."},
+                "references": {"type": "boolean", "description": "With symbols, append external usages."},
                 "raw": {"type": "boolean", "description": "Force full text instead of a compact diff against an earlier read in context."}
             }),
             json!(["path"]),
@@ -3341,7 +3912,7 @@ fn tool_definition(name: &str) -> Value {
             json!([]),
         ),
         "search" => (
-            "Search literal UTF-8 text using query OR patterns. N: marks hits; N- marks context. For patch.expected, copy only the text after `N: ` or `N- `, without headers. Never patch [truncated] text. With a cursor, repeat path/query/context_lines.",
+            "Search literal UTF-8 text using query OR patterns. Single hits use N:; contiguous blocks use @@N (: hit, two-space context). For patch.expected, copy only the text after `N: `, `: `, or two-space prefixes without headers. Never patch [truncated] text. With a cursor, repeat path/query/context_lines.",
             json!({
                 "path": {"type": "string", "description": "Workspace-relative path."},
                 "query": {"type": "string"},
@@ -3349,6 +3920,8 @@ fn tool_definition(name: &str) -> Value {
                 "glob": {"type": "string", "description": "Only files matching this gitignore-style glob under path, e.g. `*.rs` or `src/**/*.ts`; `!` excludes."},
                 "context_lines": {"type": "integer", "minimum": 0, "default": 0, "description": "Context when the hit line is not unique; capped at 3 with an admission note. Not a complete read for overwrite."},
                 "max_hits": {"type": "integer", "minimum": 1, "maximum": MAX_HITS_CAP},
+                "max_per_file": {"type": "integer", "minimum": 1, "maximum": MAX_HITS_CAP},
+                "files_only": {"type": "boolean", "description": "Return matching paths with hit counts."},
                 "offset": {"type": "integer", "minimum": 1},
                 "cursor": {"type": "string", "description": "Previous page cursor."}
             }),
@@ -3767,13 +4340,14 @@ mod timeout_bound_tests {
 
     #[test]
     fn shell_head_tail_cuts_do_not_invent_invalid_utf8() {
-        // Each `é` straddles one cut: the head ends and the tail starts mid-char.
-        let half = super::SHELL_STREAM_CAP_BYTES / 2;
+        // Each `é` straddles one 1/3-head / 2/3-tail cut: the head ends and the tail starts mid-char.
+        let head_budget = super::SHELL_STREAM_CAP_BYTES / 3;
+        let tail_budget = super::SHELL_STREAM_CAP_BYTES - head_budget;
         let raw = format!(
             "{}é{}é{}",
-            "A".repeat(half - 1),
+            "A".repeat(head_budget - 1),
             "B".repeat(4095),
-            "C".repeat(half - 1)
+            "C".repeat(tail_budget - 1)
         );
         let preview = super::cap_shell_stream(raw.as_bytes(), 0);
         assert!(!preview.contains('\u{fffd}'));
@@ -3893,16 +4467,29 @@ mod timeout_bound_tests {
             super::normalize_shell_text(&tail),
         );
         let out = super::clean_shell_stream(&joined_capture(head.as_bytes(), tail.as_bytes()), 42);
-        let share = super::SHELL_STREAM_CAP_BYTES / 2;
+        let head_limit = super::SHELL_STREAM_CAP_BYTES / 3;
+        let tail_limit = super::SHELL_STREAM_CAP_BYTES - head_limit;
+        let raw_head_end = super::execution::utf8_floor_boundary(&cleaned_head, head_limit);
+        let head_end = match cleaned_head[..raw_head_end].rfind('\n') {
+            Some(pos) if pos + 1 >= head_limit / 2 => pos + 1,
+            _ => raw_head_end,
+        };
+        let raw_tail_start =
+            super::execution::utf8_ceil_boundary(&cleaned_tail, cleaned_tail.len() - tail_limit);
+        let tail_start = match cleaned_tail[raw_tail_start..].find('\n') {
+            Some(rel) if rel <= tail_limit / 2 => raw_tail_start + rel + 1,
+            _ => raw_tail_start,
+        };
+        let tail_kept = cleaned_tail.len() - tail_start;
         let (kept_head, kept_tail) = out.split_once("\n[truncated ").expect("marker");
-        assert_eq!(kept_head, &cleaned_head[..share]);
+        assert_eq!(kept_head, &cleaned_head[..head_end]);
         let (marker, kept_tail) = kept_tail.split_once("]\n").expect("marker end");
-        assert_eq!(kept_tail, &cleaned_tail[cleaned_tail.len() - share..]);
-        let omitted = 42 + (cleaned_head.len() - share) + (cleaned_tail.len() - share);
+        assert_eq!(kept_tail, &cleaned_tail[tail_start..]);
+        let omitted = 42 + (cleaned_head.len() - head_end) + tail_start;
         assert_eq!(
             marker,
             format!(
-                "{omitted} bytes; kept first {share} and last {share} bytes of this stream after terminal cleanup"
+                "{omitted} bytes; kept first {head_end} and last {tail_kept} bytes of this stream after terminal cleanup"
             )
         );
     }
@@ -3917,12 +4504,16 @@ mod timeout_bound_tests {
         let capped = super::clean_shell_stream(raw.as_bytes(), 0);
         let cap = super::SHELL_STREAM_CAP_BYTES;
         assert!(cleaned.len() > cap && raw.len() > cleaned.len());
+        let (head_end, tail_start, line_info) =
+            super::execution::line_aligned_head_tail_bounds(&cleaned, cap);
+        let tail_bytes = cleaned.len() - tail_start;
+        let (first, last, total) = line_info.expect("multi-line info");
+        assert_eq!(total, 2000);
+        assert!(head_end < tail_bytes && head_end + tail_bytes <= cap);
         assert!(
             capped.contains(&format!(
-                "[truncated {} bytes; kept first {} and last {} bytes of this stream after terminal cleanup]",
-                cleaned.len() - cap,
-                cap / 2,
-                cap / 2
+                "[truncated {} bytes (lines {first}-{last} of 2000); kept first {head_end} and last {tail_bytes} bytes of this stream after terminal cleanup]",
+                cleaned.len() - (head_end + tail_bytes)
             )),
             "{capped}"
         );
@@ -5206,6 +5797,8 @@ mod regression_l2_tests {
                     offset: 1,
                     max_hits: 2,
                     context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 None,
                 None,
@@ -5233,12 +5826,363 @@ mod regression_l2_tests {
                     offset: 3,
                     max_hits: 2,
                     context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 Some(&cursor),
                 None,
             )
             .expect_err("resuming an evicted search cursor must fail");
         assert!(matches!(err.error, ToolError::InvalidInput { .. }));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave_a_patch_returns_compact_diff_single_multi_and_capped() {
+        let root = std::env::temp_dir().join(format!("slim-wave-a-patch-diff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.rs"), "line1\nold_val\nline3\n").unwrap();
+        fs::write(root.join("b.rs"), "beta_old\n").unwrap();
+        let registry = ToolRegistry::default();
+
+        // Single-file patch includes `@@ L...` diff and keeps line 1 receipt.
+        let single = registry.execute(
+            OperatingMode::Auto,
+            &root,
+            "patch",
+            &serde_json::json!({
+                "path": "a.rs",
+                "edits": [{"expected": "old_val", "replacement": "new_val"}]
+            })
+            .to_string(),
+        );
+        assert!(single.success, "{}", single.output);
+        assert!(single.output.starts_with("patched a.rs"), "{}", single.output);
+        assert!(
+            single.output.contains("@@ L2")
+                && single.output.contains("-old_val")
+                && single.output.contains("+new_val"),
+            "{}",
+            single.output
+        );
+
+        // Multi-file patch includes per-file diffs and keeps header intact.
+        let multi = registry.execute(
+            OperatingMode::Auto,
+            &root,
+            "patch",
+            &serde_json::json!({
+                "path": "a.rs",
+                "edits": [{"expected": "new_val", "replacement": "final_val"}],
+                "files": [{"path": "b.rs", "edits": [{"expected": "beta_old", "replacement": "beta_new"}]}]
+            })
+            .to_string(),
+        );
+        assert!(multi.success, "{}", multi.output);
+        assert!(multi.output.starts_with("atomic multi-file patch (2 files):"), "{}", multi.output);
+        assert!(multi.output.contains("[a.rs]") && multi.output.contains("[b.rs]"), "{}", multi.output);
+        assert!(multi.output.contains("+beta_new"), "{}", multi.output);
+
+        // Cap helper never exceeds max_chars and preserves a truncated first line.
+        let huge_hunk = vec![crate::ToolEditHunk {
+            start_line: 1,
+            removed: vec!["x".repeat(4000)],
+            added: vec!["y".repeat(4000)],
+        }];
+        let capped = format_patch_diff_for_model(&huge_hunk, false, PATCH_MODEL_DIFF_MAX_CHARS);
+        assert!(capped.len() <= PATCH_MODEL_DIFF_MAX_CHARS, "len={}", capped.len());
+        assert!(capped.contains("-xxxx") && capped.contains("..."), "{capped}");
+        assert!(capped.contains("...[diff truncated]"), "{capped}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave_b_read_references_and_negative_ranges() {
+        let root = std::env::temp_dir().join(format!("slim-wave-b-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("defs.rs"),
+            "pub fn my_helper() -> u32 {\n    42\n}\n\npub fn local_caller() -> u32 {\n    my_helper()\n}\n",
+        )
+        .unwrap();
+        fs::write(root.join("use.rs"), "fn main() { let _ = my_helper(); }\n").unwrap();
+        let registry = ToolRegistry::default();
+
+        let with_refs = registry.execute(
+            OperatingMode::Auto,
+            &root,
+            "read",
+            &serde_json::json!({"path": "defs.rs", "symbols": ["my_helper"], "references": true})
+                .to_string(),
+        );
+        assert!(with_refs.success, "{}", with_refs.output);
+        assert!(with_refs.output.contains("[lines 1-3]"), "{}", with_refs.output);
+        assert!(with_refs.output.contains("[references (2)]"), "{}", with_refs.output);
+        assert!(with_refs.output.contains("defs.rs:6:     my_helper()"), "{}", with_refs.output);
+        assert!(with_refs.output.contains("use.rs:1: fn main()"), "{}", with_refs.output);
+        assert!(!with_refs.output.contains("defs.rs:1:"), "declaration line leaked: {}", with_refs.output);
+
+        let lines_file = (1..=20).map(|i| format!("row-{i:02}\n")).collect::<String>();
+        fs::write(root.join("log.txt"), lines_file).unwrap();
+        let neg = registry.execute(
+            OperatingMode::Auto,
+            &root,
+            "read",
+            &serde_json::json!({"path": "log.txt", "ranges": [[1, 2], [-2, -1]]}).to_string(),
+        );
+        assert!(neg.success, "{}", neg.output);
+        assert!(neg.output.contains("[lines 1-2]\nrow-01\nrow-02"), "{}", neg.output);
+        assert!(neg.output.contains("[lines 19-20]\nrow-19\nrow-20"), "{}", neg.output);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave_a_clean_shell_stream_clips_giant_line_in_multiline_output() {
+        let raw = format!("header\n{}\nfooter\n", "z".repeat(2000));
+        let cleaned = clean_shell_stream(raw.as_bytes(), 0);
+        assert!(cleaned.contains("header\n") && cleaned.contains("footer\n"), "{cleaned}");
+        assert!(cleaned.contains("[line truncated:"), "{cleaned}");
+        assert!(cleaned.len() < raw.len());
+    }
+
+    #[test]
+    fn wave_b_read_symbols_clips_giant_line_when_not_raw() {
+        let root = std::env::temp_dir().join(format!("slim-wave-b-sym-clip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("big.rs"),
+            format!("pub fn giant_fn() -> &'static str {{\n    \"{}\"\n}}\n", "a".repeat(2000)),
+        )
+        .unwrap();
+        let registry = ToolRegistry::default();
+        let out = registry.execute(
+            OperatingMode::Auto,
+            &root,
+            "read",
+            &serde_json::json!({"path": "big.rs", "symbols": ["giant_fn"]}).to_string(),
+        );
+        assert!(out.success, "{}", out.output);
+        assert!(out.output.contains("[line truncated:"), "{}", out.output);
+        let raw_out = registry.execute(
+            OperatingMode::Auto,
+            &root,
+            "read",
+            &serde_json::json!({"path": "big.rs", "symbols": ["giant_fn"], "raw": true}).to_string(),
+        );
+        assert!(raw_out.success && !raw_out.output.contains("[line truncated:"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shell_temp_image_allowlist_permits_observed_temp_images_and_blocks_escapes() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        #[cfg(unix)]
+        let base_tmp = PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        let base_tmp = std::env::temp_dir();
+
+        let ws = std::env::temp_dir().join(format!("slim-shell-img-ws-{}-{nonce}", std::process::id()));
+        let thumbs = base_tmp.join(format!("slim-shell-thumbs-{}-{nonce}", std::process::id()));
+        let other = base_tmp.join(format!("slim-shell-other-{}-{nonce}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&thumbs);
+        let _ = fs::remove_dir_all(&other);
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&thumbs).unwrap();
+        fs::create_dir_all(&other).unwrap();
+
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(16u32.to_be_bytes());
+        png.extend(9u32.to_be_bytes());
+
+        let sheet_1 = thumbs.join("sheet_1.png");
+        let sheet_2 = thumbs.join("sheet_2.png");
+        let untouched = other.join("untouched.png");
+        let secret = thumbs.join("secret.txt");
+        fs::write(&sheet_1, &png).unwrap();
+        fs::write(&sheet_2, &png).unwrap();
+        fs::write(&untouched, &png).unwrap();
+        fs::write(&secret, "DO_NOT_LEAK\n").unwrap();
+
+        #[cfg(unix)]
+        let escape_link = thumbs.join("escape.png");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, &escape_link).unwrap();
+
+        let registry = ToolRegistry::default();
+
+        // Literal path printed by shell stdout becomes readable.
+        let run_literal = registry.execute(
+            OperatingMode::Auto,
+            &ws,
+            "shell",
+            &json!({"command": format!("printf '%s\\n' '{}'", sheet_1.display())}).to_string(),
+        );
+        assert!(run_literal.success, "{}", run_literal.output);
+        let read_1 = registry.execute(
+            OperatingMode::Auto,
+            &ws,
+            "read",
+            &json!({"path": sheet_1.to_string_lossy()}).to_string(),
+        );
+        assert!(read_1.success, "{}", read_1.output);
+        assert_eq!(read_1.media.len(), 1);
+        assert!(matches!(
+            read_1.media.first(),
+            Some(crate::provider::ProviderContentBlock::Image { media_type, .. }) if media_type == "image/png"
+        ));
+
+        // printf-style pattern in shell command (silent stdout) allows sibling images in that temp subdir.
+        let run_pattern = registry.execute(
+            OperatingMode::Auto,
+            &ws,
+            "shell",
+            &json!({"command": format!("true '{}/sheet_%d.png'", thumbs.display())}).to_string(),
+        );
+        assert!(run_pattern.success, "{}", run_pattern.output);
+        let read_2 = registry.execute(
+            OperatingMode::Auto,
+            &ws,
+            "read",
+            &json!({"path": sheet_2.to_string_lossy()}).to_string(),
+        );
+        assert!(read_2.success, "{}", read_2.output);
+        assert_eq!(read_2.media.len(), 1);
+
+        // Unobserved temp image stays blocked.
+        let read_untouched = registry.execute(
+            OperatingMode::Auto,
+            &ws,
+            "read",
+            &json!({"path": untouched.to_string_lossy()}).to_string(),
+        );
+        assert!(!read_untouched.success, "{}", read_untouched.output);
+        assert!(read_untouched.media.is_empty());
+
+        // Symlink to non-image file inside the scanned temp subdir stays blocked.
+        #[cfg(unix)]
+        {
+            let read_escape = registry.execute(
+                OperatingMode::Auto,
+                &ws,
+                "read",
+                &json!({"path": escape_link.to_string_lossy()}).to_string(),
+            );
+            assert!(!read_escape.success, "{}", read_escape.output);
+            assert!(!read_escape.output.contains("DO_NOT_LEAK"));
+        }
+
+        // System paths outside temp roots are never recognized as temp images.
+        assert!(!is_under_system_temp_root(
+            Path::new("/etc/hosts"),
+            &system_temp_roots()
+        ));
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&thumbs);
+        let _ = fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn allow_mcp_image_path_in_roots_rejects_paths_outside_workspace_and_temp() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("slim-mcp-roots-{}-{nonce}", std::process::id()));
+        let ws = base.join("ws");
+        let fake_tmp = base.join("tmp");
+        let outside = base.join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&fake_tmp).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(1u32.to_be_bytes());
+        png.extend(1u32.to_be_bytes());
+        let ws_img = ws.join("ok.png");
+        let tmp_img = fake_tmp.join("ok.png");
+        let host_img = outside.join("secret.png");
+        fs::write(&ws_img, &png).unwrap();
+        fs::write(&tmp_img, &png).unwrap();
+        fs::write(&host_img, &png).unwrap();
+
+        let canon_fake_tmp = fs::canonicalize(&fake_tmp).unwrap();
+        let registry = ToolRegistry::default();
+        assert!(registry
+            .allow_mcp_image_path_in_roots(&host_img, Some(&ws), &[canon_fake_tmp.clone()])
+            .is_none());
+        assert!(registry
+            .allow_mcp_image_path_in_roots(&ws_img, Some(&ws), &[canon_fake_tmp.clone()])
+            .is_some());
+        assert!(registry
+            .allow_mcp_image_path_in_roots(&tmp_img, Some(&ws), &[canon_fake_tmp])
+            .is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shell_log_artifact_and_validation_cache_redact_credentials_and_pem() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("slim-shell-redact-{}-{nonce}", std::process::id()));
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let store = ArtifactStore::new(root.join("artifacts")).unwrap();
+        let mut registry = ToolRegistry::default();
+        registry.configure_artifacts(Some(store.clone()), &["CUSTOM_EXACT_SECRET_987".to_owned()]);
+
+        let padding = "x".repeat(SHELL_STREAM_CAP_BYTES + 256);
+        let command = if cfg!(windows) {
+            format!(
+                "Write-Output 'Authorization: Bearer tok_secret_abc123456'; Write-Output 'CUSTOM_EXACT_SECRET_987'; Write-Output '-----BEGIN RSA PRIVATE KEY-----'; Write-Output 'MIIEowIBAAKCAQEASECRET'; Write-Output '-----END RSA PRIVATE KEY-----'; Write-Output '{padding}'"
+            )
+        } else {
+            format!(
+                "printf 'Authorization: Bearer tok_secret_abc123456\\nCUSTOM_EXACT_SECRET_987\\n-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEASECRET\\n-----END RSA PRIVATE KEY-----\\n{padding}\\n'"
+            )
+        };
+        let executed = registry.execute(
+            OperatingMode::Auto,
+            &ws,
+            "shell",
+            &json!({"command": command}).to_string(),
+        );
+        assert!(executed.success, "{}", executed.output);
+        let handle = executed.artifact.expect("shell-log artifact expected");
+        let saved = String::from_utf8_lossy(&store.read(&handle).unwrap()).into_owned();
+        assert!(!saved.contains("tok_secret_abc123456"), "{saved}");
+        assert!(!saved.contains("CUSTOM_EXACT_SECRET_987"), "{saved}");
+        assert!(!saved.contains("MIIEowIBAAKCAQEASECRET"), "{saved}");
+        assert!(saved.contains("[REDACTED]"), "{saved}");
+
+        // Validation cache (CacheDb) receipt path uses the same redaction helper.
+        let canon_ws = fs::canonicalize(&ws).unwrap();
+        fs::write(canon_ws.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        let db = Arc::new(crate::cache_db::CacheDb::open_in_memory().expect("mem db"));
+        let raw_output = "exit 0\nstdout:\nAuthorization: Bearer cache_secret_tok_999\nCUSTOM_EXACT_SECRET_987\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEACACHE\n-----END RSA PRIVATE KEY-----\nstderr:\n";
+        let redacted = redact_shell_text(&["CUSTOM_EXACT_SECRET_987".to_owned()], raw_output);
+        validation_cache::record_success_in(&db, &canon_ws, "cargo check", None, &redacted, 120);
+        let hit =
+            validation_cache::try_lookup_in(&db, &canon_ws, "cargo check", None).expect("hit");
+        assert!(!hit.output.contains("cache_secret_tok_999"), "{}", hit.output);
+        assert!(!hit.output.contains("CUSTOM_EXACT_SECRET_987"), "{}", hit.output);
+        assert!(!hit.output.contains("MIIEowIBAAKCAQEACACHE"), "{}", hit.output);
+        assert!(hit.output.contains("[REDACTED]"), "{}", hit.output);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -42,7 +42,7 @@ fn deduplicate_descriptions(tools: &mut [Value]) {
         match tool["name"].as_str() {
             Some("read") => {
                 tool["description"] = Value::String(
-                    "Read UTF-8 text (<=1000 lines/call; use returned offset to page) or PNG/JPEG/GIF/WebP image. Supports outline:true, symbols:[...], ranges:[[start,end]] (1-based), or raw:true for full text. Full read authorizes overwrite; prefer search+patch for local edits.".into(),
+                    "Read UTF-8 text (<=1000 lines/call; follow offset) or image. Supports outline:true, symbols:[...] (+references:true), ranges:[[s,e]] (neg from EOF), or raw:true. Full read authorizes overwrite; prefer search+patch for local edits.".into(),
                 );
                 strip_property_descriptions(&mut tool["input_schema"]);
                 if let Some(offset) = tool
@@ -63,7 +63,7 @@ fn deduplicate_descriptions(tools: &mut [Value]) {
             }
             Some("search") => {
                 tool["description"] = Value::String(
-                    "Literal UTF-8 search (query or patterns, optional gitignore glob). `N: ` hits, `N- ` context; strip prefixes for patch.expected; never patch [truncated]. Repeat args with cursor.".into(),
+                    "Literal UTF-8 search (query/patterns, optional glob). Single hits `N: `; blocks `@@N` (`: ` hit, `  ` ctx). Strip prefixes for patch.expected; never patch [truncated]. Repeat args with cursor.".into(),
                 );
                 strip_property_descriptions(&mut tool["input_schema"]);
                 if let Some(ctx) = tool

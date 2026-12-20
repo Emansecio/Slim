@@ -24,6 +24,7 @@ mod macos {
 
     use super::FsChangeCallback;
 
+    type Boolean = u8;
     type CFAllocatorRef = *const c_void;
     type CFArrayRef = *const c_void;
     type CFStringRef = *const c_void;
@@ -75,7 +76,7 @@ mod macos {
             run_loop: CFRunLoopRef,
             run_loop_mode: CFStringRef,
         );
-        fn FSEventStreamStart(stream_ref: FSEventStreamRef) -> bool;
+        fn FSEventStreamStart(stream_ref: FSEventStreamRef) -> Boolean;
         fn FSEventStreamStop(stream_ref: FSEventStreamRef);
         fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
         fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
@@ -100,7 +101,7 @@ mod macos {
         fn CFRunLoopRunInMode(
             mode: CFStringRef,
             seconds: CFTimeInterval,
-            return_after_source_handled: bool,
+            return_after_source_handled: Boolean,
         ) -> i32;
         fn CFRunLoopStop(rl: CFRunLoopRef);
         fn CFRetain(cf: *const c_void) -> *const c_void;
@@ -162,7 +163,10 @@ mod macos {
             }
         }
         if !changed.is_empty() || rescan_needed {
-            (state.callback)(&changed, rescan_needed);
+            // Never allow a Rust panic to unwind across the C `FSEventStreamCallback` ABI boundary.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (state.callback)(&changed, rescan_needed);
+            }));
         }
     }
 
@@ -242,7 +246,7 @@ mod macos {
                         let run_loop = CFRunLoopGetCurrent();
                         CFRetain(run_loop as *const c_void);
                         FSEventStreamScheduleWithRunLoop(stream, run_loop, kCFRunLoopDefaultMode);
-                        let started = FSEventStreamStart(stream);
+                        let started = FSEventStreamStart(stream) != 0;
                         if !started {
                             FSEventStreamInvalidate(stream);
                             FSEventStreamRelease(stream);
@@ -256,7 +260,7 @@ mod macos {
                         while !stopped_thread.load(Ordering::Acquire) {
                             // Bounded poll avoids deadlock when Drop calls CFRunLoopStop
                             // before this thread enters the run loop (`PI-1`).
-                            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
+                            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 0);
                         }
 
                         FSEventStreamStop(stream);
@@ -298,6 +302,75 @@ mod macos {
                     let _ = handle.join();
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        #[test]
+        fn on_fs_events_catches_callback_panic() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_cb = Arc::clone(&calls);
+            let callback: FsChangeCallback = Arc::new(move |_paths, _rescan| {
+                calls_cb.fetch_add(1, Ordering::SeqCst);
+                panic!("simulated callback panic");
+            });
+            let mut state = CallbackBox {
+                callback,
+                stopped: Arc::new(AtomicBool::new(false)),
+            };
+            let c_path = CString::new("/tmp/slim-fsevents-panic-test.rs").expect("cstring");
+            let mut ptrs: [*const c_char; 1] = [c_path.as_ptr()];
+            let flags: [FSEventStreamEventFlags; 1] = [0];
+            on_fs_events(
+                ptr::null(),
+                (&mut state as *mut CallbackBox).cast::<c_void>(),
+                1,
+                ptrs.as_mut_ptr().cast::<c_void>(),
+                flags.as_ptr(),
+                ptr::null(),
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn watcher_survives_panicking_callback_and_shuts_down_cleanly() {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "slim-fsevents-panic-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            let canon = fs::canonicalize(&dir).expect("canonicalize temp dir");
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_cb = Arc::clone(&calls);
+            let callback: FsChangeCallback = Arc::new(move |_paths, _rescan| {
+                calls_cb.fetch_add(1, Ordering::SeqCst);
+                panic!("simulated live fsevents panic");
+            });
+            let guard = WatcherGuard::start(&canon, callback).expect("start watcher");
+
+            fs::write(canon.join("one.rs"), "pub fn one() {}\n").expect("write one");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && calls.load(Ordering::SeqCst) < 1 {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                calls.load(Ordering::SeqCst) >= 1,
+                "panicking callback should have been invoked"
+            );
+
+            drop(guard);
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 }

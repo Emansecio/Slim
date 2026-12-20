@@ -78,16 +78,7 @@ pub(crate) fn describe_origin(url: &Url) -> String {
 
 /// Strips control characters and bounds server-provided text.
 pub(crate) fn clean_text(text: &str, max_chars: usize) -> String {
-    let mut cleaned: String = text
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .take(max_chars + 1)
-        .collect();
-    if cleaned.chars().count() > max_chars {
-        cleaned = cleaned.chars().take(max_chars).collect();
-        cleaned.push('…');
-    }
-    cleaned
+    crate::mcp::clean_text_bounded(text, max_chars, false)
 }
 
 // ---------------------------------------------------------------------------

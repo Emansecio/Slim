@@ -1,165 +1,71 @@
-use super::{
-    base64_value, normalize_base64, normalize_media_type, validate_base64, ProviderContentBlock,
-    ProviderError, ProviderMessage,
-};
+pub(crate) use super::base64::{decode_base64, decoded_base64_len};
+use super::base64::{decoded_len_validated, normalize_base64, validate_base64, Base64Cursor};
+use super::{normalize_media_type, ProviderContentBlock, ProviderError, ProviderMessage};
 
 /// Anthropic's per-image binary payload limit (5 MiB decoded).
 pub(crate) const MAX_ANTHROPIC_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
-/// Computes the exact decoded byte length of base64 payload data without
-/// allocating. Ignores ASCII whitespace and optional `data:...;base64,` prefix.
-pub(crate) fn decoded_base64_len(data: &str) -> usize {
-    let trimmed = data.trim_start();
-    let payload = if trimmed.starts_with("data:") {
-        trimmed
-            .split_once(";base64,")
-            .map_or(trimmed, |(_, rest)| rest)
-    } else {
-        data
-    };
-    let mut non_ws = 0usize;
-    let mut last_two = [0u8; 2];
-    for &byte in payload.as_bytes() {
-        if byte.is_ascii_whitespace() {
-            continue;
-        }
-        non_ws += 1;
-        last_two = [last_two[1], byte];
-    }
-    if non_ws == 0 {
-        return 0;
-    }
-    let pad = if non_ws >= 2 && last_two == [b'=', b'='] {
-        2
-    } else if last_two[1] == b'=' {
-        1
-    } else {
-        0
-    };
-    let rem = non_ws % 4;
-    if rem == 0 {
-        (non_ws / 4).saturating_mul(3).saturating_sub(pad)
-    } else {
-        (non_ws / 4).saturating_mul(3) + rem.saturating_sub(1)
-    }
+enum HeaderReader<'a> {
+    Bytes(&'a [u8]),
+    Base64(Base64Cursor<'a>),
 }
 
-struct Base64Cursor<'a> {
-    rest: &'a [u8],
-    buf: [u8; 3],
-    buf_len: u8,
-    buf_pos: u8,
-}
-
-impl<'a> Base64Cursor<'a> {
-    fn new(validated_base64: &'a [u8]) -> Self {
-        Self {
-            rest: validated_base64,
-            buf: [0; 3],
-            buf_len: 0,
-            buf_pos: 0,
-        }
-    }
-
-    fn decode_next_quad(&mut self) -> Option<()> {
-        if self.rest.len() < 4 {
-            return None;
-        }
-        let quad = &self.rest[..4];
-        self.rest = &self.rest[4..];
-        let a = u32::from(base64_value(quad[0])?);
-        let b = u32::from(base64_value(quad[1])?);
-        if quad[2] == b'=' {
-            if quad[3] != b'=' {
-                return None;
-            }
-            let val = (a << 18) | (b << 12);
-            self.buf[0] = (val >> 16) as u8;
-            self.buf_len = 1;
-            self.buf_pos = 0;
-        } else if quad[3] == b'=' {
-            let c = u32::from(base64_value(quad[2])?);
-            let val = (a << 18) | (b << 12) | (c << 6);
-            self.buf[0] = (val >> 16) as u8;
-            self.buf[1] = (val >> 8) as u8;
-            self.buf_len = 2;
-            self.buf_pos = 0;
-        } else {
-            let c = u32::from(base64_value(quad[2])?);
-            let d = u32::from(base64_value(quad[3])?);
-            let val = (a << 18) | (b << 12) | (c << 6) | d;
-            self.buf[0] = (val >> 16) as u8;
-            self.buf[1] = (val >> 8) as u8;
-            self.buf[2] = val as u8;
-            self.buf_len = 3;
-            self.buf_pos = 0;
-        }
-        Some(())
-    }
-
+impl HeaderReader<'_> {
     fn next_byte(&mut self) -> Option<u8> {
-        if self.buf_pos >= self.buf_len {
-            self.decode_next_quad()?;
+        match self {
+            Self::Bytes(bytes) => {
+                let (&first, rest) = bytes.split_first()?;
+                *bytes = rest;
+                Some(first)
+            }
+            Self::Base64(cursor) => cursor.next_byte(),
         }
-        let b = self.buf[self.buf_pos as usize];
-        self.buf_pos += 1;
-        Some(b)
     }
 
     fn read_exact<const N: usize>(&mut self) -> Option<[u8; N]> {
-        let mut out = [0u8; N];
-        for slot in &mut out {
-            *slot = self.next_byte()?;
+        match self {
+            Self::Bytes(bytes) => {
+                let head: [u8; N] = bytes.get(..N)?.try_into().ok()?;
+                *bytes = &bytes[N..];
+                Some(head)
+            }
+            Self::Base64(cursor) => cursor.read_exact::<N>(),
         }
-        Some(out)
     }
 
-    fn skip(&mut self, mut n: usize) -> Option<()> {
-        let buffered = usize::from(self.buf_len - self.buf_pos);
-        if n <= buffered {
-            self.buf_pos += n as u8;
-            return Some(());
+    fn skip(&mut self, n: usize) -> Option<()> {
+        match self {
+            Self::Bytes(bytes) => {
+                *bytes = bytes.get(n..)?;
+                Some(())
+            }
+            Self::Base64(cursor) => cursor.skip(n),
         }
-        n -= buffered;
-        self.buf_pos = 0;
-        self.buf_len = 0;
-        // Never skip onto the final quad (which may carry trailing '=' padding).
-        let avail_full_quads = self.rest.len().saturating_sub(4) / 4;
-        let jump_triples = (n / 3).min(avail_full_quads);
-        if jump_triples > 0 {
-            self.rest = &self.rest[jump_triples * 4..];
-            n -= jump_triples * 3;
-        }
-        while n > 0 {
-            self.next_byte()?;
-            n -= 1;
-        }
-        Some(())
     }
-}
-
-fn decoded_len_validated(bytes: &[u8]) -> usize {
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-        return 0;
-    }
-    let pad = if bytes.ends_with(b"==") {
-        2
-    } else if bytes.ends_with(b"=") {
-        1
-    } else {
-        0
-    };
-    (bytes.len() / 4).saturating_mul(3).saturating_sub(pad)
 }
 
 /// Validates and extracts `(width, height)` directly from validated canonical
 /// base64 without cloning or decoding the full image buffer.
 fn dimensions_from_base64(media_type: &str, data: &str) -> Option<(u32, u32)> {
     let bytes = data.as_bytes();
-    let mut cursor = Base64Cursor::new(bytes);
+    let mut reader = HeaderReader::Base64(Base64Cursor::new(bytes));
+    dimensions_from_reader(media_type, &mut reader, decoded_len_validated(bytes))
+}
+
+// Read metadata only: no pixel allocation, decompression or automatic resizing.
+fn dimensions(media_type: &str, bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut reader = HeaderReader::Bytes(bytes);
+    dimensions_from_reader(media_type, &mut reader, bytes.len())
+}
+
+fn dimensions_from_reader(
+    media_type: &str,
+    reader: &mut HeaderReader<'_>,
+    total_len: usize,
+) -> Option<(u32, u32)> {
     match media_type {
         "image/png" => {
-            let hdr = cursor.read_exact::<24>()?;
+            let hdr = reader.read_exact::<24>()?;
             if &hdr[..16] != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" {
                 return None;
             }
@@ -169,7 +75,7 @@ fn dimensions_from_base64(media_type: &str, data: &str) -> Option<(u32, u32)> {
             ))
         }
         "image/gif" => {
-            let hdr = cursor.read_exact::<10>()?;
+            let hdr = reader.read_exact::<10>()?;
             if &hdr[..6] != b"GIF87a" && &hdr[..6] != b"GIF89a" {
                 return None;
             }
@@ -178,23 +84,23 @@ fn dimensions_from_base64(media_type: &str, data: &str) -> Option<(u32, u32)> {
                 u16::from_le_bytes([hdr[8], hdr[9]]).into(),
             ))
         }
-        "image/jpeg" => jpeg_dimensions_cursor(&mut cursor),
-        "image/webp" => webp_dimensions_cursor(&mut cursor, decoded_len_validated(bytes)),
+        "image/jpeg" => jpeg_dimensions_from_reader(reader),
+        "image/webp" => webp_dimensions_from_reader(reader, total_len),
         _ => None,
     }
 }
 
-fn jpeg_dimensions_cursor(cursor: &mut Base64Cursor<'_>) -> Option<(u32, u32)> {
-    if cursor.read_exact::<2>()? != [0xff, 0xd8] {
+fn jpeg_dimensions_from_reader(reader: &mut HeaderReader<'_>) -> Option<(u32, u32)> {
+    if reader.read_exact::<2>()? != [0xff, 0xd8] {
         return None;
     }
     loop {
-        let mut b = cursor.next_byte()?;
+        let mut b = reader.next_byte()?;
         if b != 0xff {
             return None;
         }
         while b == 0xff {
-            b = cursor.next_byte()?;
+            b = reader.next_byte()?;
         }
         let marker = b;
         if matches!(marker, 0xd9 | 0xda | 0x00) {
@@ -203,25 +109,28 @@ fn jpeg_dimensions_cursor(cursor: &mut Base64Cursor<'_>) -> Option<(u32, u32)> {
         if matches!(marker, 0x01 | 0xd0..=0xd8) {
             continue;
         }
-        let len = u16::from_be_bytes(cursor.read_exact::<2>()?) as usize;
+        let len = u16::from_be_bytes(reader.read_exact::<2>()?) as usize;
         let payload_len = len.checked_sub(2)?;
         if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
             if payload_len < 5 {
                 return None;
             }
-            let sof = cursor.read_exact::<5>()?;
-            cursor.skip(payload_len - 5)?;
+            let sof = reader.read_exact::<5>()?;
+            reader.skip(payload_len - 5)?;
             return Some((
                 u16::from_be_bytes([sof[3], sof[4]]).into(),
                 u16::from_be_bytes([sof[1], sof[2]]).into(),
             ));
         }
-        cursor.skip(payload_len)?;
+        reader.skip(payload_len)?;
     }
 }
 
-fn webp_dimensions_cursor(cursor: &mut Base64Cursor<'_>, decoded_len: usize) -> Option<(u32, u32)> {
-    let riff = cursor.read_exact::<12>()?;
+fn webp_dimensions_from_reader(
+    reader: &mut HeaderReader<'_>,
+    decoded_len: usize,
+) -> Option<(u32, u32)> {
+    let riff = reader.read_exact::<12>()?;
     if &riff[..4] != b"RIFF" || &riff[8..12] != b"WEBP" {
         return None;
     }
@@ -235,7 +144,7 @@ fn webp_dimensions_cursor(cursor: &mut Base64Cursor<'_>, decoded_len: usize) -> 
         if rem < 8 {
             return None;
         }
-        let hdr = cursor.read_exact::<8>()?;
+        let hdr = reader.read_exact::<8>()?;
         let kind = [hdr[0], hdr[1], hdr[2], hdr[3]];
         let length = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
         let end = 8_usize.checked_add(length)?;
@@ -249,7 +158,7 @@ fn webp_dimensions_cursor(cursor: &mut Base64Cursor<'_>, decoded_len: usize) -> 
                 if length < 10 {
                     return None;
                 }
-                let chunk = cursor.read_exact::<10>()?;
+                let chunk = reader.read_exact::<10>()?;
                 return Some((
                     u32::from_le_bytes([chunk[4], chunk[5], chunk[6], 0]) + 1,
                     u32::from_le_bytes([chunk[7], chunk[8], chunk[9], 0]) + 1,
@@ -259,13 +168,13 @@ fn webp_dimensions_cursor(cursor: &mut Base64Cursor<'_>, decoded_len: usize) -> 
                 if length < 6 {
                     return None;
                 }
-                let head = cursor.read_exact::<6>()?;
+                let head = reader.read_exact::<6>()?;
                 consumed_payload = 6;
                 if &head[3..6] == [0x9d, 0x01, 0x2a] {
                     if length < 10 {
                         return None;
                     }
-                    let dims = cursor.read_exact::<4>()?;
+                    let dims = reader.read_exact::<4>()?;
                     return Some((
                         (u16::from_le_bytes([dims[0], dims[1]]) & 0x3fff).into(),
                         (u16::from_le_bytes([dims[2], dims[3]]) & 0x3fff).into(),
@@ -276,13 +185,13 @@ fn webp_dimensions_cursor(cursor: &mut Base64Cursor<'_>, decoded_len: usize) -> 
                 if length == 0 {
                     return None;
                 }
-                let tag = cursor.next_byte()?;
+                let tag = reader.next_byte()?;
                 consumed_payload = 1;
                 if tag == 0x2f {
                     if length < 5 {
                         return None;
                     }
-                    let bits_bytes = cursor.read_exact::<4>()?;
+                    let bits_bytes = reader.read_exact::<4>()?;
                     let bits = u32::from_le_bytes(bits_bytes);
                     return Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1));
                 }
@@ -292,7 +201,7 @@ fn webp_dimensions_cursor(cursor: &mut Base64Cursor<'_>, decoded_len: usize) -> 
         if advance > rem {
             return None;
         }
-        cursor.skip(length + (length % 2) - consumed_payload)?;
+        reader.skip(length + (length % 2) - consumed_payload)?;
         rem -= advance;
     }
     None
@@ -300,13 +209,17 @@ fn webp_dimensions_cursor(cursor: &mut Base64Cursor<'_>, decoded_len: usize) -> 
 
 fn inspect_anthropic_image(media_type: &str, data: &str) -> Result<(u32, u32), ProviderError> {
     if decoded_base64_len(data) > MAX_ANTHROPIC_IMAGE_BYTES {
-        return Err(invalid("Anthropic image exceeds the 5 MiB size limit"));
+        return Err(ProviderError::invalid(
+            "Anthropic image exceeds the 5 MiB size limit",
+        ));
     }
     let media_type = normalize_media_type(media_type)?;
     validate_base64(data)?;
     dimensions_from_base64(&media_type, data)
         .filter(|(width, height)| *width > 0 && *height > 0)
-        .ok_or_else(|| invalid("Anthropic image has an unsupported or incomplete dimension header"))
+        .ok_or_else(|| {
+            ProviderError::invalid("Anthropic image has an unsupported or incomplete dimension header")
+        })
 }
 
 // Anthropic's request limits apply to images retained from earlier turns too.
@@ -324,7 +237,7 @@ pub(super) fn validate_anthropic_images(messages: &[ProviderMessage]) -> Result<
         };
         let (width, height) = inspect_anthropic_image(media_type, data)?;
         if width > limit || height > limit {
-            return Err(invalid(&format!("Anthropic image is {width}x{height}; maximum is {limit}x{limit} pixels for this request")));
+            return Err(ProviderError::invalid(&format!("Anthropic image is {width}x{height}; maximum is {limit}x{limit} pixels for this request")));
         }
     }
     Ok(())
@@ -454,98 +367,6 @@ pub(crate) fn degrade_history_images_for_anthropic(
     (surviving_images <= 20 || over_2000 == 0).then_some(degraded)
 }
 
-fn invalid(message: &str) -> ProviderError {
-    ProviderError::invalid(message)
-}
-
-// Read metadata only: no pixel allocation, decompression or automatic resizing.
-fn dimensions(media_type: &str, bytes: &[u8]) -> Option<(u32, u32)> {
-    match media_type {
-        "image/png"
-            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(8..16)? == b"\0\0\0\rIHDR" =>
-        {
-            Some((
-                u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?),
-                u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?),
-            ))
-        }
-        "image/gif" if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") => Some((
-            u16::from_le_bytes(bytes.get(6..8)?.try_into().ok()?).into(),
-            u16::from_le_bytes(bytes.get(8..10)?.try_into().ok()?).into(),
-        )),
-        "image/jpeg" if bytes.starts_with(&[0xff, 0xd8]) => jpeg_dimensions(&bytes[2..]),
-        "image/webp" if bytes.starts_with(b"RIFF") && bytes.get(8..12)? == b"WEBP" => {
-            let length = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
-            webp_dimensions(bytes.get(12..length.checked_add(8)?)?)
-        }
-        _ => None,
-    }
-}
-
-fn jpeg_dimensions(mut bytes: &[u8]) -> Option<(u32, u32)> {
-    while !bytes.is_empty() {
-        if bytes[0] != 0xff {
-            return None;
-        }
-        while bytes.first() == Some(&0xff) {
-            bytes = &bytes[1..];
-        }
-        let marker = *bytes.first()?;
-        bytes = &bytes[1..];
-        if matches!(marker, 0xd9 | 0xda | 0x00) {
-            return None;
-        }
-        if matches!(marker, 0x01 | 0xd0..=0xd8) {
-            continue;
-        }
-        let length = u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?) as usize;
-        if length < 2 {
-            return None;
-        }
-        let segment = bytes.get(..length)?;
-        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
-            return Some((
-                u16::from_be_bytes(segment.get(5..7)?.try_into().ok()?).into(),
-                u16::from_be_bytes(segment.get(3..5)?.try_into().ok()?).into(),
-            ));
-        }
-        bytes = &bytes[length..];
-    }
-    None
-}
-
-fn webp_dimensions(mut bytes: &[u8]) -> Option<(u32, u32)> {
-    while !bytes.is_empty() {
-        let kind = bytes.get(..4)?;
-        let length = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
-        let end = 8_usize.checked_add(length)?;
-        let chunk = bytes.get(8..end)?;
-        match kind {
-            b"VP8X" => {
-                let width = chunk.get(4..7)?;
-                let height = chunk.get(7..10)?;
-                return Some((
-                    u32::from_le_bytes([width[0], width[1], width[2], 0]) + 1,
-                    u32::from_le_bytes([height[0], height[1], height[2], 0]) + 1,
-                ));
-            }
-            b"VP8 " if chunk.get(3..6)? == [0x9d, 0x01, 0x2a] => {
-                return Some((
-                    (u16::from_le_bytes(chunk.get(6..8)?.try_into().ok()?) & 0x3fff).into(),
-                    (u16::from_le_bytes(chunk.get(8..10)?.try_into().ok()?) & 0x3fff).into(),
-                ))
-            }
-            b"VP8L" if chunk.first() == Some(&0x2f) => {
-                let bits = u32::from_le_bytes(chunk.get(1..5)?.try_into().ok()?);
-                return Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1));
-            }
-            _ => {}
-        }
-        bytes = bytes.get(end.checked_add(length % 2)?..)?;
-    }
-    None
-}
-
 /// Largest side of a tool-result image sent inline. Covers Retina/4K
 /// screenshots; Anthropic's history degradation drops older turns down to
 /// 2000px automatically when a request exceeds 20 images.
@@ -591,36 +412,6 @@ pub fn inline_image_from_bytes(
         width,
         height,
     ))
-}
-
-/// Decodes standard base64: padding is optional and ASCII whitespace is
-/// ignored. Any other character, data after padding, or a dangling sextet
-/// is `None`.
-pub(crate) fn decode_base64(encoded: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(encoded.len() / 4 * 3 + 3);
-    let mut accumulator = 0_u32;
-    let mut bits = 0_u32;
-    let mut padded = false;
-    for &byte in encoded.as_bytes() {
-        if byte.is_ascii_whitespace() {
-            continue;
-        }
-        if byte == b'=' {
-            padded = true;
-            continue;
-        }
-        if padded {
-            return None;
-        }
-        accumulator = (accumulator << 6) | u32::from(base64_value(byte)?);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((accumulator >> bits) as u8);
-            accumulator &= (1 << bits) - 1;
-        }
-    }
-    (bits < 6).then_some(out)
 }
 
 /// A tool-result image that every provider wire accepts, or why it cannot

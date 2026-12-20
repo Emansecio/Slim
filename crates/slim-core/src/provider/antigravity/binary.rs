@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::provider::acp;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
@@ -144,7 +145,14 @@ pub async fn resolve_agy_binary(client: &Client) -> Result<PathBuf, String> {
     if let Ok(override_path) = std::env::var("SLIM_AGY_PATH") {
         let trimmed = override_path.trim();
         if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
+            let path = PathBuf::from(trimmed);
+            if acp::is_executable_file(&path) {
+                return Ok(path);
+            }
+            return Err(format!(
+                "SLIM_AGY_PATH points to a missing or non-executable binary: {}",
+                path.display()
+            ));
         }
     }
     let bin_dir = agy_root_dir().join("bin");
@@ -242,7 +250,7 @@ async fn install_latest(client: &Client, bin_dir: &Path) -> Result<PathBuf, Stri
         let bytes_for_hash = bytes.clone();
         tokio::task::spawn_blocking(move || {
             let digest = Sha512::digest(&bytes_for_hash);
-            let hex_digest = hex_lower(&digest);
+            let hex_digest = acp::hex_lower(&digest);
             if !hex_digest.eq_ignore_ascii_case(expected_sha.trim()) {
                 return Err("Antigravity CLI SHA-512 verification failed".into());
             }
@@ -360,6 +368,12 @@ fn find_executable(dir: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+pub(super) fn test_env_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -369,14 +383,23 @@ mod tests {
         let b = unique_tmp_suffix();
         assert_ne!(a, b);
     }
-}
 
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+    #[tokio::test]
+    async fn resolve_agy_binary_rejects_missing_slim_agy_path() {
+        let _guard = test_env_lock().lock().await;
+        let prev = std::env::var_os("SLIM_AGY_PATH");
+        unsafe {
+            std::env::set_var("SLIM_AGY_PATH", "/nonexistent-slim-agy-binary-check");
+        }
+        let res = resolve_agy_binary(&Client::new()).await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("SLIM_AGY_PATH", v) },
+            None => unsafe { std::env::remove_var("SLIM_AGY_PATH") },
+        }
+        let err = res.expect_err("missing SLIM_AGY_PATH must return Err");
+        assert!(
+            err.contains("SLIM_AGY_PATH") && err.contains("missing or non-executable"),
+            "unexpected error: {err}"
+        );
     }
-    out
 }

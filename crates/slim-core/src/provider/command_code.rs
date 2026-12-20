@@ -2,7 +2,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    endpoint::protocol_url_with, wire::WireAdapter, AnthropicAdapter, HttpRequest,
+    catalog_fetch::{parse_catalog_list, validate_model_id, MAX_CATALOG_ENTRIES},
+    endpoint::protocol_url, wire::WireAdapter, AnthropicAdapter, HttpRequest,
     OpenAiCompatibleAdapter, PreparedProviderRequest, ProviderAdapter, ProviderCapabilities,
     ProviderConfig, ProviderError, ProviderEvent, ProviderKind, ProviderMessage,
 };
@@ -10,10 +11,6 @@ use super::{
 pub const COMMANDCODE_BASE_URL: &str = "https://api.commandcode.ai/provider/v1";
 pub const COMMANDCODE_MODELS_URL: &str = "https://api.commandcode.ai/provider/v1/models";
 pub const COMMANDCODE_DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash";
-
-const MAX_CATALOG_BYTES: usize = 1024 * 1024;
-const MAX_CATALOG_ENTRIES: usize = 256;
-const MAX_MODEL_ID_BYTES: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommandCodeApi {
@@ -185,13 +182,7 @@ pub fn command_code_api(model: &str) -> CommandCodeApi {
 }
 
 pub fn is_command_code_model_id(id: &str) -> bool {
-    validate_model_id(id).is_ok()
-}
-
-#[derive(Deserialize)]
-struct CatalogDocument {
-    object: String,
-    data: Vec<CatalogEntry>,
+    validate_model_id(id, true)
 }
 
 #[derive(Deserialize)]
@@ -206,21 +197,20 @@ struct CatalogEntry {
 pub fn parse_command_code_catalog(
     bytes: &[u8],
 ) -> Result<Vec<CommandCodeCatalogEntry>, ProviderError> {
-    if bytes.len() > MAX_CATALOG_BYTES {
-        return Err(invalid_catalog("Command Code catalog exceeds its bound"));
+    let entries: Vec<CatalogEntry> = parse_catalog_list(bytes, "Command Code", true)?;
+    if entries.len() > MAX_CATALOG_ENTRIES {
+        return Err(ProviderError::invalid(
+            "Command Code catalog schema is invalid",
+        ));
     }
-    let document: CatalogDocument = serde_json::from_slice(bytes)
-        .map_err(|_| invalid_catalog("Command Code catalog schema is invalid"))?;
-    if document.object != "list" || document.data.len() > MAX_CATALOG_ENTRIES {
-        return Err(invalid_catalog("Command Code catalog schema is invalid"));
-    }
-    let mut models = Vec::with_capacity(document.data.len());
+    let mut models = Vec::with_capacity(entries.len());
     let mut seen = std::collections::HashSet::new();
-    for entry in document.data {
-        validate_model_id(&entry.id)
-            .map_err(|_| invalid_catalog("Command Code model id is invalid"))?;
+    for entry in entries {
+        if !validate_model_id(&entry.id, true) {
+            return Err(ProviderError::invalid("Command Code model id is invalid"));
+        }
         if !seen.insert(entry.id.clone()) {
-            return Err(invalid_catalog(
+            return Err(ProviderError::invalid(
                 "Command Code catalog contains a duplicate model id",
             ));
         }
@@ -235,26 +225,9 @@ pub fn parse_command_code_catalog(
         });
     }
     if models.is_empty() {
-        return Err(invalid_catalog("Command Code catalog has no models"));
+        return Err(ProviderError::invalid("Command Code catalog has no models"));
     }
     Ok(models)
-}
-
-fn validate_model_id(id: &str) -> Result<(), ()> {
-    if id.is_empty()
-        || id.len() > MAX_MODEL_ID_BYTES
-        || !id.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-' | b':')
-        })
-    {
-        Err(())
-    } else {
-        Ok(())
-    }
-}
-
-fn invalid_catalog(message: &str) -> ProviderError {
-    ProviderError::invalid(message)
 }
 
 pub struct CommandCodeAdapter {
@@ -270,7 +243,11 @@ impl CommandCodeAdapter {
         api_key: &str,
         reasoning_effort: Option<&str>,
     ) -> Result<Self, ProviderError> {
-        validate_model_id(model).map_err(|_| ProviderError::invalid(format!("unsupported Command Code model: {model}")))?;
+        if !validate_model_id(model, true) {
+            return Err(ProviderError::invalid(format!(
+                "unsupported Command Code model: {model}"
+            )));
+        }
         let api = command_code_api(model);
         let wire = match api {
             CommandCodeApi::ChatCompletions => {
@@ -329,12 +306,8 @@ impl CommandCodeAdapter {
     }
 
     pub fn with_session_id(mut self, session_id: &str) -> Self {
-        match &mut self.wire {
-            WireAdapter::Chat(adapter) => adapter.set_session_id(session_id),
-            WireAdapter::Responses(wire) => {
-                wire.set_conversation_key(super::opencode::opaque_session_id(session_id));
-            }
-            WireAdapter::Messages(_) => {}
+        if let WireAdapter::Chat(adapter) = &mut self.wire {
+            adapter.set_session_id(session_id);
         }
         self
     }
@@ -371,6 +344,14 @@ impl ProviderAdapter for CommandCodeAdapter {
         })
     }
 
+    fn fork_conversation_for_context(&self) -> Option<Self> {
+        Some(Self {
+            model_id: self.model_id.clone(),
+            api: self.api,
+            wire: self.wire.fork_conversation_for_context()?,
+        })
+    }
+
     fn model(&self) -> &str {
         &self.model_id
     }
@@ -379,13 +360,7 @@ impl ProviderAdapter for CommandCodeAdapter {
         matches!(self.wire, WireAdapter::Messages(_))
     }
 
-    fn capabilities(&self) -> ProviderCapabilities {
-        self.wire.capabilities()
-    }
-
-    fn closing_tool_choice(&self) -> Option<Value> {
-        self.wire.closing_tool_choice()
-    }
+    super::wire::delegate_wire_adapter!(wire);
 
     fn compaction_low_effort(&self) -> Option<&'static str> {
         super::gateway_reasoning_levels(self.kind(), &self.model_id)
@@ -433,28 +408,8 @@ impl ProviderAdapter for CommandCodeAdapter {
         }
     }
 
-    fn materialize_prompt_cache_intent(&self, body: &mut Value) {
-        self.wire.materialize_prompt_cache_intent(body);
-    }
-
-    fn response_cache_scope_id(&self) -> Option<u64> {
-        self.wire.response_cache_scope_id()
-    }
-
-    fn reasoning_scope_fingerprint(&self) -> u64 {
-        self.wire.reasoning_scope_fingerprint()
-    }
-
-    fn system_prompt_for_budget(&self) -> Option<&str> {
-        self.wire.system_prompt_for_budget()
-    }
-
     fn request_envelope_upper_bound_chars(&self) -> Option<u64> {
         Some(1_024)
-    }
-
-    fn sensitive_values(&self) -> Vec<String> {
-        self.wire.sensitive_values()
     }
 
     fn build_request(&self, prompt: &str) -> HttpRequest {
@@ -493,20 +448,4 @@ impl ProviderAdapter for CommandCodeAdapter {
             .prepare_compaction_request_checked(self, messages)?
             .with_routing_identity(self.kind(), self.wire_kind(), self.model()))
     }
-
-    fn parse_event(&self, value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
-        self.wire.parse_event(value)
-    }
-
-    fn parse_hot_event(&self, payload: &str) -> Option<Vec<ProviderEvent>> {
-        self.wire.parse_hot_event(payload)
-    }
-}
-
-fn protocol_url(endpoint: &str, route: &str) -> String {
-    protocol_url_with(
-        endpoint,
-        route,
-        &["/chat/completions", "/messages", "/models"],
-    )
 }

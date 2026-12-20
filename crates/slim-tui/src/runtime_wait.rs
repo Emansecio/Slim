@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::api::WakeSignal;
 use crate::app::FrameClock;
 
-pub(crate) const MOTION_INTERVAL_MS: u64 = 83;
+pub(crate) const MOTION_INTERVAL_MS: u64 = 50;
 const STATUS_INTERVAL_MS: u64 = 1_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -327,10 +327,10 @@ mod tests {
 
     #[test]
     fn runtime_clock_uses_elapsed_motion_boundaries() {
-        assert_eq!(runtime_clock(Duration::from_millis(82)).frame, 0);
-        assert_eq!(runtime_clock(Duration::from_millis(83)).frame, 1);
-        assert_eq!(runtime_clock(Duration::from_millis(249)).frame, 3);
-        assert_eq!(runtime_clock(Duration::from_millis(249)).elapsed_ms, 249);
+        assert_eq!(runtime_clock(Duration::from_millis(49)).frame, 0);
+        assert_eq!(runtime_clock(Duration::from_millis(50)).frame, 1);
+        assert_eq!(runtime_clock(Duration::from_millis(150)).frame, 3);
+        assert_eq!(runtime_clock(Duration::from_millis(150)).elapsed_ms, 150);
     }
 
     #[test]
@@ -359,11 +359,11 @@ mod tests {
     #[test]
     fn nearest_visual_deadline_uses_remaining_boundary() {
         assert_eq!(
-            next_visual_deadline(Duration::from_millis(90), 1, 0, true, true, None),
-            Some(Duration::from_millis(76))
+            next_visual_deadline(Duration::from_millis(60), 1, 0, true, true, None),
+            Some(Duration::from_millis(40))
         );
         assert_eq!(
-            next_visual_deadline(Duration::from_millis(1_000), 12, 0, true, true, None),
+            next_visual_deadline(Duration::from_millis(1_000), 20, 0, true, true, None),
             Some(Duration::ZERO)
         );
     }
@@ -383,7 +383,7 @@ mod tests {
                 true,
                 None,
             ),
-            Some(Duration::from_millis(43)),
+            Some(Duration::from_millis(50)),
         );
         // Reduced motion retains the next real elapsed-time update.
         assert_eq!(

@@ -86,6 +86,9 @@ impl InspectorScroll {
 pub struct InspectorState {
     pub active: Option<InspectorKind>,
     pub scroll: InspectorScroll,
+    /// When true, the Inspector owns arrow/paging/tab navigation instead of
+    /// letting typing leak into the composer.
+    pub focused: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -161,18 +164,29 @@ pub fn block_matches_query(block: &Block, query_lower: &str) -> bool {
         BlockKind::Receipt(receipt) => str_contains_ignore_case(&receipt.summary(), query_lower),
         BlockKind::Work(work) => str_contains_ignore_case(&work.summary(), query_lower),
         BlockKind::Tool(tool) => {
-            if str_contains_ignore_case(&tool.name, query_lower)
-                || str_contains_ignore_case(&tool.arguments_summary, query_lower)
-                || str_contains_ignore_case(&tool.preview, query_lower)
-                || str_contains_ignore_case(&tool.materialized_output, query_lower)
-            {
+            let field_matches = |needle: &str| {
+                str_contains_ignore_case(&tool.name, needle)
+                    || str_contains_ignore_case(&tool.arguments_summary, needle)
+                    || str_contains_ignore_case(&tool.preview, needle)
+                    || str_contains_ignore_case(&tool.materialized_output, needle)
+                    || tool
+                        .program_source
+                        .as_deref()
+                        .is_some_and(|src| str_contains_ignore_case(src, needle))
+                    || tool.edit_diff.as_ref().is_some_and(|diff| {
+                        str_contains_ignore_case(&diff.path, needle)
+                            || diff.hunks.iter().any(|hunk| {
+                                hunk.removed
+                                    .iter()
+                                    .chain(hunk.added.iter())
+                                    .any(|line| str_contains_ignore_case(line, needle))
+                            })
+                    })
+            };
+            if field_matches(query_lower) {
                 true
             } else if query_lower.contains(' ') {
-                let combined = format!(
-                    "{} {} {} {}",
-                    tool.name, tool.arguments_summary, tool.preview, tool.materialized_output
-                );
-                str_contains_ignore_case(&combined, query_lower)
+                query_lower.split_whitespace().all(field_matches)
             } else {
                 false
             }
@@ -242,10 +256,15 @@ impl InspectorState {
     pub fn toggle(&mut self, kind: InspectorKind) {
         if self.active == Some(kind) {
             self.active = None;
+            self.focused = false;
             self.scroll = InspectorScroll::default();
         } else {
             self.active = Some(kind);
-            self.scroll = InspectorScroll::default();
+            self.focused = true;
+            self.scroll = match kind {
+                InspectorKind::Activity | InspectorKind::Diagnostics => InspectorScroll::FromEnd(0),
+                InspectorKind::Diff | InspectorKind::SessionTree => InspectorScroll::Offset(0),
+            };
         }
     }
 }
@@ -257,7 +276,7 @@ pub struct CommandPalette {
 
 impl CommandPalette {
     pub fn matches<'a>(&self, commands: &'a [&'a str]) -> Vec<&'a str> {
-        let query = self.query.to_ascii_lowercase();
+        let query = self.query.to_lowercase();
         commands
             .iter()
             .copied()

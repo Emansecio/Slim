@@ -1,11 +1,8 @@
 use std::fmt;
-use std::future::Future;
 use std::io;
 
 use serde_json::Value;
 
-use super::effects::{Effect, EffectId};
-use super::reducer::{restore_records, DurableState, ReduceError};
 use super::repository::DurableRepo;
 use super::schema_v2::{
     DurableEntry, DurableEntryRole, DurableErrorClass, DurableOperation, DurableOperationKind,
@@ -86,19 +83,6 @@ pub struct RunTelemetryTerminal {
     pub limits: Value,
 }
 
-/// Synchronous executor boundary used by the manual durable driver.
-pub trait ManualExecutor {
-    type Error;
-
-    fn execute(&mut self, effect: &Effect) -> Result<ProviderResponse, Self::Error>;
-
-    /// Classify only a bounded, non-sensitive failure category for durable
-    /// retry policy. The default is fail-closed and never retryable.
-    fn classify_error(&self, _error: &Self::Error) -> DurableErrorClass {
-        DurableErrorClass::Unknown
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConflictKind {
     EntryId,
@@ -151,10 +135,6 @@ impl ManualRunSpec {
         self.run_telemetry = Some(telemetry);
         self
     }
-
-    pub(crate) fn effect_id(&self) -> EffectId {
-        EffectId::new(&self.operation_id, &self.attempt_id)
-    }
 }
 
 #[derive(Debug)]
@@ -181,76 +161,6 @@ impl<E: fmt::Display> fmt::Display for ManualDriveError<E> {
 }
 
 impl<E: std::error::Error + 'static> std::error::Error for ManualDriveError<E> {}
-
-/// Synchronous driver that owns no clock, randomness, provider, or repository state.
-pub struct ManualDrive<'a, R, E> {
-    repo: &'a mut R,
-    executor: &'a mut E,
-}
-
-impl<'a, R, E> ManualDrive<'a, R, E>
-where
-    R: DurableRepo,
-    E: ManualExecutor,
-{
-    pub fn new(repo: &'a mut R, executor: &'a mut E) -> Self {
-        Self { repo, executor }
-    }
-
-    /// Persist the input and attempt prefix, execute once, then persist its result.
-    pub fn run(&mut self, spec: ManualRunSpec) -> Result<(), ManualDriveError<E::Error>> {
-        let seq = persist_manual_prefix(self.repo, &spec)?;
-        let effect = Effect::ProviderRequest {
-            id: spec.effect_id(),
-            input_entry_id: spec.input_entry_id.clone(),
-        };
-        match self.executor.execute(&effect) {
-            Ok(response) => persist_manual_success(self.repo, spec, seq, response),
-            Err(error) => {
-                persist_manual_failure(
-                    self.repo,
-                    &spec,
-                    seq,
-                    self.executor.classify_error(&error),
-                )?;
-                Err(ManualDriveError::Execute(error))
-            }
-        }
-    }
-}
-
-pub fn drive_manual<R, E>(
-    repo: &mut R,
-    executor: &mut E,
-    spec: ManualRunSpec,
-) -> Result<(), ManualDriveError<E::Error>>
-where
-    R: DurableRepo,
-    E: ManualExecutor,
-{
-    ManualDrive::new(repo, executor).run(spec)
-}
-
-pub async fn drive_manual_async<R, E, F, Fut>(
-    repo: &mut R,
-    spec: ManualRunSpec,
-    classify_error: impl Fn(&E) -> DurableErrorClass,
-    execute: F,
-) -> Result<(), ManualDriveError<E>>
-where
-    R: DurableRepo,
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<ProviderResponse, E>>,
-{
-    let seq = persist_manual_prefix(repo, &spec)?;
-    match execute().await {
-        Ok(response) => persist_manual_success(repo, spec, seq, response),
-        Err(error) => {
-            persist_manual_failure(repo, &spec, seq, classify_error(&error))?;
-            Err(ManualDriveError::Execute(error))
-        }
-    }
-}
 
 pub(super) fn persist_manual_prefix<R, E>(
     repo: &mut R,
@@ -305,18 +215,6 @@ where
     Ok(seq)
 }
 
-pub(super) fn persist_manual_failure<R, E>(
-    repo: &mut R,
-    spec: &ManualRunSpec,
-    seq: u64,
-    error: DurableErrorClass,
-) -> Result<(), ManualDriveError<E>>
-where
-    R: DurableRepo,
-{
-    persist_manual_failure_with_facts(repo, spec, seq, error, Vec::new())
-}
-
 pub(super) fn persist_manual_failure_with_facts<R, E>(
     repo: &mut R,
     spec: &ManualRunSpec,
@@ -345,62 +243,6 @@ where
     }
     repo.append_batch(records)
         .map_err(ManualDriveError::Persist)
-}
-
-fn persist_manual_success<R, E>(
-    repo: &mut R,
-    spec: ManualRunSpec,
-    mut seq: u64,
-    mut response: ProviderResponse,
-) -> Result<(), ManualDriveError<E>>
-where
-    R: DurableRepo,
-{
-    let mut suffix = Vec::with_capacity(if response.usage.is_some() { 4 } else { 3 });
-    let transcript = if response.transcript.is_empty() {
-        vec![crate::provider::ProviderMessage::assistant(
-            std::mem::take(&mut response.content),
-            Vec::new(),
-        )]
-    } else {
-        std::mem::take(&mut response.transcript)
-    };
-    let mut parent = Some(spec.input_entry_id.clone());
-    let last_index = transcript.len() - 1;
-    let mut entries = Vec::with_capacity(transcript.len());
-    for (index, message) in transcript.into_iter().enumerate() {
-        let id = if index == last_index {
-            spec.assistant_entry_id.clone()
-        } else {
-            format!("{}-message-{index}", spec.operation_id)
-        };
-        let entry = DurableEntry::from_provider_message(
-            id.clone(),
-            parent,
-            spec.operation_id.clone(),
-            message,
-        )
-        .map_err(ManualDriveError::InvalidInput)?;
-        entries.push(entry);
-        parent = Some(id);
-    }
-    super::provider_messages_from_entries(&entries).map_err(ManualDriveError::InvalidInput)?;
-    for entry in entries {
-        seq = next_seq(seq)?;
-        suffix.push(DurableRecord::Entry { seq, entry });
-    }
-
-    persist_manual_terminal(repo, spec, seq, suffix, response)
-}
-
-pub(super) fn persist_manual_terminal<R: DurableRepo, E>(
-    repo: &mut R,
-    spec: ManualRunSpec,
-    seq: u64,
-    suffix: Vec<DurableRecord>,
-    response: ProviderResponse,
-) -> Result<(), ManualDriveError<E>> {
-    persist_manual_terminal_with_facts(repo, spec, seq, suffix, response, Vec::new())
 }
 
 pub(super) fn persist_manual_terminal_with_facts<R: DurableRepo, E>(
@@ -526,11 +368,6 @@ fn run_telemetry_fact(
             "phase": phase,
         }),
     })
-}
-
-/// Restore is deliberately only a reducer operation: it never receives an executor.
-pub fn restore_manual_run<R: DurableRepo>(repo: &R) -> Result<DurableState, ReduceError> {
-    restore_records(repo.records())
 }
 
 fn validate_spec<E>(spec: &ManualRunSpec) -> Result<(), ManualDriveError<E>> {

@@ -185,7 +185,10 @@ impl DirectNames {
                         // Every digest width clashed: count up instead.
                         let tag = (attempt - 6).to_string();
                         let base = hashed_provider_name(plain, &owner.0, &owner.1, 6);
-                        format!("{}_{tag}", &base[..MAX_PROVIDER_TOOL_NAME - 1 - tag.len()])
+                        let keep = MAX_PROVIDER_TOOL_NAME
+                            .saturating_sub(1 + tag.len())
+                            .min(base.len());
+                        format!("{}_{tag}", &base[..keep])
                     };
                     if !self.by_name.contains_key(&candidate) {
                         break candidate;
@@ -655,6 +658,28 @@ mod tests {
         // A subset keeps the names too.
         assert_eq!(names.assign(&[owner("s", "a-b")])[0], both[0]);
         assert_eq!(names.resolve(&both[0]), Some(&owner("s", "a-b")));
+    }
+
+    #[test]
+    fn short_name_exhausting_all_hash_widths_falls_back_without_panicking() {
+        let mut names = DirectNames::default();
+        let plain = sanitized_provider_name("s", "t_1");
+        assert_eq!(plain, "mcp__s__t_1");
+        assert!(plain.len() < 31);
+        names
+            .by_name
+            .insert(plain.clone(), owner("other", "plain"));
+        for attempt in 0..=6 {
+            let clash = hashed_provider_name(&plain, "s", "t_1", attempt);
+            names
+                .by_name
+                .insert(clash, owner("other", &format!("clash_{attempt}")));
+        }
+        let assigned = names.assign(&[owner("s", "t_1")]);
+        let expected_base = hashed_provider_name(&plain, "s", "t_1", 6);
+        assert_eq!(assigned[0], format!("{expected_base}_1"));
+        assert!(assigned[0].len() <= MAX_PROVIDER_TOOL_NAME);
+        assert_eq!(names.resolve(&assigned[0]), Some(&owner("s", "t_1")));
     }
 
     #[test]

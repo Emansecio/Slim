@@ -1,7 +1,6 @@
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use slim_core::mcp::McpCatalog;
 use slim_core::runtime::RuntimeCapabilityBridge;
 use slim_core::session::{
     AuthorizationGrant, CapabilityCatalog, DurableSessionHeader, JsonlRepo, MemoryRepo,
@@ -222,11 +221,8 @@ fn task_models_authorize_apply_and_reopen_without_replay() {
 }
 
 #[test]
-fn runtime_catalog_preserves_native_modes_and_mcp_selection_boundary() {
-    let mut unselected = McpCatalog::new("offline");
-    unselected.add_resource("resource");
-    let mut catalog = CapabilityCatalog::with_native_tools();
-    catalog.add_mcp_catalog(&unselected).expect("catalog");
+fn runtime_catalog_preserves_native_modes() {
+    let catalog = CapabilityCatalog::with_native_tools();
     assert!(catalog
         .descriptor("tool.read")
         .expect("read")

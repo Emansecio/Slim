@@ -642,22 +642,7 @@ pub fn canonical_provider_key(kind: slim_core::provider::ProviderKind) -> &'stat
 }
 
 pub fn parse_provider_key(raw: &str) -> Option<slim_core::provider::ProviderKind> {
-    use slim_core::provider::ProviderKind;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "openai-compatible" | "openai" => Some(ProviderKind::OpenAiCompatible),
-        "openai-codex" | "codex" => Some(ProviderKind::OpenAiCodex),
-        "anthropic" => Some(ProviderKind::Anthropic),
-        "opencode-go" | "opencode_go" => Some(ProviderKind::OpenCodeGo),
-        "opencode-zen" | "opencode_zen" => Some(ProviderKind::OpenCodeZen),
-        "clinepass" | "cline-pass" | "cline_pass" => Some(ProviderKind::ClinePass),
-        "command-code" | "command_code" => Some(ProviderKind::CommandCode),
-        "xai" => Some(ProviderKind::Xai),
-        "open-design" | "open_design" => Some(ProviderKind::OpenDesign),
-        "devin" => Some(ProviderKind::Devin),
-        "antigravity-cli" | "antigravity_cli" => Some(ProviderKind::AntigravityCli),
-        "qoder-cli" | "qoder" | "qoder_cli" => Some(ProviderKind::QoderCli),
-        _ => None,
-    }
+    crate::provider_registry::find_by_alias(raw).map(|desc| desc.kind)
 }
 
 /// Persists the `[subagents]` section into the global `slim.toml`, preserving
@@ -800,6 +785,50 @@ pub fn mcp_server_defined_in(path: &Path, name: &str) -> Result<bool, String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut table = read_config_table_locked(path)?;
     Ok(mcp_servers_table(&mut table).contains_key(name))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum McpConfigLayer {
+    Project,
+    Global,
+}
+
+/// Finds the config file that defines `name`: the workspace's project file when
+/// it does (it wins when both do), else `global`.
+pub(crate) fn defining_mcp_file(
+    workspace: &Path,
+    global: Option<&Path>,
+    name: &str,
+) -> Result<Option<(McpConfigLayer, PathBuf)>, String> {
+    let project = project_config_path(workspace);
+    if mcp_server_defined_in(&project, name)? {
+        return Ok(Some((McpConfigLayer::Project, project)));
+    }
+    if let Some(global) = global {
+        if mcp_server_defined_in(global, name)? {
+            return Ok(Some((McpConfigLayer::Global, global.to_path_buf())));
+        }
+    }
+    Ok(None)
+}
+
+/// Updates `enabled` for `name` in `path`. Returns `true` when enabling lifted
+/// a project disable-only override instead of writing `enabled = true`.
+pub(crate) fn write_mcp_server_enabled(
+    layer: McpConfigLayer,
+    path: &Path,
+    name: &str,
+    enabled: bool,
+) -> Result<bool, String> {
+    if enabled && layer == McpConfigLayer::Project && clear_mcp_disable_override_to(path, name)? {
+        return Ok(true);
+    }
+    let update = FileMcpServerConfig {
+        enabled: Some(enabled),
+        ..FileMcpServerConfig::default()
+    };
+    upsert_mcp_server_to(path, name, &update)?;
+    Ok(false)
 }
 
 /// Returns all server names configured under `[mcp.servers]` in `path`.

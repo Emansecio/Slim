@@ -853,14 +853,14 @@ fn apply_edits_in_memory(
         Some(&(_, count, _)) => {
             let detail = rejected
                 .iter()
-                .map(|(index, _, context)| {
+                .map(|(index, match_count, context)| {
                     // The first edit is tried against the file on disk.
                     let tried = if *index > 1 {
                         " Line numbers below count the content as tried."
                     } else {
                         ""
                     };
-                    format!("Edit {index} rejected.{tried}\n{context}")
+                    format!("Edit {index} rejected (matched {match_count} time(s)).{tried}\n{context}")
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -870,7 +870,21 @@ fn apply_edits_in_memory(
                     vec![observed.dependency.clone()],
                     observed.bytes_read,
                 );
-                failure.context = Some(format!("No edits applied.\n{detail}"));
+                let header = if rejected.len() > 1 {
+                    let summary = rejected
+                        .iter()
+                        .map(|(index, match_count, _)| format!("#{index} ({match_count} matches)"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "No edits applied ({} of {} edits rejected: {summary}).",
+                        rejected.len(),
+                        edits.len()
+                    )
+                } else {
+                    "No edits applied.".to_owned()
+                };
+                failure.context = Some(format!("{header}\n{detail}"));
                 return Err(failure);
             }
             Some(detail)
@@ -1288,7 +1302,52 @@ fn search_prefix_hint(expected: &str) -> Option<String> {
     })
 }
 
+fn strip_search_block_prefixes(text: &str) -> Option<String> {
+    let mut saw_header = false;
+    let mut saw_hit = false;
+    let mut stripped_any = false;
+    let mut out = String::with_capacity(text.len());
+    for segment in text.split_inclusive('\n') {
+        let (body, ending) = if let Some(b) = segment.strip_suffix("\r\n") {
+            (b, "\r\n")
+        } else if let Some(b) = segment.strip_suffix('\n') {
+            (b, "\n")
+        } else {
+            (segment, "")
+        };
+        if let Some(rest) = body.strip_prefix("@@") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                saw_header = true;
+                stripped_any = true;
+                continue;
+            }
+        }
+        if body.is_empty() {
+            out.push_str(ending);
+            continue;
+        }
+        if let Some(content) = body.strip_prefix(": ") {
+            saw_hit = true;
+            stripped_any = true;
+            out.push_str(content);
+            out.push_str(ending);
+            continue;
+        }
+        if let Some(content) = body.strip_prefix("  ") {
+            stripped_any = true;
+            out.push_str(content);
+            out.push_str(ending);
+            continue;
+        }
+        return None;
+    }
+    ((saw_header || saw_hit) && stripped_any).then_some(out)
+}
+
 fn strip_line_number_prefixes(text: &str) -> Option<String> {
+    if let Some(stripped) = strip_search_block_prefixes(text) {
+        return Some(stripped);
+    }
     let mut out = String::with_capacity(text.len());
     let mut stripped_any = false;
     let mut numbered_lines = 0usize;
@@ -2112,5 +2171,19 @@ mod tolerant_and_atomic_tests {
         }
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn strip_line_number_prefixes_accepts_compact_search_block() {
+        let pasted = "@@14\n  fn foo() {\n  \n:     let x = 1;\n  }\n";
+        let stripped = strip_line_number_prefixes(pasted).expect("strip @@N block");
+        assert_eq!(stripped, "fn foo() {\n\n    let x = 1;\n}\n");
+
+        let headerless = "  fn foo() {\n  \n:     let x = 1;\n  }\n";
+        let stripped_hl = strip_line_number_prefixes(headerless).expect("strip headerless block");
+        assert_eq!(stripped_hl, "fn foo() {\n\n    let x = 1;\n}\n");
+
+        // Plain 2-space indented code without `@@N` or `: ` must never be stripped.
+        assert!(strip_line_number_prefixes("  let a = 1;\n  let b = 2;\n").is_none());
     }
 }

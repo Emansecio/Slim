@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt::{self, Write as _};
 use std::fs::{File, Metadata};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use ignore::overrides::{Override, OverrideBuilder};
 use ignore::WalkBuilder;
 use sha2::{Digest, Sha256};
 
-use super::execution::hex_digest;
+use super::execution::{hex_digest, utf8_ceil_boundary, utf8_floor_boundary};
 use super::{
     check_cancellation, lock_mutex, new_snapshot_id, parse_cursor, DependencyKind,
     DependencyObservation, FastStamp, ToolError, ToolExecutionError,
@@ -48,8 +49,7 @@ pub(crate) const SKIP_DIR_NAMES: &[&str] = &[
     ".venv",
 ];
 // `.gitignore` is honored only inside a git repository; `.ignore` anywhere.
-const SEARCH_SKIP_FOOTER: &str =
-    "[skipped: node_modules, target, dist, .git, .slim, .pi, .venv, *.lock/*.map/*.min.js, .ignore'd files, plus .gitignore'd files inside a git repository; use read/list/shell]";
+const SEARCH_SKIP_FOOTER: &str = "[skipped ignored/vendor/lockfiles; use read/list/shell]";
 const CASE_VARIANT_NOTE_CHARS: usize = 80;
 const HIT_WINDOW_CONTEXT_BYTES: usize = 256;
 
@@ -198,6 +198,8 @@ pub(crate) struct SearchBatchPage {
     pub hits: Vec<MatchedSearchHit>,
     pub patterns: Arc<Vec<String>>,
     pub context_lines: usize,
+    pub files_only: bool,
+    pub suppressed_per_file: HashMap<PathBuf, usize>,
     pub first: usize,
     pub total: usize,
     pub capped: bool,
@@ -273,6 +275,8 @@ pub(crate) struct SearchPageOptions {
     pub offset: usize,
     pub max_hits: usize,
     pub context_lines: usize,
+    pub files_only: bool,
+    pub max_per_file: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -288,10 +292,13 @@ struct SearchSnapshotCache {
 #[derive(Clone, Debug)]
 struct SearchSnapshot {
     context_lines: usize,
+    files_only: bool,
+    max_per_file: Option<usize>,
     glob: Option<String>,
     root: PathBuf,
     patterns: Arc<Vec<String>>,
     hits: Arc<Vec<MatchedSearchHit>>,
+    suppressed_per_file: Arc<HashMap<PathBuf, usize>>,
     capped: bool,
     scan_complete: bool,
     work_limited: bool,
@@ -415,6 +422,8 @@ impl SearchService {
             offset,
             max_hits,
             context_lines,
+            files_only,
+            max_per_file,
         } = options;
         validate_patterns(&patterns)?;
         if context_lines > MAX_CONTEXT_LINES {
@@ -440,12 +449,13 @@ impl SearchService {
         }
         check_cancellation(cancellation)?;
         // Offset pagination without a cursor reuses the live snapshot for the
-        // same (root, patterns, context_lines) instead of rescanning the workspace. Fresh
+        // same (root, patterns, context_lines, glob, files_only, max_per_file) instead of rescanning the workspace. Fresh
         // searches (offset == 1) always rescan so the governor still observes
         // external workspace changes between turns; a revision-only guard
         // would miss edits made outside Slim.
         if offset > 1 {
-            if let Some((id, snapshot)) = self.reuse_snapshot(root, &patterns, context_lines, glob)
+            if let Some((id, snapshot)) =
+                self.reuse_snapshot(root, &patterns, context_lines, glob, files_only, max_per_file)
             {
                 return Ok(snapshot.page(&id, offset, max_hits, 0));
             }
@@ -501,19 +511,53 @@ impl SearchService {
             offset,
             max_hits,
             context_lines,
+            files_only,
+            max_per_file,
         } = options;
         let id = new_snapshot_id("search");
         let patterns = Arc::new(patterns);
-        let hits = Arc::new(scan.hits);
+        let (filtered_hits, suppressed_per_file) = if files_only {
+            let mut counts: HashMap<PathBuf, usize> = HashMap::new();
+            let mut first_per_file = Vec::new();
+            for hit in scan.hits {
+                let entry = counts.entry(hit.hit.path.clone()).or_insert(0);
+                *entry += 1;
+                if *entry == 1 {
+                    first_per_file.push(hit);
+                }
+            }
+            (first_per_file, counts)
+        } else if let Some(cap) = max_per_file {
+            let mut seen: HashMap<PathBuf, usize> = HashMap::new();
+            let mut suppressed: HashMap<PathBuf, usize> = HashMap::new();
+            let mut kept = Vec::new();
+            for hit in scan.hits {
+                let entry = seen.entry(hit.hit.path.clone()).or_insert(0);
+                if *entry < cap {
+                    *entry += 1;
+                    kept.push(hit);
+                } else {
+                    *suppressed.entry(hit.hit.path.clone()).or_insert(0) += 1;
+                }
+            }
+            (kept, suppressed)
+        } else {
+            (scan.hits, HashMap::new())
+        };
+        let hits = Arc::new(filtered_hits);
+        let suppressed_per_file = Arc::new(suppressed_per_file);
         let coverage = Arc::new(scan.coverage);
         let io_failures = Arc::new(scan.io_failures);
         let now = Instant::now();
         let snapshot = SearchSnapshot {
             context_lines,
+            files_only,
+            max_per_file,
             glob,
             root,
             patterns: Arc::clone(&patterns),
             hits: Arc::clone(&hits),
+            suppressed_per_file: Arc::clone(&suppressed_per_file),
             capped: scan.capped,
             scan_complete: scan.scan_complete,
             work_limited: scan.work_limited,
@@ -545,6 +589,8 @@ impl SearchService {
         let SearchPageOptions {
             max_hits,
             context_lines,
+            files_only,
+            max_per_file,
             ..
         } = options;
         check_cancellation(cancellation)?;
@@ -563,6 +609,8 @@ impl SearchService {
             if snapshot.root != canonical
                 || snapshot.patterns.as_ref() != patterns
                 || snapshot.context_lines != context_lines
+                || snapshot.files_only != files_only
+                || snapshot.max_per_file != max_per_file
                 || snapshot.glob.as_deref() != glob
             {
                 return Err(ToolError::InvalidInput {
@@ -576,7 +624,7 @@ impl SearchService {
         Ok(snapshot.page(id, offset, max_hits, 0))
     }
 
-    /// Latest live snapshot for the same (root, patterns, context_lines). No I/O,
+    /// Latest live snapshot for the same (root, patterns, context_lines, glob, files_only, max_per_file). No I/O,
     /// TTL-bounded, same match contract as the cursor path.
     fn reuse_snapshot(
         &self,
@@ -584,6 +632,8 @@ impl SearchService {
         patterns: &[String],
         context_lines: usize,
         glob: Option<&str>,
+        files_only: bool,
+        max_per_file: Option<usize>,
     ) -> Option<(String, SearchSnapshot)> {
         let canonical = root.to_path_buf();
         let now = Instant::now();
@@ -596,6 +646,8 @@ impl SearchService {
                 snapshot.root == canonical
                     && snapshot.patterns.as_ref() == patterns
                     && snapshot.context_lines == context_lines
+                    && snapshot.files_only == files_only
+                    && snapshot.max_per_file == max_per_file
                     && snapshot.glob.as_deref() == glob
             })
             .max_by_key(|(_, snapshot)| snapshot.last_used)
@@ -621,6 +673,8 @@ impl SearchSnapshot {
             .then(|| format!("{id}:{:x}", next_index.saturating_add(1)));
         SearchBatchPage {
             context_lines: self.context_lines,
+            files_only: self.files_only,
+            suppressed_per_file: (*self.suppressed_per_file).clone(),
             hits: page_hits,
             patterns: Arc::clone(&self.patterns),
             first: first_index.saturating_add(1),
@@ -649,6 +703,8 @@ pub fn search_bounded(opts: SearchOptions) -> Result<SearchPage, ToolError> {
                 offset: opts.offset,
                 max_hits: opts.max_hits,
                 context_lines: 0,
+                files_only: false,
+                max_per_file: None,
             },
             None,
             None,
@@ -702,6 +758,15 @@ pub(crate) fn format_search_batch_page(page: &SearchBatchPage, display_root: &Pa
     format_search_batch_hits(page, &page.hits, page.next_cursor.as_deref(), display_root)
 }
 
+struct CountWriter(usize);
+
+impl fmt::Write for CountWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0 = self.0.saturating_add(s.len());
+        Ok(())
+    }
+}
+
 /// [`format_search_batch_page`] for `page` with `hits` and `next_cursor` in
 /// place of its own, so presentation probes render a prefix of the hits
 /// without cloning the page.
@@ -711,6 +776,38 @@ fn format_search_batch_hits(
     next_cursor: Option<&str>,
     display_root: &Path,
 ) -> String {
+    let mut output = String::new();
+    write_search_batch_hits(&mut output, page, hits, next_cursor, display_root)
+        .expect("writing to String cannot fail");
+    output
+}
+
+fn measure_search_batch_hits_len(
+    page: &SearchBatchPage,
+    count: usize,
+    display_root: &Path,
+) -> usize {
+    let next = page.first.saturating_add(count);
+    let next_cursor = (next <= page.total).then(|| format!("{}:{next:x}", page.snapshot_id));
+    let mut counter = CountWriter(0);
+    write_search_batch_hits(
+        &mut counter,
+        page,
+        &page.hits[..count],
+        next_cursor.as_deref(),
+        display_root,
+    )
+    .expect("counting formatted bytes cannot fail");
+    counter.0
+}
+
+fn write_search_batch_hits(
+    w: &mut impl fmt::Write,
+    page: &SearchBatchPage,
+    hits: &[MatchedSearchHit],
+    next_cursor: Option<&str>,
+    display_root: &Path,
+) -> fmt::Result {
     let multiple = page.patterns.len() > 1;
     // Hits arrive contiguous per file in scan order: emit each file run as one
     // merged, line-ordered block so the path and shared context lines appear
@@ -748,364 +845,251 @@ fn format_search_batch_hits(
     }
     // Keep the mapping in this page, so interpreting a hit never needs a
     // previous tool result. Small pages retain the cheaper inline labels.
-    let mut legend = String::new();
-    if multiple {
+    let mut legend_order = [0usize; MAX_SEARCH_PATTERNS];
+    let mut legend_order_len = 0usize;
+    let mut use_legend = false;
+    if multiple && !page.files_only {
         let mut seen = [false; MAX_SEARCH_PATTERNS];
         let mut repeated_bytes = 0usize;
+        let mut legend_len = 0usize;
         for (_, lines) in &merged {
             for (_, patterns) in lines.values() {
                 for &index in patterns {
                     let pattern = &page.patterns[index];
                     repeated_bytes = repeated_bytes.saturating_add(pattern.len() + 2);
                     if !seen[index] {
-                        legend.push_str(&format!("[pattern {}: {pattern}]\n", index + 1));
+                        let mut counter = CountWriter(0);
+                        writeln!(counter, "[pattern {}: {pattern}]", index + 1)?;
+                        legend_len = legend_len.saturating_add(counter.0);
                         seen[index] = true;
+                        legend_order[legend_order_len] = index;
+                        legend_order_len += 1;
                     }
                 }
             }
         }
-        if legend.len() >= repeated_bytes {
-            legend.clear();
-        }
+        use_legend = legend_len > 0 && legend_len < repeated_bytes;
     }
-    let mut output = String::new();
-    for (first, lines) in &merged {
-        if !output.is_empty() {
-            output.push('\n');
-        }
-        output.push_str(&format!(
-            "[{}]\n",
-            display_path(display_root, &hits[*first].hit.path).display()
-        ));
-        for (number, (text, patterns)) in lines {
-            if patterns.is_empty() {
-                output.push_str(&format!("{number}- {text}\n"));
-                continue;
-            }
-            let label = if !legend.is_empty() {
-                format!(
-                    "[pattern {}] ",
-                    patterns
-                        .iter()
-                        .map(|index| (index + 1).to_string())
-                        .collect::<Vec<_>>()
-                        .join("|")
-                )
-            } else if multiple {
-                format!(
-                    "[{}] ",
-                    patterns
-                        .iter()
-                        .map(|&index| format!("pattern {}: {}", index + 1, page.patterns[index]))
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                )
-            } else {
-                String::new()
-            };
-            output.push_str(&format!("{label}{number}: {text}\n"));
-        }
-    }
-    if output.ends_with('\n') {
-        output.pop();
-    }
-    if !legend.is_empty() {
-        legend.push_str(&output);
-        output = legend;
-    }
-    if let Some(variant) = page
-        .coverage
-        .first()
-        .and_then(|coverage| coverage.case_variant.as_ref())
-        .filter(|_| page.total > 0 && !multiple)
-    {
-        output.insert_str(
-            0,
-            &format!(
-                "[`{}` not found; showing `{}`, which differs only in letter case]\n",
-                page.patterns[0], variant.spelling
-            ),
-        );
-    }
+
     // Multi-pattern absence is reported per pattern by the coverage notice;
     // incomplete scans carry their own notices below.
+    let mut has_content = false;
     if page.total == 0
         && page.patterns.len() == 1
         && page.scan_complete
         && !page.work_limited
         && !page.io_failures.has_failures()
     {
-        output = match page.unsearched_files {
-            0 => "[no matches after full scan]".to_owned(),
-            count => format!(
+        match page.unsearched_files {
+            0 => w.write_str("[no matches after full scan]")?,
+            count => write!(
+                w,
                 "[no matches in searched text ({})]",
                 unsearched_notice(count)
-            ),
-        };
-        output.push_str(regex_note(&page.patterns[0]));
-        output.push_str(&case_variant_note(page.coverage.first(), display_root));
-    }
-    if let Some(cursor) = next_cursor {
-        let last = page.first.saturating_add(hits.len()).saturating_sub(1);
-        if !output.is_empty() {
-            output.push('\n');
+            )?,
         }
-        let total = if page.capped {
-            format!("{}+", page.total)
-        } else {
-            page.total.to_string()
-        };
-        output.push_str(&format!(
-            "\n[showing hits {}-{last} of {total}; pass \"cursor\": \"{cursor}\" for the next page]",
-            page.first
-        ));
-    } else if page.capped {
-        if !output.is_empty() {
-            output.push('\n');
+        w.write_str(regex_note(&page.patterns[0]))?;
+        w.write_str(&case_variant_note(page.coverage.first(), display_root))?;
+        has_content = true;
+    } else {
+        if let Some(variant) = page
+            .coverage
+            .first()
+            .and_then(|coverage| coverage.case_variant.as_ref())
+            .filter(|_| page.total > 0 && !multiple)
+        {
+            writeln!(
+                w,
+                "[`{}` not found; showing `{}`, which differs only in letter case]",
+                page.patterns[0], variant.spelling
+            )?;
+            has_content = true;
         }
-        output.push_str(&format!(
-            "\n[search snapshot capped at {MAX_SEARCH_SNAPSHOT_HITS} hits; narrow the path or pattern]"
-        ));
-    }
-    if page.work_limited {
-        if !output.is_empty() {
-            output.push('\n');
-        }
-        output.push_str(&format!(
-            "\n[search scan work budget exhausted at {MAX_SEARCH_SCAN_BYTES} bytes or {MAX_SEARCH_SCAN_FILES} files; uncovered patterns are not confirmed absent]"
-        ));
-    }
-    if page.io_failures.has_failures() {
-        if !output.is_empty() {
-            output.push('\n');
-        }
-        output.push_str(&format_search_io_notice(&page.io_failures));
-    }
-    if let Some(coverage) = format_search_coverage(page, display_root) {
-        if !output.is_empty() {
-            output.push('\n');
-        }
-        output.push_str(&coverage);
-    }
-    if page.context_lines > 0 {
-        let mut notice = format!(
-            "\n[context: up to {} lines each side; '-' marks context, ':' marks hits; context lines capped at {MAX_CONTEXT_TEXT_BYTES} bytes; file boundaries/unreadable data may shorten context.",
-            page.context_lines
-        );
-        if next_cursor.is_some() {
-            notice.push_str(
-                " Snapshot, not a current-file guarantee; keep context_lines with cursor.",
-            );
-        }
-        notice.push(']');
-        output.push_str(&notice);
-    }
-    if page.total == 0 {
-        append_skip_footer(&mut output);
-    }
-    output
-}
-
-fn decimal_digits_usize(mut value: usize) -> usize {
-    let mut digits = 1;
-    while value >= 10 {
-        value /= 10;
-        digits += 1;
-    }
-    digits
-}
-
-fn measure_search_batch_hits_len(
-    page: &SearchBatchPage,
-    count: usize,
-    display_root: &Path,
-) -> usize {
-    let hits = &page.hits[..count];
-    let next = page.first.saturating_add(count);
-    let next_cursor_storage = (next <= page.total).then(|| format!("{}:{next:x}", page.snapshot_id));
-    let next_cursor = next_cursor_storage.as_deref();
-    let multiple = page.patterns.len() > 1;
-
-    let mut merged: Vec<(usize, BTreeMap<usize, (usize, Vec<usize>)>)> = Vec::new();
-    {
-        let mut start = 0usize;
-        while start < hits.len() {
-            let mut end = start + 1;
-            while end < hits.len() && hits[end].hit.path == hits[start].hit.path {
-                end += 1;
+        if use_legend {
+            for &index in &legend_order[..legend_order_len] {
+                writeln!(w, "[pattern {}: {}]", index + 1, page.patterns[index])?;
             }
-            let mut lines = BTreeMap::new();
-            for matched in &hits[start..end] {
-                lines
-                    .entry(matched.hit.line)
-                    .and_modify(|entry: &mut (usize, Vec<usize>)| {
-                        entry.0 = matched.hit.text.len();
-                        if !entry.1.contains(&matched.pattern_index) {
-                            entry.1.push(matched.pattern_index);
-                        }
-                    })
-                    .or_insert_with(|| (matched.hit.text.len(), vec![matched.pattern_index]));
-                for line in &matched.context {
-                    lines.entry(line.0).or_insert((line.1.len(), Vec::new()));
+            has_content = true;
+        }
+        if page.files_only {
+            for (idx, hit) in hits.iter().enumerate() {
+                if idx > 0 {
+                    w.write_char('\n')?;
                 }
+                let count = page
+                    .suppressed_per_file
+                    .get(&hit.hit.path)
+                    .copied()
+                    .unwrap_or(1);
+                let noun = if count == 1 { "hit" } else { "hits" };
+                write!(
+                    w,
+                    "{} ({count} {noun})",
+                    display_path(display_root, &hit.hit.path).display()
+                )?;
+                has_content = true;
             }
-            merged.push((start, lines));
-            start = end;
-        }
-    }
-
-    let mut legend_len = 0usize;
-    if multiple {
-        let mut seen = [false; MAX_SEARCH_PATTERNS];
-        let mut repeated_bytes = 0usize;
-        for (_, lines) in &merged {
-            for (_, patterns) in lines.values() {
-                for &index in patterns {
-                    let pattern = &page.patterns[index];
-                    repeated_bytes = repeated_bytes.saturating_add(pattern.len() + 2);
-                    if !seen[index] {
-                        // "[pattern N: P]\n"
-                        legend_len = legend_len
-                            .saturating_add(13 + decimal_digits_usize(index + 1) + pattern.len());
-                        seen[index] = true;
+        } else {
+            let mut wrote_file = false;
+            for (first, lines) in &merged {
+                if wrote_file {
+                    w.write_str("\n\n")?;
+                }
+                let file_path = &hits[*first].hit.path;
+                write!(w, "[{}]", display_path(display_root, file_path).display())?;
+                // Partition sorted line numbers into maximal contiguous runs:
+                // isolated hits keep compact `N: text`; runs of 2+ lines use a
+                // shared `@@N` header so line numbers are not repeated.
+                let ordered: Vec<(usize, &(&str, Vec<usize>))> =
+                    lines.iter().map(|(&n, v)| (n, v)).collect();
+                let mut pos = 0usize;
+                while pos < ordered.len() {
+                    let run_start = pos;
+                    while pos + 1 < ordered.len() && ordered[pos + 1].0 == ordered[pos].0 + 1 {
+                        pos += 1;
                     }
+                    let run = &ordered[run_start..=pos];
+                    if run.len() == 1 {
+                        let (number, (text, patterns)) = run[0];
+                        w.write_char('\n')?;
+                        if patterns.is_empty() {
+                            write!(w, "{number}- {text}")?;
+                        } else {
+                            if use_legend {
+                                w.write_str("[pattern ")?;
+                                for (p, &index) in patterns.iter().enumerate() {
+                                    if p > 0 {
+                                        w.write_char('|')?;
+                                    }
+                                    write!(w, "{}", index + 1)?;
+                                }
+                                w.write_str("] ")?;
+                            } else if multiple {
+                                w.write_char('[')?;
+                                for (p, &index) in patterns.iter().enumerate() {
+                                    if p > 0 {
+                                        w.write_str(" | ")?;
+                                    }
+                                    write!(w, "pattern {}: {}", index + 1, page.patterns[index])?;
+                                }
+                                w.write_str("] ")?;
+                            }
+                            write!(w, "{number}: {text}")?;
+                        }
+                    } else {
+                        write!(w, "\n@@{}", run[0].0)?;
+                        for &(number, (text, patterns)) in run {
+                            let _ = number;
+                            w.write_char('\n')?;
+                            if patterns.is_empty() {
+                                write!(w, "  {text}")?;
+                            } else {
+                                if use_legend {
+                                    w.write_str("[pattern ")?;
+                                    for (p, &index) in patterns.iter().enumerate() {
+                                        if p > 0 {
+                                            w.write_char('|')?;
+                                        }
+                                        write!(w, "{}", index + 1)?;
+                                    }
+                                    w.write_str("] ")?;
+                                } else if multiple {
+                                    w.write_char('[')?;
+                                    for (p, &index) in patterns.iter().enumerate() {
+                                        if p > 0 {
+                                            w.write_str(" | ")?;
+                                        }
+                                        write!(w, "pattern {}: {}", index + 1, page.patterns[index])?;
+                                    }
+                                    w.write_str("] ")?;
+                                }
+                                write!(w, ": {text}")?;
+                            }
+                        }
+                    }
+                    pos += 1;
                 }
+                if let Some(&suppressed) = page
+                    .suppressed_per_file
+                    .get(file_path)
+                    .filter(|&&n| n > 0)
+                {
+                    write!(w, "\n[+{suppressed} more hits in file]")?;
+                }
+                wrote_file = true;
+                has_content = true;
             }
-        }
-        if legend_len >= repeated_bytes {
-            legend_len = 0;
         }
     }
 
-    let mut len = 0usize;
-    for (first, lines) in &merged {
-        if len > 0 {
-            len += 1;
-        }
-        let path_len = display_path(display_root, &hits[*first].hit.path)
-            .display()
-            .to_string()
-            .len();
-        len += 3 + path_len; // "[path]\n"
-        for (number, (text_len, patterns)) in lines {
-            if patterns.is_empty() {
-                len += decimal_digits_usize(*number) + 3 + *text_len; // "{number}- {text}\n"
-                continue;
-            }
-            let label_len = if legend_len > 0 {
-                let mut l = 11 + patterns.len().saturating_sub(1); // "[pattern " + "] " + '|' joins
-                for &idx in patterns {
-                    l += decimal_digits_usize(idx + 1);
-                }
-                l
-            } else if multiple {
-                let mut l = 3 + patterns.len().saturating_sub(1) * 3; // "[" + "] " + " | " joins
-                for &idx in patterns {
-                    // "pattern {n}: {pat}"
-                    l += 10 + decimal_digits_usize(idx + 1) + page.patterns[idx].len();
-                }
-                l
-            } else {
-                0
-            };
-            len += label_len + decimal_digits_usize(*number) + 3 + *text_len;
-        }
-    }
-    if len > 0 {
-        // trailing '\n' popped
-        len -= 1;
-    }
-    len += legend_len;
-
-    if let Some(variant) = page
-        .coverage
-        .first()
-        .and_then(|coverage| coverage.case_variant.as_ref())
-        .filter(|_| page.total > 0 && !multiple)
-    {
-        len += 62 + page.patterns[0].len() + variant.spelling.len();
-    }
-
-    if page.total == 0
-        && page.patterns.len() == 1
-        && page.scan_complete
-        && !page.work_limited
-        && !page.io_failures.has_failures()
-    {
-        len = match page.unsearched_files {
-            0 => "[no matches after full scan]".len(),
-            cnt => {
-                format!(
-                    "[no matches in searched text ({})]",
-                    unsearched_notice(cnt)
-                )
-                .len()
-            }
-        };
-        len += regex_note(&page.patterns[0]).len();
-        len += case_variant_note(page.coverage.first(), display_root).len();
-    }
     if let Some(cursor) = next_cursor {
         let last = page.first.saturating_add(hits.len()).saturating_sub(1);
-        if len > 0 {
-            len += 1;
+        if has_content {
+            w.write_char('\n')?;
         }
-        let total = if page.capped {
-            format!("{}+", page.total)
-        } else {
-            page.total.to_string()
-        };
-        len += format!(
-            "\n[showing hits {}-{last} of {total}; pass \"cursor\": \"{cursor}\" for the next page]",
-            page.first
-        )
-        .len();
+        let capped = if page.capped { "+" } else { "" };
+        write!(
+            w,
+            "\n[showing hits {}-{last} of {}{capped}; pass \"cursor\": \"{cursor}\" for the next page]",
+            page.first, page.total
+        )?;
+        has_content = true;
     } else if page.capped {
-        if len > 0 {
-            len += 1;
+        if has_content {
+            w.write_char('\n')?;
         }
-        len += format!(
+        write!(
+            w,
             "\n[search snapshot capped at {MAX_SEARCH_SNAPSHOT_HITS} hits; narrow the path or pattern]"
-        )
-        .len();
+        )?;
+        has_content = true;
     }
     if page.work_limited {
-        if len > 0 {
-            len += 1;
+        if has_content {
+            w.write_char('\n')?;
         }
-        len += format!(
+        write!(
+            w,
             "\n[search scan work budget exhausted at {MAX_SEARCH_SCAN_BYTES} bytes or {MAX_SEARCH_SCAN_FILES} files; uncovered patterns are not confirmed absent]"
-        )
-        .len();
+        )?;
+        has_content = true;
     }
     if page.io_failures.has_failures() {
-        if len > 0 {
-            len += 1;
+        if has_content {
+            w.write_char('\n')?;
         }
-        len += format_search_io_notice(&page.io_failures).len();
+        w.write_str(&format_search_io_notice(&page.io_failures))?;
+        has_content = true;
     }
     if let Some(coverage) = format_search_coverage(page, display_root) {
-        if len > 0 {
-            len += 1;
+        if has_content {
+            w.write_char('\n')?;
         }
-        len += coverage.len();
+        w.write_str(&coverage)?;
+        has_content = true;
     }
     if page.context_lines > 0 {
-        len += format!(
-            "\n[context: up to {} lines each side; '-' marks context, ':' marks hits; context lines capped at {MAX_CONTEXT_TEXT_BYTES} bytes; file boundaries/unreadable data may shorten context.",
-            page.context_lines
-        )
-        .len();
-        if next_cursor.is_some() {
-            len += " Snapshot, not a current-file guarantee; keep context_lines with cursor."
-                .len();
+        let context_truncated = hits
+            .iter()
+            .any(|m| m.context.iter().any(|c| c.1.contains("\n[truncated ")));
+        if next_cursor.is_some() && context_truncated {
+            w.write_str("\n[context truncated at 512B; Snapshot, not a current-file guarantee; keep context_lines with cursor]")?;
+            has_content = true;
+        } else if next_cursor.is_some() {
+            w.write_str("\n[Snapshot, not a current-file guarantee; keep context_lines with cursor]")?;
+            has_content = true;
+        } else if context_truncated {
+            w.write_str("\n[context truncated at 512B]")?;
+            has_content = true;
         }
-        len += 1; // ']'
     }
     if page.total == 0 {
-        len += 1 + SEARCH_SKIP_FOOTER.len();
+        if has_content {
+            w.write_char('\n')?;
+        }
+        w.write_str(SEARCH_SKIP_FOOTER)?;
     }
-    len
+    Ok(())
 }
 
 /// Matching is literal, so a pattern written as a regular expression finds
@@ -2484,18 +2468,15 @@ fn bound_hit_text(line: &str, patterns: &[String], matched: &[usize]) -> String 
         })
         .min_by_key(|range| range.start)
         .unwrap_or(0..0);
-    let mut start = anchor.start.saturating_sub(HIT_WINDOW_CONTEXT_BYTES);
-    while !line.is_char_boundary(start) {
-        start += 1;
-    }
-    let mut end = anchor
-        .end
-        .saturating_add(HIT_WINDOW_CONTEXT_BYTES)
-        .min(line.len());
-    end = end.min(start + MAX_HIT_TEXT_BYTES - 2 * TRUNCATION_MARKER_RESERVE_BYTES);
-    while !line.is_char_boundary(end) {
-        end -= 1;
-    }
+    let start = utf8_ceil_boundary(line, anchor.start.saturating_sub(HIT_WINDOW_CONTEXT_BYTES));
+    let end = utf8_floor_boundary(
+        line,
+        anchor
+            .end
+            .saturating_add(HIT_WINDOW_CONTEXT_BYTES)
+            .min(line.len())
+            .min(start + MAX_HIT_TEXT_BYTES - 2 * TRUNCATION_MARKER_RESERVE_BYTES),
+    );
     let mut text = String::with_capacity(end - start + 2 * TRUNCATION_MARKER_RESERVE_BYTES);
     if start > 0 {
         text.push_str(&format!("[truncated {start} bytes] "));
@@ -2511,10 +2492,7 @@ fn bound_text(text: String, limit: usize) -> String {
     if text.len() <= limit {
         return text;
     }
-    let mut end = limit - TRUNCATION_MARKER_RESERVE_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = utf8_floor_boundary(&text, limit - TRUNCATION_MARKER_RESERVE_BYTES);
     let discarded = text.len() - end;
     format!("{}\n[truncated {discarded} bytes]", &text[..end])
 }
@@ -2646,6 +2624,8 @@ mod tests {
             offset: 1,
             max_hits: 500,
             context_lines: 1,
+            files_only: false,
+            max_per_file: None,
         };
         let mut page = service
             .page(&root, patterns.clone(), options, None, None)
@@ -2700,6 +2680,8 @@ mod tests {
                     offset: 1,
                     max_hits: 500,
                     context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 None,
                 None,
@@ -2726,6 +2708,8 @@ mod tests {
                     offset: 1,
                     max_hits: 1,
                     context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 None,
                 None,
@@ -2750,6 +2734,8 @@ mod tests {
                     offset: 1,
                     max_hits: 1,
                     context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 Some(cursor),
                 None,
@@ -2776,6 +2762,8 @@ mod tests {
                     offset: 1,
                     max_hits: 1,
                     context_lines: 1,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 None,
                 None,
@@ -2798,6 +2786,8 @@ mod tests {
                     offset: 2,
                     max_hits: 1,
                     context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 None,
                 None,
@@ -2816,6 +2806,8 @@ mod tests {
                     offset: 2,
                     max_hits: 1,
                     context_lines: 1,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 None,
                 None,
@@ -2832,6 +2824,8 @@ mod tests {
                     offset: 1,
                     max_hits: 1,
                     context_lines: 1,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 Some(cursor),
                 None,
@@ -2847,7 +2841,9 @@ mod tests {
                 SearchPageOptions {
                     offset: 1,
                     max_hits: 1,
-                    context_lines: 0
+                    context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 Some(cursor),
                 None
@@ -2861,6 +2857,8 @@ mod tests {
                     offset: 1,
                     max_hits: 1,
                     context_lines: 1,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 None,
                 None,
@@ -2876,7 +2874,9 @@ mod tests {
                 SearchPageOptions {
                     offset: 1,
                     max_hits: 1,
-                    context_lines: 1
+                    context_lines: 1,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 Some(cursor),
                 Some(&token)
@@ -2890,7 +2890,9 @@ mod tests {
                 SearchPageOptions {
                     offset: 1,
                     max_hits: 1,
-                    context_lines: 1
+                    context_lines: 1,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 Some(cursor),
                 None
@@ -2951,6 +2953,8 @@ mod tests {
             offset: 1,
             max_hits: 500,
             context_lines: 3,
+            files_only: false,
+            max_per_file: None,
         };
         let page = service
             .page(&root, vec!["needle".into()], options, None, None)
@@ -2977,11 +2981,11 @@ mod tests {
         ));
         let rendered = format_search_batch_page(&page, &root);
         assert!(
-            rendered.starts_with("[data.txt]\n1: needle first\n2- shared\n3: needle last\n"),
+            rendered.starts_with("[data.txt]\n@@1\n: needle first\n  shared\n: needle last"),
             "{rendered}"
         );
         // Shared context lines render once, not once per overlapping hit.
-        assert_eq!(rendered.matches("2- shared").count(), 1, "{rendered}");
+        assert_eq!(rendered.matches("  shared").count(), 1, "{rendered}");
         // A line can be context for one hit and a match in its own record.
         let multi = service
             .page(
@@ -3069,7 +3073,7 @@ mod tests {
         assert!(
             result
                 .output
-                .contains("[data.txt]\n1- fn limit() {\n2: // needle\n3- return 10;"),
+                .contains("[data.txt]\n@@1\n  fn limit() {\n: // needle\n  return 10;"),
             "{}",
             result.output
         );
@@ -3171,14 +3175,14 @@ mod tests {
         );
         assert!(located.success, "{}", located.output);
         assert!(
-            located.output.contains("[data.txt]\n1- fn limit() {"),
+            located.output.contains("[data.txt]\n@@1\n  fn limit() {"),
             "{}",
             located.output
         );
         assert!(
             located
                 .output
-                .contains("2:     let needle = 1;\n3:     return needle;\n4- }"),
+                .contains(":     let needle = 1;\n:     return needle;\n  }"),
             "{}",
             located.output
         );
@@ -3294,7 +3298,7 @@ mod tests {
             serde_json::json!({"query":"let needle", "context_lines":1}),
         );
         assert!(located.success, "{}", located.output);
-        let prefix = "\n2: ";
+        let prefix = "\n: ";
         let excerpt = located
             .output
             .split_once(prefix)
@@ -3327,7 +3331,7 @@ mod tests {
         );
         assert!(located.success, "{}", located.output);
         assert!(
-            located.output.contains("[context: up to 1 lines each side"),
+            !located.output.contains("[context: up to"),
             "{}",
             located.output
         );
@@ -3342,6 +3346,21 @@ mod tests {
                 .contains("Snapshot, not a current-file guarantee"),
             "{}",
             located.output
+        );
+        // Truncated context line emits concise truncation notice.
+        let long_ctx = format!("{}\nunique needle here\nomega\n", "x".repeat(700));
+        fs::write(root.join("long.txt"), long_ctx).unwrap();
+        let truncated = ToolRegistry::default().execute(
+            OperatingMode::Auto,
+            &root,
+            "search",
+            &serde_json::json!({"query":"needle", "path":"long.txt", "context_lines":1}).to_string(),
+        );
+        assert!(truncated.success, "{}", truncated.output);
+        assert!(
+            truncated.output.contains("[context truncated at 512B]"),
+            "{}",
+            truncated.output
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -3400,6 +3419,8 @@ mod tests {
                     offset: 1,
                     max_hits: DEFAULT_MAX_HITS,
                     context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 None,
                 None,
@@ -3517,6 +3538,8 @@ mod tests {
                     offset: 1,
                     max_hits: DEFAULT_MAX_HITS,
                     context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 None,
                 None,
@@ -3571,6 +3594,8 @@ mod tests {
                     offset: 1,
                     max_hits: DEFAULT_MAX_HITS,
                     context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 None,
                 None,
@@ -3630,6 +3655,8 @@ mod tests {
                 offset: 1,
                 max_hits: DEFAULT_MAX_HITS,
                 context_lines: 0,
+                files_only: false,
+                max_per_file: None,
             };
             let mut paths = SearchService::default()
                 .page_in(&canonical, vec!["needle".into()], options, None, None, Some(glob))
@@ -3743,6 +3770,8 @@ mod tests {
                     offset: 1,
                     max_hits: 2,
                     context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 None,
                 None,
@@ -3758,6 +3787,8 @@ mod tests {
                     offset: 3,
                     max_hits: 2,
                     context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 None,
                 None,
@@ -3836,6 +3867,8 @@ mod tests {
                 offset: 1,
                 max_hits: 10,
                 context_lines: 0,
+                files_only: false,
+                max_per_file: None,
             },
             scan,
             None,
@@ -3874,6 +3907,8 @@ mod tests {
                 offset: 1,
                 max_hits: 10,
                 context_lines: 0,
+                files_only: false,
+                max_per_file: None,
             },
             scan,
             None,
@@ -4027,6 +4062,8 @@ mod tests {
             offset: 1,
             max_hits: 1,
             context_lines: 0,
+            files_only: false,
+            max_per_file: None,
         };
         let first = service.cache_scan(root.clone(), patterns.clone(), options, scan, None);
         assert_eq!(first.total, 2);
@@ -4108,6 +4145,8 @@ mod tests {
                 offset: 1,
                 max_hits: 10,
                 context_lines: 0,
+                files_only: false,
+                max_per_file: None,
             },
             scan,
             None,
@@ -4173,6 +4212,8 @@ mod tests {
                     offset: 1,
                     max_hits: 1,
                     context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 scan,
                 None,
@@ -4260,6 +4301,8 @@ mod tests {
                 offset: 1,
                 max_hits: 1,
                 context_lines: 0,
+                files_only: false,
+                max_per_file: None,
             },
             scan,
             None,
@@ -4314,6 +4357,8 @@ mod tests {
                     offset: 1,
                     max_hits: 10,
                     context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 None,
                 Some(&cancellation),
@@ -4408,10 +4453,9 @@ mod tests {
         fs::create_dir_all(&root).expect("root");
         fs::write(root.join("a.txt"), "needle\n").expect("fixture");
         let hit = formatted_search(&root, &["needle"]);
-        assert!(!hit.contains("[skipped:"), "{hit}");
+        assert!(!hit.contains("[skipped"), "{hit}");
         let miss = formatted_search(&root, &["absent"]);
-        assert!(miss.contains(".gitignore'd files"), "{miss}");
-        assert!(miss.contains("*.lock/*.map/*.min.js"), "{miss}");
+        assert!(miss.contains(SEARCH_SKIP_FOOTER), "{miss}");
         let page = SearchPage {
             hits: vec![SearchHit {
                 path: root.join("a.txt"),
@@ -4421,7 +4465,7 @@ mod tests {
             total_seen: 1,
             truncated: false,
         };
-        assert!(!format_search_page(&page, &root).contains("[skipped:"));
+        assert!(!format_search_page(&page, &root).contains("[skipped"));
         let _ = fs::remove_dir_all(root.parent().expect("parent"));
     }
 
@@ -4443,10 +4487,7 @@ mod tests {
         let inside = formatted_search(&root, &["needle"]);
         assert!(!inside.contains("ignored.txt"), "{inside}");
         let miss = formatted_search(&root, &["absent"]);
-        assert!(
-            miss.contains(".ignore'd files, plus .gitignore'd files inside a git repository"),
-            "{miss}"
-        );
+        assert!(miss.contains(SEARCH_SKIP_FOOTER), "{miss}");
         let _ = fs::remove_dir_all(root.parent().expect("parent"));
     }
 
@@ -4592,7 +4633,7 @@ mod tests {
         assert!(!output.contains(&"a".repeat(257)), "window must stay small");
         assert!(output.contains("[truncated 19744 bytes] "), "{output}");
         assert!(output.contains("\n[truncated 19744 bytes]\n"), "{output}");
-        assert!(output.contains("2: short needle"), "{output}");
+        assert!(output.contains(": short needle"), "{output}");
         assert!(output.len() < 2048, "{}", output.len());
         // A line under the limit is never windowed.
         let patterns = vec!["needle".to_owned()];
@@ -4616,6 +4657,8 @@ mod tests {
                     offset: 1,
                     max_hits: 10,
                     context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
                 },
                 None,
                 None,
@@ -4664,6 +4707,8 @@ mod tests {
         ];
         let page = SearchBatchPage {
             context_lines: 1,
+            files_only: false,
+            suppressed_per_file: HashMap::new(),
             hits,
             patterns: Arc::new(vec!["alpha".into(), "beta".into()]),
             first: 1,
@@ -4759,6 +4804,8 @@ mod tests {
         ];
         let legend_page = SearchBatchPage {
             context_lines: 0,
+            files_only: false,
+            suppressed_per_file: HashMap::new(),
             hits: legend_hits,
             patterns: Arc::new(vec![p0.into(), p1.into()]),
             first: 1,
@@ -4808,6 +4855,8 @@ mod tests {
         // Single-pattern `case_variant` page.
         let variant_page = SearchBatchPage {
             context_lines: 0,
+            files_only: false,
+            suppressed_per_file: HashMap::new(),
             hits: vec![MatchedSearchHit {
                 hit: SearchHit {
                     path: root.join("d.rs"),
@@ -4858,6 +4907,80 @@ mod tests {
                 "variant count={count}\n{formatted}"
             );
         }
+
+        let _ = fs::remove_dir_all(root.parent().expect("parent"));
+    }
+
+    #[test]
+    fn wave_b_files_only_max_per_file_and_isolated_vs_block_format() {
+        let root = temp_root("wave-b-search");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.rs"), "needle 1\nmiddle\nneedle 2\nother\nneedle 3\n").unwrap();
+        fs::write(root.join("b.rs"), "needle solo\n").unwrap();
+        let service = SearchService::default();
+
+        // Isolated hits stay compact `N: text`.
+        let isolated = service
+            .page(
+                &root,
+                vec!["needle".into()],
+                SearchPageOptions {
+                    offset: 1,
+                    max_hits: 20,
+                    context_lines: 0,
+                    files_only: false,
+                    max_per_file: None,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let iso_text = format_search_batch_page(&isolated, &root);
+        assert!(iso_text.contains("1: needle 1\n3: needle 2\n5: needle 3"), "{iso_text}");
+        assert!(iso_text.contains("1: needle solo"), "{iso_text}");
+
+        // files_only returns one line per matching file with hit counts.
+        let files = service
+            .page(
+                &root,
+                vec!["needle".into(), "other".into()],
+                SearchPageOptions {
+                    offset: 1,
+                    max_hits: 20,
+                    context_lines: 0,
+                    files_only: true,
+                    max_per_file: None,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let files_text = format_search_batch_page(&files, &root);
+        assert!(!files_text.contains("[pattern "), "files_only must omit pattern legend: {files_text}");
+        assert!(files_text.contains("a.rs (4 hits)"), "{files_text}");
+        assert!(files_text.contains("b.rs (1 hit)"), "{files_text}");
+
+        // max_per_file caps hits per file and reports suppressed count.
+        let capped = service
+            .page(
+                &root,
+                vec!["needle".into()],
+                SearchPageOptions {
+                    offset: 1,
+                    max_hits: 20,
+                    context_lines: 0,
+                    files_only: false,
+                    max_per_file: Some(1),
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let capped_text = format_search_batch_page(&capped, &root);
+        assert!(capped_text.contains("1: needle 1"), "{capped_text}");
+        assert!(capped_text.contains("[+2 more hits in file]"), "{capped_text}");
+        assert!(!capped_text.contains("needle 2"), "{capped_text}");
+        assert!(capped_text.contains("1: needle solo"), "{capped_text}");
 
         let _ = fs::remove_dir_all(root.parent().expect("parent"));
     }

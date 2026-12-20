@@ -117,7 +117,7 @@ impl ToolState {
         if !self.materialized_output.is_empty() {
             sections.push(self.materialized_output.clone());
         }
-        sections.join("\n")
+        sections.join("\n\n")
     }
 }
 
@@ -211,6 +211,9 @@ impl InteractionRequestState {
             None if self.response_pending => "resposta enviada · aguardando confirmação".into(),
             None => "aguardando resposta".into(),
         };
+        if self.acknowledgement.is_some() {
+            return format!("{request}\n{status}");
+        }
         format!("{request}\n{hint}\n{status}")
     }
 
@@ -414,7 +417,7 @@ fn is_tool_group_bridge(block: &Block) -> bool {
 /// How long a call that just settled eases from its brighter tone to rest.
 /// The call joins its group in the frame it settles; the group's header
 /// carries this emphasis, so no row appears only to disappear.
-pub const TOOL_SETTLE_MS: u64 = 249;
+pub const TOOL_SETTLE_MS: u64 = 250;
 
 /// A live call that has finished, successfully or not. Restored calls have no
 /// trustworthy outcome and never join a group.
@@ -730,11 +733,17 @@ pub fn response_header(blocks: &[Block], index: usize) -> Option<ResponseHeader>
     for later in &blocks[index..] {
         match later.kind() {
             BlockKind::User(_) => break,
+            BlockKind::Error(_) => failed = true,
             BlockKind::Assistant(_) => match later.lifecycle {
                 BlockLifecycle::Cancelled => cancelled = true,
                 BlockLifecycle::Failed => failed = true,
                 _ => {}
             },
+            BlockKind::Thinking(_) => {
+                if later.lifecycle == BlockLifecycle::Cancelled {
+                    cancelled = true;
+                }
+            }
             _ => {}
         }
     }
@@ -774,14 +783,22 @@ pub fn is_narration(blocks: &[Block], index: usize) -> bool {
 /// prose that follows them. Derived from neighbors at layout time, so it
 /// needs no per-block state; the block that opens the turn has its own header.
 pub fn transition_gap(blocks: &[Block], index: usize) -> bool {
+    transition_gap_with_header(blocks, index, response_header(blocks, index).is_some())
+}
+
+pub fn transition_gap_with_header(blocks: &[Block], index: usize, has_header: bool) -> bool {
     let Some(block) = blocks.get(index) else {
         return false;
     };
     if index == 0 || block.turn_boundary_before() {
         return false;
     }
-    let is_work =
-        |block: &Block| matches!(block.kind(), BlockKind::Tool(_) | BlockKind::Thinking(_));
+    let is_work = |block: &Block| {
+        matches!(
+            block.kind(),
+            BlockKind::Tool(_) | BlockKind::Thinking(_) | BlockKind::Work(_)
+        )
+    };
     let previous = &blocks[index - 1];
     match block.kind() {
         // The receipt closes a turn: always set apart from what precedes it.
@@ -792,7 +809,7 @@ pub fn transition_gap(blocks: &[Block], index: usize) -> bool {
             (is_work(previous)
                 || (matches!(previous.kind(), BlockKind::Assistant(_))
                     && crate::work::collapsed_row_over(blocks, index - 1).is_some()))
-                && response_header(blocks, index).is_none()
+                && !has_header
         }
         // Work after a receipt is not part of the closed turn (a `!command`).
         _ if is_work(block) => {
@@ -806,8 +823,9 @@ pub fn transition_gap(blocks: &[Block], index: usize) -> bool {
 /// Rows that precede the block at `index`: the turn header, or the
 /// prose/work breathing row. Measured and drawn from the same derivation.
 pub fn leading_rows(blocks: &[Block], index: usize) -> usize {
-    response_header(blocks, index).map_or(0, ResponseHeader::rows)
-        + usize::from(transition_gap(blocks, index))
+    let header = response_header(blocks, index);
+    header.map_or(0, ResponseHeader::rows)
+        + usize::from(transition_gap_with_header(blocks, index, header.is_some()))
 }
 
 pub fn is_failed_tool(block: &Block) -> bool {
@@ -1032,6 +1050,20 @@ impl Block {
             return false;
         }
         state.custom_question_answer = true;
+        self.touch_content();
+        true
+    }
+
+    pub(crate) fn deactivate_custom_question_answer(&mut self) -> bool {
+        let Some(state) = self.interaction_state_mut() else {
+            return false;
+        };
+        if !matches!(state.kind, InteractionRequestKind::Question { .. })
+            || !state.custom_question_answer
+        {
+            return false;
+        }
+        state.custom_question_answer = false;
         self.touch_content();
         true
     }
@@ -1468,7 +1500,7 @@ mod tests {
         assert!(state.has_expanded_body());
         assert_eq!(
             state.expanded_body(),
-            "Program:\nconst x = await slim.list();\nreturn x;\n\"ok\""
+            "Program:\nconst x = await slim.list();\nreturn x;\n\n\"ok\""
         );
     }
 }

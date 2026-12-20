@@ -28,6 +28,7 @@ enum Wire {
     Chat,
     Responses,
     Anthropic,
+    Vertex,
     /// Kinds that buffer no streamed tool calls.
     Other,
 }
@@ -39,6 +40,7 @@ impl Wire {
             | ProviderKind::Devin
             | ProviderKind::AntigravityCli
             | ProviderKind::QoderCli => Self::Chat,
+            ProviderKind::GoogleVertex => Self::Vertex,
             ProviderKind::OpenAiCodex => Self::Responses,
             ProviderKind::Anthropic => Self::Anthropic,
             _ => Self::Other,
@@ -46,7 +48,7 @@ impl Wire {
     }
 
     fn is_openai(self) -> bool {
-        matches!(self, Self::Chat | Self::Responses)
+        matches!(self, Self::Chat | Self::Responses | Self::Vertex)
     }
 }
 
@@ -300,11 +302,6 @@ impl ProviderStreamNormalizer {
         self
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn mark_redacted_for_secrets(&mut self, secrets_fp: u64) {
-        self.pre_redacted_secrets_fp = Some(secrets_fp);
-    }
-
     #[inline]
     fn is_pre_redacted(&self) -> bool {
         self.pre_redacted_secrets_fp == Some(self.sensitive_values_fp)
@@ -447,10 +444,13 @@ impl ProviderStreamNormalizer {
             && (!self.openai_calls.is_empty() || !self.standalone_calls.is_empty());
         let anthropic_completed_with_calls =
             self.wire == Wire::Anthropic && !self.standalone_calls.is_empty();
+        let vertex_completed_with_calls = self.wire == Wire::Vertex
+            && (!self.openai_calls.is_empty() || !self.standalone_calls.is_empty());
         if stop == ProviderTurnStop::Normal
             && (stop_requires_tool_calls(&raw_stop_reason)
                 || codex_completed_with_calls
-                || anthropic_completed_with_calls)
+                || anthropic_completed_with_calls
+                || vertex_completed_with_calls)
         {
             self.prune_unused_tool_slots();
             let mut calls = std::mem::take(&mut self.openai_calls);
@@ -1823,5 +1823,94 @@ mod tests {
         assert_eq!(prepared[0].2, r#"{"path":"a.rs"}"#);
         assert_eq!(prepared[1].0, "t2");
         assert_eq!(prepared[1].2, r#"{"path":"b.rs"}"#);
+    }
+
+    #[test]
+    fn vertex_multichunk_stream_preserves_usage_reasoning_and_tool_calls() {
+        use super::{ProviderKind, ProviderStreamNormalizer};
+        use crate::provider::{GoogleVertexAdapter, ProviderAdapter, VERTEX_DEFAULT_BASE_URL};
+        use crate::{AppHandle, EventKind};
+
+        let adapter = GoogleVertexAdapter::new(
+            VERTEX_DEFAULT_BASE_URL,
+            "gemini-4-neon",
+            "test-key",
+            Some("high"),
+        )
+        .unwrap();
+
+        let chunks = [
+            json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{ "thought": true, "text": "thinking...", "thoughtSignature": "sig-t" }]
+                    }
+                }],
+                "usageMetadata": { "promptTokenCount": 50, "candidatesTokenCount": 4, "thoughtsTokenCount": 2 }
+            }),
+            json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{ "text": "working" }]
+                    }
+                }],
+                "usageMetadata": { "promptTokenCount": 50, "candidatesTokenCount": 8, "thoughtsTokenCount": 2 }
+            }),
+            json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            { "functionCall": { "id": "explicit-1", "name": "read", "args": {"path": "a.rs"} }, "thoughtSignature": "sig-1" },
+                            { "functionCall": { "name": "list", "args": {} }, "thoughtSignature": "sig-2" }
+                        ]
+                    }
+                }],
+                "usageMetadata": { "promptTokenCount": 50, "candidatesTokenCount": 14, "thoughtsTokenCount": 2 }
+            }),
+            json!({
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": { "parts": [] }
+                }],
+                "usageMetadata": { "promptTokenCount": 50, "cachedContentTokenCount": 10, "candidatesTokenCount": 14, "thoughtsTokenCount": 2 }
+            }),
+        ];
+
+        let mut app = AppHandle::fake();
+        let mut norm = ProviderStreamNormalizer::new(ProviderKind::GoogleVertex, 1, Vec::new());
+        for chunk in &chunks {
+            for event in adapter.parse_event(chunk).expect("parse vertex chunk") {
+                norm.push(&mut app, event);
+            }
+        }
+        let turn = norm.finish(&mut app).expect("vertex turn must succeed");
+        assert!(turn.chat_reasoning.is_some());
+
+        let events = app.drain_events();
+        let calls: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::ProviderToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => Some((id.clone(), name.clone(), arguments.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "explicit-1");
+        assert_eq!(calls[0].1, "read");
+        assert_eq!(calls[0].2, r#"{"path":"a.rs"}"#);
+        assert_eq!(calls[1].1, "list");
+        assert_ne!(calls[0].0, calls[1].0);
+        assert!(!calls[1].0.is_empty());
+        assert!(events.iter().any(|e| matches!(
+            e.kind,
+            EventKind::Usage {
+                input_tokens: 50,
+                output_tokens: 16
+            }
+        )));
     }
 }

@@ -25,8 +25,7 @@ const MUTED: Color = Color::Rgb(0x99, 0x97, 0x8E);
 const SECONDARY: Color = Color::Rgb(0xBC, 0xB9, 0xAF);
 const ERROR: Color = Color::Rgb(0xE8, 0x79, 0x73);
 const TEXT: Color = Color::Rgb(0xE8, 0xE5, 0xDB);
-const CODE_RAIL: Color = Color::Rgb(0x68, 0x66, 0x5A);
-const CODE_BG: Color = Color::Rgb(0x14, 0x14, 0x14);
+const CODE_BG: Color = Color::Rgb(0x0A, 0x0B, 0x0E);
 
 struct Rendered {
     rows: Vec<String>,
@@ -302,12 +301,12 @@ fn a_finished_turn_folds_its_work_into_one_row_under_the_header() {
     let header = rendered.row("● Slim");
     assert_eq!(
         rendered.rows[header + 1].trim_end(),
-        "▏ ▸ Trabalhou 12s · 3 leituras, 1 busca, 2 edições, 2 comandos",
+        "  ▸ Trabalhou 12s · 3 leituras, 1 busca, 2 edições, 2 comandos",
         "{}",
         rendered.text()
     );
     assert!(
-        rendered.rows[header + 2].starts_with("▏   ✕ $ cargo test parser · exit 101"),
+        rendered.rows[header + 2].starts_with("    ✕ $ cargo test parser · exit 101"),
         "{}",
         rendered.text()
     );
@@ -614,7 +613,7 @@ fn search_scroll_anchors_selection_and_details_keep_working_on_folded_work() {
     );
     assert_eq!(
         found.background[row][10],
-        Color::Rgb(0x18, 0x18, 0x18),
+        Color::Rgb(0x0F, 0x11, 0x16),
         "match highlight"
     );
     assert_eq!(state.selected_block_id(), Some(&work));
@@ -825,37 +824,37 @@ fn an_open_group_points_down_and_steps_its_members_in() {
         };
         let header = open.row(named);
         assert!(
-            open.rows[header].starts_with(&format!("▏ {named}")),
+            open.rows[header].starts_with(&format!("  {named}")),
             "{}",
             open.text()
         );
         // Members and the thought sit one step in from the header, with
         // their own text one step further.
         assert!(
-            open.rows[header + 1].starts_with("▏   ✓ Leu"),
+            open.rows[header + 1].starts_with("    ✓ Leu"),
             "{}",
             open.text()
         );
         let thought = open.row("▾ Pensou");
         assert!(
-            open.rows[thought].starts_with("▏   ▾ Pensou"),
+            open.rows[thought].starts_with("    ▾ Pensou"),
             "{}",
             open.text()
         );
         assert!(
-            open.rows[thought + 1].starts_with("▏     "),
+            open.rows[thought + 1].starts_with("      "),
             "{}",
             open.text()
         );
         let edit = open.row("✓ Editou");
         assert!(
-            open.rows[edit].starts_with("▏   ✓ Editou"),
+            open.rows[edit].starts_with("    ✓ Editou"),
             "{}",
             open.text()
         );
         // The measured height is what is drawn, from the prompt to the last
         // member.
-        let drawn = edit - open.row("● vai") + 1;
+        let drawn = edit - open.row("❯ vai") + 1;
         let measured = HeightIndex::build(state.blocks(), width, &mut WrapCache::default());
         assert_eq!(
             drawn as u64,
@@ -890,20 +889,20 @@ fn an_open_group_of_identical_failures_steps_its_members_in_too() {
     let open = render(&state, 80, 20);
     let header = open.row("▾ $ cargo test");
     assert!(
-        open.rows[header].starts_with("▏ ▾ $ cargo test"),
+        open.rows[header].starts_with("  ▾ $ cargo test"),
         "{}",
         open.text()
     );
     for member in 1..=3 {
         assert!(
-            open.rows[header + member].starts_with("▏   ✕ $ cargo test"),
+            open.rows[header + member].starts_with("    ✕ $ cargo test"),
             "{}",
             open.text()
         );
     }
     let measured = HeightIndex::build(state.blocks(), 80, &mut WrapCache::default());
     assert_eq!(
-        (header + 3 - open.row("● vai") + 1) as u64,
+        (header + 3 - open.row("❯ vai") + 1) as u64,
         measured.total_rows
     );
 }
@@ -964,16 +963,16 @@ fn answer(markdown: &str) -> AppState {
 fn fenced_code_names_its_language_and_quotes_keep_a_rail_of_their_own() {
     let state = answer("Antes.\n\n```rust\nfn main() {}\n```\n\n> Não rodei o build.\n");
     let rendered = render(&state, 60, 24);
-    let label = rendered.row("│ rust");
+    let label = rendered.row("      rust");
     // The tag is a quiet first row on the code surface; the code follows.
-    assert_eq!(rendered.rows[label + 1].trim_end(), "▏   │ fn main() {}");
-    assert_eq!(rendered.fg("rust"), CODE_RAIL);
+    assert_eq!(rendered.rows[label + 1].trim_end(), "      fn main() {}");
+    assert_eq!(rendered.fg("rust"), MUTED);
     assert_eq!(rendered.bg("rust"), CODE_BG);
     assert_eq!(rendered.fg("fn main"), TEXT);
     // The quote has its own rail, its own tone and no surface.
     let quote = rendered.row("Não rodei");
     assert!(
-        rendered.rows[quote].starts_with("▏   ┆ Não rodei o build."),
+        rendered.rows[quote].starts_with("    ┆ Não rodei o build."),
         "{}",
         rendered.text()
     );
@@ -984,30 +983,19 @@ fn fenced_code_names_its_language_and_quotes_keep_a_rail_of_their_own() {
     // The measured height is what is drawn, tag row included.
     let measured = HeightIndex::build(state.blocks(), 60, &mut WrapCache::default()).total_rows;
     assert_eq!(
-        (quote - rendered.row("● mostre") + 1) as u64,
+        (quote - rendered.row("❯ mostre") + 1) as u64,
         measured,
         "{}",
         rendered.text()
     );
 
-    // Without color the two stay apart by the rail itself, and the tag stays
-    // apart from the code by weight.
+    // Without color the quote keeps its own rail and code blocks restore the
+    // solid `│ ` rail fallback where the dark code background collapses.
     for depth in [ColorDepth::Ansi16, ColorDepth::None] {
-        // The rail is the one glyph that changes with the depth.
-        let rail = if depth == ColorDepth::None {
-            "|"
-        } else {
-            "▏"
-        };
         let plain = render_with(&state, 60, 24, caps(depth, true), &mut WrapCache::default());
+        assert!(plain.text().contains("    │ fn main() {}"), "{depth:?}");
         assert!(
-            plain.text().contains(&format!("{rail}   │ fn main() {{}}")),
-            "{depth:?}"
-        );
-        assert!(
-            plain
-                .text()
-                .contains(&format!("{rail}   ┆ Não rodei o build.")),
+            plain.text().contains("    ┆ Não rodei o build."),
             "{depth:?}"
         );
     }
@@ -1029,24 +1017,24 @@ fn only_a_fence_that_names_a_language_gets_a_tag() {
         rendered
             .rows
             .iter()
-            .filter(|row| row.starts_with("▏   │ "))
+            .filter(|row| row.starts_with("      ") && !row.trim().is_empty())
             .map(|row| row.trim_end().to_owned())
             .collect::<Vec<_>>()
     };
-    assert_eq!(tags("```\nplain\n```"), ["▏   │ plain"]);
-    assert_eq!(tags("```rust,ignore\nx\n```"), ["▏   │ rust", "▏   │ x"]);
+    assert_eq!(tags("```\nplain\n```"), ["      plain"]);
+    assert_eq!(tags("```rust,ignore\nx\n```"), ["      rust", "      x"]);
     assert_eq!(
         tags("```diff\n-a\n+b\n```"),
-        ["▏   │ diff", "▏   │ -a", "▏   │ +b"]
+        ["      diff", "      -a", "      +b"]
     );
     assert_eq!(
         tags("```c++ title=x\nint a;\n```"),
-        ["▏   │ c++", "▏   │ int a;"]
+        ["      c++", "      int a;"]
     );
     // A list item shares its row with the code that starts in it.
     assert!(tags("- item\n\n  ```rust\n  x\n  ```")
         .iter()
-        .all(|row| row != "▏   │ rust"));
+        .all(|row| row != "      rust"));
 }
 
 // ---- 6. the prompt's marker ----------------------------------------------
@@ -1054,45 +1042,47 @@ fn only_a_fence_that_names_a_language_gets_a_tag() {
 #[test]
 fn the_prompt_is_found_by_its_band_or_by_a_marker_of_its_own() {
     let state = turn(true);
-    // The rail is the same glyph everywhere; only the marks change with depth.
-    for (depth, rail, user, agent) in [
-        (ColorDepth::TrueColor, "▏", "● O parser", "● Slim"),
-        (ColorDepth::Ansi256, "▏", "● O parser", "● Slim"),
-        (ColorDepth::Ansi16, "▏", "> O parser", "● Slim"),
-        (ColorDepth::None, "|", "> O parser", "* Slim"),
+    // Settled turns carry no rail; shapes and accent color tell roles apart.
+    for (depth, user, agent) in [
+        (ColorDepth::TrueColor, "  ❯ O parser", "  ● Slim"),
+        (ColorDepth::Ansi256, "  ❯ O parser", "  ● Slim"),
+        (ColorDepth::Ansi16, "  ❯ O parser", "  ● Slim"),
+        (ColorDepth::None, "  > O parser", "  * Slim"),
     ] {
         let rendered = render_with(&state, 80, 40, caps(depth, true), &mut WrapCache::default());
         assert!(
-            rendered.text().contains(&format!("{rail} {user}")),
+            rendered.text().contains(user),
             "{depth:?}\n{}",
             rendered.text()
         );
         assert!(
-            rendered.text().contains(&format!("{rail} {agent}")),
+            rendered.text().contains(agent),
             "{depth:?}"
         );
         // The two sides never share a marker where the band cannot show.
         if matches!(depth, ColorDepth::Ansi16 | ColorDepth::None) {
-            assert_ne!(user.chars().next(), agent.chars().next(), "{depth:?}");
+            assert_ne!(
+                user.trim_start().chars().next(),
+                agent.trim_start().chars().next(),
+                "{depth:?}"
+            );
         }
     }
-    // Where shades show, only the row with the prompt's words sits on the band;
-    // the row of air that closes it belongs to the surface, so the gray ends
-    // with the text and the next turn does not start against it.
+    // User prompts sit directly on the base surface without a gray band, and
+    // use the warm user text tone for clear separation from agent replies.
     let rendered = render(&state, 80, 40);
-    let band = Color::Rgb(0x14, 0x14, 0x14);
-    let prompt = rendered.row("● O parser quebra");
+    let band = Color::Rgb(0x1B, 0x1D, 0x22);
+    let base = Color::Rgb(0x00, 0x00, 0x00);
+    let prompt = rendered.row("❯ O parser quebra");
     assert!(
-        rendered.background[prompt][..78].iter().all(|bg| *bg == band),
-        "row {prompt} is not on the band\n{}",
+        rendered.background[prompt][..78].iter().all(|bg| *bg == base),
+        "row {prompt} must sit on base surface\n{}",
         rendered.text()
     );
-    assert!(
-        rendered.background[prompt + 1][..78]
-            .iter()
-            .all(|bg| *bg != band),
-        "the air row after the prompt must leave the band\n{}",
-        rendered.text()
+    assert_eq!(
+        rendered.fg("O parser"),
+        Color::Rgb(0xF4, 0xF1, 0xE8),
+        "prompt text uses warm user tone"
     );
     for needle in ["● Slim", "Trabalhou", "Resultado"] {
         assert_ne!(rendered.bg(needle), band, "{needle}");
@@ -1154,7 +1144,7 @@ fn a_tool_row_eases_from_a_brighter_tone_to_its_resting_one() {
     let mut cache = WrapCache::default();
     let mut previous: Option<(u32, u32, u32, u32)> = None;
     let mut rows_at_rest = None;
-    for later in [0u64, 83, 166, 249] {
+    for later in [0u64, 50, 100, 150, 200, 250] {
         let rendered = render_with(&settling(later), 80, 24, truecolor(), &mut cache);
         let tones = (
             brightness(rendered.fg("✓")),
@@ -1163,13 +1153,15 @@ fn a_tool_row_eases_from_a_brighter_tone_to_its_resting_one() {
             brightness(rendered.fg("$ cargo test")),
         );
         if let Some(before) = previous {
-            // Each step is quieter than the last, on the glyph and the verb of
-            // the call that worked and of the one that failed.
+            // Smoothstep eases down monotonically across the 5×50ms window.
             assert!(
-                tones.0 < before.0 && tones.1 < before.1,
+                tones.0 <= before.0 && tones.1 <= before.1 && tones.2 <= before.2,
                 "{later}: {tones:?} vs {before:?}"
             );
-            assert!(tones.2 < before.2, "{later}: {tones:?} vs {before:?}");
+            assert!(
+                tones.0 < before.0 || tones.1 < before.1 || tones.2 < before.2,
+                "{later}: no progress {tones:?} vs {before:?}"
+            );
         }
         previous = Some(tones);
         rows_at_rest = Some(rendered.fg("✓"));
@@ -1292,9 +1284,10 @@ fn a_running_command_shows_its_last_output_line_after_the_clock() {
             .ends_with("· 5s · Checking slim-tui v0.1.0 (crates/slim-tui)"),
         "{text}"
     );
-    assert!(
-        brightness(live.fg("Checking")) < brightness(live.fg("5s")),
-        "dimmer than the clock"
+    assert_eq!(
+        live.fg("Checking"),
+        MUTED,
+        "tail uses readable muted tone matching the clock"
     );
     assert_eq!(live.fg("5s"), MUTED);
 
@@ -1437,9 +1430,10 @@ fn the_newest_words_of_a_streaming_answer_arrive_in_the_text_tone() {
             }
         }
     }
-    // The caret behind the last word keeps its own color, and nothing moves.
+    // The caret behind the last word stays in place and breathes smoothly; nothing moves.
     assert_eq!(fresh.rows[last].chars().nth(edge + 1), Some('▏'));
-    assert_eq!(fresh.foreground[last][edge + 1], caret);
+    assert_ne!(fresh.foreground[last][edge + 1], TEXT);
+    let _ = caret;
     let steady = |rendered: &Rendered| {
         rendered.rows[..14]
             .iter()
@@ -1558,90 +1552,41 @@ fn turn_with_interruptions(queue: bool) -> AppState {
 }
 
 #[test]
-fn approvals_notices_and_queued_prompts_inside_the_turn_are_folded_with_the_rest() {
+fn approvals_notices_and_queued_prompts_inside_the_turn_are_never_folded() {
     for queue in [false, true] {
         let state = turn_with_interruptions(queue);
         let rows = works(&state);
-        assert_eq!(rows.len(), 1, "queue={queue}");
-        let at = state
-            .blocks()
-            .iter()
-            .position(|block| block.id == rows[0].id)
-            .unwrap();
-        // The row stands before the first thing the agent did, and the
-        // stretch ends at the answer: nothing before it stays open.
-        assert!(matches!(
-            state.blocks()[at + 1].kind(),
-            BlockKind::Thinking(_)
-        ));
-        let end = slim_tui::work::span_end(state.blocks(), at);
-        assert!(matches!(
-            state.blocks()[end].kind(),
-            BlockKind::Assistant(_)
-        ));
-        let rendered = render(&state, 80, 40);
-        let text = rendered.text();
-        // One row for the whole turn, counted over the whole turn.
-        assert!(
-            text.contains("▸ Trabalhou 5s · 2 leituras, 1 edição, 1 comando"),
-            "{text}"
-        );
-        for hidden in [
-            "Pensou",
-            "src/a.rs",
-            "contexto compactado",
-            "Aplicar o patch",
-            "aprovado",
-        ] {
-            assert!(!text.contains(hidden), "{hidden}\n{text}");
+        assert!(rows.is_empty(), "queue={queue}: interruptions prevent folding");
+        let text = render(&state, 80, 40).text();
+        for visible in ["src/a.rs", "contexto compactado", "aprovado", "Pronto: corrigi o parser."] {
+            assert!(text.contains(visible), "{visible}\n{text}");
         }
-        assert!(text.contains("Pronto: corrigi o parser."), "{text}");
-        assert_eq!(text.matches("● Slim").count(), 1);
-        // The queue pops the pending prompt once the run is over; the fold keeps
-        // ending at the answer.
+        // When the queue had a follow-up prompt, RunCompleted immediately
+        // admits it into prompt_preparation and the optimistic echo renders
+        // the next turn's `● Slim` header right away.
+        assert_eq!(text.matches("● Slim").count(), if queue { 2 } else { 1 });
         if queue {
             assert_eq!(state.queue_len(), 0, "the queued prompt was consumed");
         }
-        // Opened, the turn reads as it did: the approval and the notice are
-        // there, in order.
-        let mut open = state.clone();
-        reduce(&mut open, Action::ToggleBlock(rows[0].id.clone()));
-        let open_text = render(&open, 80, 60).text();
-        let approval = open_text.find("aprovado").expect("approval record");
-        let notice = open_text.find("contexto compactado").expect("notice");
-        let answer = open_text.find("Pronto: corrigi").expect("answer");
-        assert!(approval < notice && notice < answer, "{open_text}");
     }
 }
 
 #[test]
-fn a_prompt_removed_after_the_fold_leaves_the_stretch_ending_at_the_answer() {
+fn a_prompt_removed_after_the_turn_keeps_notices_visible_and_unfolded() {
     let mut state = turn_with_interruptions(true);
-    // The harness consumed the prompt as soon as the run ended, so it is gone.
     assert!(!state
         .blocks()
         .iter()
         .any(|block| matches!(block.kind(), BlockKind::QueuedUser(_))));
-    let rows: Vec<_> = works(&state).iter().map(|block| block.id.clone()).collect();
-    let at = state
-        .blocks()
-        .iter()
-        .position(|block| block.id == rows[0])
-        .unwrap();
-    assert!(matches!(
-        state.blocks()[slim_tui::work::span_end(state.blocks(), at)].kind(),
-        BlockKind::Assistant(text) if text.contains("Pronto")
-    ));
-    // Queue another prompt where it can be removed at will: a paused queue.
+    assert!(works(&state).is_empty(), "interruptions prevent folding");
     state.queue_paused = true;
     state.apply_event(UiEvent::QueuedUserAdded {
         text: "mais uma".into(),
         position: 1,
     });
-    reduce(&mut state, Action::ToggleBlock(rows[0].clone()));
-    reduce(&mut state, Action::ToggleBlock(rows[0].clone()));
     let text = render(&state, 80, 40).text();
     assert!(text.contains("Pronto: corrigi o parser."), "{text}");
+    assert!(text.contains("contexto compactado"), "{text}");
 }
 
 #[test]
@@ -1819,19 +1764,15 @@ fn folded_blocks_do_not_count_toward_the_scrollbar() {
 fn a_fence_label_takes_a_pandoc_class_and_is_measured_in_cells() {
     let tags = |info: &str| {
         let rendered = render(&answer(&format!("```{info}\nx\n```")), 70, 24);
-        let y = rendered.row("│ x");
+        let y = rendered.row("      x");
         rendered.rows[y - 1].trim_end().to_owned()
     };
-    assert_eq!(tags("{.python}"), "▏   │ python");
-    assert_eq!(tags("{.python .numberLines}"), "▏   │ python");
-    assert_eq!(tags("{python}"), "▏   │ python");
+    assert_eq!(tags("{.python}"), "      python");
+    assert_eq!(tags("{.python .numberLines}"), "      python");
+    assert_eq!(tags("{python}"), "      python");
     // 20 wide characters are 40 cells; the tag stops at 24.
     let wide = tags(&"字".repeat(20));
-    let label = wide
-        .trim_start()
-        .trim_start_matches('▏')
-        .trim_start()
-        .trim_start_matches("│ ");
+    let label = wide.trim_start();
     assert_eq!(label, "字".repeat(12), "{wide}");
     assert_eq!(unicode_width::UnicodeWidthStr::width(label), 24);
 }
@@ -1894,14 +1835,8 @@ const REASONING: Color = Color::Rgb(0xA9, 0x9F, 0xD6);
 fn a_code_rail_keeps_its_quiet_tone_on_the_block_surface() {
     let state = answer("Antes.\n\n```rust\nfn main() {}\n```\n\n```diff\n+novo\n```\n");
     let rendered = render(&state, 60, 24);
-    for needle in ["│ fn main", "│ +novo"] {
-        let (y, x) = rendered
-            .find(needle)
-            .unwrap_or_else(|| panic!("{needle:?}\n{}", rendered.text()));
-        assert_eq!(rendered.foreground[y][x], CODE_RAIL, "{needle:?}");
-    }
-    let (y, x) = rendered.find("│ fn main").expect("code row");
-    assert_eq!(rendered.background[y][x], CODE_BG);
+    let (y, x) = rendered.find("fn main").expect("code row");
+    assert_eq!(rendered.background[y][x], Color::Rgb(0x0A, 0x0B, 0x0E));
     assert_eq!(rendered.fg("fn main"), TEXT, "the code keeps the text tone");
 }
 
@@ -1931,8 +1866,8 @@ fn the_agent_label_keeps_the_identity_rail_whichever_block_opens_the_turn() {
     let label = agent_label(&pending);
     assert_eq!(pending.foreground[label][0], IDENTITY, "{}", pending.text());
     assert!(
-        pending.rows[label].trim_end().ends_with("───"),
-        "the rule shares the pending label's row\n{}",
+        !pending.rows[label].trim_end().ends_with("───"),
+        "the pending label renders without a full-width rule\n{}",
         pending.text()
     );
 
@@ -1952,21 +1887,64 @@ fn the_agent_label_keeps_the_identity_rail_whichever_block_opens_the_turn() {
     let thought = thinking.row("Pensando");
     assert_eq!(thinking.foreground[thought][0], REASONING);
 
-    // Opened by a call.
+    // Opened by a live call: the label keeps the green identity rail while
+    // running, then drops the rail once settled.
     let mut state = connected();
     state.apply_event(UiEvent::UserMessageAdded {
         text: "leia".into(),
     });
     state.apply_event(UiEvent::run_started(1));
-    tool(
+    project(
         &mut state,
-        "1",
-        "read",
-        r#"{"path":"src/lib.rs"}"#,
-        "ok",
-        true,
+        EventKind::ToolStarted {
+            batch_id: "b-1".into(),
+            call_id: "c-1".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"src/lib.rs"}"#.into(),
+        },
     );
     let called = reduced(&state);
     let label = agent_label(&called);
     assert_eq!(called.foreground[label][0], IDENTITY, "{}", called.text());
+    project(
+        &mut state,
+        EventKind::ToolFinished {
+            batch_id: "b-1".into(),
+            call_id: "c-1".into(),
+            name: "read".into(),
+            success: true,
+            duration_ms: 1_200,
+        },
+    );
+    let settled = reduced(&state);
+    assert!(
+        !settled.rows[agent_label(&settled)].starts_with('▏'),
+        "settled turn drops the rail\n{}",
+        settled.text()
+    );
+}
+
+#[test]
+fn user_prompt_trailing_air_row_has_no_stray_rail() {
+    let mut state = connected();
+    state.apply_event(UiEvent::UserMessageAdded {
+        text: "primeira pergunta".into(),
+    });
+    state.apply_event(UiEvent::AssistantDelta {
+        text: "resposta".into(),
+    });
+    state.apply_event(UiEvent::AssistantEnded);
+    let rendered = render(&state, 80, 24);
+    let user_row = rendered.row("primeira pergunta");
+    assert!(
+        !rendered.rows[user_row].starts_with('▏'),
+        "settled user prompt carries no rail:\n{}",
+        rendered.text()
+    );
+    let air_row = &rendered.rows[user_row + 1];
+    assert!(
+        !air_row.contains('▏') && !air_row.contains('|'),
+        "blank air row after user prompt must have no stray rail: {air_row:?}\n{}",
+        rendered.text()
+    );
 }

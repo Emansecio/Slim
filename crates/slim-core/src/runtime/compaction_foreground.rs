@@ -17,6 +17,28 @@ use crate::context::{
 
 const MAX_PARALLEL_COMPACTION_CHUNKS: usize = 4;
 
+pub(super) fn prepare_elided_compaction_copy(
+    preparation: &CompactionPreparation,
+) -> Option<CompactionPreparation> {
+    let has_tools = |msgs: &[ProviderMessage]| msgs.iter().any(|m| m.role == "tool");
+    if !has_tools(&preparation.messages_to_summarize)
+        && !has_tools(&preparation.turn_prefix_messages)
+    {
+        return None;
+    }
+    let mut copy = preparation.clone();
+    elide_superseded_tool_outputs(&mut copy.messages_to_summarize);
+    elide_superseded_tool_outputs(&mut copy.turn_prefix_messages);
+    super::history_elision::elide_explored_discovery_outputs(&mut copy.messages_to_summarize);
+    super::history_elision::elide_explored_discovery_outputs(&mut copy.turn_prefix_messages);
+    super::mode::elide_completed_call_arguments_in_place(&mut copy.messages_to_summarize);
+    super::mode::elide_completed_call_arguments_in_place(&mut copy.turn_prefix_messages);
+    super::history_elision::trim_stale_tool_outputs_for_compaction(
+        &mut copy.messages_to_summarize,
+    );
+    Some(copy)
+}
+
 pub(super) fn current_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -45,6 +67,35 @@ fn truncate_working_set_bytes(text: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+/// Maximum number of raised-output-limit truncation retries allowed across
+/// an entire compaction (shared across chunks and the merge step).
+const MAX_COMPACTION_TRUNCATION_RAISES: u32 = 2;
+
+/// Returns `true` only when an in-place summary failure should immediately
+/// fall back to the serialized-history summary path (cache/window/tool-call
+/// or unsupported 4xx errors). Transient `429`/5xx/timeout/network failures
+/// and quota exhaustion must NOT immediately trigger an unbacked-off fallback.
+pub(super) fn should_fallback_from_in_place_summary(error: &ProviderError) -> bool {
+    use crate::provider::ProviderErrorKind;
+    if matches!(error, ProviderError::Cancelled)
+        || error.is_quota_exhausted()
+        || recoverable_provider_error(error)
+    {
+        return false;
+    }
+    matches!(
+        error.diagnostic().kind,
+        ProviderErrorKind::ContextOverflow
+            | ProviderErrorKind::OutputLimitRejected
+            | ProviderErrorKind::BadRequest
+            | ProviderErrorKind::ModelNotFound
+            | ProviderErrorKind::MalformedToolCall
+            | ProviderErrorKind::ProtocolInvalid
+            | ProviderErrorKind::EmptyResponse
+            | ProviderErrorKind::Unknown
+    )
 }
 
 pub(super) fn is_fast_model_rejection(error: &ProviderError) -> bool {
@@ -468,6 +519,7 @@ impl Runtime {
         // mid-run speculative compaction is already in-flight, await it rather
         // than launching a second duplicate foreground compaction LLM call.
         let mut partial_speculative_applied = false;
+        let mut partial_delta_is_small = false;
         if instructions.is_none() {
             if let Some((spec_cancel, join)) = st.mid_run_speculative.take() {
                 if !join.is_finished() {
@@ -571,6 +623,11 @@ impl Runtime {
                     preparation.first_kept_index
                 };
                 if spec.first_kept_index < history_end && !preparation.messages_to_summarize.is_empty() {
+                    let full_history_bytes: usize = preparation
+                        .messages_to_summarize
+                        .iter()
+                        .map(|m| m.content.len())
+                        .sum();
                     preparation.previous_summary = Some(spec.summary);
                     preparation.messages_to_summarize = st.messages
                         [spec.first_kept_index..history_end]
@@ -578,6 +635,12 @@ impl Runtime {
                         .filter(|message| !matches!(message.role.as_str(), "system" | "developer"))
                         .cloned()
                         .collect();
+                    let delta_bytes: usize = preparation
+                        .messages_to_summarize
+                        .iter()
+                        .map(|m| m.content.len())
+                        .sum();
+                    partial_delta_is_small = delta_bytes.saturating_mul(2) < full_history_bytes;
                     partial_speculative_applied = true;
                 }
             }
@@ -596,14 +659,33 @@ impl Runtime {
             },
         )?;
         let started = Instant::now();
-        let working_set = self
-            .collect_compaction_working_set(ctx.cwd, ctx.mode.allows_mutation() && st.had_mutation)
-            .await;
-        let effective_instructions =
-            merge_compaction_instructions(instructions.as_deref(), working_set.as_deref());
         let (try_in_place, fast_model) =
             self.resolve_compaction_routing(ctx.client.adapter(), st, &policy);
-        let in_place = if try_in_place && !partial_speculative_applied {
+        let skip_in_place_for_small_delta =
+            partial_speculative_applied && (partial_delta_is_small || fast_model.is_some());
+        let (working_set, pre_elided) = if !try_in_place || skip_in_place_for_small_delta {
+            // Polling `ws_fut` first spawns `git diff --stat` in the OS, overlapping
+            // it with CPU cloning and elision of the serialized compaction copy.
+            let ws_fut = self.collect_compaction_working_set(
+                ctx.cwd,
+                ctx.mode.allows_mutation() && st.had_mutation,
+            );
+            let (ws, elided) = tokio::join!(ws_fut, async {
+                prepare_elided_compaction_copy(&preparation)
+            });
+            (ws, elided)
+        } else {
+            let ws = self
+                .collect_compaction_working_set(
+                    ctx.cwd,
+                    ctx.mode.allows_mutation() && st.had_mutation,
+                )
+                .await;
+            (ws, None)
+        };
+        let effective_instructions =
+            merge_compaction_instructions(instructions.as_deref(), working_set.as_deref());
+        let in_place = if try_in_place && !skip_in_place_for_small_delta {
             self.summarize_in_place(
                 ctx,
                 st,
@@ -613,26 +695,28 @@ impl Runtime {
             )
             .await
         } else {
-            None
+            Ok(None)
         };
         let answers = match in_place {
-            Some(answer) => Ok(SummaryAnswers {
+            Ok(Some(answer)) => Ok(SummaryAnswers {
                 history: None,
                 turn_prefix: None,
                 in_place_combined: Some(answer.text),
                 usage: answer.usage,
             }),
-            None if self.is_cancelled() => Err(ProviderError::Cancelled),
-            None => {
+            Ok(None) if self.is_cancelled() => Err(ProviderError::Cancelled),
+            Ok(None) => {
                 self.run_summary_calls_for_preparation(
                     ctx,
                     st,
                     &preparation,
+                    pre_elided.as_ref(),
                     effective_instructions.as_deref(),
                     fast_model,
                 )
                 .await
             }
+            Err(error) => Err(error),
         };
         let result = if self.is_cancelled() {
             Ok(CompactionOutcome::Cancelled)
@@ -832,26 +916,28 @@ impl Runtime {
             self.summarize_in_place(ctx, &mut st, &tools, &preparation, working_set.as_deref())
                 .await
         } else {
-            None
+            Ok(None)
         };
         let answers = match in_place {
-            Some(answer) => SummaryAnswers {
+            Ok(Some(answer)) => SummaryAnswers {
                 history: None,
                 turn_prefix: None,
                 in_place_combined: Some(answer.text),
                 usage: answer.usage,
             },
-            None if self.is_cancelled() => return Ok(None),
-            None => {
+            Ok(None) if self.is_cancelled() => return Ok(None),
+            Ok(None) => {
                 self.run_summary_calls_for_preparation(
                     ctx,
                     &mut st,
                     &preparation,
+                    None,
                     working_set.as_deref(),
                     fast_model,
                 )
                 .await?
             }
+            Err(error) => return Err(error),
         };
         if self.is_cancelled() {
             return Ok(None);
@@ -899,7 +985,7 @@ impl Runtime {
         tools: &[Value],
         preparation: &CompactionPreparation,
         instructions: Option<&str>,
-    ) -> Option<SummaryAnswer> {
+    ) -> Result<Option<SummaryAnswer>, ProviderError> {
         let adapter = ctx.client.adapter();
         let capabilities = adapter.capabilities();
         let provider_name = crate::provider::provider_kind_name(adapter.kind());
@@ -911,10 +997,15 @@ impl Runtime {
             || capabilities.supports_prompt_cache_options
             || has_observed_warm_cache)
         {
-            return None;
+            return Ok(None);
         }
-        let (prompt, output_cap) = preparation.in_place_summary_prompt(instructions)?;
-        let mut messages = st.messages.get(..preparation.first_kept_index)?.to_vec();
+        let Some((prompt, output_cap)) = preparation.in_place_summary_prompt(instructions) else {
+            return Ok(None);
+        };
+        let Some(prefix) = st.messages.get(..preparation.first_kept_index) else {
+            return Ok(None);
+        };
+        let mut messages = prefix.to_vec();
         // Avoid consecutive `user` messages when the cut lands right after a
         // steer/reminder user message.
         if let Some(last) = messages.last_mut().filter(|m| m.role == "user") {
@@ -926,10 +1017,12 @@ impl Runtime {
             messages.push(ProviderMessage::user(prompt));
         }
         let calibration_eligible = messages_are_text_only(&messages);
-        let request = self
+        let Ok(request) = self
             .prepare_loop_request(ctx.client, &mut messages, tools, ctx.mode, &st.channel)
             .and_then(|request| ctx.client.prepare_in_place_compaction(request, output_cap))
-            .ok()?;
+        else {
+            return Ok(None);
+        };
         let provider = crate::provider::provider_kind_name(adapter.kind());
         let model = adapter.model();
         let window = st.config.context_window_tokens;
@@ -941,7 +1034,7 @@ impl Runtime {
                 .estimate(provider, model, estimated_chars);
         let output_room = request.output_token_limit().unwrap_or(output_cap);
         if estimated_tokens.saturating_add(output_room) > window {
-            return None;
+            return Ok(None);
         }
         let request = if capabilities.supports_previous_response_id {
             request.with_estimated_tokens(estimated_tokens)
@@ -968,7 +1061,7 @@ impl Runtime {
             context_window_tokens: window,
             sent_output_limit: request.output_token_limit(),
         };
-        push_runtime_event(
+        if push_runtime_event(
             &mut self.app,
             &mut st.next_seq,
             crate::EventKind::ContextSnapshot {
@@ -985,7 +1078,10 @@ impl Runtime {
                 context_tokens: estimated_tokens,
             },
         )
-        .ok()?;
+        .is_err()
+        {
+            return Ok(None);
+        }
         let call = PreparedSummaryCall {
             request,
             estimated_tokens,
@@ -1003,9 +1099,9 @@ impl Runtime {
         let result = self.finish_summary_stream(raw, &mut st.next_seq);
         st.next_seq = self.observed_next_seq(st.next_seq);
         match result {
-            Ok(answer) => Some(answer),
-            Err(_) if self.is_cancelled() => None,
-            Err(error) => {
+            Ok(answer) => Ok(Some(answer)),
+            Err(_) if self.is_cancelled() => Err(ProviderError::Cancelled),
+            Err(error) if should_fallback_from_in_place_summary(&error) => {
                 let _ = push_runtime_event(
                     &mut self.app,
                     &mut st.next_seq,
@@ -1018,8 +1114,9 @@ impl Runtime {
                         )),
                     },
                 );
-                None
+                Ok(None)
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -1031,6 +1128,7 @@ impl Runtime {
         ctx: &LoopCtx<'_, A>,
         st: &mut LoopState<'_>,
         preparation: &CompactionPreparation,
+        pre_elided: Option<&CompactionPreparation>,
         instructions: Option<&str>,
         fast_model: Option<(String, u64)>,
     ) -> Result<SummaryAnswers, ProviderError> {
@@ -1038,7 +1136,14 @@ impl Runtime {
             .as_ref()
             .map(|(model, window)| (model.as_str(), *window));
         match self
-            .run_summary_calls_inner(ctx, st, preparation, instructions, model_override)
+            .run_summary_calls_inner(
+                ctx,
+                st,
+                preparation,
+                pre_elided,
+                instructions,
+                model_override,
+            )
             .await
         {
             Ok(answers) => Ok(answers),
@@ -1053,7 +1158,7 @@ impl Runtime {
                     let provider_name = crate::provider::provider_kind_name(ctx.client.adapter().kind());
                     handle.mark_fast_model_failed(provider_name, fast_id);
                 }
-                self.run_summary_calls_inner(ctx, st, preparation, instructions, None)
+                self.run_summary_calls_inner(ctx, st, preparation, pre_elided, instructions, None)
                     .await
             }
             Err(error) => Err(error),
@@ -1065,25 +1170,21 @@ impl Runtime {
         ctx: &LoopCtx<'_, A>,
         st: &mut LoopState<'_>,
         preparation: &CompactionPreparation,
+        pre_elided: Option<&CompactionPreparation>,
         instructions: Option<&str>,
         model_override: Option<(&str, u64)>,
     ) -> Result<SummaryAnswers, ProviderError> {
-        let has_multi_tools = |msgs: &[ProviderMessage]| {
-            msgs.iter().filter(|m| m.role == "tool").take(2).count() >= 2
-        };
-        let cloned_prep = if has_multi_tools(&preparation.messages_to_summarize)
-            || has_multi_tools(&preparation.turn_prefix_messages)
-        {
-            let mut copy = preparation.clone();
-            elide_superseded_tool_outputs(&mut copy.messages_to_summarize);
-            elide_superseded_tool_outputs(&mut copy.turn_prefix_messages);
-            Some(copy)
-        } else {
+        let local_elided = if pre_elided.is_some() {
             None
+        } else {
+            prepare_elided_compaction_copy(preparation)
         };
-        let serialized_prep = cloned_prep.as_ref().unwrap_or(preparation);
+        let serialized_prep = pre_elided
+            .or(local_elided.as_ref())
+            .unwrap_or(preparation);
         let requests = serialized_prep.summary_requests(instructions);
         let mut answers = SummaryAnswers::default();
+        let mut truncation_raises = 0_u32;
         let target_override = model_override.map(|(model, _)| model);
         let effective_window = model_override
             .map(|(_, window)| st.config.context_window_tokens.min(window))
@@ -1144,6 +1245,7 @@ impl Runtime {
                         hist_initial,
                         effective_window,
                         target_override,
+                        &mut truncation_raises,
                     )
                     .await?;
                 let prefix_answer = self
@@ -1154,6 +1256,7 @@ impl Runtime {
                         prefix_initial,
                         effective_window,
                         target_override,
+                        &mut truncation_raises,
                     )
                     .await?;
                 answers.usage.absorb(hist_answer.usage);
@@ -1175,6 +1278,7 @@ impl Runtime {
                     instructions,
                     serialized_prep.previous_summary.as_deref(),
                     model_override,
+                    &mut truncation_raises,
                 )
                 .await?;
             answers.usage.absorb(answer.usage);
@@ -1191,6 +1295,7 @@ impl Runtime {
                     None,
                     None,
                     model_override,
+                    &mut truncation_raises,
                 )
                 .await?;
             answers.usage.absorb(answer.usage);
@@ -1210,6 +1315,7 @@ impl Runtime {
         Ok((sent_limit, outcome))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_or_retry_leg<A: ProviderAdapter>(
         &mut self,
         ctx: &LoopCtx<'_, A>,
@@ -1218,11 +1324,16 @@ impl Runtime {
         initial: (Option<u64>, Result<SummaryAnswer, ProviderError>),
         effective_window: u64,
         model_override: Option<&str>,
+        truncation_raises: &mut u32,
     ) -> Result<SummaryAnswer, ProviderError> {
         let (sent_limit, outcome) = initial;
         match outcome {
             Ok(answer) => Ok(answer),
-            Err(error) if !self.is_cancelled() && is_truncated_summary(&error) => {
+            Err(error)
+                if !self.is_cancelled()
+                    && *truncation_raises < MAX_COMPACTION_TRUNCATION_RAISES
+                    && is_truncated_summary(&error) =>
+            {
                 let raise_cap = if sent_limit
                     .is_some_and(|sent| sent >= INITIAL_IN_PLACE_SUMMARY_MAX_TOKENS)
                 {
@@ -1240,6 +1351,7 @@ impl Runtime {
                 }) else {
                     return Err(error);
                 };
+                *truncation_raises += 1;
                 self.summarize_with_retry_from(
                     ctx,
                     st,
@@ -1247,6 +1359,7 @@ impl Runtime {
                     effective_window,
                     model_override,
                     Some(raised),
+                    truncation_raises,
                 )
                 .await
             }
@@ -1294,8 +1407,15 @@ impl Runtime {
                 if self.sleep_or_cancel(delay).await {
                     return Err(ProviderError::Cancelled);
                 }
-                self.summarize_with_retry(ctx, st, request, effective_window, model_override)
-                    .await
+                self.summarize_with_retry(
+                    ctx,
+                    st,
+                    request,
+                    effective_window,
+                    model_override,
+                    truncation_raises,
+                )
+                .await
             }
             Err(error) => Err(error),
         }
@@ -1316,6 +1436,7 @@ impl Runtime {
         instructions: Option<&str>,
         initial_previous_summary: Option<&str>,
         model_override: Option<(&str, u64)>,
+        truncation_raises: &mut u32,
     ) -> Result<SummaryAnswer, ProviderError> {
         let target_override = model_override.map(|(model, _)| model);
         let window = model_override
@@ -1331,7 +1452,14 @@ impl Runtime {
             .estimate(provider, model, full_request.prompt.len() as u64);
         if span_messages.len() <= 1 || approx_tokens.saturating_add(output_room) <= window {
             return self
-                .summarize_with_retry(ctx, st, full_request, window, target_override)
+                .summarize_with_retry(
+                    ctx,
+                    st,
+                    full_request,
+                    window,
+                    target_override,
+                    truncation_raises,
+                )
                 .await;
         }
         let target_chunk_tokens = window
@@ -1352,7 +1480,14 @@ impl Runtime {
             .count();
         if chunks.len() <= 1 || substantial_chunks < 2 {
             return self
-                .summarize_with_retry(ctx, st, full_request, window, target_override)
+                .summarize_with_retry(
+                    ctx,
+                    st,
+                    full_request,
+                    window,
+                    target_override,
+                    truncation_raises,
+                )
                 .await;
         }
         let chunk_requests: Vec<SummaryRequest> = chunks
@@ -1398,7 +1533,15 @@ impl Runtime {
             }
             for (req, initial) in batch.iter().zip(finished_legs.into_iter()) {
                 let answer = self
-                    .resolve_or_retry_leg(ctx, st, req, initial, window, target_override)
+                    .resolve_or_retry_leg(
+                        ctx,
+                        st,
+                        req,
+                        initial,
+                        window,
+                        target_override,
+                        truncation_raises,
+                    )
                     .await?;
                 total_usage.absorb(answer.usage);
                 chunk_summaries.push(answer.text);
@@ -1412,7 +1555,14 @@ impl Runtime {
             initial_previous_summary,
         );
         let merged = self
-            .summarize_with_retry(ctx, st, &merge_request, window, target_override)
+            .summarize_with_retry(
+                ctx,
+                st,
+                &merge_request,
+                window,
+                target_override,
+                truncation_raises,
+            )
             .await?;
         total_usage.absorb(merged.usage);
         Ok(SummaryAnswer {
@@ -1423,7 +1573,8 @@ impl Runtime {
 
     /// One summarization call, retried a bounded number of times on
     /// recoverable provider errors, and once with a higher output limit when
-    /// the summary ran into the limit it was sent with.
+    /// the summary ran into the limit it was sent with (capped across the
+    /// compaction by `MAX_COMPACTION_TRUNCATION_RAISES`).
     async fn summarize_with_retry<A: ProviderAdapter>(
         &mut self,
         ctx: &LoopCtx<'_, A>,
@@ -1431,11 +1582,21 @@ impl Runtime {
         request: &SummaryRequest,
         effective_window: u64,
         model_override: Option<&str>,
+        truncation_raises: &mut u32,
     ) -> Result<SummaryAnswer, ProviderError> {
-        self.summarize_with_retry_from(ctx, st, request, effective_window, model_override, None)
-            .await
+        self.summarize_with_retry_from(
+            ctx,
+            st,
+            request,
+            effective_window,
+            model_override,
+            None,
+            truncation_raises,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn summarize_with_retry_from<A: ProviderAdapter>(
         &mut self,
         ctx: &LoopCtx<'_, A>,
@@ -1444,6 +1605,7 @@ impl Runtime {
         effective_window: u64,
         model_override: Option<&str>,
         initial_raised_limit: Option<u64>,
+        truncation_raises: &mut u32,
     ) -> Result<SummaryAnswer, ProviderError> {
         let mut attempts = 0_u32;
         let mut raised_limit = initial_raised_limit;
@@ -1463,6 +1625,7 @@ impl Runtime {
             match result {
                 Err(error)
                     if raised_limit.is_none()
+                        && *truncation_raises < MAX_COMPACTION_TRUNCATION_RAISES
                         && is_truncated_summary(&error)
                         && !self.is_cancelled() =>
                 {
@@ -1484,6 +1647,7 @@ impl Runtime {
                         return Err(error);
                     };
                     st.next_seq = self.observed_next_seq(st.next_seq);
+                    *truncation_raises += 1;
                     raised_limit = Some(raised);
                 }
                 Err(error)
@@ -1918,17 +2082,33 @@ impl Runtime {
                 read_files: fitted.files.read_files,
                 modified_files: fitted.files.modified_files,
             };
-            let persisted = self
-                .app
-                .run_journal
-                .as_ref()
-                .and_then(|journal| {
-                    journal
-                        .lock()
-                        .ok()
-                        .and_then(|mut guard| guard.record_compaction_commit(&commit).ok())
-                })
-                .unwrap_or(false);
+            let (persisted, persist_error_detail) = match self.app.run_journal.as_ref() {
+                None => (false, None),
+                Some(journal) => match journal.lock() {
+                    Ok(mut guard) => match guard.record_compaction_commit(&commit) {
+                        Ok(saved) => (saved, None),
+                        Err(error) => (
+                            false,
+                            Some(format!("failed to persist compaction commit: {error}")),
+                        ),
+                    },
+                    Err(_) => (
+                        false,
+                        Some("failed to persist compaction commit: run journal lock poisoned".into()),
+                    ),
+                },
+            };
+            if let Some(detail) = persist_error_detail {
+                let _ = push_runtime_event(
+                    &mut self.app,
+                    &mut st.next_seq,
+                    crate::EventKind::ProviderPhase {
+                        phase: ProviderPhase::Compacting,
+                        elapsed_ms: 0,
+                        detail: Some(detail),
+                    },
+                );
+            }
             handle.commit_detailed_with_persisted(commit, persisted);
             handle.clear_manual();
             // The summary replaces what the last response's usage described.
@@ -1939,7 +2119,10 @@ impl Runtime {
         st.channel = channel;
         st.usage_anchor = None;
         st.awaiting_response = true;
-        st.recovery.compaction_recoveries = 0;
+        // Compaction replaced the prefix, so queued deferred MCP promotions can
+        // safely apply without an extra cache-bust penalty.
+        self.flush_pending_mcp_promotions();
+        self.frozen_promoted_direct_mcp_tools = Some(self.promoted_direct_mcp_tools.clone());
         st.governor.forget_compacted_evidence();
         Ok(CompactionOutcome::Applied(request))
     }
@@ -2086,5 +2269,300 @@ mod tests {
         let promoted = handle.warm_caches(now);
         assert_eq!(promoted.len(), 1);
         assert_eq!(promoted[0].ttl_secs, 3600);
+    }
+
+    #[tokio::test]
+    async fn summarize_in_place_429_does_not_immediately_run_unbacked_off_fallback() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let rate_limited = ProviderError::Http {
+            status: 429,
+            retry_after: None,
+            message: "rate limited".into(),
+        };
+        assert!(!should_fallback_from_in_place_summary(&rate_limited));
+        assert!(!should_fallback_from_in_place_summary(&ProviderError::Http {
+            status: 503,
+            retry_after: None,
+            message: "overloaded".into(),
+        }));
+        assert!(!should_fallback_from_in_place_summary(&ProviderError::Cancelled));
+        assert!(should_fallback_from_in_place_summary(&ProviderError::Http {
+            status: 400,
+            retry_after: None,
+            message: "unsupported parameter".into(),
+        }));
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let _ = listener.set_nonblocking(false);
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                let mut len = 0usize;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = std::io::Read::read_exact(&mut reader, &mut body);
+                let resp = r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 120\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                )
+                .unwrap();
+                break;
+            }
+        });
+
+        let root = crate::runtime::temp_root::TempRoot::new("in-place-429-no-fallback");
+        let endpoint = format!("http://{addr}/v1/messages");
+        let adapter = AnthropicAdapter::new(ProviderConfig::anthropic(
+            &endpoint,
+            "claude-sonnet-4-6",
+            "key",
+        ))
+        .expect("anthropic adapter");
+        let client = HttpProviderClient::new(adapter, std::time::Duration::from_secs(5))
+            .expect("client");
+        let mut runtime = Runtime::new();
+        let handle = CompactionHandle::new(CompactionPolicy {
+            enabled: true,
+            reserve_tokens: 1_000,
+            keep_recent_tokens: 100,
+            summary_model: SummaryModelPolicy::Same,
+            ..CompactionPolicy::default()
+        });
+        runtime.set_compaction_handle(handle);
+        let mut messages = Vec::new();
+        for i in 0..8 {
+            messages.push(ProviderMessage::user(format!("user turn {i} {}", "a".repeat(300))));
+            messages.push(ProviderMessage::assistant(
+                format!("assistant turn {i} {}", "b".repeat(300)),
+                Vec::new(),
+            ));
+        }
+        let ctx = LoopCtx::new(&client, &[], crate::OperatingMode::Auto, &root, 0);
+        let mut st = LoopState::new(
+            &mut messages,
+            1,
+            AgentLoopConfig {
+                context_window_tokens: 100_000,
+                context_reserve_tokens: 1_000,
+                ..AgentLoopConfig::default()
+            },
+            None,
+            mode::ChannelFrame::default(),
+        );
+        let result = runtime
+            .compact_for_turn(
+                &ctx,
+                &mut st,
+                &[],
+                CompactionTrigger {
+                    reason: CompactionReason::Manual,
+                    required: true,
+                    usage: ContextUsage {
+                        anchor: None,
+                        fixed_tokens: 0,
+                    },
+                    build_next_request: false,
+                },
+            )
+            .await;
+        server.join().expect("server");
+        assert!(result.is_err(), "429 must propagate instead of falling back");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "must NOT immediately fire unbacked-off fallback after in-place 429"
+        );
+    }
+
+    #[test]
+    fn finalize_compaction_keeps_compaction_recoveries_run_scoped_and_flushes_mcp() {
+        let root = crate::runtime::temp_root::TempRoot::new("compaction-recoveries-run-scoped");
+        let adapter = AnthropicAdapter::new(ProviderConfig::anthropic(
+            "https://api.anthropic.com/v1/messages",
+            "claude-sonnet-4-6",
+            "key",
+        ))
+        .expect("anthropic adapter");
+        let client = HttpProviderClient::new(adapter, std::time::Duration::from_secs(5))
+            .expect("client");
+        let mut runtime = Runtime::new();
+        runtime.prompt_cache_active = true;
+        runtime.promote_mcp_direct_tool("mcp__srv__deferred", None);
+        assert!(runtime
+            .pending_promoted_direct_mcp_tools
+            .contains("mcp__srv__deferred"));
+
+        let policy = CompactionPolicy {
+            enabled: true,
+            reserve_tokens: 1_000,
+            keep_recent_tokens: 100,
+            ..CompactionPolicy::default()
+        };
+        let mut messages = Vec::new();
+        for i in 0..6 {
+            messages.push(ProviderMessage::user(format!("u{i} {}", "x".repeat(250))));
+            messages.push(ProviderMessage::assistant(
+                format!("a{i} {}", "y".repeat(250)),
+                Vec::new(),
+            ));
+        }
+        let prep = prepare_compaction(
+            &messages,
+            &policy.settings(),
+            ContextUsage {
+                anchor: None,
+                fixed_tokens: 0,
+            },
+        )
+        .expect("preparation");
+        let ctx = LoopCtx::new(&client, &[], crate::OperatingMode::Auto, &root, 0);
+        let mut st = LoopState::new(
+            &mut messages,
+            1,
+            AgentLoopConfig {
+                context_window_tokens: 100_000,
+                context_reserve_tokens: 1_000,
+                ..AgentLoopConfig::default()
+            },
+            None,
+            mode::ChannelFrame::default(),
+        );
+        st.recovery.compaction_recoveries = 2;
+        let outcome = runtime
+            .finalize_compaction(
+                &ctx,
+                &mut st,
+                &[],
+                &policy,
+                CompactionResultInputs {
+                    reason: CompactionReason::Manual,
+                    preparation: prep,
+                    answers: SummaryAnswers {
+                        history: None,
+                        turn_prefix: None,
+                        in_place_combined: Some("## Goal\nKeep counter\n".into()),
+                        usage: crate::UsageBreakdown::default(),
+                    },
+                    started: Instant::now(),
+                    build_next_request: false,
+                },
+            )
+            .expect("finalize");
+        assert!(matches!(outcome, CompactionOutcome::Applied(None)));
+        assert_eq!(
+            st.recovery.compaction_recoveries, 2,
+            "compaction_recoveries must stay run-scoped across compactions"
+        );
+        assert!(runtime
+            .promoted_direct_mcp_tools
+            .contains("mcp__srv__deferred"));
+        assert!(runtime.pending_promoted_direct_mcp_tools.is_empty());
+    }
+
+    #[test]
+    fn elide_completed_call_arguments_shrinks_summary_prompt_and_keeps_failures() {
+        use sha2::{Digest, Sha256};
+        let content = "pub fn big() {}\n".repeat(80);
+        let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
+        let mut msgs = vec![
+            ProviderMessage::user("edit"),
+            ProviderMessage::assistant(
+                "",
+                vec![
+                    ProviderToolCall {
+                        id: "w-ok".into(),
+                        name: "write".into(),
+                        arguments: serde_json::json!({"path":"ok.rs","content":content}).to_string(),
+                    },
+                    ProviderToolCall {
+                        id: "w-err".into(),
+                        name: "write".into(),
+                        arguments: serde_json::json!({"path":"err.rs","content":"KEEP_ME_UNIQUE_FAILURE_BODY\n".repeat(30)}).to_string(),
+                    },
+                ],
+            ),
+            ProviderMessage::tool(
+                "write",
+                "w-ok",
+                format!("written ok.rs; bytes={}; sha256={}; exists=true;", content.len(), &hash[..12]),
+            ),
+            ProviderMessage::tool("write", "w-err", "error: permission denied"),
+        ];
+        super::mode::elide_completed_call_arguments_in_place(&mut msgs);
+        let serialized = crate::context::serialize_conversation(&msgs);
+        assert!(serialized.contains("successful write content elided"), "{serialized}");
+        assert!(serialized.contains("KEEP_ME_UNIQUE_FAILURE_BODY"), "{serialized}");
+    }
+
+    #[test]
+    fn compaction_elides_old_discovery_outputs_preserving_counts() {
+        let big_search = format!(
+            "[src/a.rs]\n1: UNIQUE_DISCOVERY_BODY\n2: second\n{}",
+            "  pad context line here\n".repeat(25)
+        );
+        let mut msgs = vec![
+            ProviderMessage::user("search"),
+            ProviderMessage::assistant(
+                "",
+                vec![ProviderToolCall {
+                    id: "s1".into(),
+                    name: "search".into(),
+                    arguments: r#"{"query":"UNIQUE_DISCOVERY_BODY"}"#.into(),
+                }],
+            ),
+            ProviderMessage::tool("search", "s1", big_search),
+            ProviderMessage::assistant("done inspecting", vec![]),
+        ];
+        super::history_elision::elide_explored_discovery_outputs(&mut msgs);
+        let serialized = crate::context::serialize_conversation(&msgs);
+        assert!(serialized.contains("[elided search output ("), "{serialized}");
+        assert!(serialized.contains("1 files, 2 hits"), "{serialized}");
+        assert!(!serialized.contains("UNIQUE_DISCOVERY_BODY\n2: second"), "{serialized}");
+    }
+
+    #[test]
+    fn compaction_trims_stale_tool_outputs_without_touching_turn_prefix() {
+        let large = "header line\n".to_owned() + &"middle filler line\n".repeat(250) + "final error line\n";
+        let history = vec![
+            ProviderMessage::user("old"),
+            ProviderMessage::tool("shell", "h0", large.clone()),
+            ProviderMessage::tool("shell", "h1", "ok"),
+            ProviderMessage::tool("shell", "h2", "ok"),
+            ProviderMessage::tool("shell", "h3", "ok"),
+            ProviderMessage::tool("shell", "h4", "ok"),
+        ];
+        let turn_prefix = vec![
+            ProviderMessage::tool("shell", "p0", large.clone()),
+        ];
+        let live_snapshot = history[1].content.clone();
+        let mut copy_hist = history.clone();
+        super::history_elision::trim_stale_tool_outputs_for_compaction(&mut copy_hist);
+        assert!(copy_hist[1].content.contains("[compaction trimmed "));
+        assert_eq!(history[1].content, live_snapshot);
+        assert_eq!(turn_prefix[0].content, large);
     }
 }

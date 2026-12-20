@@ -31,15 +31,6 @@ struct DocMeta {
     alive: bool,
 }
 
-/// Candidate document returned by [`TrigramIndex::query_candidates_multi`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TrigramCandidate {
-    pub rel_path: String,
-    pub abs_path: PathBuf,
-    /// Bitmask where bit `i` is set when `queries[i]` matched this document's trigrams.
-    pub query_mask: u64,
-}
-
 /// Inverted trigram index over UTF-8 workspace files.
 #[derive(Debug, Default)]
 pub(crate) struct TrigramIndex {
@@ -292,100 +283,6 @@ impl TrigramIndex {
             .collect();
         paths.sort();
         Some(paths)
-    }
-
-    /// Multi-query candidate lookup under a single lock, deduplicated by `u32`
-    /// doc_id and filtered by optional workspace-relative `scope_prefix` before
-    /// returning (so callers can apply caps strictly to in-scope files).
-    /// Returns `None` if the index is not ready, `queries` is empty or exceeds 64,
-    /// or any query has fewer than 3 bytes.
-    pub(crate) fn query_candidates_multi(
-        &self,
-        queries: &[&str],
-        scope_prefix: Option<&str>,
-    ) -> Option<Vec<TrigramCandidate>> {
-        if !self.ready || queries.is_empty() || queries.len() > 64 {
-            return None;
-        }
-        let normalized_scope = scope_prefix
-            .map(|p| p.trim_start_matches("./").trim_end_matches('/'))
-            .filter(|p| !p.is_empty() && *p != ".");
-        let in_scope = |rel: &str| match normalized_scope {
-            None => true,
-            Some(prefix) => {
-                rel == prefix
-                    || (rel.len() > prefix.len()
-                        && rel.starts_with(prefix)
-                        && rel.as_bytes()[prefix.len()] == b'/')
-            }
-        };
-
-        let all_query_mask = if queries.len() == 64 {
-            u64::MAX
-        } else {
-            (1u64 << queries.len()) - 1
-        };
-
-        if queries.len() == 1 {
-            let ids = self.query_doc_ids(queries[0])?;
-            let mut out: Vec<TrigramCandidate> = ids
-                .into_iter()
-                .filter_map(|id| {
-                    let doc = self.docs.get(id as usize)?;
-                    (doc.alive && in_scope(&doc.rel_path)).then(|| TrigramCandidate {
-                        rel_path: doc.rel_path.clone(),
-                        abs_path: doc.abs_path.clone(),
-                        query_mask: 1u64,
-                    })
-                })
-                .collect();
-            for (abs_path, rel_path) in &self.fallback_scan_paths {
-                if in_scope(rel_path) {
-                    out.push(TrigramCandidate {
-                        rel_path: rel_path.clone(),
-                        abs_path: abs_path.clone(),
-                        query_mask: 1u64,
-                    });
-                }
-            }
-            out.sort_by(|a, b| a.abs_path.cmp(&b.abs_path));
-            return Some(out);
-        }
-
-        let mut masks: HashMap<u32, u64> = HashMap::new();
-        for (q_idx, &needle) in queries.iter().enumerate() {
-            let ids = self.query_doc_ids(needle)?;
-            let bit = 1u64 << q_idx;
-            for id in ids {
-                if let Some(doc) = self.docs.get(id as usize) {
-                    if doc.alive && in_scope(&doc.rel_path) {
-                        *masks.entry(id).or_insert(0) |= bit;
-                    }
-                }
-            }
-        }
-        let mut out: Vec<TrigramCandidate> = masks
-            .into_iter()
-            .filter_map(|(id, query_mask)| {
-                let doc = self.docs.get(id as usize)?;
-                doc.alive.then(|| TrigramCandidate {
-                    rel_path: doc.rel_path.clone(),
-                    abs_path: doc.abs_path.clone(),
-                    query_mask,
-                })
-            })
-            .collect();
-        for (abs_path, rel_path) in &self.fallback_scan_paths {
-            if in_scope(rel_path) {
-                out.push(TrigramCandidate {
-                    rel_path: rel_path.clone(),
-                    abs_path: abs_path.clone(),
-                    query_mask: all_query_mask,
-                });
-            }
-        }
-        out.sort_by(|a, b| a.abs_path.cmp(&b.abs_path));
-        Some(out)
     }
 
     /// True when the trigram index is ready and currently tracks `abs_path` as

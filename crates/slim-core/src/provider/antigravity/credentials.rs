@@ -355,18 +355,73 @@ fn find_oauth_token_file(dir: &Path) -> Option<std::path::PathBuf> {
     None
 }
 
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::fs::DirBuilder;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing symlinked agy directory: {}",
+                    path.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Expected directory at {} but found non-directory",
+                    path.display()
+                ));
+            }
+        } else {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+                .map_err(|e| format!("Failed to create agy directory {}: {e}", path.display()))?;
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed to set permissions on {}: {e}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+            .map_err(|e| format!("Failed to create agy directory {}: {e}", path.display()))
+    }
+}
+
+fn write_private_file_at(tmp: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts
+        .open(tmp)
+        .map_err(|e| format!("Failed to create agy credential temp file: {e}"))?;
+    let write_res = (|| -> std::io::Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("Failed to write agy credential: {e}"));
+    }
+    Ok(())
+}
+
 /// Writes an isolated `agy` consumer token file with `0o600` permissions.
 pub fn stage_agy_credentials(cred: &AgyCredential, gemini_dir: &Path) -> Result<(), String> {
     let file = gemini_dir.join(TOKEN_REL_PATH);
+    ensure_private_dir(gemini_dir)?;
     if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create agy credential directory: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(gemini_dir, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
+        ensure_private_dir(parent)?;
     }
     let payload = json!({
         "token": {
@@ -383,12 +438,7 @@ pub fn stage_agy_credentials(cred: &AgyCredential, gemini_dir: &Path) -> Result<
     static TMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = TMP_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = file.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("Failed to write agy credential: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
+    write_private_file_at(&tmp, &bytes)?;
     std::fs::rename(&tmp, &file).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("Failed to stage agy credential: {e}")
@@ -537,20 +587,10 @@ async fn refresh_agy_credentials_via_binary(
     let mk_home = home_dir.clone();
     let mk_gemini = gemini_dir.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        std::fs::create_dir_all(&mk_root)
-            .map_err(|e| format!("Failed to create agy refreshes root: {e}"))?;
-        std::fs::create_dir_all(&mk_home)
-            .map_err(|e| format!("Failed to create isolated agy refresh home: {e}"))?;
-        std::fs::create_dir_all(&mk_gemini)
-            .map_err(|e| format!("Failed to create isolated agy refresh gemini dir: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&mk_root, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::set_permissions(&mk_temp, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::set_permissions(&mk_home, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::set_permissions(&mk_gemini, std::fs::Permissions::from_mode(0o700));
-        }
+        ensure_private_dir(&mk_root)?;
+        ensure_private_dir(&mk_temp)?;
+        ensure_private_dir(&mk_home)?;
+        ensure_private_dir(&mk_gemini)?;
         Ok(())
     })
     .await
@@ -587,7 +627,7 @@ async fn refresh_agy_credentials_via_binary(
     cmd.current_dir(&temp_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     for (k, v) in agy_credential_env() {
         cmd.env(k, v);
@@ -609,6 +649,13 @@ async fn refresh_agy_credentials_via_binary(
         .stdout
         .take()
         .ok_or_else(|| "agy acp refresh stdout unavailable".to_owned())?;
+    let (stderr_tail, stderr_task) = match child.stderr.take() {
+        Some(stderr) => {
+            let (tail, task) = crate::provider::acp::spawn_stderr_tail(stderr);
+            (Some(tail), Some(task))
+        }
+        None => (None, None),
+    };
 
     let mut reader = BufReader::new(stdout);
     let temp_cwd = temp_dir.display().to_string();
@@ -679,6 +726,9 @@ async fn refresh_agy_credentials_via_binary(
         let _ = child.start_kill();
         let _ = tokio::time::timeout(REFRESH_EXIT_WAIT, child.wait()).await;
     }
+    if let Some(task) = stderr_task {
+        let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+    }
 
     let read_dir = gemini_dir.clone();
     let exported = tokio::task::spawn_blocking(move || export_agy_file_credentials(&read_dir))
@@ -716,14 +766,19 @@ async fn refresh_agy_credentials_via_binary(
     }
 
     if let Some(msg) = session_err {
-        Err(format!(
-            "Antigravity CLI credential refresh failed: {msg}; sign in again"
-        ))
+        let base = format!("Antigravity CLI credential refresh failed: {msg}; sign in again");
+        let with_tail = match stderr_tail.as_deref() {
+            Some(tail) => crate::provider::acp::append_stderr_tail(base, tail),
+            None => base,
+        };
+        Err(with_tail)
     } else {
-        Err(
-            "Antigravity CLI did not persist a refreshed token; sign in again or set SLIM_AGY_OAUTH_CLIENT_ID"
-                .into(),
-        )
+        let base = "Antigravity CLI did not persist a refreshed token; sign in again or set SLIM_AGY_OAUTH_CLIENT_ID".to_owned();
+        let with_tail = match stderr_tail.as_deref() {
+            Some(tail) => crate::provider::acp::append_stderr_tail(base, tail),
+            None => base,
+        };
+        Err(with_tail)
     }
 }
 
@@ -838,7 +893,7 @@ fn extract_jwt_identity(jwt: &str) -> (Option<String>, Option<String>) {
     let Some(payload_b64) = parts.next() else {
         return (None, None);
     };
-    let Some(decoded) = decode_b64_url(payload_b64) else {
+    let Some(decoded) = super::super::base64::decode_base64_url_utf8(payload_b64) else {
         return (None, None);
     };
     let Ok(val) = serde_json::from_str::<Value>(&decoded) else {
@@ -858,40 +913,11 @@ fn extract_jwt_identity(jwt: &str) -> (Option<String>, Option<String>) {
 }
 
 fn decode_b64_std(s: &str) -> Option<String> {
-    decode_b64_bytes(s, false).and_then(|b| String::from_utf8(b).ok())
+    super::super::base64::decode_base64_std_utf8(s)
 }
 
 fn decode_b64_url(s: &str) -> Option<String> {
-    decode_b64_bytes(s, true).and_then(|b| String::from_utf8(b).ok())
-}
-
-fn decode_b64_bytes(input: &str, url_safe: bool) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-    for b in input.bytes() {
-        if b == b'=' || b.is_ascii_whitespace() {
-            continue;
-        }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' if !url_safe => 62,
-            b'/' if !url_safe => 63,
-            b'-' if url_safe => 62,
-            b'_' if url_safe => 63,
-            _ => return None,
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1u32 << bits) - 1;
-        }
-    }
-    Some(out)
+    super::super::base64::decode_base64_url_utf8(s)
 }
 
 /// Parses RFC-3339 timestamps (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`) into Unix ms.
@@ -1283,5 +1309,54 @@ printf '{"jsonrpc":"2.0","result":{"sessionId":"s-1"},"id":2}\n'
             err.contains("did not persist a refreshed token"),
             "unexpected error: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_credentials_enforces_private_modes_and_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = TestTempDir::new("perms-symlink");
+        let gemini_dir = tmp.path().join("gemini");
+        std::fs::create_dir(&gemini_dir).unwrap();
+        std::fs::set_permissions(&gemini_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cred = credential(Some("dev@example.com"), Some("1093"));
+        stage_agy_credentials(&cred, &gemini_dir).expect("stage credentials");
+        let token_file = gemini_dir.join(TOKEN_REL_PATH);
+        let parent_dir = token_file.parent().unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&gemini_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(parent_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&token_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Symlinked directory must be refused without altering target permissions.
+        let target_dir = tmp.path().join("target-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link_dir = tmp.path().join("link-dir");
+        symlink(&target_dir, &link_dir).unwrap();
+        assert!(stage_agy_credentials(&cred, &link_dir).is_err());
+        assert_eq!(
+            std::fs::metadata(&target_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Symlinked temp file path must be refused without overwriting target file.
+        let target_file = tmp.path().join("target-file");
+        std::fs::write(&target_file, b"original").unwrap();
+        let link_file = tmp.path().join("token.tmp");
+        symlink(&target_file, &link_file).unwrap();
+        assert!(write_private_file_at(&link_file, b"secret").is_err());
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"original");
     }
 }

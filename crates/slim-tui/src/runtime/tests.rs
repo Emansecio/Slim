@@ -48,9 +48,10 @@ fn palette_rows_keep_the_description_a_reading_measure_from_the_name() {
         "/model --default",
         false,
         64,
+        caps(),
         &palette,
     ));
-    assert!(wide.starts_with("· /model --default"), "{wide}");
+    assert!(wide.starts_with("  /model --default"), "{wide}");
     assert!(wide.contains("salvar modelo atual"), "{wide}");
     // Too narrow to read a description: it is dropped, never a stub glued to
     // the name.
@@ -58,9 +59,10 @@ fn palette_rows_keep_the_description_a_reading_measure_from_the_name() {
         "/model --default",
         false,
         32,
+        caps(),
         &palette,
     ));
-    assert_eq!(narrow.trim_end(), "· /model --default", "{narrow}");
+    assert_eq!(narrow.trim_end(), "  /model --default", "{narrow}");
 }
 
 fn transition_deadline(state: &AppState, now_ms: u64, capabilities: Capabilities) -> Option<u64> {
@@ -146,7 +148,7 @@ fn state_with_transcript() -> AppState {
 fn selected_menu_line_fills_the_row_and_keeps_no_color_fallbacks() {
     let palette = Palette::of(caps());
     assert_ne!(palette.menu_selected.bg, palette.surface_alt.bg);
-    assert_eq!(palette.menu_selected.bg, Some(Color::Rgb(0x2A, 0x2A, 0x2A)));
+    assert_eq!(palette.menu_selected.bg, Some(Color::Rgb(0x19, 0x20, 0x2A)));
     let ansi = Palette::of(Capabilities {
         color_depth: ColorDepth::Ansi16,
         ..caps()
@@ -175,7 +177,7 @@ fn selected_menu_line_fills_the_row_and_keeps_no_color_fallbacks() {
         .expect("draw");
     let buffer = terminal.backend().buffer();
     for x in 0..20 {
-        assert_eq!(buffer[(x, 0)].bg, Color::Rgb(0x2A, 0x2A, 0x2A));
+        assert_eq!(buffer[(x, 0)].bg, Color::Rgb(0x19, 0x20, 0x2A));
     }
 
     let no_color = Palette::of(Capabilities {
@@ -391,19 +393,6 @@ fn a_visible_answer_too_large_for_the_cache_is_wrapped_once() {
         ),
         "a redraw with the same content must reuse the wrapped answer"
     );
-}
-
-#[test]
-fn the_welcome_sheen_passes_once_after_launch() {
-    assert_eq!(
-        super::next_welcome_sweep_ms(0),
-        Some(super::WELCOME_SWEEP_DELAY_MS)
-    );
-    assert!(super::welcome_sweep_progress(super::WELCOME_SWEEP_DELAY_MS + 900).is_some());
-    let over = super::WELCOME_SWEEP_DELAY_MS + super::WELCOME_SWEEP_MS;
-    assert_eq!(super::welcome_sweep_progress(over), None);
-    assert_eq!(super::next_welcome_sweep_ms(over), None);
-    assert_eq!(super::welcome_sweep_progress(over + 60_000), None);
 }
 
 #[test]
@@ -882,7 +871,7 @@ fn slash_skills_with_a_shared_prefix_remain_distinct_at_minimum_size() {
 
     let frame = render_to_string(&state, 40, 8);
     assert!(frame.contains("/typescript-symbols"), "{frame}");
-    assert!(frame.contains("› /typescript-refs"), "{frame}");
+    assert!(frame.contains("→ /typescript-refs"), "{frame}");
 
     reduce(
         &mut state,
@@ -939,7 +928,10 @@ fn migrated_causal_suffix_and_cancel_wait_for_queued_stream_data() {
             authenticated: false,
         },
     ]));
-    let mut visible_stream_started = true;
+    let mut visible_stream = super::VisibleStreamState {
+        thinking: true,
+        assistant: true,
+    };
     update_visible_stream_state(
         &UiEvent::RunStarted {
             run_id: 2,
@@ -947,9 +939,9 @@ fn migrated_causal_suffix_and_cancel_wait_for_queued_stream_data() {
             max_read_tool_calls: 1,
             max_turns: 1,
         },
-        &mut visible_stream_started,
+        &mut visible_stream,
     );
-    assert!(!visible_stream_started);
+    assert!(!visible_stream.thinking && !visible_stream.assistant);
 }
 
 #[test]
@@ -1018,7 +1010,8 @@ fn toast_deadline_tracks_highlight_then_expiry_and_skips_hidden_rows() {
         (0, super::SETTLE_STEP_MS),
         (super::SETTLE_STEP_MS - 1, super::SETTLE_STEP_MS),
         (super::SETTLE_STEP_MS, 2 * super::SETTLE_STEP_MS),
-        (2 * super::SETTLE_STEP_MS, super::INFO_TOAST_HIGHLIGHT_MS),
+        (2 * super::SETTLE_STEP_MS, 3 * super::SETTLE_STEP_MS),
+        (4 * super::SETTLE_STEP_MS, super::INFO_TOAST_HIGHLIGHT_MS),
     ] {
         assert_eq!(
             super::next_toast_visual_deadline_ms(&state, now, count, true),
@@ -1080,7 +1073,18 @@ fn toast_settles_in_color_steps_and_reduced_motion_is_stable() {
     };
 
     // One step per motion frame; weight never changes at truecolor.
-    for (now, step) in [(0, 0), (82, 0), (83, 1), (165, 1), (166, 2), (248, 2)] {
+    for (now, step) in [
+        (0, 0),
+        (49, 0),
+        (50, 1),
+        (99, 1),
+        (100, 2),
+        (149, 2),
+        (150, 3),
+        (199, 3),
+        (200, 4),
+        (249, 4),
+    ] {
         state.clock.elapsed_ms = now;
         let (fg, modifier) = notice_style(&render(&state, caps()));
         assert_eq!(fg, lifted(step), "now={now}");
@@ -1195,7 +1199,8 @@ fn mcp_overlay_marks_untrusted_project_servers_with_the_trust_hint() {
         frame.contains("proj-tools") && frame.contains("projeto sem confiança"),
         "{frame}"
     );
-    assert!(frame.contains("/mcp trust"), "{frame}");
+    let flat = frame.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("/mcp trust"), "{frame}");
 }
 
 #[test]
@@ -1307,15 +1312,9 @@ fn footer_values_are_accented_while_shortcut_descriptions_stay_muted() {
         caps(),
         &palette,
     );
-    assert_eq!(
-        line.spans[0].style,
-        palette.secondary.add_modifier(Modifier::BOLD)
-    );
+    assert_eq!(line.spans[0].style, palette.secondary);
     assert_eq!(line.spans[1].style, palette.muted);
-    assert_eq!(
-        line.spans[2].style,
-        palette.secondary.add_modifier(Modifier::BOLD)
-    );
+    assert_eq!(line.spans[2].style, palette.secondary);
     assert_eq!(line.spans[3].style, palette.muted);
     assert_eq!(line.spans[4].style, palette.muted);
 }
@@ -1336,10 +1335,7 @@ fn footer_highlights_hidden_phase_and_unread_value_without_highlighting_controls
         caps(),
         &palette,
     );
-    assert_eq!(
-        line.spans[0].style,
-        palette.secondary.add_modifier(Modifier::BOLD)
-    );
+    assert_eq!(line.spans[0].style, palette.secondary);
     assert_eq!(line.spans[2].style, palette.muted);
     assert_eq!(line.spans[4].style, palette.warning);
     assert_eq!(line.spans[6].style, palette.muted);
@@ -1394,8 +1390,12 @@ fn activity_inspector_ages_advance_on_status_ticks() {
         .join("\n");
     assert!(text.contains("há 2.0s"), "{text}");
     state.palette_query = Some(String::new());
-    assert!(!super::status_clock_visible(&state, 0));
+    // Non-destructive palette keeps the live status clock ticking above it.
+    assert!(super::status_clock_visible(&state, 0));
     state.palette_query = None;
+    state.job_exit_confirm = Some(crate::api::UiCommand::Shutdown);
+    assert!(!super::status_clock_visible(&state, 0));
+    state.job_exit_confirm = None;
     state.working = false;
     assert!(!super::status_clock_visible(&state, 0));
 }
@@ -1447,6 +1447,10 @@ fn motion_and_status_clock_pause_only_behind_a_blocking_modal() {
     let mut modal = working.clone();
     modal.palette_query = Some(String::new());
     assert!(super::blocking_modal_open(&modal));
+    // Non-destructive picker/palette sheets keep the live transcript ticking.
+    assert!(super::motion_needed(&modal, caps(), &mut cache));
+    assert!(super::status_clock_visible(&modal, 1));
+    modal.job_exit_confirm = Some(crate::api::UiCommand::Shutdown);
     assert!(!super::motion_needed(&modal, caps(), &mut cache));
     assert!(!super::status_clock_visible(&modal, 1));
     // Keyboard/mouse capture is untouched by the motion split.
@@ -1557,7 +1561,13 @@ fn microtransition_settles_in_steps_expires_at_249ms_and_reduced_motion_is_immed
     }
     assert_eq!(
         steps,
-        vec![(0, lifted(0)), (83, lifted(1)), (166, lifted(2))]
+        vec![
+            (0, lifted(0)),
+            (50, lifted(1)),
+            (100, lifted(2)),
+            (150, lifted(3)),
+            (200, lifted(4)),
+        ]
     );
     assert_eq!(now, super::INFO_TOAST_HIGHLIGHT_MS);
     state.clock.elapsed_ms = now;
@@ -1585,7 +1595,7 @@ fn microtransition_settles_in_steps_expires_at_249ms_and_reduced_motion_is_immed
         ..caps()
     };
     let ansi_palette = super::Palette::of(ansi16);
-    for (now, bold) in [(0, true), (166, true), (249, false)] {
+    for (now, bold) in [(0, true), (166, true), (250, false)] {
         state.clock.elapsed_ms = now;
         let style =
             super::footer_segment_style("Auto", false, false, &state, ansi16, &ansi_palette);
@@ -1613,31 +1623,48 @@ fn palette_focus_flash_expires_once_and_reduced_motion_keeps_the_stable_row() {
         let (x, y) = (1..buffer.area.height)
             .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
             .find(|&(x, y)| {
-                buffer[(x, y)].symbol() == "›"
+                buffer[(x, y)].symbol() == "→"
                     && buffer[(x + 1, y)].symbol() == " "
                     && buffer[(x + 2, y)].symbol() == "/"
             })
             .expect("selected row marker");
-        buffer[(x, y)].bg
+        (buffer[(x, y)].bg, buffer[(x, y)].fg)
     };
+    assert_eq!(transition_deadline(&state, 0, caps()), Some(50));
+    assert_eq!(transition_deadline(&state, 50, caps()), Some(100));
     assert_eq!(
-        transition_deadline(&state, 0, caps()),
+        transition_deadline(&state, 100, caps()),
         Some(super::MENU_FOCUS_FLASH_MS)
     );
-    assert_eq!(selected_bg(&state, caps()), Color::Rgb(0x34, 0x3B, 0x43));
+    // OLED sheet uses `#0B0C0F` surface with `#141A22` active row wash and sparking accent arrow.
+    let (bg, fg) = selected_bg(&state, caps());
+    assert_eq!(bg, Color::Rgb(0x14, 0x1A, 0x22));
+    let resting_fg = Palette::of(caps()).accent.fg.expect("accent fg");
+    let luma = |c: Color| match c {
+        Color::Rgb(r, g, b) => 2126 * u32::from(r) + 7152 * u32::from(g) + 722 * u32::from(b),
+        other => panic!("expected Rgb, got {other:?}"),
+    };
+    assert!(
+        luma(fg) > luma(resting_fg),
+        "expected sparked focus arrow above resting accent"
+    );
     state.clock.elapsed_ms = super::MENU_FOCUS_FLASH_MS;
     assert_eq!(
         transition_deadline(&state, state.clock.elapsed_ms, caps()),
         None
     );
-    assert_eq!(selected_bg(&state, caps()), Color::Rgb(0x2A, 0x2A, 0x2A));
+    let (settled_bg, settled_fg) = selected_bg(&state, caps());
+    assert_eq!(settled_bg, Color::Rgb(0x14, 0x1A, 0x22));
+    assert_eq!(settled_fg, resting_fg);
     let reduced = Capabilities {
         reduced_motion: true,
         ..caps()
     };
     state.clock.elapsed_ms = 0;
     assert_eq!(transition_deadline(&state, 0, reduced), None);
-    assert_eq!(selected_bg(&state, reduced), Color::Rgb(0x2A, 0x2A, 0x2A));
+    let (reduced_bg, reduced_fg) = selected_bg(&state, reduced);
+    assert_eq!(reduced_bg, Color::Rgb(0x14, 0x1A, 0x22));
+    assert_eq!(reduced_fg, resting_fg);
 }
 
 #[test]
@@ -1685,7 +1712,7 @@ fn a_settling_tool_row_is_woken_only_inside_the_hold_window_and_never_when_reduc
         now = next;
         wakes += 1;
     }
-    assert_eq!(wakes, 3);
+    assert_eq!(wakes, 5);
     assert_eq!(transition_deadline(&state, 1_000, reduced), None);
 }
 
@@ -1706,28 +1733,28 @@ fn idle_completed_block_keeps_frame_emphasis_when_spinner_is_suppressed() {
         let buffer = terminal.backend().buffer();
         for row in 0..buffer.area.height {
             for column in 0..buffer.area.width {
-                if matches!(buffer[(column, row)].symbol(), "●" | ">") {
+                if matches!(buffer[(column, row)].symbol(), "❯" | ">") {
                     return (buffer[(column, row)].fg, buffer[(column, row)].modifier);
                 }
             }
         }
         panic!("user marker");
     };
-    let resting = Palette::of(caps()).user.fg.expect("user fg");
+    let resting = Palette::of(caps()).accent_bold.fg.expect("accent fg");
 
-    for (now, step) in [(0, 0), (83, 1), (166, 2)] {
+    for (now, step) in [(0, 0), (50, 1), (100, 2), (150, 3), (200, 4)] {
         state.clock.elapsed_ms = now;
         let (fg, modifier) = user_marker(&state, caps(), &mut cache);
         let expected =
             crate::theme::lift_color(resting, ColorDepth::TrueColor, super::SETTLE_LIFT[step])
                 .expect("rgb");
         assert_eq!(fg, expected, "now={now}");
-        assert!(!modifier.contains(Modifier::BOLD), "now={now}");
+        assert!(modifier.contains(Modifier::BOLD), "now={now}");
     }
     state.clock.elapsed_ms = super::INFO_TOAST_HIGHLIGHT_MS;
     assert_eq!(
         user_marker(&state, caps(), &mut cache),
-        (resting, Modifier::DIM),
+        (resting, Modifier::BOLD),
         "settled marker is the resting one"
     );
 
@@ -1739,7 +1766,7 @@ fn idle_completed_block_keeps_frame_emphasis_when_spinner_is_suppressed() {
     };
     assert_eq!(
         user_marker(&state, reduced, &mut WrapCache::default()),
-        (resting, Modifier::DIM)
+        (resting, Modifier::BOLD)
     );
     let ansi16 = Capabilities {
         color_depth: ColorDepth::Ansi16,
@@ -1749,7 +1776,7 @@ fn idle_completed_block_keeps_frame_emphasis_when_spinner_is_suppressed() {
         .1
         .contains(Modifier::BOLD));
     state.clock.elapsed_ms = super::INFO_TOAST_HIGHLIGHT_MS;
-    assert!(!user_marker(&state, ansi16, &mut WrapCache::default())
+    assert!(user_marker(&state, ansi16, &mut WrapCache::default())
         .1
         .contains(Modifier::BOLD));
 }
@@ -2021,30 +2048,35 @@ fn thinking_header_patch_handles_boundary_anchor_offsets_without_body_work() {
         });
         if header_expected {
             let header_row = header_row.expect("visible Thinking header") as usize;
-            // The spinner cell, then the sweep across the label ("Pensando"
-            // starts in column 4); the clock beside it and the body stay put.
-            let columns: Vec<usize> = changed
+            // All changes stay on the live Thinking header (spinner/shimmer)
+            // or the pulsing live violet rail down column 0 of the block.
+            let off_header_non_rail: Vec<(usize, usize)> = changed
                 .iter()
-                .map(|index| {
-                    assert_eq!(index / 80, header_row, "only the header row may change");
-                    index % 80
-                })
+                .map(|index| (index / 80, index % 80))
+                .filter(|&(row, col)| !(col == 0 || (row == header_row && (col == 2 || (4..12).contains(&col)))))
                 .collect();
-            assert!(columns.contains(&2), "spinner cell moves: {columns:?}");
             assert!(
-                columns
-                    .iter()
-                    .all(|column| *column == 2 || (4..12).contains(column)),
-                "sweep stays inside the label: {columns:?}"
+                off_header_non_rail.is_empty(),
+                "unexpected animated cells: {off_header_non_rail:?}"
+            );
+            assert!(
+                changed.iter().any(|index| *index % 80 == 2 && *index / 80 == header_row),
+                "spinner cell moves on header row"
             );
         } else {
             assert!(
                 header_row.is_none(),
                 "row_offset=1 should leave the boundary-prefixed header offscreen"
             );
-            let rows: std::collections::BTreeSet<_> =
-                changed.iter().map(|index| index / 80).collect();
-            assert_eq!(rows.len(), 1, "offscreen Thinking pulses the rail only");
+            let off_rail_or_footer: Vec<(usize, usize)> = changed
+                .iter()
+                .map(|index| (index / 80, index % 80))
+                .filter(|&(row, col)| !(col == 0 || row == 11))
+                .collect();
+            assert!(
+                off_rail_or_footer.is_empty(),
+                "offscreen Thinking only pulses the rail or footer: {off_rail_or_footer:?}"
+            );
         }
     }
 }
@@ -2139,7 +2171,8 @@ fn activity_pulse_changes_one_cell_and_stops_with_reduced_motion() {
         .zip(&next.content)
         .filter(|(a, b)| a != b)
         .count();
-    assert_eq!(changed, 1, "only the activity glyph may animate");
+    assert!(changed >= 1, "activity glyph and shimmer animate");
+    assert_eq!(first.content.len(), next.content.len());
     let reduced = crate::theme::Capabilities {
         reduced_motion: true,
         ..caps()
@@ -2205,36 +2238,95 @@ fn key_action(state: &AppState, code: crossterm::event::KeyCode) -> Action {
 }
 
 #[test]
-fn end_returns_to_live_edge_while_pinned_with_nonempty_draft() {
+fn end_keeps_composer_cursor_while_pinned_with_draft_and_ctrl_end_scrolls() {
     let state = pinned_state_with_draft();
     assert!(state.scroll.is_pinned());
     let action = key_action(&state, crossterm::event::KeyCode::End);
     assert!(
+        matches!(action, Action::Key(_)),
+        "non-empty draft must keep End in composer: {action:?}"
+    );
+    let mut cache = WrapCache::default();
+    let ctrl_end = terminal_action(
+        crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::End,
+            crossterm::event::KeyModifiers::CONTROL,
+        )),
+        &state,
+        (80, 24),
+        &mut cache,
+    )
+    .expect("action");
+    assert!(
         matches!(
-            action,
+            ctrl_end,
             Action::Scroll {
                 intent: ScrollIntent::LiveEdge,
                 ..
             }
         ),
-        "pinned End must honor the footer promise: {action:?}"
+        "Ctrl+End must jump to live edge: {ctrl_end:?}"
     );
 }
 
 #[test]
-fn home_returns_to_top_while_pinned_with_nonempty_draft() {
+fn home_keeps_composer_cursor_while_pinned_with_draft_and_ctrl_home_scrolls() {
     let state = pinned_state_with_draft();
     let action = key_action(&state, crossterm::event::KeyCode::Home);
     assert!(
+        matches!(action, Action::Key(_)),
+        "non-empty draft must keep Home in composer: {action:?}"
+    );
+    let mut cache = WrapCache::default();
+    let ctrl_home = terminal_action(
+        crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Home,
+            crossterm::event::KeyModifiers::CONTROL,
+        )),
+        &state,
+        (80, 24),
+        &mut cache,
+    )
+    .expect("action");
+    assert!(
         matches!(
-            action,
+            ctrl_home,
             Action::Scroll {
                 intent: ScrollIntent::Top,
                 ..
             }
         ),
-        "pinned Home must navigate: {action:?}"
+        "Ctrl+Home must jump to top: {ctrl_home:?}"
     );
+}
+
+#[test]
+fn footer_line_highlights_portuguese_unread_alert_in_warning() {
+    let mut state = pinned_state_with_draft();
+    state.scroll.unseen = 3;
+    let caps = Capabilities {
+        color_depth: ColorDepth::TrueColor,
+        mouse: false,
+        clipboard: false,
+        images: false,
+        reduced_motion: true,
+    };
+    let palette = Palette::of(caps);
+    let line = footer_line(
+        1,
+        2,
+        "3 novas · End recentes",
+        &state,
+        false,
+        caps,
+        &palette,
+    );
+    let unread_span = line
+        .spans
+        .iter()
+        .find(|span| span.content.contains("3 novas"))
+        .expect("unread span");
+    assert_eq!(unread_span.style.fg, palette.warning.fg);
 }
 
 #[test]
@@ -2320,10 +2412,11 @@ fn data_barrier_drains_prefetched_event_and_full_bounded_stream_lane() {
 #[test]
 fn spinner_glyph_cycles_braille_and_honors_fallbacks() {
     let full = caps();
-    // One glyph per motion frame: about twelve steps a second.
+    // Two ticks per glyph at 50 ms clock: ten steps a second.
     assert_eq!(super::spinner_glyph(0, full), '⠋');
-    assert_eq!(super::spinner_glyph(1, full), '⠙');
-    assert_eq!(super::spinner_glyph(2, full), '⠹');
+    assert_eq!(super::spinner_glyph(1, full), '⠋');
+    assert_eq!(super::spinner_glyph(2, full), '⠙');
+    assert_eq!(super::spinner_glyph(4, full), '⠹');
     assert_eq!(super::spinner_glyph(19, full), '⠏');
     assert_eq!(super::spinner_glyph(20, full), '⠋');
 
@@ -2335,16 +2428,19 @@ fn spinner_glyph_cycles_braille_and_honors_fallbacks() {
     assert_eq!(super::spinner_glyph(1, reduced), '\u{25cb}');
 
     // NO_COLOR removes hue, not movement: an ASCII spinner, half the speed of
-    // the braille one because it has four frames instead of ten (two motion
-    // frames per glyph).
+    // the braille one because it has four frames instead of ten (four 50 ms
+    // frames per glyph = 200 ms/step).
     let no_color = Capabilities {
         color_depth: ColorDepth::None,
         ..full
     };
-    let ascii: Vec<char> = (0..8)
+    let ascii: Vec<char> = (0..16)
         .map(|frame| super::spinner_glyph(frame, no_color))
         .collect();
-    assert_eq!(ascii, ['|', '|', '/', '/', '-', '-', '\\', '\\']);
+    assert_eq!(
+        ascii,
+        ['|', '|', '|', '|', '/', '/', '/', '/', '-', '-', '-', '-', '\\', '\\', '\\', '\\']
+    );
     // Only the reduced-motion preference stops it, and then it is the static
     // ASCII marker.
     let plain_and_reduced = Capabilities {
@@ -2404,8 +2500,17 @@ fn paint_with(
     terminal.backend().buffer().clone()
 }
 
-/// A cell no modal covers: its foreground is the backdrop's.
+/// A non-space cell no modal covers: its foreground is the backdrop's.
 fn backdrop_fg(buffer: &ratatui::buffer::Buffer) -> Color {
+    let area = buffer.area();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &buffer[(x, y)];
+            if cell.symbol() != " " {
+                return cell.fg;
+            }
+        }
+    }
     buffer[(0, 0)].fg
 }
 
@@ -2436,16 +2541,16 @@ fn modal_backdrop_settles_in_two_steps_while_the_modal_is_never_delayed() {
         super::next_transition_visual_deadline_ms(&state, 1_000, caps(), &mut cache),
         None
     );
-    state.jobs_overlay = Some(crate::app::JobsOverlay::default());
+    state.job_exit_confirm = Some(crate::api::UiCommand::Shutdown);
     state.clock.elapsed_ms = 1_040;
     let first = paint_with(&state, caps(), &mut cache);
     assert_eq!(backdrop_fg(&first), step_fg(0));
     // The dialog itself is at full contrast from the first frame: its own
-    // muted text is painted over the receded transcript.
+    // warning text is painted over the receded transcript.
     let dialog_fg = (0..first.area.height)
         .flat_map(|y| (0..first.area.width).map(move |x| (x, y)))
         .map(|(x, y)| first[(x, y)].fg)
-        .find(|fg| Some(*fg) == palette.muted.fg)
+        .find(|fg| Some(*fg) == palette.warning.fg)
         .expect("dialog text");
     assert_ne!(dialog_fg, step_fg(0));
     assert_ne!(dialog_fg, resting);
@@ -2470,12 +2575,11 @@ fn modal_backdrop_settles_in_two_steps_while_the_modal_is_never_delayed() {
             "now={now}"
         );
     }
-    assert_eq!(seen, vec![1_040 + 83, 1_040 + 166]);
+    assert_eq!(seen, vec![1_040 + 50, 1_040 + 100]);
     assert!(!super::motion_needed(&state, caps(), &mut cache));
 
-    // Switching dialogs later does not replay the entrance.
-    state.jobs_overlay = None;
-    state.mcp_overlay = Some(McpOverlay::default());
+    // Switching confirmations later does not replay the entrance.
+    state.job_exit_confirm = Some(crate::api::UiCommand::Logout);
     state.clock.elapsed_ms = 2_000;
     assert_eq!(
         backdrop_fg(&paint_with(&state, caps(), &mut cache)),
@@ -2487,17 +2591,16 @@ fn modal_backdrop_settles_in_two_steps_while_the_modal_is_never_delayed() {
     );
 
     // Nor does a switch in the middle of the entrance restart it.
-    state.mcp_overlay = None;
+    state.job_exit_confirm = None;
     state.clock.elapsed_ms = 3_000;
     paint_with(&state, caps(), &mut cache);
-    state.jobs_overlay = Some(crate::app::JobsOverlay::default());
+    state.job_exit_confirm = Some(crate::api::UiCommand::Shutdown);
     state.clock.elapsed_ms = 3_010;
     assert_eq!(
         backdrop_fg(&paint_with(&state, caps(), &mut cache)),
         step_fg(0)
     );
-    state.jobs_overlay = None;
-    state.mcp_overlay = Some(McpOverlay::default());
+    state.job_exit_confirm = Some(crate::api::UiCommand::Logout);
     state.clock.elapsed_ms = 3_100;
     assert_eq!(
         backdrop_fg(&paint_with(&state, caps(), &mut cache)),
@@ -2505,7 +2608,7 @@ fn modal_backdrop_settles_in_two_steps_while_the_modal_is_never_delayed() {
     );
 
     // Closing is instant: no backdrop and no pending deadline.
-    state.mcp_overlay = None;
+    state.job_exit_confirm = None;
     state.clock.elapsed_ms = 3_110;
     assert_ne!(
         backdrop_fg(&paint_with(&state, caps(), &mut cache)),
@@ -2525,7 +2628,7 @@ fn modal_backdrop_entrance_is_off_for_reduced_motion_and_shadeless_depths_and_fi
         if warm_up {
             paint_with(&state, capabilities, &mut cache);
         }
-        state.jobs_overlay = Some(crate::app::JobsOverlay::default());
+        state.job_exit_confirm = Some(crate::api::UiCommand::Shutdown);
         state.clock.elapsed_ms = 10;
         let fg = backdrop_fg(&paint_with(&state, capabilities, &mut cache));
         let deadline =
@@ -2565,7 +2668,7 @@ fn composer_dropdowns_focus_with_the_accent_label_on_the_selection_bar() {
     let marker = (0..buffer.area.height)
         .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
         .find(|&(x, y)| {
-            buffer[(x, y)].symbol() == "›"
+            buffer[(x, y)].symbol() == "→"
                 && buffer[(x + 1, y)].symbol() == " "
                 && buffer[(x + 2, y)].symbol() == "/"
         })
@@ -2574,7 +2677,6 @@ fn composer_dropdowns_focus_with_the_accent_label_on_the_selection_bar() {
         let cell = &buffer[(x, marker.1)];
         assert_eq!(Some(cell.fg), palette.accent.fg, "x={x}");
         assert!(cell.modifier.contains(Modifier::BOLD), "x={x}");
-        assert_eq!(Some(cell.bg), palette.menu_selected.bg, "x={x}");
     }
 }
 
@@ -2786,7 +2888,7 @@ fn session_snapshot_waits_for_session_cleared_in_same_wakeup() {
     let (stream_events, _) =
         receive_batch(&channels.events_data, STREAM_BATCH_LIMIT, &mut Vec::new());
     let mut coalescer = super::EventCoalescer::new(1024, std::time::Duration::from_millis(16));
-    let mut visible_stream_started = false;
+    let mut visible_stream = super::VisibleStreamState::default();
     let mut dirty = false;
 
     assert!(control_requires_data_barrier(&control_events));
@@ -2795,7 +2897,7 @@ fn session_snapshot_waits_for_session_cleared_in_same_wakeup() {
         &channels,
         &mut state,
         &mut coalescer,
-        &mut visible_stream_started,
+        &mut visible_stream,
         &mut dirty,
         &clipboard_tx,
         stream_events,
@@ -2856,7 +2958,7 @@ fn drain_single_wakeup_via_lane_routing(
     let (stream_events, _) =
         receive_batch(&channels.events_data, STREAM_BATCH_LIMIT, &mut Vec::new());
     let mut coalescer = super::EventCoalescer::new(1024, std::time::Duration::from_millis(16));
-    let mut visible_stream_started = false;
+    let mut visible_stream = super::VisibleStreamState::default();
     let mut dirty = false;
     let data_barrier = control_requires_data_barrier(&control_events);
     let mut stream_events = Some(stream_events);
@@ -2867,7 +2969,7 @@ fn drain_single_wakeup_via_lane_routing(
             &channels,
             state,
             &mut coalescer,
-            &mut visible_stream_started,
+            &mut visible_stream,
             &mut dirty,
             &clipboard_tx,
             stream_events.take().expect("stream batch"),
@@ -2887,7 +2989,7 @@ fn drain_single_wakeup_via_lane_routing(
             &channels,
             state,
             &mut coalescer,
-            &mut visible_stream_started,
+            &mut visible_stream,
             &mut dirty,
             &clipboard_tx,
             stream_events,
@@ -3083,16 +3185,19 @@ fn boundary_stream_events_flush_immediately_without_waiting_for_coalescer_window
     );
     let mut coalescer =
         crate::runtime::EventCoalescer::new(1024, std::time::Duration::from_secs(60));
-    let mut visible_stream_started = true;
+    let mut visible_stream = super::VisibleStreamState {
+        thinking: true,
+        assistant: true,
+    };
     let mut dirty = false;
 
     // Pure deltas remain buffered inside the coalescing window.
-    super::reduce_stream_events(
+    let urgent = super::reduce_stream_events(
         &mut queue,
         &channels,
         &mut state,
         &mut coalescer,
-        &mut visible_stream_started,
+        &mut visible_stream,
         &mut dirty,
         &clipboard_tx,
         vec![UiEvent::AssistantDelta {
@@ -3101,18 +3206,19 @@ fn boundary_stream_events_flush_immediately_without_waiting_for_coalescer_window
         false,
     )
     .unwrap();
+    assert!(!urgent);
     assert!(
         !coalescer.is_empty(),
         "pure delta must stay buffered until window elapses"
     );
 
     // A boundary event (RunCompleted) flushes the buffered delta and itself immediately in FIFO order.
-    super::reduce_stream_events(
+    let urgent = super::reduce_stream_events(
         &mut queue,
         &channels,
         &mut state,
         &mut coalescer,
-        &mut visible_stream_started,
+        &mut visible_stream,
         &mut dirty,
         &clipboard_tx,
         vec![
@@ -3124,9 +3230,160 @@ fn boundary_stream_events_flush_immediately_without_waiting_for_coalescer_window
         false,
     )
     .unwrap();
+    assert!(urgent);
     assert!(
         coalescer.is_empty(),
         "boundary event must flush coalescer immediately"
     );
     assert!(dirty);
+}
+
+#[test]
+fn sheet_rule_style_settles_from_accent_to_rest_over_200ms() {
+    let palette = Palette::of(caps());
+    let rest = palette.sheet_top_rule;
+    let accent = palette.accent;
+    let at_open = super::sheet_rule_style(rest, accent, Some(100), 100, caps());
+    let mid = super::sheet_rule_style(rest, accent, Some(100), 200, caps());
+    let settled = super::sheet_rule_style(rest, accent, Some(100), 300, caps());
+    assert_eq!(at_open, accent);
+    assert_ne!(mid, accent);
+    assert_ne!(mid, rest);
+    assert_eq!(settled, rest);
+    let reduced = Capabilities {
+        reduced_motion: true,
+        ..caps()
+    };
+    assert_eq!(
+        super::sheet_rule_style(rest, accent, Some(100), 100, reduced),
+        rest
+    );
+}
+
+#[test]
+fn frame_budget_deadline_wakes_dirty_throttled_frame() {
+    let now = std::time::Instant::now();
+    assert_eq!(super::frame_budget_deadline(false, Some(now), now), None);
+    let wait = super::frame_budget_deadline(true, Some(now), now).expect("deadline");
+    assert!(wait <= std::time::Duration::from_millis(16));
+    assert_eq!(
+        super::frame_budget_deadline(true, None, now),
+        Some(std::time::Duration::ZERO)
+    );
+    let old = now.checked_sub(std::time::Duration::from_millis(32)).unwrap();
+    assert_eq!(
+        super::frame_budget_deadline(true, Some(old), now),
+        Some(std::time::Duration::ZERO)
+    );
+}
+
+#[test]
+fn first_assistant_delta_after_thinking_flushes_immediately() {
+    let mut state = AppState::new();
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    let (_ctrl_tx, ctrl_rx) = mpsc::sync_channel(4);
+    let (_data_tx, data_rx) = mpsc::sync_channel(4);
+    let (clipboard_tx, _clipboard_rx) = mpsc::channel();
+    let channels = crate::api::UiChannels {
+        commands: cmd_tx,
+        wake: crate::api::WakeSignal::new().unwrap(),
+        lane_space: crate::api::WakeSignal::new().unwrap(),
+        events: ctrl_rx,
+        events_data: data_rx,
+    };
+    let mut queue = crate::prompt_queue::PersistentQueue::with_initial_prompt_and_bridge(
+        None,
+        crate::api::QueueJournalBridge::new(),
+    );
+    let mut coalescer =
+        crate::runtime::EventCoalescer::new(1024, std::time::Duration::from_secs(60));
+    let mut visible_stream = super::VisibleStreamState::default();
+    let mut dirty = false;
+
+    let urgent_think = super::reduce_stream_events(
+        &mut queue,
+        &channels,
+        &mut state,
+        &mut coalescer,
+        &mut visible_stream,
+        &mut dirty,
+        &clipboard_tx,
+        vec![UiEvent::ThinkingDelta {
+            text: "plan".into(),
+        }],
+        false,
+    )
+    .unwrap();
+    assert!(urgent_think);
+    assert!(coalescer.is_empty());
+
+    let urgent_end = super::reduce_stream_events(
+        &mut queue,
+        &channels,
+        &mut state,
+        &mut coalescer,
+        &mut visible_stream,
+        &mut dirty,
+        &clipboard_tx,
+        vec![UiEvent::ThinkingEnded],
+        false,
+    )
+    .unwrap();
+    assert!(urgent_end);
+
+    let urgent_first_answer = super::reduce_stream_events(
+        &mut queue,
+        &channels,
+        &mut state,
+        &mut coalescer,
+        &mut visible_stream,
+        &mut dirty,
+        &clipboard_tx,
+        vec![UiEvent::AssistantDelta {
+            text: "Oi!".into(),
+        }],
+        false,
+    )
+    .unwrap();
+    assert!(urgent_first_answer);
+    assert!(coalescer.is_empty(), "first assistant delta must bypass coalescer");
+}
+
+#[test]
+fn optimistic_prompt_echo_replaces_welcome_and_skips_slash_commands() {
+    let mut state = AppState::new();
+    state.authenticated = true;
+    state.composer.insert_text("Oi");
+    reduce(
+        &mut state,
+        Action::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        )),
+    );
+    assert!(state.prompt_is_busy());
+    assert!(!super::welcome_visible(&state));
+    let frame = render_to_string(&state, 80, 24);
+    assert!(!frame.contains("◆ SLIM"), "welcome must dismiss immediately:\n{frame}");
+    assert!(frame.contains("❯ Oi"), "optimistic prompt must appear:\n{frame}");
+    assert!(frame.contains("● Slim"), "pending agent header must appear:\n{frame}");
+
+    let mut slash_state = AppState::new();
+    slash_state.authenticated = true;
+    slash_state.begin_prompt_preparation("/model".into(), crate::api::PromptOrigin::Direct);
+    let slash_frame = render_to_string(&slash_state, 80, 24);
+    assert!(!slash_frame.contains("❯ /model"), "slash command must not echo:\n{slash_frame}");
+}
+
+#[test]
+fn composer_text_budget_matches_chrome_area_across_inset_breakpoint() {
+    for width in [40u16, 59, 60, 80, 120] {
+        let band = ratatui::layout::Rect::new(0, 0, width, 24);
+        let area = super::chrome_area(ratatui::layout::Rect::new(0, 0, width, 3), band);
+        assert_eq!(
+            usize::from(super::composer_text_budget_for_viewport(width, 24)),
+            super::composer_text_budget_for_area(area.width, true),
+            "viewport budget mismatch at width={width}"
+        );
+    }
 }

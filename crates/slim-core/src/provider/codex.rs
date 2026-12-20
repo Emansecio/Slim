@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::{
-    canonical_json_hash, endpoint_sensitive_values, harden_compaction_body,
+    canonical_json_hash,
+    catalog_fetch::{validate_model_id, MAX_CATALOG_BYTES, MAX_CATALOG_ENTRIES, MAX_MODEL_ID_BYTES},
+    endpoint::protocol_url_with, endpoint_sensitive_values, harden_compaction_body,
     materialize_native_prompt_cache_key, normalize_messages, sync_prefix_cache, Fnv1a64,
     HttpRequest, PreparedProviderRequest, ProviderAdapter, ProviderAuth, ProviderCapabilities,
     ProviderConfig, ProviderContentBlock, ProviderError, ProviderEvent, ProviderKind,
@@ -117,13 +119,7 @@ impl OpenAiCodexAdapter {
     }
 
     fn scope_prompt_cache_key(&self, body: &mut Value) {
-        let Some(session_id) = self.session_id.as_deref() else {
-            return;
-        };
-        if let Some(key) = body.get("prompt_cache_key").and_then(Value::as_str) {
-            body["prompt_cache_key"] =
-                Value::String(super::scope_prompt_cache_key_bounded(key, session_id));
-        }
+        super::scope_prompt_cache_key_field(body, self.session_id.as_deref());
     }
 
     pub(crate) fn set_system_prompt(&mut self, prompt: impl Into<String>) {
@@ -142,7 +138,7 @@ impl OpenAiCodexAdapter {
             ("Authorization".into(), format!("Bearer {access_token}")),
             ("chatgpt-account-id".into(), account_id.clone()),
             ("originator".into(), "slim".into()),
-            ("User-Agent".into(), "slim/0.1.0".into()),
+            ("User-Agent".into(), concat!("slim/", env!("CARGO_PKG_VERSION")).into()),
             ("OpenAI-Beta".into(), "responses=experimental".into()),
             ("accept".into(), "text/event-stream".into()),
             ("content-type".into(), "application/json".into()),
@@ -480,6 +476,16 @@ impl ProviderAdapter for OpenAiCodexAdapter {
         })
     }
 
+    fn fork_conversation_for_context(&self) -> Option<Self> {
+        Some(Self {
+            config: self.config.clone(),
+            fast_mode: self.fast_mode,
+            session_id: self.session_id.clone(),
+            tools_cache: Mutex::new(None),
+            wire_prefix_cache: Mutex::new(Vec::new()),
+        })
+    }
+
     fn response_cache_scope_id(&self) -> Option<u64> {
         Some(self.config.response_cache_scope_id())
     }
@@ -726,11 +732,15 @@ impl ProviderAdapter for OpenAiCodexAdapter {
                     {
                         let cached_input_tokens = cache_read_tokens
                             .checked_add(cache_write_tokens)
-                            .ok_or_else(|| ProviderError::invalid("Codex cached input overflowed u64"))?;
+                            .ok_or_else(|| {
+                                ProviderError::invalid("Responses cached input overflowed u64")
+                            })?;
                         let uncached_input_tokens = input_tokens
                             .map(|tokens| {
                                 tokens.checked_sub(cached_input_tokens).ok_or_else(|| {
-                                    ProviderError::invalid("Codex cached input exceeded total input")
+                                    ProviderError::invalid(
+                                        "Responses cached input exceeded total input",
+                                    )
                                 })
                             })
                             .transpose()?
@@ -803,20 +813,9 @@ impl ProviderAdapter for OpenAiCodexAdapter {
 }
 
 fn required_tool_index(value: Option<&Value>) -> Result<u32, ProviderError> {
-    optional_tool_index(value)?.ok_or(ProviderError::MalformedToolCall)
-}
-
-fn optional_tool_index(value: Option<&Value>) -> Result<Option<u32>, ProviderError> {
-    value
-        .map(|value| {
-            value
-                .as_u64()
-                .ok_or(ProviderError::MalformedToolCall)
-                .and_then(|index| {
-                    u32::try_from(index).map_err(|_| ProviderError::MalformedToolCall)
-                })
-        })
-        .transpose()
+    let value = value.ok_or(ProviderError::MalformedToolCall)?;
+    let index = value.as_u64().ok_or(ProviderError::MalformedToolCall)?;
+    u32::try_from(index).map_err(|_| ProviderError::MalformedToolCall)
 }
 
 /// Codex CLI bundled `context_window` for Astra and GPT-5.6 Sol/Terra/Luna.
@@ -904,10 +903,6 @@ const CODEX_MODELS: &[CodexModel] = &[
     },
 ];
 
-const MAX_CATALOG_BYTES: usize = 1024 * 1024;
-const MAX_CATALOG_ENTRIES: usize = 256;
-const MAX_SLUG_BYTES: usize = 128;
-
 pub fn codex_models() -> &'static [CodexModel] {
     CODEX_MODELS
 }
@@ -973,7 +968,7 @@ pub fn parse_codex_catalog_entries(
             .get("slug")
             .and_then(Value::as_str)
             .ok_or(CodexCatalogError::InvalidSchema)?;
-        if slug.is_empty() || slug.len() > MAX_SLUG_BYTES || !slug_is_safe(slug) {
+        if !validate_model_id(slug, false) {
             return Err(CodexCatalogError::InvalidSchema);
         }
         // A model the backend serves without stating a window still belongs in
@@ -991,7 +986,7 @@ pub fn parse_codex_catalog_entries(
             .get("display_name")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|name| !name.is_empty() && name.len() <= MAX_SLUG_BYTES)
+            .filter(|name| !name.is_empty() && name.len() <= MAX_MODEL_ID_BYTES)
             .map(str::to_owned);
         let visible = model
             .get("visibility")
@@ -1026,11 +1021,6 @@ pub fn parse_codex_catalog_entries(
     Ok(entries)
 }
 
-fn slug_is_safe(slug: &str) -> bool {
-    slug.chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' || ch == '/')
-}
-
 /// GET `/codex/models` sibling of the responses URL, with a pinned Codex
 /// `client_version` (required by the backend; Slim's own version is rejected).
 pub fn codex_models_url(endpoint: &str) -> String {
@@ -1051,28 +1041,62 @@ pub fn codex_models_url(endpoint: &str) -> String {
 }
 
 fn codex_url(endpoint: &str) -> String {
-    if let Ok(mut url) = reqwest::Url::parse(endpoint) {
-        let path = url.path().trim_end_matches('/');
-        let path = if path.ends_with("/codex/responses") {
-            path.to_owned()
-        } else if path.ends_with("/codex") {
-            format!("{path}/responses")
-        } else {
-            format!("{path}/codex/responses")
-        };
-        url.set_path(&path);
-        return url.to_string();
+    protocol_url_with(endpoint, "codex/responses", &["/codex/responses", "/codex"])
+}
+
+#[cfg(test)]
+mod batch_a_tests {
+    use super::*;
+
+    #[test]
+    fn codex_user_agent_and_fork_for_context_preserve_cache_session() {
+        let adapter = OpenAiCodexAdapter::new(ProviderConfig::openai_codex(
+            "https://chatgpt.com/backend-api",
+            "gpt-5.4",
+            "tok",
+            "acct-1",
+        ))
+        .unwrap()
+        .with_session_id("parent-sess");
+        let req = adapter.build_request("hi");
+        let ua = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(ua, Some(concat!("slim/", env!("CARGO_PKG_VERSION"))));
+
+        let isolated = adapter.fork_conversation().unwrap();
+        assert_ne!(isolated.session_id, adapter.session_id);
+        let shared = adapter.fork_conversation_for_context().unwrap();
+        assert_eq!(shared.session_id, adapter.session_id);
     }
 
-    let split = endpoint.find(['?', '#']).unwrap_or(endpoint.len());
-    let (base, suffix) = endpoint.split_at(split);
-    let base = base.trim_end_matches('/');
-    let path = if base.ends_with("/codex/responses") {
-        base.to_owned()
-    } else if base.ends_with("/codex") {
-        format!("{base}/responses")
-    } else {
-        format!("{base}/codex/responses")
-    };
-    format!("{path}{suffix}")
+    #[test]
+    fn responses_cached_input_error_uses_neutral_message() {
+        let adapter = OpenAiCodexAdapter::new(ProviderConfig::openai_codex(
+            "https://chatgpt.com/backend-api",
+            "gpt-5.4",
+            "tok",
+            "acct-1",
+        ))
+        .unwrap();
+        let err = adapter
+            .parse_event(&json!({
+                "type": "response.completed",
+                "response": {
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 5,
+                        "input_tokens_details": {"cached_tokens": 20}
+                    }
+                }
+            }))
+            .unwrap_err();
+        assert!(
+            err.message()
+                .is_some_and(|m| m.contains("Responses cached input")),
+            "unexpected error: {err:?}"
+        );
+    }
 }

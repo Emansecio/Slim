@@ -12,10 +12,8 @@ use slim_core::runtime::{
 
 use crate::bound_adapter::{AdapterBuildSpec, BoundProviderAdapter};
 use crate::cli::{default_provider_endpoint, default_provider_model};
-use crate::codex_catalog::{should_fetch_live_codex_catalog, CodexCatalog};
-use crate::config::{canonical_provider_key, parse_provider_key, SubagentDefaultConfig};
-use crate::fast_client::resolve_fast_provider_auth_async;
-use crate::headless::{known_model_context_window, resolve_max_output_tokens};
+use crate::headless::{context_window_for_request, resolve_max_output_tokens};
+use crate::ProviderRequest;
 
 pub(crate) struct CliSubagentClientFactory {
     config: Arc<RwLock<SubagentDefaultConfig>>,
@@ -63,36 +61,29 @@ impl CliSubagentClientFactory {
     }
 }
 
+use crate::config::{canonical_provider_key, parse_provider_key, SubagentDefaultConfig};
+use crate::fast_client::resolve_fast_provider_auth_async;
+
 fn subagent_context_window(
     kind: ProviderKind,
     endpoint: &str,
     model: &str,
     account_id: Option<&str>,
+    oauth: bool,
+    timeout: Duration,
 ) -> Option<u64> {
-    match kind {
-        ProviderKind::OpenCodeGo => {
-            crate::opencode_go_catalog::resolve_model(model).and_then(|m| m.context_window)
-        }
-        ProviderKind::OpenCodeZen => {
-            slim_core::provider::zen_model(model).and_then(|m| m.context_window)
-        }
-        ProviderKind::OpenAiCodex => {
-            let live = if should_fetch_live_codex_catalog(endpoint) {
-                account_id.and_then(|id| {
-                    CodexCatalog::production()
-                        .ok()?
-                        .load_cached(endpoint, id)
-                        .ok()
-                        .flatten()
-                        .map(|snapshot| snapshot.entries)
-                })
-            } else {
-                None
-            };
-            known_model_context_window(kind, model, live.as_deref())
-        }
-        _ => known_model_context_window(kind, model, None),
-    }
+    let request = ProviderRequest {
+        prompt: String::new(),
+        mode: slim_core::OperatingMode::Auto,
+        kind,
+        endpoint: endpoint.to_owned(),
+        model: model.to_owned(),
+        api_key: String::new(),
+        account_id: account_id.map(str::to_owned),
+        oauth,
+        timeout,
+    };
+    context_window_for_request(&request, None)
 }
 
 impl SubagentClientFactory for CliSubagentClientFactory {
@@ -134,9 +125,14 @@ impl SubagentClientFactory for CliSubagentClientFactory {
                     };
                 }
             };
-            if let Some(window) =
-                subagent_context_window(kind, &endpoint, &model, auth.account_id.as_deref())
-            {
+            if let Some(window) = subagent_context_window(
+                kind,
+                &endpoint,
+                &model,
+                auth.account_id.as_deref(),
+                auth.oauth,
+                timeout,
+            ) {
                 ctx.set_context_window_tokens(window);
             }
 
@@ -189,17 +185,7 @@ impl SubagentClientFactory for CliSubagentClientFactory {
 }
 
 fn format_provider_error(err: &slim_core::ProviderError) -> String {
-    use slim_core::ProviderError;
-    match err {
-        ProviderError::Transport { message, .. }
-        | ProviderError::Remote { message }
-        | ProviderError::TransientRemote { message }
-        | ProviderError::Http { message, .. }
-        | ProviderError::Api { message, .. }
-        | ProviderError::InvalidResponse { message } => message.clone(),
-        ProviderError::MalformedToolCall => "resposta malformada do provedor".to_owned(),
-        ProviderError::Cancelled => "cancelado".to_owned(),
-    }
+    crate::headless::provider_error_details(err, false).2
 }
 
 fn resolve_subagent_target(

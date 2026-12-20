@@ -432,22 +432,22 @@ fn question_dropdown_rests_on_the_composer_at_its_width() {
     });
     let frame = render_terminal_text(&state, 100, 24);
     let rows = frame.lines().collect::<Vec<_>>();
+    let is_hairline = |row: &str| {
+        let t = row.trim();
+        !t.is_empty() && t.starts_with('─') && t.ends_with('─')
+    };
     let tops = rows
         .iter()
         .enumerate()
-        .filter(|(_, row)| row.contains('╭'))
+        .filter(|(_, row)| is_hairline(row))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
-    let [dropdown, composer] = tops[..] else {
-        panic!(
-            "dropdown and composer borders
-{frame}"
-        )
+    let [dropdown, composer, _composer_bottom] = tops[..] else {
+        panic!("dropdown and composer hairlines\n{frame}")
     };
     assert_eq!(
         rows[dropdown], rows[composer],
-        "dropdown must span the composer and carry no title
-{frame}"
+        "dropdown must span the composer and carry no title\n{frame}"
     );
     // question, spacer, two options and `Outro...`, then the composer.
     assert_eq!(composer, dropdown + 6, "{frame}");
@@ -485,7 +485,7 @@ fn compact_question_keeps_long_tail_and_focused_option_visible() {
         "question tail must survive compact wrapping\n{frame}"
     );
     assert!(
-        frame.contains(">   tui"),
+        frame.contains(">   2. tui"),
         "focused option must stay visible\n{frame}"
     );
     assert!(

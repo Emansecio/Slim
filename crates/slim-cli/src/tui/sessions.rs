@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use slim_core::session::{
@@ -32,6 +32,140 @@ const META_MAX_BYTES: u64 = 8 * 1024;
 const LIST_LIMIT: usize = 50;
 /// Head of each journal read for the first prompt; never the whole file.
 const PEEK_HEAD_BYTES: usize = 64 * 1024;
+/// Disk index cache filename inside `<workspace>/.slim/sessions`. Does not end
+/// in `.jsonl`, so session scanners never mistake it for a journal.
+const INDEX_CACHE_FILE: &str = ".tui-index.json";
+const INDEX_CACHE_VERSION: u32 = 1;
+const INDEX_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Default)]
+struct SessionIndexCache {
+    version: u32,
+    entries: HashMap<String, CachedSessionRow>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedSessionRow {
+    bytes: u64,
+    modified_ns: u128,
+    id: String,
+    cwd: String,
+    created: u128,
+    first_prompt: String,
+}
+
+fn index_cache_path(sessions_dir: &Path) -> PathBuf {
+    sessions_dir.join(INDEX_CACHE_FILE)
+}
+
+fn load_index_cache(sessions_dir: &Path) -> SessionIndexCache {
+    let path = index_cache_path(sessions_dir);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return SessionIndexCache {
+            version: INDEX_CACHE_VERSION,
+            entries: HashMap::new(),
+        };
+    };
+    if !meta.is_file() || meta.len() > INDEX_CACHE_MAX_BYTES {
+        return SessionIndexCache {
+            version: INDEX_CACHE_VERSION,
+            entries: HashMap::new(),
+        };
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return SessionIndexCache {
+            version: INDEX_CACHE_VERSION,
+            entries: HashMap::new(),
+        };
+    };
+    match serde_json::from_slice::<SessionIndexCache>(&bytes) {
+        Ok(cache) if cache.version == INDEX_CACHE_VERSION => cache,
+        _ => SessionIndexCache {
+            version: INDEX_CACHE_VERSION,
+            entries: HashMap::new(),
+        },
+    }
+}
+
+fn save_index_cache(sessions_dir: &Path, cache: &SessionIndexCache) {
+    let path = index_cache_path(sessions_dir);
+    let Ok(encoded) = serde_json::to_vec(cache) else {
+        return;
+    };
+    if encoded.len() as u64 > INDEX_CACHE_MAX_BYTES {
+        return;
+    }
+    let temp = sessions_dir.join(format!(
+        ".tui-index.tmp-{}-{}",
+        std::process::id(),
+        NEXT_META_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, &path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+}
+
+struct SessionFileStat {
+    path: PathBuf,
+    file_name: String,
+    stem: String,
+    modified_ns: u128,
+    bytes: u64,
+}
+
+fn list_sorted_session_files(sessions_dir: &Path) -> Result<Vec<SessionFileStat>, String> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(sessions_dir).map_err(|error| format!("read sessions: {error}"))? {
+        let entry = entry.map_err(|error| format!("read session entry: {error}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("session entry type: {error}"))?;
+        if !file_type.is_file() || file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !stem.starts_with("tui-") {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified_ns = meta.modified().ok().map(system_time_nanos).unwrap_or(0);
+        files.push(SessionFileStat {
+            stem: stem.to_owned(),
+            file_name: file_name.to_owned(),
+            path,
+            modified_ns,
+            bytes: meta.len(),
+        });
+    }
+    files.sort_by(|left, right| {
+        right
+            .modified_ns
+            .cmp(&left.modified_ns)
+            .then_with(|| right.file_name.cmp(&left.file_name))
+    });
+    Ok(files)
+}
 
 static NEXT_META_TEMP: AtomicU64 = AtomicU64::new(1);
 
@@ -44,7 +178,6 @@ pub(super) struct SessionCandidate {
     /// Last modification, Unix epoch nanoseconds (falls back to `created`).
     pub(super) modified: u128,
     pub(super) created: u128,
-    pub(super) bytes: u64,
 }
 
 impl SessionCandidate {
@@ -73,29 +206,16 @@ pub(super) fn scan_tui_sessions(workspace_root: &Path) -> Result<Vec<SessionCand
     let Some(sessions) = workspace_sessions_dir(&canonical_workspace, false)? else {
         return Ok(Vec::new());
     };
-    let mut candidates = Vec::new();
+    let files = list_sorted_session_files(&sessions)?;
+    let mut candidates = Vec::with_capacity(files.len());
     let mut cwd_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
 
-    for entry in fs::read_dir(&sessions).map_err(|error| format!("read sessions: {error}"))? {
-        let entry = entry.map_err(|error| format!("read session entry: {error}"))?;
-        let file_type = entry
-            .file_type()
-            .map_err(|error| format!("session entry type: {error}"))?;
-        if !file_type.is_file() || file_type.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
-            continue;
-        }
-        // `sessions` is already canonical and symlinks were filtered above.
-        let canonical_path = path;
+    for file in files {
+        let canonical_path = file.path;
         let Some((header, metadata)) = read_session_header_and_metadata(&canonical_path) else {
             continue;
         };
-        if !header.id.starts_with("tui-")
-            || canonical_path.file_stem().and_then(|stem| stem.to_str()) != Some(header.id.as_str())
-        {
+        if !header.id.starts_with("tui-") || file.stem != header.id {
             continue;
         }
         let header_cwd = cwd_cache
@@ -115,7 +235,6 @@ pub(super) fn scan_tui_sessions(workspace_root: &Path) -> Result<Vec<SessionCand
             header,
             modified,
             created,
-            bytes: metadata.map_or(0, |metadata| metadata.len()),
         });
     }
     Ok(candidates)
@@ -272,35 +391,107 @@ pub(super) fn list_workspace_sessions(
     workspace_root: &Path,
     current: Option<&Path>,
 ) -> Result<Vec<SessionListItem>, String> {
-    let mut candidates = scan_tui_sessions(workspace_root)?;
-    candidates.sort_by(|left, right| right.order_key().cmp(&left.order_key()));
+    let canonical_workspace =
+        fs::canonicalize(workspace_root).map_err(|error| format!("workspace path: {error}"))?;
+    let Some(sessions_dir) = workspace_sessions_dir(&canonical_workspace, false)? else {
+        return Ok(Vec::new());
+    };
+    let files = list_sorted_session_files(&sessions_dir)?;
+    let present_names: std::collections::HashSet<&str> =
+        files.iter().map(|f| f.file_name.as_str()).collect();
+    let mut cache = load_index_cache(&sessions_dir);
+    let mut dirty = false;
+    let mut cwd_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
     let current = current.and_then(|path| fs::canonicalize(path).ok());
-    let mut items = Vec::new();
-    for candidate in candidates {
-        if items.len() == LIST_LIMIT {
+
+    let mut ranked: Vec<(u128, u128, SessionListItem)> = Vec::new();
+    for file in &files {
+        if ranked.len() == LIST_LIMIT {
             break;
         }
-        let title = read_session_title(&candidate.path);
-        let first_prompt = peek_session(&candidate.path, PEEK_HEAD_BYTES)
-            .ok()
-            .and_then(|peek| peek.first_prompt)
-            .map(|prompt| collapse_line(&prompt))
-            .unwrap_or_default();
-        if first_prompt.is_empty() && title.is_none() {
+        let row = if let Some(cached) = cache
+            .entries
+            .get(&file.file_name)
+            .filter(|row| {
+                row.bytes == file.bytes
+                    && row.modified_ns == file.modified_ns
+                    && row.id == file.stem
+            }) {
+            cached.clone()
+        } else {
+            let Some((header, metadata)) = read_session_header_and_metadata(&file.path) else {
+                continue;
+            };
+            if !header.id.starts_with("tui-") || file.stem != header.id {
+                continue;
+            }
+            let created = header.timestamp.parse::<u128>().unwrap_or(0);
+            let modified_ns = metadata
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .map(system_time_nanos)
+                .unwrap_or(file.modified_ns);
+            let bytes = metadata.map_or(file.bytes, |m| m.len());
+            let first_prompt = peek_session(&file.path, PEEK_HEAD_BYTES)
+                .ok()
+                .and_then(|peek| peek.first_prompt)
+                .map(|prompt| collapse_line(&prompt))
+                .unwrap_or_default();
+            let built = CachedSessionRow {
+                bytes,
+                modified_ns,
+                id: header.id,
+                cwd: header.cwd,
+                created,
+                first_prompt,
+            };
+            cache.entries.insert(file.file_name.clone(), built.clone());
+            dirty = true;
+            built
+        };
+        let header_cwd = cwd_cache
+            .entry(row.cwd.clone())
+            .or_insert_with(|| fs::canonicalize(&row.cwd).ok());
+        if header_cwd.as_ref() != Some(&canonical_workspace) {
             continue;
         }
-        let is_current = current.as_deref() == Some(candidate.path.as_path());
-        items.push(SessionListItem {
-            in_use: !is_current && session_in_use(&candidate.path),
-            current: is_current,
-            id: candidate.header.id,
-            title,
-            first_prompt,
-            updated_ms: u64::try_from(candidate.modified / 1_000_000).unwrap_or(u64::MAX),
-            bytes: candidate.bytes,
-        });
+        let title = read_session_title(&file.path);
+        if row.first_prompt.is_empty() && title.is_none() {
+            continue;
+        }
+        let is_current = current.as_deref() == Some(file.path.as_path());
+        let updated_ms = u64::try_from(row.modified_ns.max(row.created) / 1_000_000)
+            .unwrap_or(u64::MAX);
+        ranked.push((
+            row.modified_ns.max(row.created),
+            row.created,
+            SessionListItem {
+                // Always probe lock state live; never cache `in_use`.
+                in_use: !is_current && session_in_use(&file.path),
+                current: is_current,
+                id: row.id,
+                title,
+                first_prompt: row.first_prompt,
+                updated_ms,
+                bytes: row.bytes,
+            },
+        ));
     }
-    Ok(items)
+    let before = cache.entries.len();
+    cache
+        .entries
+        .retain(|name, _| present_names.contains(name.as_str()));
+    if dirty || cache.entries.len() != before {
+        save_index_cache(&sessions_dir, &cache);
+    }
+    ranked.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| right.2.id.cmp(&left.2.id))
+    });
+    Ok(ranked.into_iter().map(|(_, _, item)| item).collect())
 }
 
 /// The `/rewind` list: the finished turns of the session at `path`.
@@ -403,10 +594,7 @@ pub(super) fn fork_rewind_child(
 
 /// Unix epoch milliseconds now, for the host clock the TUI renders ages from.
 pub(super) fn now_ms() -> u64 {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis());
-    u64::try_from(elapsed).unwrap_or(u64::MAX)
+    crate::oauth::now_ms()
 }
 
 fn notify(sink: &EventSink, message: impl Into<String>) {
@@ -436,6 +624,13 @@ fn answer_off_loop(
 
 /// True for the commands that manage the session itself; the worker refuses
 /// them whenever it is not idle.
+pub(super) fn is_readonly_session_command(command: &UiCommand) -> bool {
+    matches!(
+        command,
+        UiCommand::ListSessions { .. } | UiCommand::ListTurns { .. }
+    )
+}
+
 pub(super) fn is_session_command(command: &UiCommand) -> bool {
     matches!(
         command,
@@ -660,9 +855,15 @@ pub(super) async fn resume_session_by_id(
         notify(sink, "A sessão está em uso por outro processo");
         return;
     }
-    let selected = match preflight_session(&candidate_path)
-        .map_err(|error| format!("{REFUSED}: {error}"))
-        .and_then(|preflight| selected_from_preflight(preflight, REFUSED))
+    let path_for_preflight = candidate_path.clone();
+    let selected = match tokio::task::spawn_blocking(move || {
+        preflight_session(&path_for_preflight)
+            .map_err(|error| format!("{REFUSED}: {error}"))
+            .and_then(|preflight| selected_from_preflight(preflight, REFUSED))
+    })
+    .await
+    .map_err(|error| format!("{REFUSED}: {error}"))
+    .and_then(|result| result)
     {
         Ok(selected) => selected,
         Err(message) => {
@@ -842,4 +1043,109 @@ pub(super) async fn undo_last_rewind(
 }
 
 const REFUSED: &str = "Sessão não pode ser retomada";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readonly_session_commands_allow_listing_without_mutating() {
+        assert!(is_readonly_session_command(&UiCommand::ListSessions {
+            request_id: 1,
+        }));
+        assert!(is_readonly_session_command(&UiCommand::ListTurns {
+            request_id: 2,
+        }));
+        for mutating in [
+            UiCommand::NewSession,
+            UiCommand::UndoLastRewind,
+            UiCommand::RenameSession {
+                title: "demo".into(),
+            },
+            UiCommand::ResumeSession { id: "tui-1".into() },
+            UiCommand::RewindSession {
+                first_seq: 1,
+                restore_files: false,
+            },
+        ] {
+            assert!(!is_readonly_session_command(&mutating));
+            assert!(is_session_command(&mutating));
+        }
+    }
+
+    #[test]
+    fn list_workspace_sessions_uses_index_cache_recovers_corrupt_and_invalidates_on_change() {
+        use slim_core::session::{
+            DurableEntry, DurableEntryRole, DurableRepo, JsonlRepo,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "slim-tui-index-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).expect("create root");
+        let canonical = fs::canonicalize(&root).expect("canonical");
+        let sessions_dir = workspace_sessions_dir(&canonical, true)
+            .expect("sessions dir ok")
+            .expect("sessions dir");
+        let path = sessions_dir.join("tui-demo1.jsonl");
+        let header = DurableSessionHeader::new(
+            "tui-demo1",
+            "1000",
+            canonical.to_string_lossy(),
+            None,
+            None,
+        );
+        let mut repo = JsonlRepo::create(&path, header).expect("create session");
+        repo.append(DurableRecord::Entry {
+            seq: 0,
+            entry: DurableEntry {
+                entry_id: "e-0".into(),
+                role: DurableEntryRole::User,
+                content: "hello from cache test".into(),
+                parent_entry_id: None,
+                operation_id: "op-0".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                content_blocks: Vec::new(),
+            },
+        })
+        .expect("append");
+        drop(repo);
+
+        // Corrupt index recovers gracefully and writes a valid one.
+        fs::write(index_cache_path(&sessions_dir), b"{broken").expect("write corrupt");
+        let first = list_workspace_sessions(&canonical, None).expect("first list");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].first_prompt, "hello from cache test");
+        assert!(index_cache_path(&sessions_dir).is_file());
+
+        // Cached hit preserves listing and probes `in_use` live.
+        let lock_path = session_lock_path(&path);
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock");
+        lock_file.try_lock().expect("lock");
+        let locked = list_workspace_sessions(&canonical, None).expect("locked list");
+        assert!(locked[0].in_use);
+        drop(lock_file);
+        let unlocked = list_workspace_sessions(&canonical, None).expect("unlocked list");
+        assert!(!unlocked[0].in_use);
+
+        // Mutating file size invalidates cached entry cleanly.
+        let mut append_raw = fs::OpenOptions::new().append(true).open(&path).expect("open");
+        writeln!(append_raw, "{{}}").expect("grow");
+        drop(append_raw);
+        let refreshed = list_workspace_sessions(&canonical, None).expect("refreshed list");
+        assert_eq!(refreshed.len(), 1);
+        assert!(refreshed[0].bytes > first[0].bytes);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
 

@@ -3,7 +3,6 @@
 //! `tools/call` on a `oneshot` until Slim executes the tool call and resumes
 //! the in-flight ACP prompt on the next turn.
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -15,62 +14,41 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
-use crate::provider::antigravity::mcp_bridge::{McpContent, McpToolDefinition, McpToolOutput};
+use crate::provider::antigravity::mcp_bridge::{
+    BridgeToolsState, McpContent, McpToolDefinition, McpToolOutput, ParkedToolCall,
+};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const HTTP_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub struct QoderParkedToolCall {
-    pub call_id: String,
-    pub name: String,
-    pub arguments: Value,
-    pub reply: oneshot::Sender<McpToolOutput>,
-}
-
-struct ToolsState {
-    known: HashSet<String>,
-    listed_tools: Arc<Vec<Value>>,
-}
-
-impl ToolsState {
-    fn from_definitions(tools: &[McpToolDefinition]) -> Self {
-        let mut known = HashSet::with_capacity(tools.len());
-        let mut listed = Vec::with_capacity(tools.len());
-        for t in tools {
-            known.insert(t.name.clone());
-            let schema = if t.input_schema.is_object() {
-                t.input_schema.clone()
-            } else {
-                json!({ "type": "object", "properties": {} })
-            };
-            listed.push(json!({
-                "name": t.name,
-                "description": t.description,
-                "inputSchema": schema,
-            }));
-        }
-        Self {
-            known,
-            listed_tools: Arc::new(listed),
-        }
-    }
+fn next_qoder_call_id() -> String {
+    static GLOBAL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+    static PROCESS_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let nonce = *PROCESS_NONCE.get_or_init(|| {
+        let pid = u64::from(std::process::id());
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_nanos() as u64);
+        (pid << 32) ^ nanos
+    });
+    let seq = GLOBAL_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("qoder_call_{nonce:x}_{seq}")
 }
 
 pub struct QoderMcpBridge {
     addr: SocketAddr,
     auth_token: String,
-    tools: Arc<RwLock<ToolsState>>,
-    call_seq: AtomicU64,
-    calls_tx: Mutex<Option<mpsc::UnboundedSender<QoderParkedToolCall>>>,
+    tools: Arc<RwLock<BridgeToolsState>>,
+    calls_tx: Mutex<Option<mpsc::UnboundedSender<ParkedToolCall>>>,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
 impl QoderMcpBridge {
     pub async fn start(
         tools: Vec<McpToolDefinition>,
-        calls_tx: mpsc::UnboundedSender<QoderParkedToolCall>,
+        calls_tx: mpsc::UnboundedSender<ParkedToolCall>,
     ) -> Result<Arc<Self>, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -98,8 +76,7 @@ impl QoderMcpBridge {
             Self {
                 addr,
                 auth_token,
-                tools: Arc::new(RwLock::new(ToolsState::from_definitions(&tools))),
-                call_seq: AtomicU64::new(1),
+                tools: Arc::new(RwLock::new(BridgeToolsState::from_definitions(&tools))),
                 calls_tx: Mutex::new(Some(calls_tx)),
                 accept_task,
             }
@@ -334,12 +311,25 @@ async fn handle_http_connection(bridge: Arc<QoderMcpBridge>, mut stream: TcpStre
                 },
             }),
             "tools/list" => {
-                let listed = Arc::clone(&bridge.tools.read().await.listed_tools);
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": { "tools": *listed },
-                })
+                let listed_json = Arc::clone(&bridge.tools.read().await.listed_json);
+                let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "null".to_owned());
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":{id_json},"result":{{"tools":{listed_json}}}}}"#
+                );
+                if write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    body.as_bytes(),
+                    "application/json",
+                    keep_alive,
+                )
+                .await
+                .is_err()
+                    || !keep_alive
+                {
+                    return;
+                }
+                continue;
             }
             "tools/call" => {
                 let params = req.get("params");
@@ -360,13 +350,13 @@ async fn handle_http_connection(bridge: Arc<QoderMcpBridge>, mut stream: TcpStre
                         "error": { "code": -32602, "message": format!("Unknown tool: {name}") },
                     })
                 } else {
-                    let seq = bridge.call_seq.fetch_add(1, Ordering::Relaxed);
-                    let call_id = format!("qoder_call_{seq}");
+                    let call_id = next_qoder_call_id();
                     let (reply_tx, reply_rx) = oneshot::channel();
                     let sent = {
                         let tx_guard = bridge.calls_tx.lock().await;
                         if let Some(tx) = tx_guard.as_ref() {
-                            tx.send(QoderParkedToolCall {
+                            tx.send(ParkedToolCall {
+                                session_id: None,
                                 call_id,
                                 name,
                                 arguments,
@@ -848,5 +838,54 @@ mod tests {
         let (s5, b5) = send_raw(&mut stream, "POST", &auth, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).await;
         assert_eq!(s5, 200);
         assert!(b5.contains("\"read\""));
+    }
+
+    #[tokio::test]
+    async fn mcp_http_emits_unique_call_ids_across_bridge_reopens() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let bridge = QoderMcpBridge::start(
+                vec![McpToolDefinition {
+                    name: "read".into(),
+                    description: "Read file".into(),
+                    input_schema: json!({ "type": "object" }),
+                }],
+                tx,
+            )
+            .await
+            .expect("start bridge");
+            let url = bridge.url();
+            let auth = bridge.acp_mcp_server_config()["headers"][0]["value"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let call_fut = tokio::spawn({
+                let client = client.clone();
+                async move {
+                    client
+                        .post(&url)
+                        .header("Authorization", &auth)
+                        .json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": { "name": "read", "arguments": {} }
+                        }))
+                        .send()
+                        .await
+                        .unwrap()
+                }
+            });
+            let parked = rx.recv().await.expect("parked call");
+            assert!(
+                seen.insert(parked.call_id.clone()),
+                "duplicate call_id across bridge reopens: {}",
+                parked.call_id
+            );
+            let _ = parked.reply.send(McpToolOutput::text("ok", false));
+            let _ = call_fut.await.unwrap();
+        }
     }
 }

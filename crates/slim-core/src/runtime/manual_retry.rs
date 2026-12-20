@@ -1,6 +1,10 @@
 use super::*;
 use std::sync::atomic::AtomicU8;
 
+/// Maximum wait honored during a manual retry pause.
+pub(super) const MAX_MANUAL_RETRY_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(300);
+
 /// One explicit retry permit for the currently paused provider request.
 /// Never durable: reopening a session must still use recovery/preflight.
 #[derive(Clone, Debug, Default)]
@@ -117,7 +121,7 @@ impl Runtime {
         if !self.may_pause(error, event_start) {
             return Ok(false);
         }
-        let delay = requested_provider_recovery_delay(error, 1, backoff);
+        let delay = requested_provider_recovery_delay(error, 1, backoff).min(MAX_MANUAL_RETRY_WAIT);
         let Some(deadline) = tokio::time::Instant::now().checked_add(delay) else {
             return Ok(false);
         };
@@ -129,7 +133,7 @@ impl Runtime {
             &mut self.app,
             next_seq,
             format!(
-                "Conexão pausada · /retry para tentar novamente · Esc para cancelar · {reason}"
+                "Connection paused · /retry to try again · Esc to cancel · {reason}"
             ),
         )?;
         let resumed = tokio::select! {
@@ -140,13 +144,13 @@ impl Runtime {
                 push_connecting(
                     &mut self.app,
                     next_seq,
-                    "Retry solicitado · aguardando intervalo do provedor".into(),
+                    "Retry requested · waiting for provider backoff".into(),
                 )?;
                 push_runtime_event(&mut self.app, next_seq, crate::EventKind::RetryScheduled {
                     attempt: 1,
                     limit: 1,
                     wait_ms: u64::try_from(deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis()).unwrap_or(u64::MAX),
-                    reason: Some("Tentativa manual solicitada pelo usuário".into()),
+                    reason: Some("Manual retry requested by user".into()),
                 })?;
                 // An explicit request never bypasses Retry-After/backoff.
                 tokio::time::sleep_until(deadline).await;

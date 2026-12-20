@@ -536,7 +536,12 @@ async fn mcp_pool_outcome(
         (ToolResult::fail(name, error.clone()), Vec::new())
     } else if !mcp_allowed {
         (
-            ToolResult::fail(name, format!("{name} is only available in Auto mode")),
+            ToolResult::fail(
+                name,
+                format!(
+                    "{name} is only available in Auto mode. Ask the user to switch to Auto mode or use a read-only alternative."
+                ),
+            ),
             Vec::new(),
         )
     } else {
@@ -662,6 +667,7 @@ fn try_execute_native_inline(
                 raw,
                 ranges,
                 symbols,
+                ..
             },
         ) if ranges.is_empty() && symbols.is_empty() => {
             crate::project_index::existing_for_path(abs)
@@ -823,12 +829,6 @@ impl Runtime {
             if ok {
                 guard.record_success(&call.name);
                 mutation_succeeded |= is_mutation;
-                if matches!(
-                    call.name.as_str(),
-                    "shell" | "write" | "patch" | "ask_question"
-                ) {
-                    repeated_failure_in_batch = false;
-                }
             }
             let mut output = if duplicate_in_active_context {
                 pointer
@@ -869,11 +869,6 @@ impl Runtime {
                     output.push_str(advisory);
                 }
             }
-            self.append_conversation_message(
-                messages,
-                ProviderMessage::tool(tool_name, self.redact_sensitive(&call.id), output)
-                    .with_content_blocks(result.media.clone()),
-            )?;
             // A volatile operation may change state even when it fails.
             // Use the existing causal boundary instead of treating its exit
             // status as proof that the workspace stayed unchanged.
@@ -883,13 +878,29 @@ impl Runtime {
                     call_id, kind: crate::CausalBoundaryKind::PotentiallyVolatile, ..
                 } if call_id.as_ref() == call.id || call_id.as_ref() == then_run_id)
             });
+            if !ok && !held && !volatile_boundary {
+                if !output.is_empty() && !output.ends_with('\n') {
+                    output.push('\n');
+                }
+                output.push_str("[Note: repeating this exact failing call will stop the run.]");
+            }
+            self.append_conversation_message(
+                messages,
+                ProviderMessage::tool(tool_name, self.redact_sensitive(&call.id), output)
+                    .with_error(!result.success)
+                    .with_content_blocks(result.media.clone()),
+            )?;
             let repeated_failure = if volatile_boundary {
                 *guard = LoopGuard::default();
                 repeated_failure_in_batch = false;
                 false
-            } else if ok || held {
+            } else if ok {
+                false
+            } else if held {
                 // A hold is the guard's answer, not a failure of the call:
-                // the retry it invites must not count as a repetition.
+                // clear the previous serial failure so the retry it invites
+                // does not immediately kill the run as `RepeatedFailedTool`.
+                guard.clear_serial_for(&call.name);
                 false
             } else {
                 // Reuse the governor's prepared identity and dependency state.
@@ -1433,13 +1444,9 @@ impl Runtime {
     ) -> Result<bool, ProviderError> {
         let call = &ctx.calls[index];
         let prepared = &*ctx.prepared[index];
-        let mut pending = None;
-        if !(matches!(call.name.as_str(), "codemode" | "batch_code") && prepared.error.is_none()) {
-            let (call_pending, observations) =
-                governor.observe_before_identified(prepared, ctx.batch_id, &call.id);
-            self.emit_governor_observations(observations, &mut st.next_seq)?;
-            pending = Some(call_pending);
-        }
+        let (pending, observations) =
+            governor.observe_before_identified(prepared, ctx.batch_id, &call.id);
+        self.emit_governor_observations(observations, &mut st.next_seq)?;
         push_runtime_event(
             &mut self.app,
             &mut st.next_seq,
@@ -1466,10 +1473,8 @@ impl Runtime {
             Err(error) => return Err(error),
         };
         st.next_seq = following_seq;
-        if let Some(pending) = pending {
-            let observations = governor.observe_after(pending, &outcome.result, &outcome.receipt);
-            self.emit_governor_observations(observations, &mut st.next_seq)?;
-        }
+        let observations = governor.observe_after(pending, &outcome.result, &outcome.receipt);
+        self.emit_governor_observations(observations, &mut st.next_seq)?;
         if let Some(presentation) = outcome.receipt.presentation.clone() {
             self.presentation_sources
                 .insert((ctx.batch_id.to_owned(), call.id.clone()), presentation);
@@ -2872,5 +2877,178 @@ mod tests {
             .expect("hot RAM slab list executes inline");
         assert!(listed.result.success);
         assert!(listed.result.output.contains("hot.txt"));
+    }
+
+    #[tokio::test]
+    async fn run_guards_hold_retry_failure_does_not_kill_via_repeated_failed_tool() {
+        let root = crate::runtime::temp_root::TempRoot::new("hold-retry-loop-guard");
+        let mut runtime = Runtime::new();
+        let mut guard = LoopGuard::default();
+        let mut messages = Vec::new();
+        let mut reacquisitions = std::collections::HashSet::new();
+        let mut next_seq = 1u64;
+
+        let make_call = |id: &str| ProviderToolCall {
+            id: id.into(),
+            name: "shell".into(),
+            arguments: r#"{"command":"exit 1"}"#.into(),
+        };
+
+        // Attempt 1: shell fails -> LoopGuard remembers serial failure, RunGuards records failure.
+        let c1 = make_call("c1");
+        let mut p1 = runtime.tools.prepare_invocation(
+            crate::OperatingMode::Auto,
+            &root,
+            &c1.name,
+            &c1.arguments,
+        );
+        runtime.run_guards.admit(&c1.id, &mut p1);
+        assert!(p1.error.is_none());
+        let r1 = ToolResult::fail("shell", "exit code 1");
+        let pres1 = ToolPresentation::complete(r1.output.clone());
+        let o1 = runtime
+            .record_batch_results(
+                BatchRecord {
+                    calls: &[c1],
+                    results: &[r1],
+                    presentations: &[pres1],
+                    reacquisitions: &mut reacquisitions,
+                    event_start: 0,
+                    allow_elision: false,
+                },
+                &mut guard,
+                &mut messages,
+                &mut next_seq,
+            )
+            .await
+            .unwrap();
+        assert!(!o1.repeated_failure);
+        assert!(messages[0].is_error);
+        assert!(messages[0]
+            .content
+            .contains("[Note: repeating this exact failing call will stop the run.]"));
+
+        // Attempt 2: RunGuards holds the rerun -> must clear LoopGuard's serial entry
+        // and omit the repeated-call warning note.
+        let c2 = make_call("c2");
+        let mut p2 = runtime.tools.prepare_invocation(
+            crate::OperatingMode::Auto,
+            &root,
+            &c2.name,
+            &c2.arguments,
+        );
+        runtime.run_guards.admit(&c2.id, &mut p2);
+        assert!(p2.error.is_some(), "second identical failed shell must be held");
+        let r2 = ToolResult::fail("shell", p2.error.clone().unwrap());
+        let pres2 = ToolPresentation::complete(r2.output.clone());
+        let o2 = runtime
+            .record_batch_results(
+                BatchRecord {
+                    calls: &[c2],
+                    results: &[r2],
+                    presentations: &[pres2],
+                    reacquisitions: &mut reacquisitions,
+                    event_start: 0,
+                    allow_elision: false,
+                },
+                &mut guard,
+                &mut messages,
+                &mut next_seq,
+            )
+            .await
+            .unwrap();
+        assert!(!o2.repeated_failure);
+        assert!(messages[1].is_error);
+        assert!(!messages[1]
+            .content
+            .contains("[Note: repeating this exact failing call will stop the run.]"));
+
+        // Attempt 3: model obeys hold hint and retries -> allowed through, fails once,
+        // and MUST NOT kill the run via RepeatedFailedTool.
+        let c3 = make_call("c3");
+        let mut p3 = runtime.tools.prepare_invocation(
+            crate::OperatingMode::Auto,
+            &root,
+            &c3.name,
+            &c3.arguments,
+        );
+        runtime.run_guards.admit(&c3.id, &mut p3);
+        assert!(p3.error.is_none(), "retry after hold must pass through");
+        let r3 = ToolResult::fail("shell", "exit code 1");
+        let pres3 = ToolPresentation::complete(r3.output.clone());
+        let o3 = runtime
+            .record_batch_results(
+                BatchRecord {
+                    calls: &[c3],
+                    results: &[r3],
+                    presentations: &[pres3],
+                    reacquisitions: &mut reacquisitions,
+                    event_start: 0,
+                    allow_elision: false,
+                },
+                &mut guard,
+                &mut messages,
+                &mut next_seq,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !o3.repeated_failure,
+            "failing once after obeying RunGuards hold must not trigger RepeatedFailedTool"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_failure_in_batch_stays_sticky_after_later_passing_shell() {
+        let mut runtime = Runtime::new();
+        let mut guard = LoopGuard::default();
+        let mut messages = Vec::new();
+        let mut reacquisitions = std::collections::HashSet::new();
+        let mut next_seq = 1u64;
+
+        // Seed a prior failing non-serial read so the first call in the batch triggers a repeat.
+        assert!(guard.accept("read", r#"{"path":"missing.txt"}"#, "not found"));
+        let calls = vec![
+            ProviderToolCall {
+                id: "dup".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"missing.txt"}"#.into(),
+            },
+            ProviderToolCall {
+                id: "ok-shell".into(),
+                name: "shell".into(),
+                arguments: r#"{"command":"echo ok"}"#.into(),
+            },
+        ];
+        let results = vec![
+            ToolResult::fail("read", "not found"),
+            ToolResult::ok("shell", "ok"),
+        ];
+        let presentations = vec![
+            ToolPresentation::complete(results[0].output.clone()),
+            ToolPresentation::complete(results[1].output.clone()),
+        ];
+        let outcome = runtime
+            .record_batch_results(
+                BatchRecord {
+                    calls: &calls,
+                    results: &results,
+                    presentations: &presentations,
+                    reacquisitions: &mut reacquisitions,
+                    event_start: 0,
+                    allow_elision: false,
+                },
+                &mut guard,
+                &mut messages,
+                &mut next_seq,
+            )
+            .await
+            .unwrap();
+        assert!(
+            outcome.repeated_failure,
+            "later passing shell in the same batch must not clear repeated_failure"
+        );
+        assert!(messages[0].is_error);
+        assert!(!messages[1].is_error);
     }
 }

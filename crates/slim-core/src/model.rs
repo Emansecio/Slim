@@ -144,20 +144,17 @@ impl SessionEventSender {
             let wait_started = Instant::now();
             let in_mt_tokio = tokio::runtime::Handle::try_current()
                 .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-            let mut next = if in_mt_tokio {
-                tokio::task::block_in_place(|| {
-                    self.queue
-                        .not_full
-                        .wait_timeout(state, Duration::from_millis(1))
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .0
-                })
-            } else {
+            let wait_once = || {
                 self.queue
                     .not_full
                     .wait_timeout(state, Duration::from_millis(1))
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .0
+            };
+            let mut next = if in_mt_tokio {
+                tokio::task::block_in_place(wait_once)
+            } else {
+                wait_once()
             };
             next.send_wait_count = next.send_wait_count.saturating_add(1);
             next.send_wait_duration = next
@@ -418,7 +415,11 @@ impl AppHandle {
         self.run_journal = Some(journal);
     }
 
-    pub fn push_event(&mut self, event: SessionEvent) -> Result<(), &'static str> {
+    fn push_event_with(
+        &mut self,
+        event: SessionEvent,
+        send: impl FnOnce(&SessionEventSender, SessionEvent) -> bool,
+    ) -> Result<(), &'static str> {
         if self
             .last_event_seq
             .is_some_and(|last_seq| event.seq <= last_seq)
@@ -430,12 +431,10 @@ impl AppHandle {
             if !try_coalesce_event_vec(&mut self.events, &event) {
                 self.events.push(event.clone());
             }
-            // Final tool output goes through the bounded queue with its terminal;
-            // only transient progress and text deltas are cancel-droppable.
             if self
                 .event_sender
                 .as_ref()
-                .is_some_and(|sender| sender.send_interruptible(event) == SendOutcome::Disconnected)
+                .is_some_and(|sender| send(sender, event))
             {
                 self.event_sender = None;
             }
@@ -445,28 +444,18 @@ impl AppHandle {
         Ok(())
     }
 
+    pub fn push_event(&mut self, event: SessionEvent) -> Result<(), &'static str> {
+        // Final tool output goes through the bounded queue with its terminal;
+        // only transient progress and text deltas are cancel-droppable.
+        self.push_event_with(event, |sender, event| {
+            sender.send_interruptible(event) == SendOutcome::Disconnected
+        })
+    }
+
     pub(crate) fn push_transient_event(&mut self, event: SessionEvent) -> Result<(), &'static str> {
-        if self
-            .last_event_seq
-            .is_some_and(|last_seq| event.seq <= last_seq)
-        {
-            return Err("event sequence must increase");
-        }
-        self.last_event_seq = Some(event.seq);
-        if self.event_sender.is_some() {
-            if !try_coalesce_event_vec(&mut self.events, &event) {
-                self.events.push(event.clone());
-            }
-            if let Some(sender) = &self.event_sender {
-                match sender.try_send(event) {
-                    Ok(()) | Err(TrySendError::Full(_)) => {}
-                    Err(TrySendError::Disconnected(_)) => self.event_sender = None,
-                }
-            }
-        } else if !try_coalesce_event_vec(&mut self.events, &event) {
-            self.events.push(event);
-        }
-        Ok(())
+        self.push_event_with(event, |sender, event| {
+            matches!(sender.try_send(event), Err(TrySendError::Disconnected(_)))
+        })
     }
 
     pub fn drain_events(&mut self) -> Vec<SessionEvent> {

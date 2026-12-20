@@ -573,7 +573,6 @@ impl OpenCodeFlavor for OpenCodeGo {
     const ACCOUNT: &'static str = "opencode-go";
     const DEFAULT_BASE_URL: &'static str = OPENCODE_GO_BASE_URL;
     const SUPPORTS_MESSAGES_API: bool = true;
-    const DROPS_EFFORT_WITHOUT_LEVELS: bool = true;
 
     fn lookup(model_id: &str) -> Option<OpenCodeModelSpec> {
         resolve_open_code_model(model_id)

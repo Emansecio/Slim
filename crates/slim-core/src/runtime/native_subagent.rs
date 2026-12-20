@@ -498,26 +498,12 @@ impl SubagentRunArgs {
 /// A batch needs a copy of the parent's history only when a call actually asks
 /// for `fork_context: true`.
 pub(super) fn needs_fork_context(calls: &[ProviderToolCall]) -> bool {
-    calls.iter().any(|call| match call.name.as_str() {
-        "subagent" => {
-            serde_json::from_str::<Value>(&call.arguments)
-            .ok()
-            .and_then(|v| v.get("fork_context").and_then(Value::as_bool))
+    calls.iter().any(|call| {
+        call.name == "subagent"
+            && serde_json::from_str::<Value>(&call.arguments)
+                .ok()
+                .and_then(|v| v.get("fork_context").and_then(Value::as_bool))
                 == Some(true)
-        }
-        "codemode" | "batch_code" => {
-            call.arguments
-            .match_indices("fork_context")
-            .any(|(pos, _)| {
-                let tail = &call.arguments[pos + "fork_context".len()..];
-                let after_colon = tail
-                    .trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\\');
-                after_colon
-                    .strip_prefix(':')
-                    .is_some_and(|rest| rest.trim_start().starts_with("true"))
-                })
-        }
-        _ => false,
     })
 }
 
@@ -1054,21 +1040,10 @@ pub async fn run_subagent_with_client<A: ProviderAdapter + Send + Sync + 'static
         (args.fork_messages.is_some() || args.was_forked) && same_provider_and_model
     };
     if allow_frozen_envelope {
-        runtime.frozen_tools_override = ctx.parent_tools.map(|tools| {
-            if runtime.session_history_archive.is_some() {
-                tools
-            } else {
-                Arc::from(
-                    tools
-                        .iter()
-                        .filter(|tool| {
-                            tool.get("name").and_then(Value::as_str) != Some("history_recall")
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                )
-            }
-        });
+        // Keep `history_recall` in the frozen tool envelope even when the child
+        // has no archive so `tools_fingerprint` stays byte-identical with the
+        // parent; calling it without an archive returns an explicit error.
+        runtime.frozen_tools_override = ctx.parent_tools;
         config.stable_tool_envelope = true;
     }
 
@@ -1485,7 +1460,11 @@ impl<A: ProviderAdapter + Send + Sync + 'static> SubagentSpawner for ConcreteSub
         &self,
         args: SubagentRunArgs,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>> {
-        let client = self.client.fork_conversation();
+        let client = if args.fork_messages.is_some() || args.was_forked {
+            self.client.fork_conversation_for_context()
+        } else {
+            self.client.fork_conversation()
+        };
         let ctx = SubagentRuntimeContext {
             mode: self.mode,
             cwd: self.cwd.clone(),
@@ -4107,17 +4086,9 @@ mod tests {
             "subagent",
             r#"{"role":"A","prompt":"p","fork_context":true}"#
         )]));
-        assert!(needs_fork_context(&[call(
-            "codemode",
-            r#"{"code":"await slim.subagent({role:'A',prompt:'p',fork_context:true})"}"#
-        )]));
         assert!(!needs_fork_context(&[call(
             "subagent",
             r#"{"role":"A","prompt":"p"}"#
-        )]));
-        assert!(!needs_fork_context(&[call(
-            "codemode",
-            r#"{"code":"return await slim.read({path:'a'})"}"#
         )]));
         assert!(!needs_fork_context(&[call(
             "read",
@@ -4520,14 +4491,6 @@ mod tests {
         assert!(needs_fork_context(&[mk(
             "subagent",
             r#"{"role":"A","prompt":"hi","fork_context":true}"#
-        )]));
-        assert!(!needs_fork_context(&[mk(
-            "codemode",
-            r#"{"code":"slim.subagent({ fork_context: false })"}"#
-        )]));
-        assert!(needs_fork_context(&[mk(
-            "codemode",
-            r#"{"code":"slim.subagent({ fork_context: true })"}"#
         )]));
     }
 
@@ -5660,5 +5623,100 @@ mod tests {
         assert_eq!(done.status, SubagentStatus::Completed);
         assert!(parent_handle.is_fast_model_failed("cline-pass", "cline-pass/deepseek-v4-flash"));
         assert!(!parent_handle.is_fast_model_failed("clinepass", "cline-pass/deepseek-v4-flash"));
+    }
+
+    #[tokio::test]
+    async fn fork_context_preserves_history_recall_in_child_tools_envelope() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            let mut len = 0usize;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = reader.read_exact(&mut body);
+            let sse = concat!(
+                "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            )
+            .unwrap();
+            String::from_utf8_lossy(&body).into_owned()
+        });
+
+        let root = crate::runtime::temp_root::TempRoot::new("subagent-fork-history-recall");
+        let endpoint = format!("http://{addr}/v1/chat/completions");
+        let adapter = crate::provider::OpenAiCompatibleAdapter::new(
+            crate::provider::ProviderConfig::openai(&endpoint, "gpt-test", "fixture-key"),
+        )
+        .expect("adapter");
+        let client = HttpProviderClient::new(adapter, Duration::from_secs(5)).expect("client");
+        let parent_tools: Arc<[Value]> = Arc::from(vec![
+            json!({"name": "read", "description": "read", "parameters": {"type": "object"}}),
+            json!({"name": "history_recall", "description": "recall", "parameters": {"type": "object"}}),
+        ]);
+        let reg = SubagentRegistry::new();
+        reg.set_spawner(
+            Arc::new(ConcreteSubagentSpawner {
+                client,
+                mode: crate::OperatingMode::Auto,
+                cwd: root.to_path_buf(),
+                base_config: AgentLoopConfig {
+                    max_turns: 2,
+                    ..AgentLoopConfig::default()
+                },
+                artifact_store: None,
+                sensitive_values: SensitiveValues::default(),
+                mcp: None,
+                compaction_policy: crate::context::CompactionPolicy::default(),
+                initial_workspace_snapshot: None,
+                skill_discovery: None,
+                parent_tools: Some(parent_tools),
+                parent_tool_registry: Runtime::new().tools.clone(),
+                parent_warm_caches: Vec::new(),
+                parent_compaction_handle: None,
+            }),
+            crate::OperatingMode::Auto,
+        );
+
+        let id = reg
+            .spawn(
+                SubagentSpawnRequest {
+                    role: "Forked".into(),
+                    prompt: "check".into(),
+                    fork_context: true,
+                    fork_messages: Some(vec![ProviderMessage::user("parent context")]),
+                    max_turns: 2,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let done = reg.wait_one(&id, None).await.unwrap();
+        let captured = server.join().expect("server");
+        assert_eq!(done.status, SubagentStatus::Completed);
+        assert!(
+            captured.contains("history_recall"),
+            "forked child must preserve history_recall in tools_fingerprint: {captured}"
+        );
     }
 }

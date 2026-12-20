@@ -4,9 +4,7 @@
 //! process, so parent, subagents and compaction never restart each other.
 
 use std::borrow::Borrow;
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -26,6 +24,12 @@ use super::server::{
     lock, AgyServer, AttachPendingGuard, RpcResult, SessionStreams, SessionUpdateEvent, AGENT_NAME,
 };
 use super::{AntigravityCatalogEntry, AntigravityModel};
+use crate::provider::acp::{
+    append_stderr_tail, classify_acp_setup_error, collect_trailing_developer_notes,
+    deliver_parked_results, elapsed_ms, extends, extract_config_current_value,
+    extract_config_option_values, has_parked_results, map_acp_stop_reason, message_ids,
+    skip_parked_calls, transport_error, CancelOnDrop, PrewarmCooldownMap,
+};
 use crate::provider::{ProviderError, ProviderEvent, ProviderPhase, UsageBreakdown};
 
 const BRIDGE_AGENT_MD: &str = "\
@@ -229,51 +233,25 @@ impl Conversation {
 
     /// Whether `messages` end with results for tool calls parked here.
     fn has_parked_results(&self, messages: &[Arc<Value>]) -> bool {
-        trailing_tool_messages(messages)
-            .filter_map(|m| m.get("tool_call_id").and_then(Value::as_str))
-            .any(|id| self.parked.contains_key(id))
+        has_parked_results(&self.parked, messages)
     }
 
     fn deliver_parked_results(&mut self, messages: &[Arc<Value>], dev_notes: &[String]) {
-        let mut deliveries: Vec<(
-            oneshot::Sender<McpToolOutput>,
-            String,
-            Vec<(String, String)>,
-        )> = Vec::new();
-        for msg in trailing_tool_messages(messages) {
-            let Some(id) = msg.get("tool_call_id").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some(reply) = self.parked.remove(id) {
-                let content = msg
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let images = extract_message_images(msg);
-                deliveries.push((reply, content, images));
-            }
-        }
-        if !dev_notes.is_empty() {
-            if let Some((_, content, _)) = deliveries.last_mut() {
-                if !content.is_empty() {
-                    content.push_str("\n\n");
-                }
-                content.push_str("[developer]\n");
-                content.push_str(&dev_notes.join("\n\n"));
-            }
-        }
-        for (reply, content, images) in deliveries {
-            let _ = reply.send(McpToolOutput::text_and_images(content, images, false));
-        }
-        self.skip_parked_calls();
+        deliver_parked_results(
+            &mut self.parked,
+            messages,
+            dev_notes,
+            true,
+            |content, images| McpToolOutput::text_and_images(content, images, false),
+            || McpToolOutput::text("Tool call skipped by host.", true),
+        );
     }
 
     /// Answers the parked calls the runtime returned no result for.
     fn skip_parked_calls(&mut self) {
-        for (_, reply) in self.parked.drain() {
-            let _ = reply.send(McpToolOutput::text("Tool call skipped by host.", true));
-        }
+        skip_parked_calls(&mut self.parked, || {
+            McpToolOutput::text("Tool call skipped by host.", true)
+        });
     }
 
     /// Cancels the prompt the runtime walked away from (an interrupted turn)
@@ -458,6 +436,32 @@ pub(crate) fn release_conversation(account_key: &str, session_key: &str) {
     drop(released);
 }
 
+/// Gracefully shuts down every pooled Antigravity ACP conversation, warm spare,
+/// and subprocess, waiting for process termination and task cleanup.
+pub async fn shutdown_antigravity_cli_pool() {
+    prewarm_cooldowns().clear();
+    let (conv_slots, spare_slots, mut servers) = {
+        let mut p = pool();
+        let conv_slots: Vec<ConversationSlot> = p.conversations.drain().map(|(_, s)| s).collect();
+        let spare_slots: Vec<ConversationSlot> = p.spares.drain().map(|(_, s)| s).collect();
+        let servers: Vec<Arc<AgyServer>> = p.servers.drain(..).collect();
+        (conv_slots, spare_slots, servers)
+    };
+    for slot in conv_slots.into_iter().chain(spare_slots.into_iter()) {
+        if let Ok(mut guard) = slot.try_lock() {
+            if let Some(conv) = guard.take() {
+                if !servers.iter().any(|s| Arc::ptr_eq(s, &conv.server)) {
+                    servers.push(Arc::clone(&conv.server));
+                }
+                drop(conv);
+            }
+        }
+    }
+    for server in servers {
+        server.shutdown_now().await;
+    }
+}
+
 /// The live processes of the account, after forgetting the ones that exited
 /// or have hosted no session for a while.
 fn account_servers(account_key: &str) -> Vec<Arc<AgyServer>> {
@@ -580,7 +584,7 @@ async fn attach(
     message_ids: &[u64],
     slot: &mut Option<Conversation>,
 ) -> Result<(), String> {
-    let system_hash = fnv1a(input.system_prompt.as_bytes());
+    let system_hash = crate::provider::fnv1a64(input.system_prompt.as_bytes());
     let tools_key = if input.tools_key.is_empty() {
         tools_fingerprint(&input.tools)
     } else {
@@ -684,55 +688,6 @@ async fn attach(
     Ok(())
 }
 
-/// Whether `messages` is `delivered` plus at least one newer message.
-fn extends(messages: &[u64], delivered: &[u64]) -> bool {
-    messages.len() > delivered.len() && messages.starts_with(delivered)
-}
-
-pub(crate) fn message_id_from_value(message: &Value) -> u64 {
-    let role = message
-        .get("role")
-        .and_then(Value::as_str)
-        .unwrap_or("user");
-    let field = |name| message.get(name).and_then(Value::as_str);
-    let mut hasher = DefaultHasher::new();
-    role.hash(&mut hasher);
-    field("tool_call_id").hash(&mut hasher);
-    if !matches!(role, "tool" | "assistant") {
-        field("content").hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
-/// Identity of each message, for telling whether an ACP session still
-/// reflects Slim's history. Tool and assistant bodies are left out: the
-/// runtime rewrites old ones in place (elision) while `agy` keeps the
-/// originals, so only the conversation's shape and its user turns count.
-pub(crate) fn message_ids<T: Borrow<Value>>(messages: &[T]) -> Vec<u64> {
-    messages
-        .iter()
-        .map(|message| message_id_from_value(message.borrow()))
-        .collect()
-}
-
-fn elapsed_ms(since: Instant) -> u64 {
-    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-fn transport_error(message: String) -> ProviderError {
-    ProviderError::Transport {
-        safe_to_retry: false,
-        message,
-    }
-}
-
-fn retryable_transport_error(message: String) -> ProviderError {
-    ProviderError::Transport {
-        safe_to_retry: true,
-        message,
-    }
-}
-
 /// Runs one Slim runtime turn over `agy acp`, streaming `ProviderEvent`s into `events_tx`.
 pub async fn run_acp_step(
     client: &Client,
@@ -742,7 +697,7 @@ pub async fn run_acp_step(
     let started = Instant::now();
     let account = Account::stage_async(&input.credential)
         .await
-        .map_err(retryable_transport_error)?;
+        .map_err(|msg| classify_acp_setup_error("Antigravity CLI", msg))?;
     let shared;
     let mut held;
     let mut throwaway = None;
@@ -884,13 +839,13 @@ async fn run_step(
     if !resumed {
         attach(client, account, input, message_ids, slot)
             .await
-            .map_err(retryable_transport_error)?;
+            .map_err(|msg| classify_acp_setup_error("Antigravity CLI", msg))?;
     }
     let conversation = slot.as_mut().expect("conversation attached");
     if !resumed {
         configure_session(conversation, &input.model, input.effort.as_deref())
             .await
-            .map_err(retryable_transport_error)?;
+            .map_err(|msg| classify_acp_setup_error("Antigravity CLI", msg))?;
         // A new session gets the system prompt and the whole transcript; a
         // live one only what Slim added since (without re-echoing the reply
         // `agy` already generated and stored in its native ACP history).
@@ -905,7 +860,7 @@ async fn run_step(
         let text = format_transcript(delta);
         let delta_images: Vec<(String, String)> = delta
             .iter()
-            .flat_map(|m| extract_message_images(m.as_ref()))
+            .flat_map(|m| crate::provider::acp::extract_message_images(m.as_ref()))
             .collect();
         conversation.last_completed_cleanly = false;
         conversation.prompt_steps = 1;
@@ -948,37 +903,19 @@ async fn run_step(
         elapsed_ms: elapsed_ms(started),
     });
 
-    let mut cancel = CancelOnDrop {
-        server: Arc::clone(&conversation.server),
-        session_id: conversation.session_id.clone(),
-        armed: true,
-    };
+    let cancel_server = Arc::clone(&conversation.server);
+    let cancel_session_id = conversation.session_id.clone();
+    let mut cancel = CancelOnDrop::new(move || {
+        cancel_server.notify("session/cancel", json!({ "sessionId": cancel_session_id }));
+    });
     let result = drive_turn(conversation, events_tx, started, resumed).await;
-    cancel.armed = false;
+    cancel.disarm();
     if result.is_ok() && conversation.prompt.is_none() {
         conversation.last_completed_cleanly = true;
         conversation.prompt_steps = 0;
         conversation.prompt_usage_updates = 0;
     }
     result
-}
-
-/// Tells `agy` to stop generating when the runtime drops a step mid-turn
-/// (the user interrupted): the next step then finds the prompt settled
-/// instead of a turn still running.
-struct CancelOnDrop {
-    server: Arc<AgyServer>,
-    session_id: String,
-    armed: bool,
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if self.armed {
-            self.server
-                .notify("session/cancel", json!({ "sessionId": self.session_id }));
-        }
-    }
 }
 
 pub(crate) fn extract_announced_tool_call_id(update: &Value) -> Option<String> {
@@ -1063,6 +1000,7 @@ async fn drive_turn(
     resumed: bool,
 ) -> Result<bool, ProviderError> {
     let serial_flag = conversation.server.serial_dispatch_flag();
+    let stderr_tail = conversation.server.stderr_tail();
     let cumulative_usage = conversation.prompt_steps > 1;
     let Conversation {
         streams,
@@ -1081,6 +1019,7 @@ async fn drive_turn(
         cumulative_usage,
         prompt_usage_updates,
         Some(serial_flag),
+        Some(stderr_tail),
     )
     .await
 }
@@ -1105,10 +1044,12 @@ async fn drive_turn_streams(
         resumed,
         &mut usage_updates,
         None,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_turn_streams_with_serial(
     streams: &mut SessionStreams,
     prompt: &mut Option<oneshot::Receiver<RpcResult>>,
@@ -1119,6 +1060,7 @@ async fn drive_turn_streams_with_serial(
     cumulative_usage: bool,
     prompt_usage_updates: &mut u32,
     serial_flag: Option<&AtomicBool>,
+    stderr_tail: Option<&Mutex<String>>,
 ) -> Result<bool, ProviderError> {
     let Some(response) = prompt.as_mut() else {
         return Err(transport_error(
@@ -1155,9 +1097,14 @@ async fn drive_turn_streams_with_serial(
         };
         // The process exited: its routes and pending responses are gone.
         let Some(event) = event else {
+            let base = "Antigravity CLI subprocess exited unexpectedly".to_owned();
+            let message = match stderr_tail {
+                Some(tail) => append_stderr_tail(base, tail),
+                None => base,
+            };
             return Err(ProviderError::Transport {
                 safe_to_retry: !output.emitted_any,
-                message: "Antigravity CLI subprocess exited unexpectedly".into(),
+                message,
             });
         };
 
@@ -1394,31 +1341,24 @@ impl TurnOutput<'_> {
         if let Some(exec_err) = executor_notice_error(&self.leading_text) {
             return Err(exec_err);
         }
-        // Slim cancels by dropping the step, so nobody is left to read a
-        // cancelled outcome: here it means `agy` gave the turn up by itself.
-        if result.get("stopReason").and_then(Value::as_str) == Some("cancelled") {
-            return Err(ProviderError::Transport {
-                safe_to_retry: !self.emitted_any,
-                message: "Antigravity CLI cancelled the turn".into(),
-            });
-        }
+        let stop_reason = map_acp_stop_reason("Antigravity CLI", &result)?;
         if let Some((breakdown, input_tokens, output_tokens)) = extract_prompt_usage(&result) {
             if self.cumulative_usage {
                 let _ = self
                     .events
                     .send(ProviderEvent::CumulativeUsage { usage: breakdown });
             } else {
-            let _ = self
-                .events
-                .send(ProviderEvent::UsageBreakdown { usage: breakdown });
-            let _ = self.events.send(ProviderEvent::Usage {
-                input_tokens,
-                output_tokens,
-            });
-        }
+                let _ = self
+                    .events
+                    .send(ProviderEvent::UsageBreakdown { usage: breakdown });
+                let _ = self.events.send(ProviderEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                });
+            }
         }
         let _ = self.events.send(ProviderEvent::Stopped {
-            reason: "stop".into(),
+            reason: stop_reason,
         });
         Ok(self.emitted_any)
     }
@@ -1589,9 +1529,12 @@ async fn configure_session(
             conversation.configured_effort = Some(current_effort);
         }
         conversation.configured_model = Some(agy_model);
-        if let Ok(effort_resp) = effort_res {
-            let applied = extract_config_current_value(&effort_resp, "thought_level")
-                .unwrap_or_else(|| eff.to_owned());
+        let effort_resp = effort_res
+            .map_err(|err| format!("Antigravity CLI failed to set thought_level '{eff}': {err}"))?;
+        if let Some(updated) = extract_config_option_values(&effort_resp, "model") {
+            conversation.advertised_models = Some(updated);
+        }
+        if let Some(applied) = extract_config_current_value(&effort_resp, "thought_level") {
             conversation.configured_effort = Some(applied);
         }
         return Ok(());
@@ -1618,8 +1561,8 @@ async fn configure_session(
     }
     if agy_model == model_id {
         if let Some(eff) = effort {
-            if conversation.configured_effort.as_deref() != Some(eff)
-                && conversation
+            if conversation.configured_effort.as_deref() != Some(eff) {
+                let effort_resp = conversation
                     .server
                     .rpc(
                         "session/set_config_option",
@@ -1630,9 +1573,15 @@ async fn configure_session(
                         }),
                     )
                     .await
-                    .is_ok()
-            {
-                conversation.configured_effort = Some(eff.to_owned());
+                    .map_err(|err| {
+                        format!("Antigravity CLI failed to set thought_level '{eff}': {err}")
+                    })?;
+                if let Some(updated) = extract_config_option_values(&effort_resp, "model") {
+                    conversation.advertised_models = Some(updated);
+                }
+                if let Some(applied) = extract_config_current_value(&effort_resp, "thought_level") {
+                    conversation.configured_effort = Some(applied);
+                }
             }
         }
     }
@@ -1667,23 +1616,24 @@ pub fn agy_model_value(
     model_id.to_owned()
 }
 
-fn quota_error_429(text: &str) -> ProviderError {
-    ProviderError::Http {
-        status: 429,
-        retry_after: None,
-        message: format!("Antigravity CLI quota exhausted: {}", text.trim()),
-    }
+fn quota_error(text: &str) -> ProviderError {
+    ProviderError::quota_exhausted(
+        Some(429),
+        format!("Antigravity CLI quota exhausted: {}", text.trim()),
+    )
 }
 
 fn quota_error_from_rpc(message: &str) -> Option<ProviderError> {
+    let lower = message.to_ascii_lowercase();
     (message.contains("RESOURCE_EXHAUSTED")
-        || message.contains("code 429")
-        || message.contains("Quota reached")
-        || message.contains("quota reached"))
-    .then(|| quota_error_429(message))
+        || lower.contains("code 429")
+        || lower.contains("quota reached")
+        || lower.contains("exhausted your capacity"))
+    .then(|| quota_error(message))
 }
 
 pub fn quota_notice_error(text: &str) -> Option<ProviderError> {
+    let mut matching_lines = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1707,10 +1657,14 @@ pub fn quota_notice_error(text: &str) -> Option<ProviderError> {
             || (trimmed.len() <= 200
                 && (trimmed.starts_with("RESOURCE_EXHAUSTED") || trimmed.starts_with("code 429")))
         {
-            return Some(quota_error_429(text));
+            matching_lines.push(trimmed);
         }
     }
-    None
+    if matching_lines.is_empty() {
+        None
+    } else {
+        Some(quota_error(&matching_lines.join("\n")))
+    }
 }
 
 /// Detects `agy` agent-executor / content-safety error banners streamed as
@@ -1731,31 +1685,6 @@ pub fn executor_notice_error(leading_text: &str) -> Option<ProviderError> {
     is_executor_error.then(|| ProviderError::Remote {
         message: format!("Antigravity CLI executor error: {}", trimmed.trim()),
     })
-}
-
-pub(crate) fn extract_config_option_values(
-    payload: &Value,
-    config_id: &str,
-) -> Option<Vec<String>> {
-    let options = payload.get("configOptions")?.as_array()?;
-    let opt = options
-        .iter()
-        .find(|o| o.get("id").and_then(Value::as_str) == Some(config_id))?;
-    let mut values = Vec::new();
-    if let Some(arr) = opt.get("options").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(v) = item.get("value").and_then(Value::as_str) {
-                values.push(v.to_owned());
-            } else if let Some(group) = item.get("options").and_then(Value::as_array) {
-                for sub in group {
-                    if let Some(v) = sub.get("value").and_then(Value::as_str) {
-                        values.push(v.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    (!values.is_empty()).then_some(values)
 }
 
 fn collapse_advertised_models(advertised: &[String]) -> Vec<AntigravityCatalogEntry> {
@@ -1841,43 +1770,6 @@ const MAX_TRANSCRIPT_BYTES: usize = 100 * 1024;
 /// Cap for historical `[tool ...]` outputs when rebuilding a transcript after a
 /// process restart or session resume.
 const MAX_OLD_TOOL_OUTPUT_BYTES: usize = 1_500;
-
-fn trailing_tool_messages<T: Borrow<Value>>(messages: &[T]) -> impl Iterator<Item = &Value> {
-    messages
-        .iter()
-        .map(Borrow::borrow)
-        .rev()
-        .take_while(|m| {
-            matches!(
-                m.get("role").and_then(Value::as_str),
-                Some("tool" | "developer")
-            )
-        })
-        .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
-}
-
-fn collect_trailing_developer_notes(
-    messages: &[Arc<Value>],
-    already_delivered: usize,
-) -> Vec<String> {
-    let mut notes = Vec::new();
-    for (idx, msg) in messages.iter().enumerate().rev() {
-        let role = msg.get("role").and_then(Value::as_str);
-        if !matches!(role, Some("tool" | "developer")) {
-            break;
-        }
-        if idx >= already_delivered && role == Some("developer") {
-            if let Some(text) = msg.get("content").and_then(Value::as_str) {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    notes.push(trimmed.to_owned());
-                }
-            }
-        }
-    }
-    notes.reverse();
-    notes
-}
 
 fn truncate_utf8_middle(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
@@ -1991,20 +1883,6 @@ pub(crate) fn format_transcript<T: Borrow<Value>>(messages: &[T]) -> String {
     out
 }
 
-pub(crate) fn extract_message_images(msg: &Value) -> Vec<(String, String)> {
-    let Some(items) = msg.get("images").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|item| {
-            let media_type = item.get("media_type").and_then(Value::as_str)?;
-            let data = item.get("data").and_then(Value::as_str)?;
-            Some((media_type.to_owned(), data.to_owned()))
-        })
-        .collect()
-}
-
 pub(crate) fn build_prompt_blocks(pending_system: Option<String>, prompt_text: &str) -> Vec<Value> {
     let mut blocks = Vec::with_capacity(2);
     if let Some(sys) = pending_system {
@@ -2033,35 +1911,16 @@ pub(crate) fn build_prompt_blocks_with_images(
     blocks
 }
 
-pub(crate) fn extract_config_current_value(payload: &Value, config_id: &str) -> Option<String> {
-    let options = payload.get("configOptions")?.as_array()?;
-    let opt = options
-        .iter()
-        .find(|o| o.get("id").and_then(Value::as_str) == Some(config_id))?;
-    opt.get("currentValue")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
 /// Starts the account's `agy acp` process in the background while the user
 /// opens a session or types, taking the cold start (about 1.8s) out of the
-/// first turn. Keeps a pre-opened, model-configured ACP session ready: under
-/// `session_key` when provided, or as a warm spare per `(account_key, cwd)`
-/// for the first unkeyed/new session to claim.
-pub fn prewarm_antigravity_host(
-    cred: AgyCredential,
-    cwd: PathBuf,
-    session_key: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
-) {
-    prewarm_antigravity_host_with_tools(cred, cwd, session_key, model, effort, Vec::new());
+/// first turn. Keeps a pre-opened, model-configured ACP session ready with
+/// `tools` pre-advertised so Turn 1 hits an exact `tools_key` match with zero
+/// `notifications/tools/list_changed` round-trip.
+fn prewarm_cooldowns() -> &'static PrewarmCooldownMap {
+    static PREWARMING: OnceLock<PrewarmCooldownMap> = OnceLock::new();
+    PREWARMING.get_or_init(|| PrewarmCooldownMap::new(PREWARM_COOLDOWN))
 }
 
-/// Same as [`prewarm_antigravity_host`], pre-advertising `tools` on the spawned
-/// `agy acp` process so Turn 1 hits an exact `tools_key` match with zero
-/// `notifications/tools/list_changed` round-trip.
 pub fn prewarm_antigravity_host_with_tools(
     cred: AgyCredential,
     cwd: PathBuf,
@@ -2070,7 +1929,6 @@ pub fn prewarm_antigravity_host_with_tools(
     effort: Option<String>,
     tools: Vec<McpToolDefinition>,
 ) {
-    static PREWARMING: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -2089,26 +1947,19 @@ pub fn prewarm_antigravity_host_with_tools(
         model.as_deref().unwrap_or(""),
         effort.as_deref().unwrap_or("")
     );
-    let now = Instant::now();
-    {
-        let mut map = lock(PREWARMING.get_or_init(Mutex::default));
-        if map.len() > 128 {
-            map.retain(|_, last| now.saturating_duration_since(*last) < PREWARM_COOLDOWN);
-        }
-        if map
-            .get(&cooldown_key)
-            .is_some_and(|last| now.saturating_duration_since(*last) < PREWARM_COOLDOWN)
-        {
-            return;
-        }
-        map.insert(cooldown_key, now);
+    if !prewarm_cooldowns().try_claim(cooldown_key.clone()) {
+        return;
     }
     let Ok(client) =
         crate::provider::shared_http_client(crate::provider::PRODUCTION_CONNECT_TIMEOUT)
     else {
+        prewarm_cooldowns().release(&cooldown_key);
         return;
     };
     handle.spawn(async move {
+        let mut release_on_failure = CancelOnDrop::new(|| {
+            prewarm_cooldowns().release(&cooldown_key);
+        });
         let Ok(account) = Account::stage_async(&cred).await else {
             return;
         };
@@ -2128,6 +1979,7 @@ pub fn prewarm_antigravity_host_with_tools(
         }
         if let Some(conv) = held.as_mut() {
             if !conv.delivered.is_empty() {
+                release_on_failure.disarm();
                 return;
             }
             if conv.server.is_alive()
@@ -2153,6 +2005,7 @@ pub fn prewarm_antigravity_host_with_tools(
                     let _ = configure_session(conv, model_id, effort.as_deref()).await;
                 }
                 conv.last_used = Instant::now();
+                release_on_failure.disarm();
                 return;
             }
         }
@@ -2202,6 +2055,7 @@ pub fn prewarm_antigravity_host_with_tools(
             let _ = configure_session(&mut conversation, model_id, effort.as_deref()).await;
         }
         *held = Some(conversation);
+        release_on_failure.disarm();
     });
 }
 
@@ -2313,21 +2167,13 @@ pub(crate) fn tools_fingerprint(tools: &[McpToolDefinition]) -> String {
         }
         s.push('\n');
     }
-    format!("{:016x}", fnv1a(s.as_bytes()))
-}
-
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    format!("{:016x}", crate::provider::fnv1a64(s.as_bytes()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::acp::trailing_tool_messages;
 
     fn history() -> Vec<Value> {
         vec![
@@ -2459,7 +2305,15 @@ while IFS= read -r line; do
       ;;
     *'"method":"session/set_config_option"'*)
       id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      case "$line" in
+        *'"configId":"thought_level"'*)
+          val=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[{{"id":"thought_level","currentValue":"%s","options":[{{"value":"low"}},{{"value":"medium"}},{{"value":"high"}}]}}]}}}}\n' "$id" "$val"
+          ;;
+        *)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[{{"id":"model","currentValue":"gemini-4-carbon","options":[{{"value":"default-model"}},{{"value":"gemini-4-carbon"}}]}}]}}}}\n' "$id"
+          ;;
+      esac
       printf 'session/set_config_option\n' >> "{log}"
       ;;
     *'"method":"session/close"'*)
@@ -2975,9 +2829,221 @@ done
             "When calling the API, handle HTTP code 429 and RESOURCE_EXHAUSTED with exponential backoff."
         )
         .is_none());
-        assert!(quota_notice_error("⚠ API error: RESOURCE_EXHAUSTED (code 429)").is_some());
+        let notice = quota_notice_error("normal line before\n⚠ API error: RESOURCE_EXHAUSTED (code 429)\nnormal line after")
+            .expect("quota notice");
+        assert!(
+            matches!(
+                &notice,
+                ProviderError::Api { metadata, message }
+                    if metadata.status == Some(429)
+                        && metadata.code.as_deref() == Some("quota_exceeded")
+                        && !message.contains("normal line before")
+                        && !message.contains("normal line after")
+                        && message.contains("RESOURCE_EXHAUSTED")
+            ),
+            "expected permanent quota_exceeded with only offending line, got: {notice:?}"
+        );
+        assert!(!notice.is_recoverable_for_retry());
         assert!(quota_notice_error("Quota reached for Gemini 3. Reset in 1h.").is_some());
-        assert!(quota_error_from_rpc("server rejected: RESOURCE_EXHAUSTED").is_some());
+        let rpc_err = quota_error_from_rpc("server rejected: RESOURCE_EXHAUSTED")
+            .expect("RESOURCE_EXHAUSTED rpc error");
+        assert!(!rpc_err.is_recoverable_for_retry());
+        let capacity_err = quota_error_from_rpc("You have exhausted your capacity on this model.")
+            .expect("capacity rpc error");
+        assert!(matches!(
+            &capacity_err,
+            ProviderError::Api { ref metadata, .. } if metadata.code.as_deref() == Some("quota_exceeded")
+        ));
+        assert!(!capacity_err.is_recoverable_for_retry());
+    }
+
+    #[test]
+    fn turn_output_finish_maps_stop_reasons() {
+        for (raw, expected) in [
+            ("end_turn", "stop"),
+            ("stop", "stop"),
+            ("tool_use", "tool_use"),
+            ("max_tokens", "max_tokens"),
+            ("length", "max_tokens"),
+            ("refusal", "refusal"),
+            ("content_filter", "content_filter"),
+            ("safety", "content_filter"),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let out = TurnOutput {
+                events: &tx,
+                emitted_any: true,
+                in_reasoning: false,
+                text_tail: String::new(),
+                leading_text: String::new(),
+                cumulative_usage: false,
+            };
+            out.finish(Ok(json!({ "stopReason": raw }))).unwrap();
+            assert_eq!(
+                rx.try_recv().ok(),
+                Some(ProviderEvent::Stopped {
+                    reason: expected.into(),
+                }),
+                "raw stopReason={raw}"
+            );
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancelled = TurnOutput {
+            events: &tx,
+            emitted_any: false,
+            in_reasoning: false,
+            text_tail: String::new(),
+            leading_text: String::new(),
+            cumulative_usage: false,
+        }
+        .finish(Ok(json!({ "stopReason": "cancelled" })))
+        .unwrap_err();
+        assert!(matches!(cancelled, ProviderError::Cancelled));
+
+        let unknown = TurnOutput {
+            events: &tx,
+            emitted_any: false,
+            in_reasoning: false,
+            text_tail: String::new(),
+            leading_text: String::new(),
+            cumulative_usage: false,
+        }
+        .finish(Ok(json!({ "stopReason": "mystery_reason" })))
+        .unwrap_err();
+        assert!(matches!(unknown, ProviderError::InvalidResponse { .. }));
+
+        let missing = TurnOutput {
+            events: &tx,
+            emitted_any: false,
+            in_reasoning: false,
+            text_tail: String::new(),
+            leading_text: String::new(),
+            cumulative_usage: false,
+        }
+        .finish(Ok(json!({})))
+        .unwrap_err();
+        assert!(matches!(missing, ProviderError::InvalidResponse { .. }));
+    }
+
+    #[test]
+    fn classify_acp_setup_error_separates_permanent_auth_quota_and_transient() {
+        let auth = classify_acp_setup_error("Antigravity CLI", "Authentication required".into());
+        assert!(matches!(auth, ProviderError::Http { status: 401, .. }));
+
+        let quota = classify_acp_setup_error(
+            "Antigravity CLI",
+            "You have exhausted your capacity".into(),
+        );
+        assert!(matches!(
+            quota,
+            ProviderError::Api { ref metadata, .. } if metadata.code.as_deref() == Some("quota_exceeded")
+        ));
+        assert!(!quota.is_recoverable_for_retry());
+
+        for msg in [
+            "SLIM_AGY_PATH points to a missing or non-executable binary: /bad",
+            "Antigravity CLI requires `nc` (netcat) on PATH for the MCP tool bridge",
+            "Antigravity CLI SHA-512 verification failed",
+            "Antigravity CLI has no release for freebsd/riscv64",
+            "unknown model 'bogus-model'",
+        ] {
+            let err = classify_acp_setup_error("Antigravity CLI", msg.into());
+            assert!(
+                !err.is_recoverable_for_retry(),
+                "expected non-retryable for '{msg}', got {err:?}"
+            );
+        }
+
+        for msg in [
+            "agy acp exited during `initialize`",
+            "agy acp `session/new` timed out",
+            "connection refused",
+        ] {
+            let err = classify_acp_setup_error("Antigravity CLI", msg.into());
+            assert!(
+                err.is_recoverable_for_retry(),
+                "expected retryable for '{msg}', got {err:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configure_session_does_not_update_effort_on_rpc_error_or_missing_current_value() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nc_available = std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).any(|d| d.join("nc").is_file()))
+            .unwrap_or_else(|| Path::new("/usr/bin/nc").is_file());
+        if !nc_available {
+            return;
+        }
+        let unique = format!(
+            "slim-agy-cfg-effort-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let tmp = std::env::temp_dir().join(&unique);
+        let gemini_dir = tmp.join("gemini");
+        let work_dir = tmp.join("work");
+        std::fs::create_dir_all(&gemini_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let mock_bin = tmp.join("mock-agy.sh");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"cfg-1","configOptions":[{"id":"model","currentValue":"gemini-4-carbon","options":[{"value":"gemini-4-carbon"}]},{"id":"thought_level","currentValue":"medium","options":[{"value":"low"},{"value":"medium"},{"value":"high"}]}]}}\n' "$id"
+      ;;
+    *'"value":"high"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"effort rejected"}}\n' "$id"
+      ;;
+    *'"value":"low"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&mock_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_bin, perms).unwrap();
+
+        let server = AgyServer::spawn(
+            &mock_bin,
+            &gemini_dir,
+            &work_dir,
+            format!("acct-{unique}"),
+            "v1".into(),
+            Vec::new(),
+            tools_fingerprint(&[]),
+        )
+        .await
+        .unwrap();
+        let mut conv = Conversation::open(server, &work_dir).await.unwrap();
+        assert_eq!(conv.configured_effort.as_deref(), Some("medium"));
+
+        // Rejected RPC returns Err and keeps previous confirmed effort.
+        assert!(configure_session(&mut conv, "gemini-4-carbon", Some("high"))
+            .await
+            .is_err());
+        assert_eq!(conv.configured_effort.as_deref(), Some("medium"));
+
+        // Ok response without confirmed currentValue leaves previous effort intact.
+        configure_session(&mut conv, "gemini-4-carbon", Some("low"))
+            .await
+            .unwrap();
+        assert_eq!(conv.configured_effort.as_deref(), Some("medium"));
+
+        drop(conv);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -7,10 +7,13 @@ use slim_core::provider::{
 use slim_core::runtime::CancellationToken;
 use slim_core::ProviderMessage;
 
-use crate::auth::{resolve_provider_credential_scoped, ProviderCredential};
+use crate::auth::{
+    agy_credential_json, oauth_provider_for_kind, qoder_local_credential, resolve_codex_account_id,
+    resolve_provider_credential_scoped, zen_public_credential,
+};
 use crate::bound_adapter::{AdapterBuildSpec, BoundProviderAdapter};
 use crate::headless::devin_entry;
-use crate::oauth::{codex_account_id, OAuthProvider, OAuthService};
+use crate::oauth::OAuthService;
 use crate::tui::shared_tui_runtime;
 
 const DEFAULT_MICRO_SYSTEM_PROMPT: &str = "Answer concisely with only the requested output.";
@@ -44,11 +47,7 @@ pub async fn resolve_fast_provider_auth_async(
 ) -> Result<ResolvedFastAuth, String> {
     let cred = match resolve_provider_credential_scoped(provider, ignore_generic_slim_api_key) {
         Ok(Some(c)) => c,
-        Ok(None) if provider == ProviderKind::OpenCodeZen => ProviderCredential {
-            access: slim_core::provider::OPENCODE_ZEN_PUBLIC_KEY.into(),
-            account_id: None,
-            oauth: false,
-        },
+        Ok(None) if provider == ProviderKind::OpenCodeZen => zen_public_credential(),
         Ok(None) if provider == ProviderKind::QoderCli => {
             let logged_in =
                 tokio::task::spawn_blocking(slim_core::provider::probe_qoder_cli_status_cached)
@@ -57,28 +56,27 @@ pub async fn resolve_fast_provider_auth_async(
                     .and_then(Result::ok)
                     .is_some_and(|status| status.logged_in);
             if logged_in {
-                ProviderCredential {
-                    access: slim_core::provider::QODER_LOCAL_CLI_SENTINEL.into(),
-                    account_id: None,
-                    oauth: false,
-                }
+                qoder_local_credential()
             } else {
-                return Err("Qoder CLI não autenticado (execute `qodercli login` ou defina QODER_PERSONAL_ACCESS_TOKEN)".into());
+                return Err("Qoder CLI is not authenticated (run `qodercli login` or set QODER_PERSONAL_ACCESS_TOKEN)".into());
             }
         }
-        Ok(None) => return Err("nenhuma credencial encontrada para o provedor escolhido".into()),
-        Err(e) => return Err(format!("não consegui ler o login do provedor: {e}")),
+        Ok(None)
+            if provider == ProviderKind::GoogleVertex
+                && slim_core::provider::has_vertex_adc_config() =>
+        {
+            crate::auth::vertex_adc_credential()
+        }
+        Ok(None) => return Err("no credential found for the selected provider".into()),
+        Err(e) => return Err(format!("could not read provider login: {e}")),
     };
 
     if !cred.oauth {
         let access = cred.access;
         let account_id = match provider {
-            ProviderKind::OpenAiCodex => cred
-                .account_id
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-                .or_else(|| codex_account_id(&access).ok()),
+            ProviderKind::OpenAiCodex => {
+                resolve_codex_account_id(cred.account_id.as_deref(), &access)
+            }
             _ => None,
         };
         return Ok(ResolvedFastAuth {
@@ -88,41 +86,27 @@ pub async fn resolve_fast_provider_auth_async(
         });
     }
 
-    let oauth_provider = match provider {
-        ProviderKind::Anthropic => OAuthProvider::Anthropic,
-        ProviderKind::OpenAiCodex => OAuthProvider::OpenAiCodex,
-        ProviderKind::Xai => OAuthProvider::Xai,
-        ProviderKind::AntigravityCli => OAuthProvider::AntigravityCli,
-        _ => return Err("login OAuth não disponível para este provedor".into()),
-    };
+    let oauth_provider = oauth_provider_for_kind(provider)
+        .ok_or_else(|| "OAuth login is not available for this provider".to_owned())?;
 
     let service = OAuthService::production().map_err(|e| e.to_string())?;
     let stored = service
         .credential(oauth_provider)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "login OAuth ausente no arquivo de credenciais".to_string())?;
+        .ok_or_else(|| "OAuth login is missing from the auth store".to_string())?;
     let fresh = service
-        .fresh_credential(oauth_provider, stored)
+        .fresh_credential_no_background_refresh(oauth_provider, stored)
         .await
-        .map_err(|e| format!("não consegui renovar o login: {e}"))?;
+        .map_err(|e| format!("could not refresh login: {e}"))?;
     let access = if provider == ProviderKind::AntigravityCli {
-        serde_json::to_string(&slim_core::provider::AgyCredential {
-            access: fresh.credential.access,
-            refresh: fresh.credential.refresh,
-            expires_ms: fresh.credential.expires,
-            email: fresh.credential.account_id.clone(),
-            account_id: fresh.credential.account_id.clone(),
-        })
-        .unwrap_or_default()
+        agy_credential_json(&fresh.credential)
     } else {
         fresh.credential.access
     };
     let account_id = match provider {
-        ProviderKind::OpenAiCodex => fresh
-            .credential
-            .account_id
-            .filter(|id| !id.is_empty())
-            .or_else(|| codex_account_id(&access).ok()),
+        ProviderKind::OpenAiCodex => {
+            resolve_codex_account_id(fresh.credential.account_id.as_deref(), &access)
+        }
         _ => None,
     };
     Ok(ResolvedFastAuth {
@@ -239,6 +223,7 @@ pub(crate) fn fast_micro_reasoning_effort(
         }),
         ProviderKind::AntigravityCli => Some("low"),
         ProviderKind::QoderCli => Some("low"),
+        ProviderKind::GoogleVertex => Some("low"),
     }
 }
 

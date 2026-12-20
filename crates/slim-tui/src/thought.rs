@@ -105,8 +105,12 @@ fn display_lines(safe: &str) -> impl Iterator<Item = (Cow<'_, str>, bool)> {
 fn headline(window: &str, truncated: bool) -> Option<String> {
     let mut fenced = false;
     let mut title = None;
+    let mut title_end_byte = 0usize;
+    let mut offset_byte = 0usize;
     let mut sentences: Vec<&str> = Vec::with_capacity(HEADLINE_CANDIDATES);
     for (index, raw) in window.split_inclusive('\n').enumerate() {
+        let line_end_byte = offset_byte + raw.len();
+        offset_byte = line_end_byte;
         // A window that starts mid-thought starts mid-sentence.
         let partial = truncated && index == 0;
         let closed = raw.ends_with('\n');
@@ -120,6 +124,7 @@ fn headline(window: &str, truncated: bool) -> Option<String> {
         }
         if let Some(text) = title_text(line).filter(|_| !partial) {
             title = Some(text);
+            title_end_byte = line_end_byte;
             continue;
         }
         for sentence in finished_sentences(line, closed)
@@ -132,13 +137,22 @@ fn headline(window: &str, truncated: bool) -> Option<String> {
             sentences.push(sentence);
         }
     }
-    if let Some(title) = title {
-        return Some(title.replace("**", ""));
-    }
-    sentences
+    let latest_sentence = sentences
         .iter()
         .rev()
-        .find_map(|sentence| clean_sentence(sentence))
+        .find_map(|sentence| clean_sentence(sentence));
+    if let Some(title) = title {
+        let clean_title = title.replace("**", "");
+        let trailing = window.len().saturating_sub(title_end_byte);
+        if trailing <= 400 {
+            return Some(clean_title);
+        }
+        if let Some(sentence) = latest_sentence {
+            return Some(format!("{clean_title} · {sentence}"));
+        }
+        return Some(clean_title);
+    }
+    latest_sentence
 }
 
 /// Sentences of `line` that are complete: each one closed by `.`, `!`, `?` or
@@ -151,6 +165,14 @@ fn finished_sentences(line: &str, closed: bool) -> Vec<&str> {
         if matches!(character, '.' | '!' | '?' | '…')
             && chars.peek().is_some_and(|(_, next)| next.is_whitespace())
         {
+            if character == '.' {
+                let before = &line[start..index];
+                let prev_char = before.chars().last();
+                let abbrev = before.ends_with("e.g") || before.ends_with("i.e");
+                if prev_char.is_some_and(|ch| ch.is_ascii_digit()) || abbrev {
+                    continue;
+                }
+            }
             let end = index + character.len_utf8();
             sentences.push(&line[start..end]);
             start = end;
@@ -269,7 +291,7 @@ pub(crate) fn fit(text: &str, cells: usize) -> String {
 fn tail(window: &str, truncated: bool, cells: usize) -> String {
     let folded = window
         .split_whitespace()
-        .map(|word| word.trim_matches('*'))
+        .map(|word| word.replace("**", ""))
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ");

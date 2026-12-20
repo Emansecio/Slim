@@ -4,12 +4,10 @@ use std::sync::Arc;
 use slim_core::OperatingMode;
 
 use crate::api::{
-    BlockId, ClinePassCatalogSource, CodexCatalogSource, CommandCodeCatalogSource,
-    ContentRequestId, DevinCatalogSource, InteractionRequestId, LoginProvider, ModelAlias,
-    OpenCodeCatalogSource, OpenCodeModelView, OpenDesignCatalogSource, PromptAdmission,
-    PromptGeneration, PromptId, PromptOrigin, ReasoningEffort, SensitiveText, SessionId,
-    ToolBatchId, ToolCallId, TranscriptMessage, TranscriptRole, UiCommand, UiEvent,
-    ZenCatalogSource,
+    BlockId, CatalogSource, ContentRequestId, InteractionRequestId, LoginProvider, ModelAlias,
+    OpenCodeModelView, PromptAdmission, PromptGeneration, PromptId, PromptOrigin, ReasoningEffort,
+    SensitiveText, SessionId, ToolBatchId, ToolCallId, TranscriptMessage, TranscriptRole,
+    UiCommand, UiEvent,
 };
 use crate::block::{
     Block, BlockKind, BlockLifecycle, FoldState, InteractionRequestKind, InteractionRequestState,
@@ -115,6 +113,60 @@ fn default_devin_models() -> Vec<OpenCodeModelView> {
             .iter()
             .filter_map(|level| ReasoningEffort::parse(level))
             .collect(),
+            accepts_images: m.accepts_images,
+        })
+        .collect()
+}
+
+fn default_antigravity_models() -> Vec<OpenCodeModelView> {
+    slim_core::provider::antigravity_models()
+        .iter()
+        .map(|m| OpenCodeModelView {
+            id: m.id.to_owned(),
+            name: m.display_name.to_owned(),
+            context_window_tokens: m.context_window,
+            max_output_tokens: u64::from(m.max_output_tokens),
+            reasoning_levels: m
+                .reasoning_levels
+                .iter()
+                .filter_map(|level| ReasoningEffort::parse(level))
+                .collect(),
+            accepts_images: true,
+        })
+        .collect()
+}
+
+fn default_qoder_models() -> Vec<OpenCodeModelView> {
+    slim_core::provider::qoder_models()
+        .iter()
+        .map(|m| OpenCodeModelView {
+            id: m.id.to_owned(),
+            name: m.display_name.to_owned(),
+            context_window_tokens: m.context_window,
+            max_output_tokens: u64::from(m.max_output_tokens),
+            reasoning_levels: m
+                .reasoning_levels
+                .iter()
+                .filter_map(|level| ReasoningEffort::parse(level))
+                .collect(),
+            accepts_images: true,
+        })
+        .collect()
+}
+
+fn default_vertex_models() -> Vec<OpenCodeModelView> {
+    slim_core::provider::vertex_models()
+        .iter()
+        .map(|m| OpenCodeModelView {
+            id: m.id.to_owned(),
+            name: m.name.to_owned(),
+            context_window_tokens: m.context_window,
+            max_output_tokens: u64::from(m.max_output_tokens),
+            reasoning_levels: m
+                .reasoning_levels
+                .iter()
+                .filter_map(|level| ReasoningEffort::parse(level))
+                .collect(),
             accepts_images: m.accepts_images,
         })
         .collect()
@@ -403,6 +455,7 @@ pub enum LoginStage {
     #[default]
     Providers,
     ApiKey(SensitiveText),
+    ManualCode(SensitiveText),
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -427,8 +480,11 @@ impl LoginOverlay {
             6 => LoginProvider::OpenCodeZen,
             7 => LoginProvider::OpenDesign,
             8 => LoginProvider::Devin,
-            // The provider list navigates 0..=8, so this arm is only a clamp.
-            _ => LoginProvider::Devin,
+            9 => LoginProvider::AntigravityCli,
+            10 => LoginProvider::QoderCli,
+            11 => LoginProvider::GoogleVertex,
+            // The provider list navigates 0..=11, so this arm is only a clamp.
+            _ => LoginProvider::GoogleVertex,
         }
     }
 }
@@ -444,7 +500,7 @@ pub struct ModelOverlay {
     /// Collapsed state per group: 0 = OpenAI Codex, 1 = OpenCode Go,
     /// 2 = ClinePass, 3 = Command Code, 4 = OpenCode Zen, 5 = Open Design,
     /// 6 = Devin.
-    pub collapsed: [bool; 7],
+    pub collapsed: [bool; 10],
     /// Edits made in the picker are local until Enter confirms the model.
     pub pending_efforts: Vec<(EffortTarget, ReasoningEffort)>,
     pub pending_fast: bool,
@@ -553,6 +609,12 @@ pub enum ModelRow {
     OpenDesign(usize),
     /// A Devin model, carrying its index into `AppState::devin_models`.
     Devin(usize),
+    /// An Antigravity CLI model, carrying its index into `AppState::antigravity_models`.
+    Antigravity(usize),
+    /// A Qoder CLI model, carrying its index into `AppState::qoder_models`.
+    Qoder(usize),
+    /// A Google Vertex AI model, carrying its index into `AppState::vertex_models`.
+    Vertex(usize),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -566,7 +628,7 @@ pub struct ModelChoice {
     pub accepts_images: Option<bool>,
 }
 
-/// Borrowed view of the six provider catalogs shown in the model overlay.
+/// Borrowed view of the ten provider catalogs shown in the model overlay.
 /// Built by `AppState::model_catalogs`; `groups()` is in group order.
 #[derive(Clone, Copy, Debug)]
 pub struct ModelCatalogs<'a> {
@@ -577,11 +639,14 @@ pub struct ModelCatalogs<'a> {
     pub zen: &'a [OpenCodeModelView],
     pub open_design: &'a [OpenCodeModelView],
     pub devin: &'a [OpenCodeModelView],
+    pub antigravity: &'a [OpenCodeModelView],
+    pub qoder: &'a [OpenCodeModelView],
+    pub vertex: &'a [OpenCodeModelView],
 }
 
 impl<'a> ModelCatalogs<'a> {
-    /// The provider catalogs in overlay group order (groups 0..=6).
-    pub fn groups(&self) -> [&'a [OpenCodeModelView]; 7] {
+    /// The provider catalogs in overlay group order (groups 0..=9).
+    pub fn groups(&self) -> [&'a [OpenCodeModelView]; 10] {
         [
             self.codex,
             self.opencode,
@@ -590,6 +655,9 @@ impl<'a> ModelCatalogs<'a> {
             self.zen,
             self.open_design,
             self.devin,
+            self.antigravity,
+            self.qoder,
+            self.vertex,
         ]
     }
 
@@ -609,6 +677,9 @@ impl ModelRow {
             zen,
             open_design,
             devin,
+            antigravity,
+            qoder,
+            vertex,
         } = *catalogs;
         let catalog_choice = |model: &OpenCodeModelView, target| ModelChoice {
             target,
@@ -643,6 +714,15 @@ impl ModelRow {
             Self::Devin(index) => devin
                 .get(*index)
                 .map(|model| catalog_choice(model, EffortTarget::Devin(model.id.clone()))),
+            Self::Antigravity(index) => antigravity
+                .get(*index)
+                .map(|model| catalog_choice(model, EffortTarget::Antigravity(model.id.clone()))),
+            Self::Qoder(index) => qoder
+                .get(*index)
+                .map(|model| catalog_choice(model, EffortTarget::Qoder(model.id.clone()))),
+            Self::Vertex(index) => vertex
+                .get(*index)
+                .map(|model| catalog_choice(model, EffortTarget::Vertex(model.id.clone()))),
         }
     }
 }
@@ -661,6 +741,9 @@ impl ModelOverlay {
             zen: zen_models,
             open_design: open_design_models,
             devin: devin_models,
+            antigravity: antigravity_models,
+            qoder: qoder_models,
+            vertex: vertex_models,
         } = *catalogs;
         let query = self.filter.to_lowercase();
         let mut out = Vec::new();
@@ -765,6 +848,42 @@ impl ModelOverlay {
                 .collect(),
         );
 
+        // Group 7: Antigravity CLI catalog
+        push_group(
+            &mut out,
+            7,
+            antigravity_models
+                .iter()
+                .enumerate()
+                .filter(|(_, model)| keep(&model.id, &model.name))
+                .map(|(index, _)| ModelRow::Antigravity(index))
+                .collect(),
+        );
+
+        // Group 8: Qoder CLI catalog
+        push_group(
+            &mut out,
+            8,
+            qoder_models
+                .iter()
+                .enumerate()
+                .filter(|(_, model)| keep(&model.id, &model.name))
+                .map(|(index, _)| ModelRow::Qoder(index))
+                .collect(),
+        );
+
+        // Group 9: Google Vertex AI catalog
+        push_group(
+            &mut out,
+            9,
+            vertex_models
+                .iter()
+                .enumerate()
+                .filter(|(_, model)| keep(&model.id, &model.name))
+                .map(|(index, _)| ModelRow::Vertex(index))
+                .collect(),
+        );
+
         out
     }
 
@@ -821,6 +940,9 @@ impl ModelOverlay {
             zen: zen_models,
             open_design: open_design_models,
             devin: devin_models,
+            antigravity: antigravity_models,
+            qoder: qoder_models,
+            vertex: vertex_models,
         } = *catalogs;
         let provider_group = active_provider.and_then(|provider| match provider {
             LoginProvider::OpenAiCodex
@@ -864,6 +986,21 @@ impl ModelOverlay {
             LoginProvider::Devin if devin_models.iter().any(|model| model.id == current_model) => {
                 Some(6)
             }
+            LoginProvider::AntigravityCli
+                if antigravity_models
+                    .iter()
+                    .any(|model| model.id == current_model) =>
+            {
+                Some(7)
+            }
+            LoginProvider::QoderCli if qoder_models.iter().any(|model| model.id == current_model) => {
+                Some(8)
+            }
+            LoginProvider::GoogleVertex
+                if vertex_models.iter().any(|model| model.id == current_model) =>
+            {
+                Some(9)
+            }
             _ => None,
         });
         let active_group = if let Some(group) = provider_group {
@@ -894,6 +1031,15 @@ impl ModelOverlay {
             5
         } else if devin_models.iter().any(|model| model.id == current_model) {
             6
+        } else if antigravity_models
+            .iter()
+            .any(|model| model.id == current_model)
+        {
+            7
+        } else if qoder_models.iter().any(|model| model.id == current_model) {
+            8
+        } else if vertex_models.iter().any(|model| model.id == current_model) {
+            9
         } else {
             active_provider.map_or(0, |provider| match provider {
                 LoginProvider::OpenAiCodex | LoginProvider::Anthropic => 0,
@@ -905,11 +1051,13 @@ impl ModelOverlay {
                 // xAI tem grupo próprio adiado no /models; cai no grupo 0.
                 LoginProvider::Xai => 0,
                 LoginProvider::Devin => 6,
-                LoginProvider::AntigravityCli | LoginProvider::QoderCli => 0,
+                LoginProvider::AntigravityCli => 7,
+                LoginProvider::QoderCli => 8,
+                LoginProvider::GoogleVertex => 9,
             })
         };
         let mut overlay = Self {
-            collapsed: [true; 7],
+            collapsed: [true; 10],
             ..Self::default()
         };
         overlay.collapsed[active_group] = false;
@@ -956,17 +1104,20 @@ pub struct MentionSuggestions {
 /// because speed is a Codex service tier.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EffortTarget {
-    /// Codex catalog model id (`UiCommand::SetModel`).
+    /// Codex catalog model id (`UiCommand::SetModel` with `OpenAiCodex`).
     Codex(String),
-    /// OpenCode Go catalog model (`UiCommand::SetOpenCodeModel`).
+    /// OpenCode Go catalog model (`UiCommand::SetModel` with `OpenCodeGo`).
     OpenCodeGo(String),
-    /// OpenCode Zen catalog model (`UiCommand::SetZenModel`).
+    /// OpenCode Zen catalog model (`UiCommand::SetModel` with `OpenCodeZen`).
     Zen(String),
     ClinePass(String),
     CommandCode(String),
     Xai(String),
     OpenDesign(String),
     Devin(String),
+    Antigravity(String),
+    Qoder(String),
+    Vertex(String),
     Anthropic(String),
 }
 
@@ -981,6 +1132,9 @@ impl EffortTarget {
             Self::Xai(_) => LoginProvider::Xai,
             Self::OpenDesign(_) => LoginProvider::OpenDesign,
             Self::Devin(_) => LoginProvider::Devin,
+            Self::Antigravity(_) => LoginProvider::AntigravityCli,
+            Self::Qoder(_) => LoginProvider::QoderCli,
+            Self::Vertex(_) => LoginProvider::GoogleVertex,
             Self::Anthropic(_) => LoginProvider::Anthropic,
         }
     }
@@ -1078,13 +1232,19 @@ pub struct AppState {
     pub zen_models: Vec<OpenCodeModelView>,
     pub open_design_models: Vec<OpenCodeModelView>,
     pub devin_models: Vec<OpenCodeModelView>,
-    pub codex_catalog_source: Option<CodexCatalogSource>,
-    pub open_code_catalog_source: Option<OpenCodeCatalogSource>,
-    pub cline_pass_catalog_source: Option<ClinePassCatalogSource>,
-    pub command_code_catalog_source: Option<CommandCodeCatalogSource>,
-    pub zen_catalog_source: Option<ZenCatalogSource>,
-    pub open_design_catalog_source: Option<OpenDesignCatalogSource>,
-    pub devin_catalog_source: Option<DevinCatalogSource>,
+    pub antigravity_models: Vec<OpenCodeModelView>,
+    pub qoder_models: Vec<OpenCodeModelView>,
+    pub vertex_models: Vec<OpenCodeModelView>,
+    pub codex_catalog_source: Option<CatalogSource>,
+    pub open_code_catalog_source: Option<CatalogSource>,
+    pub cline_pass_catalog_source: Option<CatalogSource>,
+    pub command_code_catalog_source: Option<CatalogSource>,
+    pub zen_catalog_source: Option<CatalogSource>,
+    pub open_design_catalog_source: Option<CatalogSource>,
+    pub devin_catalog_source: Option<CatalogSource>,
+    pub antigravity_catalog_source: Option<CatalogSource>,
+    pub qoder_catalog_source: Option<CatalogSource>,
+    pub vertex_catalog_source: Option<CatalogSource>,
     /// Bumped whenever a model catalog Vec is replaced; render memos key on it
     /// because catalog swaps can otherwise reuse a stale row list.
     pub catalog_revision: u64,
@@ -1283,6 +1443,9 @@ impl Default for AppState {
             zen_models: default_zen_models(),
             open_design_models: default_open_design_models(),
             devin_models: default_devin_models(),
+            antigravity_models: default_antigravity_models(),
+            qoder_models: default_qoder_models(),
+            vertex_models: default_vertex_models(),
             codex_catalog_source: None,
             open_code_catalog_source: None,
             cline_pass_catalog_source: None,
@@ -1290,6 +1453,9 @@ impl Default for AppState {
             zen_catalog_source: None,
             open_design_catalog_source: None,
             devin_catalog_source: None,
+            antigravity_catalog_source: None,
+            qoder_catalog_source: None,
+            vertex_catalog_source: None,
             catalog_revision: 0,
             skill_names: Vec::new(),
             skills_revision: 0,
@@ -2094,6 +2260,27 @@ impl AppState {
                 if &state.request_id == request_id && state.acknowledgement.is_none())
             })
             .and_then(|(index, block)| block.activate_custom_question_answer().then_some(index));
+        if let Some(index) = changed_index {
+            self.mark_blocks_dirty_from(index);
+            self.revisions.content += 1;
+        }
+        changed_index.is_some()
+    }
+
+    pub(crate) fn deactivate_custom_question_answer(
+        &mut self,
+        request_id: &InteractionRequestId,
+    ) -> bool {
+        let changed_index = self
+            .blocks
+            .iter_mut()
+            .enumerate()
+            .rev()
+            .find(|(_, block)| {
+                matches!(block.kind(), BlockKind::InteractionRequest(state)
+                if &state.request_id == request_id && state.acknowledgement.is_none())
+            })
+            .and_then(|(index, block)| block.deactivate_custom_question_answer().then_some(index));
         if let Some(index) = changed_index {
             self.mark_blocks_dirty_from(index);
             self.revisions.content += 1;
@@ -3046,6 +3233,9 @@ impl AppState {
             zen: &self.zen_models,
             open_design: &self.open_design_models,
             devin: &self.devin_models,
+            antigravity: &self.antigravity_models,
+            qoder: &self.qoder_models,
+            vertex: &self.vertex_models,
         }
     }
 
@@ -3071,6 +3261,9 @@ impl AppState {
             zen: &self.zen_models,
             open_design: &self.open_design_models,
             devin: &self.devin_models,
+            antigravity: &self.antigravity_models,
+            qoder: &self.qoder_models,
+            vertex: &self.vertex_models,
         };
         let Some(overlay) = self.model_overlay.as_mut() else {
             return;
@@ -4041,6 +4234,24 @@ impl AppState {
                     state.devin_catalog_source = Some(source);
                 });
             }
+            UiEvent::AntigravityCatalogLoaded { models, source } => {
+                self.replace_model_catalog(|state| {
+                    state.antigravity_models = models;
+                    state.antigravity_catalog_source = Some(source);
+                });
+            }
+            UiEvent::QoderCatalogLoaded { models, source } => {
+                self.replace_model_catalog(|state| {
+                    state.qoder_models = models;
+                    state.qoder_catalog_source = Some(source);
+                });
+            }
+            UiEvent::VertexCatalogLoaded { models, source } => {
+                self.replace_model_catalog(|state| {
+                    state.vertex_models = models;
+                    state.vertex_catalog_source = Some(source);
+                });
+            }
             UiEvent::ZenCatalogLoaded { models, source } => {
                 self.replace_model_catalog(|state| {
                     state.zen_models = models;
@@ -4123,14 +4334,33 @@ impl AppState {
                 if let Some(overlay) = self.login_overlay.as_mut() {
                     overlay.in_progress = false;
                     overlay.progress = Some(message);
+                    if matches!(overlay.stage, LoginStage::ManualCode(_)) {
+                        overlay.stage = LoginStage::Providers;
+                        overlay.auth_url = None;
+                        overlay.user_code = None;
+                    }
                 }
                 self.revisions.status += 1;
             }
             UiEvent::LoginUrl { url, user_code } => {
                 if let Some(overlay) = self.login_overlay.as_mut() {
-                    overlay.in_progress = true;
-                    overlay.auth_url = Some(url);
-                    overlay.user_code = user_code;
+                    if user_code
+                        .as_ref()
+                        .is_some_and(|code| code.expose() == "__MANUAL_CODE__")
+                    {
+                        overlay.in_progress = false;
+                        overlay.auth_url = Some(url);
+                        overlay.user_code = None;
+                        overlay.stage = LoginStage::ManualCode(SensitiveText::default());
+                        overlay.progress = Some(
+                            "Navegador aberto. Cole o código ou URL de callback e pressione Enter."
+                                .into(),
+                        );
+                    } else {
+                        overlay.in_progress = true;
+                        overlay.auth_url = Some(url);
+                        overlay.user_code = user_code;
+                    }
                 }
                 self.revisions.status += 1;
             }
@@ -4231,8 +4461,34 @@ impl AppState {
                 name: _,
                 output: preview,
                 content_handle,
+            } => {
+                let found = if let Some((index, block)) =
+                    tool_block_index_mut(&mut self.blocks, &batch_id, &call_id)
+                {
+                    block.set_tool_preview(preview);
+                    if let Some(state) = block.tool_state_mut() {
+                        if content_handle.is_some() {
+                            state.materialized_output.clear();
+                            state.next_cursor = None;
+                            state.pending_page = None;
+                            state.content_handle = content_handle;
+                        }
+                    }
+                    self.mark_blocks_dirty_from(index);
+                    true
+                } else {
+                    false
+                };
+                if !found {
+                    self.lifecycle_anomaly(
+                        "Progresso órfão do ciclo de vida da ferramenta ignorado",
+                    );
+                } else {
+                    self.last_tool_progress_ms = Some(self.clock.elapsed_ms);
+                }
+                self.revisions.content += 1;
             }
-            | UiEvent::ToolProgress {
+            UiEvent::ToolProgress {
                 batch_id,
                 call_id,
                 name: _,
@@ -4242,7 +4498,13 @@ impl AppState {
                 let found = if let Some((index, block)) =
                     tool_block_index_mut(&mut self.blocks, &batch_id, &call_id)
                 {
-                    block.set_tool_preview(preview);
+                    let merged = match block.kind() {
+                        BlockKind::Tool(state) => {
+                            merge_tool_progress_preview(&state.preview, &preview)
+                        }
+                        _ => preview,
+                    };
+                    block.set_tool_preview(merged);
                     if let Some(state) = block.tool_state_mut() {
                         // Process summaries are projected through the same
                         // progress lane after ToolOutput. A missing handle
@@ -4401,7 +4663,12 @@ impl AppState {
             }
             UiEvent::ActivityChanged { label } => {
                 if self.terminal_tail.is_none() {
-                    self.transition_activity(ActivityPhase::External(label));
+                    if label.trim().is_empty() {
+                        self.activity = None;
+                        self.revisions.status += 1;
+                    } else {
+                        self.transition_activity(ActivityPhase::External(label));
+                    }
                 }
             }
             UiEvent::ProviderPhaseChanged {
@@ -4857,6 +5124,22 @@ fn format_run_failure_message(message: &str) -> String {
     format!("{message}\nEnvie uma nova mensagem nesta conversa para continuar.")
 }
 
+fn merge_tool_progress_preview(existing: &str, incoming: &str) -> String {
+    if existing.starts_with("exit ") && incoming.starts_with("exit ") {
+        if let Some((_, existing_reason)) = existing.split_once(" · ") {
+            let reason = existing_reason.trim();
+            if !reason.is_empty() && !incoming.contains(reason) {
+                let mut merged = format!("{incoming} · {reason}");
+                if merged.chars().count() > 512 {
+                    merged = merged.chars().take(512).collect();
+                }
+                return merged;
+            }
+        }
+    }
+    incoming.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5093,5 +5376,39 @@ mod tests {
             )
             .total_rows;
         assert_eq!(height_after, height_before - 1);
+    }
+
+    #[test]
+    fn tool_progress_process_status_preserves_shell_failure_reason() {
+        let mut state = AppState::new();
+        state.apply_event(UiEvent::ToolStarted {
+            batch_id: ToolBatchId("b1".into()),
+            call_id: ToolCallId("c1".into()),
+            name: "shell".into(),
+            arguments_summary: "command=cargo test".into(),
+        });
+        state.apply_event(UiEvent::ToolOutput {
+            batch_id: ToolBatchId("b1".into()),
+            call_id: ToolCallId("c1".into()),
+            name: "shell".into(),
+            output: "exit 1 · Access denied".into(),
+            content_handle: None,
+        });
+        state.apply_event(UiEvent::ToolProgress {
+            batch_id: ToolBatchId("b1".into()),
+            call_id: ToolCallId("c1".into()),
+            name: "shell".into(),
+            preview: "exit 1 · timed out".into(),
+            content_handle: None,
+        });
+        let tool = state
+            .blocks()
+            .iter()
+            .find_map(|block| match block.kind() {
+                BlockKind::Tool(state) => Some(state),
+                _ => None,
+            })
+            .expect("tool state");
+        assert_eq!(tool.preview, "exit 1 · timed out · Access denied");
     }
 }

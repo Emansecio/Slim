@@ -91,7 +91,7 @@ fn matrix_of_normative_sizes_never_panics_and_keeps_status_visible() {
                 "branding must stay out of the operational footer at {width}x{height}"
             );
             assert!(
-                frame.contains('>'),
+                frame.contains('❯') || frame.contains('>'),
                 "composer prompt missing at {width}x{height}"
             );
             assert!(
@@ -121,7 +121,10 @@ fn matrix_of_normative_sizes_never_panics_and_keeps_status_visible() {
 fn emergency_size_renders_without_panic_and_keeps_composer() {
     let state = state_with_content();
     let frame = render(&state, 39, 7);
-    assert!(frame.contains('>'), "emergency composer must stay usable");
+    assert!(
+        frame.contains('❯') || frame.contains('>'),
+        "emergency composer must stay usable"
+    );
 }
 
 #[test]

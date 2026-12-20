@@ -3,9 +3,13 @@ use ratatui::style::Color;
 /// Neutral fill for the currently focused row in modal menus. Keeping this
 /// separate from the modal surface makes keyboard focus visible without
 /// changing the semantic foreground/accent roles.
-pub(crate) const MENU_SELECTION_BG: (u8, u8, u8) = (0x2A, 0x2A, 0x2A);
-/// A short, event-driven acknowledgement of keyboard focus movement.
-pub(crate) const MENU_FOCUS_FLASH_BG: (u8, u8, u8) = (0x34, 0x3B, 0x43);
+pub(crate) const MENU_SELECTION_BG: (u8, u8, u8) = (0x19, 0x20, 0x2A);
+pub(crate) const SHEET_SURFACE_BG: (u8, u8, u8) = (0x0B, 0x0C, 0x0F);
+pub(crate) const SHEET_SELECTION_WASH: (u8, u8, u8) = (0x14, 0x1A, 0x22);
+pub(crate) const USER_TEXT_FG: (u8, u8, u8) = (0xF4, 0xF1, 0xE8);
+pub(crate) const INLINE_CODE_BG: (u8, u8, u8) = (0x14, 0x17, 0x1C);
+pub(crate) const INLINE_CODE_FG: (u8, u8, u8) = (0xD6, 0xE0, 0xEC);
+pub(crate) const SHEET_TOP_RULE_REST: (u8, u8, u8) = (0x4B, 0x59, 0x69);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ColorDepth {
@@ -108,6 +112,9 @@ pub(crate) fn detect_capabilities_fast() -> (Capabilities, bool) {
         .map(|value| matches!(value.to_ascii_lowercase().as_str(), "truecolor" | "24bit"))
         .unwrap_or(false)
         || std::env::var_os("WT_SESSION").is_some();
+    let ansi256 = std::env::var("TERM")
+        .map(|value| value.to_ascii_lowercase().contains("256color"))
+        .unwrap_or(false);
     let explicit_reduced_motion = std::env::var_os("SLIM_REDUCED_MOTION");
     let (reduced_motion, needs_motion_probe) = detect_reduced_motion_fast_from(
         explicit_reduced_motion.as_deref(),
@@ -116,13 +123,7 @@ pub(crate) fn detect_capabilities_fast() -> (Capabilities, bool) {
     );
     (
         Capabilities {
-            color_depth: if no_color {
-                ColorDepth::None
-            } else if truecolor {
-                ColorDepth::TrueColor
-            } else {
-                ColorDepth::Ansi16
-            },
+            color_depth: color_depth_from_env(no_color, truecolor, ansi256),
             // Default on: capturing without in-app selection stole native copy/paste.
             // SLIM_MOUSE=0 restores the previous "leave the mouse to the terminal" mode.
             mouse: env_flag_enabled("SLIM_MOUSE", true),
@@ -224,8 +225,8 @@ fn os_animations_enabled() -> Option<bool> {
     None
 }
 
-pub fn resolve_theme(capabilities: Capabilities) -> Theme {
-    let mut theme = Theme {
+pub fn resolve_theme(_capabilities: Capabilities) -> Theme {
+    Theme {
         // True-black transcript surface keeps the reading column quiet.
         background: (0x00, 0x00, 0x00),
         // Ivory text keeps long sessions comfortable without harsh pure white.
@@ -235,18 +236,18 @@ pub fn resolve_theme(capabilities: Capabilities) -> Theme {
         accent: (0x8A, 0xAD, 0xD4),
         surface: (0x00, 0x00, 0x00),
         // Overlays and secondary docks sit one quiet step above the transcript.
-        surface_alt: (0x18, 0x18, 0x18),
+        surface_alt: (0x0F, 0x11, 0x16),
         // Composer/footer share transcript depth; border carries shape.
         composer_bg: (0x00, 0x00, 0x00),
-        // The user band and code sit one quiet step above the transcript so
-        // turns read by depth rather than by color.
-        user_prompt_bg: (0x14, 0x14, 0x14),
-        border: (0x3A, 0x3A, 0x3A),
+        // The user band sits clearly above the transcript and distinct from
+        // fenced code blocks so turns scan by depth at a glance.
+        user_prompt_bg: (0x1B, 0x1D, 0x22),
+        border: (0x2A, 0x2C, 0x30),
         // Cool focus is separate from green identity and success states.
         border_focus: (0x8A, 0xAD, 0xD4),
-        operational_divider: (0x3A, 0x3A, 0x3A),
-        scrollbar_track: (0x24, 0x23, 0x1A),
-        scrollbar_thumb: (0x62, 0x67, 0x56),
+        operational_divider: (0x2A, 0x2C, 0x30),
+        scrollbar_track: (0x18, 0x1A, 0x1F),
+        scrollbar_thumb: (0x4C, 0x51, 0x5C),
         user_accent: (0xBC, 0xB9, 0xAF),
         assistant_accent: (0x72, 0xCC, 0x91),
         reasoning_accent: (0xA9, 0x9F, 0xD6),
@@ -258,26 +259,29 @@ pub fn resolve_theme(capabilities: Capabilities) -> Theme {
         success: (0x72, 0xCC, 0x91),
         warning: (0xE7, 0xC1, 0x5A),
         error: (0xE8, 0x79, 0x73),
-        code_rail: (0x68, 0x66, 0x5A),
+        code_rail: (0x4C, 0x51, 0x5C),
         selection: (0x30, 0x38, 0x42),
         diff_add: (0x72, 0xCC, 0x91),
         diff_remove: (0xE8, 0x79, 0x73),
-        diff_add_bg: (0x17, 0x2A, 0x1E),
-        diff_remove_bg: (0x2A, 0x18, 0x16),
+        diff_add_bg: (0x0D, 0x1F, 0x15),
+        diff_remove_bg: (0x22, 0x11, 0x10),
         diff_add_emphasis_bg: (0x22, 0x57, 0x34),
         diff_remove_emphasis_bg: (0x51, 0x2A, 0x25),
-        code_bg: (0x14, 0x14, 0x14),
+        code_bg: (0x0A, 0x0B, 0x0E),
         backdrop: (0x4A, 0x4A, 0x4A),
-    };
-    if capabilities.color_depth == ColorDepth::None {
-        let white = (255, 255, 255);
-        theme.foreground = white;
-        theme.muted = white;
-        theme.secondary_text = white;
-        theme.scrollbar_track = white;
-        theme.scrollbar_thumb = white;
     }
-    theme
+}
+
+pub(crate) fn color_depth_from_env(no_color: bool, truecolor: bool, ansi256: bool) -> ColorDepth {
+    if no_color {
+        ColorDepth::None
+    } else if truecolor {
+        ColorDepth::TrueColor
+    } else if ansi256 {
+        ColorDepth::Ansi256
+    } else {
+        ColorDepth::Ansi16
+    }
 }
 
 /// Blend two token colors: `t = 0.0` is `from`, `t = 1.0` is `to`. Used for
@@ -289,23 +293,29 @@ pub(crate) fn mix_rgb(from: (u8, u8, u8), to: (u8, u8, u8), t: f32) -> (u8, u8, 
     (lerp(from.0, to.0), lerp(from.1, to.1), lerp(from.2, to.2))
 }
 
+/// Extracts an RGB triple from `Rgb` or xterm `Indexed` colors.
+/// Returns `None` for named, reset, or unset colors.
+pub(crate) fn color_to_rgb(color: Color) -> Option<(u8, u8, u8)> {
+    match color {
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        Color::Indexed(index @ 16..=231) => {
+            let levels = [0_u8, 95, 135, 175, 215, 255];
+            let cube = usize::from(index - 16);
+            Some((levels[cube / 36], levels[cube / 6 % 6], levels[cube % 6]))
+        }
+        Color::Indexed(index @ 232..=255) => {
+            let gray = 8 + 10 * (index - 232);
+            Some((gray, gray, gray))
+        }
+        _ => None,
+    }
+}
+
 /// A terminal color moved `amount` of the way to white, re-quantized for
 /// `depth`. `None` for colors that carry no RGB (named, reset, unset), where a
 /// brighter shade cannot be computed.
 pub(crate) fn lift_color(color: Color, depth: ColorDepth, amount: f32) -> Option<Color> {
-    let rgb = match color {
-        Color::Rgb(r, g, b) => (r, g, b),
-        Color::Indexed(index @ 16..=231) => {
-            let levels = [0_u8, 95, 135, 175, 215, 255];
-            let cube = usize::from(index - 16);
-            (levels[cube / 36], levels[cube / 6 % 6], levels[cube % 6])
-        }
-        Color::Indexed(index @ 232..=255) => {
-            let gray = 8 + 10 * (index - 232);
-            (gray, gray, gray)
-        }
-        _ => return None,
-    };
+    let rgb = color_to_rgb(color)?;
     Some(to_terminal_color(
         depth,
         mix_rgb(rgb, (255, 255, 255), amount),
@@ -317,7 +327,8 @@ pub fn to_terminal_color(depth: ColorDepth, rgb: (u8, u8, u8)) -> Color {
     match depth {
         ColorDepth::TrueColor => Color::Rgb(rgb.0, rgb.1, rgb.2),
         ColorDepth::Ansi256 => Color::Indexed(to_ansi256(rgb)),
-        ColorDepth::Ansi16 | ColorDepth::None => to_ansi16(rgb),
+        ColorDepth::Ansi16 => to_ansi16(rgb),
+        ColorDepth::None => Color::Reset,
     }
 }
 
@@ -549,10 +560,15 @@ mod tests {
         assert_eq!(theme.background, (0x00, 0x00, 0x00));
         assert_eq!(theme.surface, (0x00, 0x00, 0x00));
         assert_eq!(theme.composer_bg, theme.surface);
-        assert_eq!(theme.surface_alt, (0x18, 0x18, 0x18));
-        assert_eq!(theme.user_prompt_bg, (0x14, 0x14, 0x14));
-        assert_eq!(theme.code_bg, theme.user_prompt_bg);
-        assert_eq!(theme.border, (0x3A, 0x3A, 0x3A));
+        assert_eq!(theme.surface_alt, (0x0F, 0x11, 0x16));
+        assert_eq!(theme.user_prompt_bg, (0x1B, 0x1D, 0x22));
+        assert_eq!(theme.code_bg, (0x0A, 0x0B, 0x0E));
+        assert_eq!(theme.border, (0x2A, 0x2C, 0x30));
+        assert_eq!(
+            super::to_terminal_color(super::ColorDepth::Ansi16, theme.border),
+            ratatui::style::Color::DarkGray,
+            "border must remain visible in Ansi16"
+        );
         assert_eq!(theme.foreground, (0xE8, 0xE5, 0xDB));
         assert_eq!(theme.muted, (0x99, 0x97, 0x8E));
         assert_eq!(theme.secondary_text, (0xBC, 0xB9, 0xAF));
@@ -598,12 +614,21 @@ mod tests {
             ratatui::style::Color::LightRed
         );
 
-        let no_color = super::resolve_theme(super::Capabilities {
-            color_depth: super::ColorDepth::None,
-            ..capabilities
-        });
-        assert_eq!(no_color.foreground, (255, 255, 255));
-        assert_eq!(no_color.muted, (255, 255, 255));
-        assert_eq!(no_color.secondary_text, (255, 255, 255));
+        assert_eq!(
+            super::to_terminal_color(super::ColorDepth::None, theme.foreground),
+            ratatui::style::Color::Reset
+        );
+        assert_eq!(
+            super::color_depth_from_env(false, false, true),
+            super::ColorDepth::Ansi256
+        );
+        assert_eq!(
+            super::color_depth_from_env(false, true, true),
+            super::ColorDepth::TrueColor
+        );
+        assert_eq!(
+            super::color_depth_from_env(true, true, true),
+            super::ColorDepth::None
+        );
     }
 }

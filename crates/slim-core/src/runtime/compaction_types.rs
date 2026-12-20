@@ -12,6 +12,8 @@ pub(super) struct CompactionUsageEvent {
 pub(super) struct CompactionSummary {
     pub(super) text: String,
     pub(super) usage: crate::UsageBreakdown,
+    pub(super) fallback_input_tokens: u64,
+    pub(super) fallback_output_tokens: u64,
     pub(super) usage_events: Vec<CompactionUsageEvent>,
     pub(super) breakdown_events: Vec<crate::UsageBreakdown>,
     pub(super) time_to_first_byte_ms: Option<u64>,
@@ -26,11 +28,12 @@ impl CompactionSummary {
     /// provider breakdown.
     fn add_counts(&mut self, input_tokens: u64, output_tokens: u64) {
         if !self.breakdown_seen {
-            self.usage.absorb(crate::UsageBreakdown {
-                uncached_input_tokens: input_tokens,
-                output_tokens,
-                ..crate::UsageBreakdown::default()
-            });
+            self.fallback_input_tokens =
+                self.fallback_input_tokens.saturating_add(input_tokens);
+            self.fallback_output_tokens =
+                self.fallback_output_tokens.saturating_add(output_tokens);
+            self.usage.uncached_input_tokens = self.fallback_input_tokens;
+            self.usage.output_tokens = self.fallback_output_tokens;
         }
     }
 
@@ -71,8 +74,14 @@ impl CompactionSummary {
             | ProviderEvent::ToolCallComplete { .. }
             | ProviderEvent::ToolCall { .. } => self.saw_tool_call = true,
             ProviderEvent::UsageBreakdown { usage } | ProviderEvent::CumulativeUsage { usage } => {
-                self.breakdown_seen = true;
-                self.usage.absorb(usage);
+                if !self.breakdown_seen {
+                    let prev_unknown = self.usage.usage_unknown;
+                    self.breakdown_seen = true;
+                    self.usage = usage;
+                    self.usage.usage_unknown |= prev_unknown;
+                } else {
+                    self.usage.absorb(usage);
+                }
                 self.breakdown_events.push(usage);
             }
             ProviderEvent::ContextUsage { .. }
@@ -171,4 +180,56 @@ pub(super) enum CompactionOutcome {
     Applied(Option<Box<PreparedProviderRequest>>),
     Skipped,
     Cancelled,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertex_multichunk_breakdown_replaces_partial_fallback_without_double_counting() {
+        let mut summary = CompactionSummary::default();
+        summary.push(ProviderEvent::UsagePartial {
+            input_tokens: 100,
+            output_tokens: 15,
+            input_complete: false,
+            output_complete: false,
+        });
+        summary.push(ProviderEvent::UsageBreakdown {
+            usage: crate::UsageBreakdown {
+                uncached_input_tokens: 60,
+                cache_write_tokens: 0,
+                cache_read_tokens: 40,
+                output_tokens: 20,
+                reasoning_tokens: 8,
+                usage_unknown: false,
+            },
+        });
+        summary.push(ProviderEvent::Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+        });
+        assert_eq!(summary.usage.uncached_input_tokens, 60);
+        assert_eq!(summary.usage.cache_read_tokens, 40);
+        assert_eq!(summary.usage.output_tokens, 20);
+        assert_eq!(summary.usage.reasoning_tokens, 8);
+        assert!(!summary.usage.usage_unknown);
+    }
+
+    #[test]
+    fn fallback_counts_apply_when_no_breakdown_arrives() {
+        let mut summary = CompactionSummary::default();
+        summary.push(ProviderEvent::UsagePartial {
+            input_tokens: 40,
+            output_tokens: 5,
+            input_complete: true,
+            output_complete: false,
+        });
+        summary.push(ProviderEvent::Usage {
+            input_tokens: 10,
+            output_tokens: 15,
+        });
+        assert_eq!(summary.usage.uncached_input_tokens, 50);
+        assert_eq!(summary.usage.output_tokens, 20);
+    }
 }

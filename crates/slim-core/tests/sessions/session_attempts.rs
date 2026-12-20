@@ -319,7 +319,6 @@ fn planned_effects_fail_closed_before_replay_when_attempt_follows_terminal() {
         },
     });
     assert_rejected_in_memory_and_jsonl(&records);
-    assert!(slim_core::session::planned_provider_effects(&records).is_err());
 }
 
 #[test]

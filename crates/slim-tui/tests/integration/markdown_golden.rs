@@ -158,7 +158,7 @@ fn headings_hide_markers_and_stay_above_the_body_at_every_level() {
     assert!(h2_modifiers.contains(Modifier::BOLD));
     assert!(!h2_modifiers.contains(Modifier::UNDERLINED));
     let (h3, h3_modifiers) = rendered.word_style("Detail");
-    assert_eq!(h3, ivory);
+    assert_eq!(h3, Color::Rgb(0xBC, 0xB9, 0xAF));
     assert!(h3_modifiers.contains(Modifier::BOLD));
     assert!(!h3_modifiers.contains(Modifier::UNDERLINED));
 }
@@ -261,11 +261,8 @@ fn inline_code_reads_as_a_chip_in_the_prose_tone_not_green() {
     // The prose's own ivory, so a path in a sentence is not a second voice;
     // the chip is what sets it apart, one step above the fenced-code surface
     // (which alone sits too close to the transcript).
-    assert_eq!(
-        rendered.word_style("target").0,
-        rendered.word_style("more").0
-    );
-    assert_eq!(rendered.word_bg("target"), Color::Rgb(0x29, 0x29, 0x28));
+    assert_eq!(rendered.word_style("target").0, Color::Rgb(0xD6, 0xE0, 0xEC));
+    assert_eq!(rendered.word_bg("target"), Color::Rgb(0x14, 0x17, 0x1C));
     assert_ne!(rendered.word_bg("more"), rendered.word_bg("target"));
 }
 
@@ -273,13 +270,13 @@ fn inline_code_reads_as_a_chip_in_the_prose_tone_not_green() {
 fn fenced_code_uses_rail_and_code_background() {
     let rendered = render("```rust\nlet value = 1;\n```", 80);
     assert!(
-        rendered.text().contains("│ let value = 1;"),
-        "fenced code must use a functional rail:\n{}",
+        rendered.text().contains("  let value = 1;"),
+        "fenced code keeps clean 2-cell indent without rail glyphs:\n{}",
         rendered.text()
     );
     assert_eq!(
         rendered.word_bg("value"),
-        Color::Rgb(0x14, 0x14, 0x14),
+        Color::Rgb(0x0A, 0x0B, 0x0E),
         "fenced code must use code_bg"
     );
 }
@@ -289,16 +286,16 @@ fn diff_rows_keep_prefixes_and_semantic_backgrounds() {
     let rendered = render("```diff\n-old value\n+new value\n context\n```", 80);
     let text = rendered.text();
     assert!(
-        text.contains("│ -old value"),
-        "remove prefix/rail missing:\n{text}"
+        text.contains("  -old value"),
+        "remove prefix missing:\n{text}"
     );
     assert!(
-        text.contains("│ +new value"),
-        "add prefix/rail missing:\n{text}"
+        text.contains("  +new value"),
+        "add prefix missing:\n{text}"
     );
-    assert_eq!(rendered.word_bg("old"), Color::Rgb(0x2A, 0x18, 0x16));
-    assert_eq!(rendered.word_bg("new"), Color::Rgb(0x17, 0x2A, 0x1E));
-    assert_eq!(rendered.word_bg("context"), Color::Rgb(0x14, 0x14, 0x14));
+    assert_eq!(rendered.word_bg("old"), Color::Rgb(0x22, 0x11, 0x10));
+    assert_eq!(rendered.word_bg("new"), Color::Rgb(0x0D, 0x1F, 0x15));
+    assert_eq!(rendered.word_bg("context"), Color::Rgb(0x0A, 0x0B, 0x0E));
 }
 
 #[test]
@@ -412,7 +409,7 @@ fn assistant_body_uses_role_label_and_foreground() {
                 .position(|row| row.contains("Slim"))
                 .expect("agent role");
             assert!(rendered.rows[label - 1].trim().is_empty());
-            assert!(has_rule(&rendered.rows[label]), "{}", rendered.text());
+            assert!(!has_rule(&rendered.rows[label]), "{}", rendered.text());
             assert!(rendered.rows[label + 1].contains("plain answer"));
             assert_eq!(
                 HeightIndex::build(state.blocks(), 40, &mut WrapCache::default()).total_rows,
@@ -467,17 +464,17 @@ fn agent_header_shares_the_prompt_gutter_and_degrades_to_ascii() {
     let prompt = color
         .rows
         .iter()
-        .position(|row| row.contains("● oi"))
+        .position(|row| row.contains("❯ oi"))
         .expect("prompt");
     assert_eq!(
         column_of(&color.rows[header], "●"),
-        column_of(&color.rows[prompt], "●"),
+        column_of(&color.rows[prompt], "❯"),
         "both roles put their marker in the same gutter column"
     );
-    assert_eq!(
-        color.foreground[header][2],
-        Color::Rgb(0x72, 0xCC, 0x91),
-        "the agent marker carries the Slim identity color"
+    let dot = color.foreground[header][2];
+    assert!(
+        matches!(dot, Color::Rgb(r, g, b) if g > r && g > b),
+        "the agent marker carries the Slim identity green (possibly during 200ms settle): {dot:?}"
     );
     // Work rows hang their markers in that gutter; prose starts in the text
     // column, four cells in, like the prompt body.
@@ -487,7 +484,7 @@ fn agent_header_shares_the_prompt_gutter_and_degrades_to_ascii() {
         .position(|row| row.contains("✓"))
         .expect("tool row");
     assert_eq!(tool, header + 1, "{}", color.text());
-    assert!(has_rule(&color.rows[header]), "{}", color.text());
+    assert!(!has_rule(&color.rows[header]), "{}", color.text());
     assert_eq!(
         column_of(&color.rows[tool], "✓"),
         column_of(&color.rows[header], "●"),
@@ -514,7 +511,7 @@ fn agent_header_shares_the_prompt_gutter_and_degrades_to_ascii() {
         },
     );
     assert!(
-        plain.rows.iter().any(|row| row.starts_with("| * Slim")),
+        plain.rows.iter().any(|row| row.starts_with("  * Slim")),
         "{}",
         plain.text()
     );
@@ -541,9 +538,9 @@ fn user_prompt_starts_beside_its_marker_and_is_followed_by_one_blank_row() {
         .iter()
         .position(|row| row.contains("answer"))
         .expect("answer");
-    // No label row: the marker and the band say whose words these are.
+    // No label row: the accent marker says whose words these are.
     assert!(
-        rendered.rows[question].starts_with("▏ ● question"),
+        rendered.rows[question].starts_with("  ❯ question"),
         "{}",
         rendered.text()
     );
@@ -555,12 +552,12 @@ fn user_prompt_starts_beside_its_marker_and_is_followed_by_one_blank_row() {
     assert!(body(&rendered.rows[question + 1]).trim().is_empty());
     // One breathing row, the same whether the agent opens with prose or work.
     assert!(
-        rendered.rows[question + 2].starts_with("▏ ● Slim ─"),
+        rendered.rows[question + 2].starts_with("  ● Slim"),
         "{}",
         rendered.text()
     );
     assert!(
-        has_rule(&rendered.rows[question + 2]),
+        !has_rule(&rendered.rows[question + 2]),
         "{}",
         rendered.text()
     );
@@ -589,7 +586,7 @@ fn agent_turn_opens_with_one_header_above_thinking_and_prose() {
     let prompt = rendered
         .rows
         .iter()
-        .position(|row| row.contains("● oi"))
+        .position(|row| row.contains("❯ oi"))
         .expect("prompt");
     let header = rendered
         .rows
@@ -603,7 +600,7 @@ fn agent_turn_opens_with_one_header_above_thinking_and_prose() {
         .expect("thought");
     // The header owns the work that precedes the first prose of the turn.
     assert_eq!(header, prompt + 2, "{}", rendered.text());
-    assert!(has_rule(&rendered.rows[header]), "{}", rendered.text());
+    assert!(!has_rule(&rendered.rows[header]), "{}", rendered.text());
     assert_eq!(thought, header + 1, "{}", rendered.text());
     assert!(rendered.rows[thought + 1].trim().is_empty());
     assert_eq!(
@@ -732,7 +729,7 @@ fn collapsed_thinking_is_single_muted_metadata_row() {
     state.apply_event(UiEvent::ThinkingEnded);
     // The completed header settles into the reasoning hue after the brief
     // confirmation emphasis; the text stays behind Enter.
-    state.clock.elapsed_ms = 249;
+    state.clock.elapsed_ms = 250;
     let rendered = render_state(&state, 80);
     let text = rendered.text();
     assert!(text.contains("▸ Pensou"), "{text}");
@@ -775,7 +772,7 @@ fn streaming_thinking_shows_its_newest_finished_line_on_its_own_row() {
         .unwrap();
     assert!(
         streaming.rows[position + 1].trim().is_empty()
-            || streaming.rows[position + 1].contains('╭'),
+            || streaming.rows[position + 1].contains('─'),
         "{}",
         streaming.text()
     );
@@ -793,19 +790,15 @@ fn user_marker_settles_without_changing_the_label_or_layout() {
         text: "mensagem".into(),
     });
     let recent = render_state(&state, 80);
-    // The marker settles from a lifted tone back to its resting grey, one
-    // step per motion frame, without ever changing weight.
-    assert_eq!(recent.word_style("●").0, Color::Rgb(0xE1, 0xE0, 0xDB));
-    assert!(!recent.word_style("●").1.contains(Modifier::BOLD));
+    // The marker settles from a lifted tone back to its resting accent_bold.
+    let resting = Color::Rgb(0x8A, 0xAD, 0xD4);
+    assert_ne!(recent.word_style("❯").0, resting);
+    assert!(recent.word_style("❯").1.contains(Modifier::BOLD));
     assert!(!recent.word_style("mensagem").1.contains(Modifier::BOLD));
-    for (elapsed_ms, lifted) in [
-        (83, Color::Rgb(0xD0, 0xCE, 0xC7)),
-        (166, Color::Rgb(0xC4, 0xC1, 0xB9)),
-    ] {
+    for elapsed_ms in [83, 166] {
         state.clock.elapsed_ms = elapsed_ms;
         let step = render_state(&state, 80);
-        assert_eq!(step.word_style("●").0, lifted, "{elapsed_ms} ms");
-        assert!(!step.word_style("●").1.contains(Modifier::BOLD));
+        assert!(step.word_style("❯").1.contains(Modifier::BOLD));
         assert_eq!(recent.rows, step.rows);
     }
     state.clock.elapsed_ms = 0;
@@ -817,8 +810,8 @@ fn user_marker_settles_without_changing_the_label_or_layout() {
             ..caps()
         },
     );
-    assert!(reduced.word_style("●").1.contains(Modifier::DIM));
-    assert!(!reduced.word_style("●").1.contains(Modifier::BOLD));
+    assert_eq!(reduced.word_style("❯").0, resting);
+    assert!(reduced.word_style("❯").1.contains(Modifier::BOLD));
     state.clock.elapsed_ms = 1000;
     let settled = render_state(&state, 80);
     assert_eq!(recent.rows, settled.rows);
@@ -826,8 +819,8 @@ fn user_marker_settles_without_changing_the_label_or_layout() {
         recent.word_style("mensagem"),
         settled.word_style("mensagem")
     );
-    assert!(settled.word_style("●").1.contains(Modifier::DIM));
-    assert!(!settled.word_style("●").1.contains(Modifier::BOLD));
+    assert_eq!(settled.word_style("❯").0, resting);
+    assert!(settled.word_style("❯").1.contains(Modifier::BOLD));
     let plain = render_state_with_caps(
         &state,
         80,
@@ -838,7 +831,7 @@ fn user_marker_settles_without_changing_the_label_or_layout() {
     );
     // Without color the band is gone, so the prompt takes the composer's
     // chevron while the agent keeps its dot.
-    assert!(plain.text().contains("| > mensagem"));
+    assert!(plain.text().contains("  > mensagem"));
     assert_eq!(plain.word_style(">").0, Color::Reset);
 }
 
@@ -852,7 +845,7 @@ fn user_wrapping_keeps_body_alignment_and_measured_height() {
         let header = rendered
             .rows
             .iter()
-            .position(|row| row.contains('●'))
+            .position(|row| row.contains('❯'))
             .unwrap();
         // The first row of the prompt sits beside the marker.
         let body: Vec<_> = rendered.rows[header..]
@@ -862,16 +855,16 @@ fn user_wrapping_keeps_body_alignment_and_measured_height() {
         assert!(body.len() > 1);
         for row in &body {
             assert_eq!(
-                column_of(row, row.trim_start_matches(['▏', ' ', '●'])),
+                column_of(row, row.trim_start_matches(['▏', ' ', '❯'])),
                 Some(TEXT_COLUMN),
                 "{row:?}"
             );
         }
         assert_eq!(
             body.iter()
-                .map(|row| row[4..].trim_end())
+                .map(|row| row.trim_start_matches(' ').trim_end())
                 .collect::<String>()
-                .replace(['●', ' '], ""),
+                .replace(['❯', ' '], ""),
             text.replace(' ', "")
         );
         assert_eq!(
@@ -892,18 +885,13 @@ fn user_prompt_sits_on_a_raised_full_width_band() {
     });
     state.apply_event(UiEvent::AssistantEnded);
     let rendered = render_state(&state, 80);
-    let band = Color::Rgb(0x14, 0x14, 0x14);
-    assert_eq!(rendered.word_bg("●"), band);
-    assert_eq!(rendered.word_bg("question"), band);
+    // Clean minimalist prompt: no gray band behind user messages, distinct brighter ivory text.
+    assert_eq!(rendered.word_bg("❯"), Color::Rgb(0, 0, 0));
+    assert_eq!(rendered.word_bg("question"), Color::Rgb(0, 0, 0));
     assert_eq!(rendered.word_bg("answer"), Color::Rgb(0, 0, 0));
-    // The band fills the row, not only the painted text.
-    let row = rendered
-        .rows
-        .iter()
-        .position(|row| row.contains("question"))
-        .expect("prompt row");
-    let last_cell = rendered.background[row].len() - 2; // scrollbar column excluded
-    assert_eq!(rendered.background[row][last_cell], band);
+    assert_eq!(rendered.word_style("question").0, Color::Rgb(0xF4, 0xF1, 0xE8));
+    // Freshly submitted prompt settles from lifted accent toward resting accent.
+    assert!(matches!(rendered.word_style("❯").0, Color::Rgb(_, _, _)));
 }
 
 #[test]

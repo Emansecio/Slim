@@ -10,12 +10,11 @@ pub(super) const CHANNEL_MARKER: &str = "\n\nHarness channel:";
 
 const PROJECTION_CACHE_BYTES: usize = 1024 * 1024;
 const PROJECTION_CACHE_ENTRIES: usize = 64;
-/// Smaller `write`, `patch`, `subagent`, `mcp` or `codemode` arguments are not worth eliding.
+/// Smaller `write`, `patch`, `subagent` or `mcp` arguments are not worth eliding.
 const MIN_ELIDED_WRITE_BYTES: usize = 512;
 const MIN_ELIDED_PATCH_BYTES: usize = 512;
 const MIN_ELIDED_SUBAGENT_BYTES: usize = 512;
 const MIN_ELIDED_MCP_BYTES: usize = 512;
-const MIN_ELIDED_CODEMODE_BYTES: usize = 96;
 
 #[inline]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -181,7 +180,6 @@ impl<'a> ChannelOverlay<'a> {
     /// Applies the channel stanza and MCP awareness block at the frame's
     /// message (Code/Auto), stripping prior stale stanzas and restoring them on
     /// drop. Without a usable anchor the newest user message carries them.
-    #[cfg(test)]
     pub(super) fn apply_with_mcp(
         messages: &'a mut [ProviderMessage],
         mode: crate::OperatingMode,
@@ -189,18 +187,7 @@ impl<'a> ChannelOverlay<'a> {
         cache: Option<&mut WriteProjectionCache>,
         frame: &ChannelFrame,
     ) -> Self {
-        Self::apply_with_mcp_and_cache_policy(messages, mode, can_ask, cache, frame, true)
-    }
-
-    pub(super) fn apply_with_mcp_and_cache_policy(
-        messages: &'a mut [ProviderMessage],
-        mode: crate::OperatingMode,
-        can_ask: bool,
-        cache: Option<&mut WriteProjectionCache>,
-        frame: &ChannelFrame,
-        allow_delayed_elision: bool,
-    ) -> Self {
-        let original_arguments = project_completed_writes(messages, cache, allow_delayed_elision);
+        let original_arguments = project_completed_writes(messages, cache);
         let current = frame.current_anchor(messages);
         let targets = frame
             .prior
@@ -255,7 +242,6 @@ impl Drop for ChannelOverlay<'_> {
 
 struct ToolResultIndex<'a> {
     by_call: std::collections::HashMap<(&'a str, &'a str), Vec<(usize, &'a str)>>,
-    assistant_after: Vec<usize>,
 }
 
 impl<'a> ToolResultIndex<'a> {
@@ -274,18 +260,7 @@ impl<'a> ToolResultIndex<'a> {
                 }
             }
         }
-        let mut assistant_after = vec![0usize; messages.len()];
-        let mut seen_assistants = 0usize;
-        for idx in (0..messages.len()).rev() {
-            assistant_after[idx] = seen_assistants;
-            if messages[idx].role == "assistant" {
-                seen_assistants += 1;
-            }
-        }
-        Self {
-            by_call,
-            assistant_after,
-        }
+        Self { by_call }
     }
 }
 
@@ -310,10 +285,14 @@ fn mcp_result_succeeded(content: &str) -> bool {
         && !lower.starts_with("timed out")
 }
 
+pub(super) fn is_patch_success_output(content: &str) -> bool {
+    content.starts_with("patched ") || content.starts_with("atomic multi-file patch (")
+}
+
 fn tool_result_matches_success(call_name: &str, content: &str, receipt: &str) -> bool {
     match call_name {
         "write" => content.starts_with("written ") && content.contains(receipt),
-        "patch" => content.starts_with("patched "),
+        "patch" => is_patch_success_output(content),
         "subagent" => {
             let lower = content.trim_start().to_ascii_lowercase();
             let header_line = lower.lines().next().unwrap_or("");
@@ -336,12 +315,6 @@ fn tool_result_matches_success(call_name: &str, content: &str, receipt: &str) ->
                         || header_line.contains("] interrompido")
                         || header_line.contains("] espera interrompida")))
         }
-        "codemode" | "batch_code" => {
-            !content.starts_with("codemode failed after ")
-                && !content.starts_with("batch_code failed after ")
-                && !content.starts_with("codemode is not available ")
-                && !content.starts_with("batch_code is disabled")
-        }
         name if is_projectable_mcp_name(name) => mcp_result_succeeded(content),
         _ => false,
     }
@@ -353,7 +326,6 @@ fn tool_result_matches_success(call_name: &str, content: &str, receipt: &str) ->
 fn project_completed_writes(
     messages: &mut [ProviderMessage],
     mut cache: Option<&mut WriteProjectionCache>,
-    allow_delayed_elision: bool,
 ) -> Vec<(usize, usize, String)> {
     if let Some(cache) = &mut cache {
         reconcile_cache(cache, messages);
@@ -371,7 +343,6 @@ fn project_completed_writes(
                 index,
                 call,
                 cache.as_deref_mut(),
-                allow_delayed_elision,
             ) {
                 replacements.push((index, call_index, projected));
             }
@@ -384,6 +355,10 @@ fn project_completed_writes(
         );
     }
     replacements
+}
+
+pub(super) fn elide_completed_call_arguments_in_place(messages: &mut [ProviderMessage]) {
+    let _ = project_completed_writes(messages, None);
 }
 
 /// Compaction or revised history must free capacity for current writes.
@@ -415,23 +390,21 @@ fn reconcile_cache(cache: &mut WriteProjectionCache, messages: &[ProviderMessage
         .sum();
 }
 
-/// The elided arguments for a completed large `write`, `patch`, `subagent`,
-/// `codemode`, or `mcp` call (in `messages[index]`), or `None` when it must
-/// stay verbatim. A fresh projection is remembered in `cache`.
+/// The elided arguments for a completed large `write`, `patch`, `subagent`, or
+/// `mcp` call (in `messages[index]`), or `None` when it must stay verbatim. A
+/// fresh projection is remembered in `cache`.
 fn project_call_indexed(
     messages: &[ProviderMessage],
     result_index: Option<&ToolResultIndex<'_>>,
     index: usize,
     call: &ProviderToolCall,
     cache: Option<&mut WriteProjectionCache>,
-    allow_delayed_elision: bool,
 ) -> Option<String> {
     use sha2::{Digest, Sha256};
     let min_bytes = match call.name.as_str() {
         "write" => MIN_ELIDED_WRITE_BYTES,
         "patch" => MIN_ELIDED_PATCH_BYTES,
         "subagent" => MIN_ELIDED_SUBAGENT_BYTES,
-        "codemode" | "batch_code" => MIN_ELIDED_CODEMODE_BYTES,
         name if is_projectable_mcp_name(name) => MIN_ELIDED_MCP_BYTES,
         _ => return None,
     };
@@ -506,91 +479,48 @@ fn project_call_indexed(
                 return None;
             }
             let obj = arguments.as_object_mut()?;
-            let edits_count = obj
-                .get("edits")
+            let has_top = obj.contains_key("edits")
+                || obj.contains_key("expected")
+                || obj.contains_key("replacement");
+            let has_files = obj
+                .get("files")
                 .and_then(serde_json::Value::as_array)
-                .map_or(1, Vec::len);
-            if !obj.contains_key("edits")
-                && !obj.contains_key("expected")
-                && !obj.contains_key("replacement")
-            {
+                .is_some_and(|files| files.iter().any(|f| f.get("edits").is_some()));
+            if !has_top && !has_files {
                 return None;
             }
-            obj.remove("expected");
-            obj.remove("replacement");
             let hash = format!("{:x}", Sha256::digest(call.arguments.as_bytes()));
-            obj.insert(
-                "edits".into(),
-                serde_json::Value::String(format!(
-                    "[successful patch elided; edits={edits_count}; bytes={}; sha256={}]",
-                    call.arguments.len(),
-                    &hash[..12]
-                )),
-            );
-            (String::new(), arguments.to_string())
-        }
-        "codemode" | "batch_code" => {
-            let tool_label = call.name.as_str();
-            let is_completed = succeeded("");
-            let is_superseded_failure = allow_delayed_elision && !is_completed && {
-                    let has_failure = if let Some(idx) = result_index {
-                        idx.by_call
-                            .get(&(tool_label, call.id.as_str()))
-                            .is_some_and(|entries| {
-                                entries.iter().any(|&(msg_idx, content)| {
-                                    msg_idx > index
-                                        && (content.starts_with("codemode failed after ")
-                                            || content.starts_with("batch_code failed after "))
-                                })
-                            })
-                    } else {
-                        messages[index + 1..].iter().any(|result| {
-                            result.role == "tool"
-                                && result.name.as_deref() == Some(tool_label)
-                                && result.tool_call_id.as_deref() == Some(call.id.as_str())
-                                && (result.content.starts_with("codemode failed after ")
-                                    || result.content.starts_with("batch_code failed after "))
-                        })
-                    };
-                    let assistant_turns_after = result_index
-                        .and_then(|idx| idx.assistant_after.get(index).copied())
-                        .unwrap_or_else(|| {
-                            messages[index + 1..]
-                                .iter()
-                                .filter(|m| m.role == "assistant")
-                                .count()
-                        });
-                    has_failure && assistant_turns_after >= 2
-                };
-            if !is_completed && !is_superseded_failure {
-                return None;
+            let hash12 = &hash[..12];
+            if has_top {
+                let edits_count = obj
+                    .get("edits")
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(1, Vec::len);
+                obj.remove("expected");
+                obj.remove("replacement");
+                obj.insert(
+                    "edits".into(),
+                    serde_json::Value::String(format!(
+                        "[successful patch elided; edits={edits_count}; bytes={}; sha256={hash12}]",
+                        call.arguments.len(),
+                    )),
+                );
             }
-            let code = arguments.get("code")?.as_str()?;
-            let raw_summary =
-                crate::tools::summarize_tool_arguments_for(tool_label, &call.arguments)
-                    .replace("*/", "* /")
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_owned();
-            let summary: String = raw_summary.chars().take(48).collect();
-            let note = if is_superseded_failure {
-                format!(
-                    "[superseded failed {tool_label} program elided ({}B; never resend this marker)]",
-                    code.len(),
-                )
-            } else if summary.is_empty() {
-                format!(
-                    "[completed {tool_label} program elided ({}B; never resend this marker)]",
-                    code.len(),
-                )
-            } else {
-                format!(
-                    "[completed {tool_label} program elided ({}B; first={summary}; never resend this marker)]",
-                    code.len(),
-                )
-            };
-            arguments["code"] = serde_json::Value::String(note);
+            if let Some(serde_json::Value::Array(files)) = obj.get_mut("files") {
+                for entry in files {
+                    if let Some(file_obj) = entry.as_object_mut() {
+                        if let Some(edits_val) = file_obj.get("edits") {
+                            let count = edits_val.as_array().map_or(1, Vec::len);
+                            file_obj.insert(
+                                "edits".into(),
+                                serde_json::Value::String(format!(
+                                    "[successful patch elided; edits={count}; sha256={hash12}]"
+                                )),
+                            );
+                        }
+                    }
+                }
+            }
             (String::new(), arguments.to_string())
         }
         name if is_projectable_mcp_name(name) => {
@@ -664,7 +594,7 @@ pub(super) fn wire_argument_bytes(
     index: usize,
     call: &ProviderToolCall,
 ) -> usize {
-    project_call_indexed(messages, None, index, call, None, false)
+    project_call_indexed(messages, None, index, call, None)
         .map_or(call.arguments.len(), |projected| projected.len())
 }
 
@@ -942,6 +872,53 @@ mod tests {
         drop(overlay);
         assert_eq!(messages[1].tool_calls[0].arguments, direct_args);
         assert_eq!(messages[1].tool_calls[2].arguments, dispatch_args);
+    }
+
+    #[test]
+    fn multi_file_patch_elides_top_and_files_edits_only_after_success() {
+        use crate::provider::{ProviderMessage, ProviderToolCall};
+        let big = "line of code\n".repeat(40);
+        let args = serde_json::json!({
+            "path": "a.rs",
+            "edits": [{"expected": big, "replacement": big}],
+            "files": [{"path": "b.rs", "edits": [{"expected": big, "replacement": big}]}]
+        })
+        .to_string();
+        let mut messages = vec![
+            ProviderMessage::user("refactor"),
+            ProviderMessage::assistant(
+                "",
+                vec![
+                    ProviderToolCall {
+                        id: "p-ok".into(),
+                        name: "patch".into(),
+                        arguments: args.clone(),
+                    },
+                    ProviderToolCall {
+                        id: "p-err".into(),
+                        name: "patch".into(),
+                        arguments: args.clone(),
+                    },
+                ],
+            ),
+            ProviderMessage::tool("patch", "p-ok", "atomic multi-file patch (2 files):\npatched a.rs\npatched b.rs"),
+            ProviderMessage::tool("patch", "p-err", "error: hunk rejected"),
+        ];
+        let mut cache = super::WriteProjectionCache::default();
+        let overlay = super::ChannelOverlay::apply(
+            &mut messages,
+            OperatingMode::Auto,
+            false,
+            Some(&mut cache),
+        );
+        let ok_args = &overlay.view()[1].tool_calls[0].arguments;
+        assert!(ok_args.contains("\"a.rs\"") && ok_args.contains("\"b.rs\""), "{ok_args}");
+        assert_eq!(
+            ok_args.matches("successful patch elided").count(),
+            2,
+            "{ok_args}"
+        );
+        assert_eq!(overlay.view()[1].tool_calls[1].arguments, args);
     }
 
     #[test]

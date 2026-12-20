@@ -7,9 +7,8 @@
 //! `/mcp login` waits for the browser: the full authorization URL, the
 //! pasted-redirect field and the same notice row.
 
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -18,8 +17,12 @@ use crate::app::{McpConfirm, McpOverlay, McpSignIn};
 use crate::block::wrap_words;
 use crate::markdown::sanitize_terminal_text;
 use crate::picker::truncate_cells;
+use crate::theme::Capabilities;
 
-use super::{centered, focus_text, modal_block, set_cursor_in_rect, Palette};
+use super::overlays::{
+    picker_sheet_area, picker_top_rule, render_picker_sheet, SheetChrome,
+};
+use super::{horizontal_inset, set_cursor_in_rect, Palette};
 
 /// Below this many rows only the selected server and the footer are shown.
 const COMPACT_HEIGHT: u16 = 12;
@@ -27,22 +30,17 @@ const COMPACT_HEIGHT: u16 = 12;
 /// Draws the manager, or the sign-in panel when one is waiting.
 pub(super) fn render(
     frame: &mut ratatui::Frame,
+    band: ratatui::layout::Rect,
     overlay: &McpOverlay,
     servers: &[McpServerView],
     palette: &Palette,
+    _capabilities: Capabilities,
     cursor_focused: bool,
 ) {
     match &overlay.signin {
-        Some(signin) => render_signin(frame, overlay, signin, palette, cursor_focused),
-        None => render_list(frame, overlay, servers, palette),
+        Some(signin) => render_signin(frame, band, overlay, signin, palette, cursor_focused),
+        None => render_list(frame, band, overlay, servers, palette),
     }
-}
-
-fn modal_width(frame_width: u16) -> u16 {
-    let width = ((u32::from(frame_width) * 9) / 10) as u16;
-    width
-        .clamp(40, 96)
-        .min(frame_width.saturating_sub(2).max(1))
 }
 
 /// Glyph, style and label of a status; color is complementary to the label.
@@ -108,7 +106,17 @@ fn entry_lines(
     row_budget: usize,
     palette: &Palette,
 ) -> Vec<Line<'static>> {
-    let marker = if selected { "> " } else { "  " };
+    let marker = if selected { "→ " } else { "  " };
+    let marker_style = if selected {
+        palette.accent.add_modifier(Modifier::BOLD)
+    } else {
+        palette.muted
+    };
+    let name_style = if selected {
+        palette.accent.add_modifier(Modifier::BOLD)
+    } else {
+        palette.text
+    };
     let (glyph, state_style, label) = state_look(server.status, palette);
     let name = sanitize_terminal_text(&server.name);
     let plain = format!(
@@ -117,8 +125,9 @@ fn entry_lines(
     );
     let title = if UnicodeWidthStr::width(plain.as_str()) <= row_budget {
         Line::from(vec![
-            Span::styled(format!("{marker}{glyph} "), state_style),
-            Span::styled(name, focus_text(selected, palette)),
+            Span::styled(marker.to_owned(), marker_style),
+            Span::styled(format!("{glyph} "), state_style),
+            Span::styled(name, name_style),
             Span::styled(
                 format!(" \u{b7} {} \u{b7} ", server.transport),
                 palette.muted,
@@ -128,7 +137,7 @@ fn entry_lines(
     } else {
         Line::from(Span::styled(
             truncate_cells(&plain, row_budget),
-            focus_text(selected, palette),
+            name_style,
         ))
     };
     let mut lines = vec![title];
@@ -259,24 +268,32 @@ fn notice_line(notice: &str, row_budget: usize, palette: &Palette) -> Line<'stat
 
 fn render_list(
     frame: &mut ratatui::Frame,
+    band: ratatui::layout::Rect,
     overlay: &McpOverlay,
     servers: &[McpServerView],
     palette: &Palette,
 ) {
-    let frame_area = frame.area();
-    let width = modal_width(frame_area.width);
-    let row_budget = width.saturating_sub(4) as usize;
+    let screen = frame.area();
+    let width = usize::from(horizontal_inset(band).width);
+    let row_budget = width.saturating_sub(2).max(1);
+    let chrome = SheetChrome::for_height(screen.height, false);
     let (footer_text, footer_style) = footer(overlay, servers, palette);
-    let footer_rows = wrap_words(&footer_text, row_budget.max(1));
+    let footer_rows = wrap_words(&footer_text, row_budget);
     let notice = overlay.notice.as_deref().filter(|text| !text.is_empty());
-    let max_inner = frame_area.height.saturating_sub(4) as usize;
-    // Footer, the blank row above it and the notice row come off the list.
-    let reserved = footer_rows.len().max(1) + 1 + usize::from(notice.is_some());
-    let list_budget = max_inner.saturating_sub(reserved).max(1);
+    let fixed = usize::from(chrome.rules)
+        + usize::from(chrome.top_spacer)
+        + usize::from(screen.height >= 4)
+        + usize::from(chrome.mid_spacer)
+        + usize::from(chrome.pre_footer_spacer)
+        + usize::from(notice.is_some())
+        + footer_rows.len().max(1);
+    let list_budget = usize::from(screen.height)
+        .saturating_sub(fixed + 4)
+        .clamp(1, 18);
     let mut entries: Vec<Vec<Line<'static>>> = Vec::new();
     if servers.is_empty() {
         entries.push(vec![Line::from(Span::styled(
-            " nenhum servidor configurado \u{2014} /mcp add <nome> <comando>",
+            "  nenhum servidor configurado · /mcp add <nome> <comando>",
             palette.muted,
         ))]);
     } else {
@@ -295,32 +312,58 @@ fn render_list(
         overlay.selected,
         overlay.viewport_start,
         list_budget,
-        frame_area.height < COMPACT_HEIGHT,
+        screen.height < COMPACT_HEIGHT,
     );
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for index in shown {
-        if !lines.is_empty() {
+    if chrome.rules {
+        lines.push(picker_top_rule(width, palette));
+    }
+    if chrome.top_spacer {
+        lines.push(Line::default());
+    }
+    if screen.height >= 4 {
+        let title = "  Servidores MCP";
+        let pos = if servers.is_empty() {
+            "0/0".to_owned()
+        } else {
+            format!("{}/{}", overlay.selected.saturating_add(1), servers.len())
+        };
+        let label_w = UnicodeWidthStr::width(title);
+        let pos_w = UnicodeWidthStr::width(pos.as_str());
+        let mut title_spans = vec![Span::styled(
+            truncate_cells(title, width),
+            palette.text.add_modifier(Modifier::BOLD),
+        )];
+        if width >= label_w + pos_w + 2 {
+            let gap = width.saturating_sub(label_w + pos_w).max(1);
+            title_spans.push(Span::styled(" ".repeat(gap), palette.text));
+            title_spans.push(Span::styled(pos, palette.muted));
+        }
+        lines.push(Line::from(title_spans));
+        if chrome.mid_spacer {
             lines.push(Line::default());
         }
-        lines.extend(entries[index].clone());
     }
-    lines.truncate(list_budget);
-    lines.push(Line::default());
+    let mut list_lines: Vec<Line<'static>> = Vec::new();
+    for index in shown {
+        if !list_lines.is_empty() {
+            list_lines.push(Line::default());
+        }
+        list_lines.extend(entries[index].clone());
+    }
+    list_lines.truncate(list_budget);
+    lines.extend(list_lines);
+    if chrome.pre_footer_spacer {
+        lines.push(Line::default());
+    }
     if let Some(notice) = notice {
         lines.push(notice_line(notice, row_budget, palette));
     }
     for row in footer_rows {
-        lines.push(Line::from(Span::styled(format!(" {row}"), footer_style)));
+        lines.push(Line::from(Span::styled(format!("  {row}"), footer_style)));
     }
-    let height = u16::try_from(lines.len().saturating_add(2))
-        .unwrap_or(u16::MAX)
-        .clamp(8, frame_area.height.saturating_sub(2).max(8));
-    let area = centered(frame_area, width, height);
-    frame.render_widget(Clear, area);
-    frame.render_widget(
-        Paragraph::new(lines).block(modal_block(" Servidores MCP ", palette)),
-        area,
-    );
+    let (clear_strip, inner) = picker_sheet_area(screen, band, lines.len() as u16);
+    render_picker_sheet(frame, clear_strip, inner, lines, palette);
 }
 
 /// The last `budget` cells of `text`, with a leading `…` when it was cut.
@@ -344,14 +387,16 @@ fn tail_cells(text: &str, budget: usize) -> String {
 
 fn render_signin(
     frame: &mut ratatui::Frame,
+    band: ratatui::layout::Rect,
     overlay: &McpOverlay,
     signin: &McpSignIn,
     palette: &Palette,
     cursor_focused: bool,
 ) {
-    let frame_area = frame.area();
-    let width = modal_width(frame_area.width);
-    let row_budget = (width.saturating_sub(4) as usize).max(1);
+    let screen = frame.area();
+    let width = usize::from(horizontal_inset(band).width);
+    let row_budget = width.saturating_sub(2).max(1);
+    let chrome = SheetChrome::for_height(screen.height, false);
     let intro = if signin.browser_opened {
         "Aprove o acesso no navegador que acabou de abrir. Se ele não abriu, abra esta URL:"
     } else {
@@ -367,16 +412,18 @@ fn render_signin(
         row_budget,
     );
     let notice = overlay.notice.as_deref().filter(|text| !text.is_empty());
-    // intro + url + blank + paste prompt + field + blank + notice + footer
-    let fixed = intro_rows.len()
+    let fixed = usize::from(chrome.rules)
+        + usize::from(chrome.top_spacer)
+        + usize::from(screen.height >= 4)
+        + usize::from(chrome.mid_spacer)
+        + intro_rows.len()
         + 1
         + paste_rows.len()
         + 1
-        + 1
+        + usize::from(chrome.pre_footer_spacer)
         + usize::from(notice.is_some())
         + footer_rows.len();
-    let max_inner = frame_area.height.saturating_sub(4) as usize;
-    let url_budget = max_inner.saturating_sub(fixed).max(2);
+    let url_budget = usize::from(screen.height).saturating_sub(fixed).max(2);
     let mut url_rows = wrap_words(&sanitize_terminal_text(signin.url.expose()), row_budget);
     if url_rows.len() > url_budget {
         url_rows.truncate(url_budget);
@@ -385,18 +432,34 @@ fn render_signin(
         }
     }
     let mut lines: Vec<Line<'static>> = Vec::new();
+    if chrome.rules {
+        lines.push(picker_top_rule(width, palette));
+    }
+    if chrome.top_spacer {
+        lines.push(Line::default());
+    }
+    if screen.height >= 4 {
+        let title = format!("  Entrar em {}", sanitize_terminal_text(&signin.name));
+        lines.push(Line::from(Span::styled(
+            truncate_cells(&title, width),
+            palette.text.add_modifier(Modifier::BOLD),
+        )));
+        if chrome.mid_spacer {
+            lines.push(Line::default());
+        }
+    }
     for row in intro_rows {
-        lines.push(Line::from(Span::styled(format!(" {row}"), palette.muted)));
+        lines.push(Line::from(Span::styled(format!("  {row}"), palette.muted)));
     }
     for row in url_rows {
-        lines.push(Line::from(Span::styled(format!(" {row}"), palette.link)));
+        lines.push(Line::from(Span::styled(format!("  {row}"), palette.link)));
     }
     lines.push(Line::default());
     for row in paste_rows {
-        lines.push(Line::from(Span::styled(format!(" {row}"), palette.muted)));
+        lines.push(Line::from(Span::styled(format!("  {row}"), palette.muted)));
     }
-    let input_row = lines.len();
-    let input_budget = row_budget.saturating_sub(2).max(1);
+    let input_y = lines.len();
+    let input_budget = row_budget.saturating_sub(3).max(1);
     let (field, field_style) = if signin.input.is_empty() {
         ("cole a URL aqui".to_owned(), palette.muted)
     } else {
@@ -411,34 +474,23 @@ fn render_signin(
         UnicodeWidthStr::width(field.as_str())
     };
     lines.push(Line::from(vec![
-        Span::styled(" > ", palette.muted),
+        Span::styled("  > ", palette.accent),
         Span::styled(field, field_style),
     ]));
-    lines.push(Line::default());
+    if chrome.pre_footer_spacer {
+        lines.push(Line::default());
+    }
     if let Some(notice) = notice {
         lines.push(notice_line(notice, row_budget, palette));
     }
     for row in footer_rows {
-        lines.push(Line::from(Span::styled(format!(" {row}"), palette.muted)));
+        lines.push(Line::from(Span::styled(format!("  {row}"), palette.muted)));
     }
-    let height = u16::try_from(lines.len().saturating_add(2))
-        .unwrap_or(u16::MAX)
-        .clamp(8, frame_area.height.saturating_sub(2).max(8));
-    let area = centered(frame_area, width, height);
-    let inner = ratatui::layout::Rect {
-        x: area.x.saturating_add(1),
-        y: area.y.saturating_add(1),
-        width: area.width.saturating_sub(2),
-        height: area.height.saturating_sub(2),
-    };
-    let title = format!(" Entrar em {} ", sanitize_terminal_text(&signin.name));
-    frame.render_widget(Clear, area);
-    frame.render_widget(
-        Paragraph::new(lines).block(modal_block(&title, palette)),
-        area,
-    );
-    if cursor_focused {
-        set_cursor_in_rect(frame, inner, 3 + field_cells, input_row);
+    let (clear_strip, inner) = picker_sheet_area(screen, band, lines.len() as u16);
+    render_picker_sheet(frame, clear_strip, inner, lines, palette);
+    if cursor_focused && input_y < usize::from(inner.height) {
+        let caret = 4usize.saturating_add(field_cells).min(width.saturating_sub(1));
+        set_cursor_in_rect(frame, inner, caret, input_y);
     }
 }
 
@@ -618,8 +670,9 @@ mod tests {
         );
 
         let untrusted = footer_of(view("proj", "stdio", McpStatusView::Untrusted));
-        assert!(untrusted.contains("t confiar"), "{untrusted}");
-        assert!(untrusted.contains("Esc fechar"), "{untrusted}");
+        let flat = untrusted.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("t confiar"), "{untrusted}");
+        assert!(flat.contains("Esc fechar"), "{untrusted}");
     }
 
     #[test]
@@ -676,7 +729,8 @@ mod tests {
             let (rows, _) = draw(&state, width, height, ColorDepth::TrueColor);
             let text = rows.join("\n");
             assert!(text.contains("server-number-5"), "{width}x{height}\n{text}");
-            assert!(text.contains("Esc fechar"), "{width}x{height}\n{text}");
+            let flat = rows.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(flat.contains("Esc fechar"), "{width}x{height}\n{text}");
             assert!(
                 rows.iter()
                     .all(|row| row.chars().count() <= usize::from(width)),
@@ -684,7 +738,7 @@ mod tests {
             );
         }
         // Below the compact height only the selected server is listed.
-        let (rows, _) = draw(&state, 80, 11, ColorDepth::TrueColor);
+        let (rows, _) = draw(&state, 80, 10, ColorDepth::TrueColor);
         let text = rows.join("\n");
         assert!(!text.contains("server-number-4"), "{text}");
         assert!(!text.contains("server-number-6"), "{text}");

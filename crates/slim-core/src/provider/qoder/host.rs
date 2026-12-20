@@ -1,7 +1,6 @@
 //! Shared subprocess host, multiplexed ACP JSON-RPC transport, parked MCP tool
 //! routing, background prewarm, and live model probing for Qoder CLI (`qodercli --acp`).
 
-use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -10,20 +9,26 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 use super::binary::{resolve_qoder_cli_binary, sanitize_qoder_env, QODER_LOCAL_CLI_SENTINEL};
-use super::mcp_http::{QoderMcpBridge, QoderParkedToolCall};
+use super::mcp_http::QoderMcpBridge;
 use super::QoderCatalogEntry;
+use crate::provider::acp::{
+    self, append_stderr_tail, classify_acp_setup_error, collect_trailing_developer_notes,
+    contains_status_code, deliver_parked_results, elapsed_ms, extends,
+    extract_config_current_value, extract_config_option_values, has_parked_results,
+    is_auth_error_message, map_acp_stop_reason, message_ids, skip_parked_calls, spawn_stderr_tail,
+    transport_error, CancelOnDrop, PrewarmCooldownMap,
+};
 use crate::provider::antigravity::host::{
     build_prompt_blocks, extract_acp_tool_progress, extract_announced_tool_call_id,
-    extract_config_current_value, extract_config_option_values, format_transcript,
-    live_session_delta, message_ids, tools_fingerprint,
+    format_transcript, live_session_delta, tools_fingerprint,
 };
-use crate::provider::antigravity::mcp_bridge::{McpToolDefinition, McpToolOutput};
+use crate::provider::antigravity::mcp_bridge::{McpToolDefinition, McpToolOutput, ParkedToolCall};
 use crate::provider::{ProviderError, ProviderEvent, ProviderPhase, UsageBreakdown};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -37,7 +42,6 @@ const PREWARM_COOLDOWN: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_PROCS: usize = 6;
 const MAX_SYSTEM_FLAG_BYTES: usize = 64 * 1024;
 const MAX_STDOUT_LINE_BYTES: usize = 4 * 1024 * 1024;
-const STDERR_TAIL_CAP: usize = 4 * 1024;
 
 type RpcResult = Result<Value, String>;
 
@@ -69,7 +73,7 @@ enum SessionUpdateEvent {
 
 enum TurnEvent {
     Update(SessionUpdateEvent),
-    ToolCall(QoderParkedToolCall),
+    ToolCall(ParkedToolCall),
     Done(RpcResult),
     Deadline,
 }
@@ -96,6 +100,8 @@ impl Default for ServerRoutes {
 
 struct QoderServer {
     key: ServerKey,
+    #[cfg(unix)]
+    pgid: StdMutex<Option<i32>>,
     child: StdMutex<Option<Child>>,
     outbox: mpsc::UnboundedSender<String>,
     routes: Arc<StdMutex<ServerRoutes>>,
@@ -107,6 +113,19 @@ struct QoderServer {
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
     stderr_task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+struct LiveGroupGuard(Option<i32>);
+
+#[cfg(unix)]
+impl Drop for LiveGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            let _ = crate::process::terminate_process_tree(pgid as u32);
+            crate::process::live_groups::unregister(pgid);
+        }
+    }
 }
 
 impl QoderServer {
@@ -201,30 +220,43 @@ impl QoderServer {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
+        #[cfg(unix)]
+        let mut pgid_guard = {
+            let pgid = child.id().map(|id| id as i32);
+            if let Some(pgid) = pgid {
+                crate::process::live_groups::register(pgid);
+            }
+            LiveGroupGuard(pgid)
+        };
         let stdin = child.stdin.take().ok_or("missing qodercli stdin")?;
         let stdout = child.stdout.take().ok_or("missing qodercli stdout")?;
         let stderr = child.stderr.take().ok_or("missing qodercli stderr")?;
 
         let (outbox_tx, outbox_rx) = mpsc::unbounded_channel::<String>();
         let routes = Arc::new(StdMutex::new(ServerRoutes::default()));
-        let stderr_tail = Arc::new(StdMutex::new(String::new()));
         let exited = Arc::new(AtomicBool::new(false));
 
-        let writer_task = tokio::spawn(write_loop(stdin, outbox_rx));
-        let stderr_task = tokio::spawn(read_stderr_tail(stderr, Arc::clone(&stderr_tail)));
+        let writer_task = tokio::spawn(acp::write_loop(stdin, outbox_rx));
+        let (stderr_tail, stderr_task) = spawn_stderr_tail(stderr);
         let reader_task = tokio::spawn(read_loop(
             stdout,
             Arc::clone(&routes),
             outbox_tx.clone(),
             Arc::clone(&exited),
         ));
+        #[cfg(unix)]
+        let pgid = pgid_guard.0.take();
 
         let server = Arc::new(Self {
             key,
+            #[cfg(unix)]
+            pgid: StdMutex::new(pgid),
             child: StdMutex::new(Some(child)),
             outbox: outbox_tx,
             routes,
@@ -274,12 +306,7 @@ impl QoderServer {
     }
 
     fn with_stderr(&self, msg: String) -> String {
-        let tail = lock_std(&self.stderr_tail).trim().to_owned();
-        if tail.is_empty() {
-            msg
-        } else {
-            format!("{msg} (stderr: {tail})")
-        }
+        append_stderr_tail(msg, &self.stderr_tail)
     }
 
     fn is_alive(&self) -> bool {
@@ -366,10 +393,20 @@ impl QoderServer {
             routes.session_updates.clear();
             routes.session_allowed_tools.clear();
         }
+        #[cfg(unix)]
+        let pgid = lock_std(&self.pgid).take();
+        #[cfg(unix)]
+        if let Some(pgid) = pgid {
+            let _ = crate::process::terminate_process_tree(pgid as u32);
+        }
         let child = lock_std(&self.child).take();
         if let Some(mut c) = child {
-            let _ = c.kill().await;
+            let _ = c.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = pgid {
+            crate::process::live_groups::unregister(pgid);
         }
         self.reader_task.abort();
         self.writer_task.abort();
@@ -380,8 +417,18 @@ impl QoderServer {
 impl Drop for QoderServer {
     fn drop(&mut self) {
         self.exited.store(true, Ordering::Release);
+        #[cfg(unix)]
+        let pgid = lock_std(&self.pgid).take();
+        #[cfg(unix)]
+        if let Some(pgid) = pgid {
+            let _ = crate::process::terminate_process_tree(pgid as u32);
+        }
         if let Some(mut child) = lock_std(&self.child).take() {
             let _ = child.start_kill();
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = pgid {
+            crate::process::live_groups::unregister(pgid);
         }
         self.reader_task.abort();
         self.writer_task.abort();
@@ -395,7 +442,7 @@ struct QoderConversation {
     mcp_bridge: Option<Arc<QoderMcpBridge>>,
     tools_key: String,
     updates: mpsc::UnboundedReceiver<SessionUpdateEvent>,
-    calls: Option<mpsc::UnboundedReceiver<QoderParkedToolCall>>,
+    calls: Option<mpsc::UnboundedReceiver<ParkedToolCall>>,
     prompt: Option<oneshot::Receiver<RpcResult>>,
     parked: HashMap<String, oneshot::Sender<McpToolOutput>>,
     delivered: Vec<u64>,
@@ -403,6 +450,10 @@ struct QoderConversation {
     /// Number of runtime steps served within the currently open `session/prompt`
     /// (`1` on the initial prompt, incremented on each parked-tool resume).
     prompt_steps: u32,
+    /// Number of `usage_update` notifications with `used > 0` observed during
+    /// the currently open `session/prompt`. If `> 1` even on step 1 (e.g.
+    /// internal tools/retries), `result.usage` is cumulative.
+    prompt_usage_updates: u32,
     config_payload: Value,
     configured_mode: Option<String>,
     configured_model: Option<String>,
@@ -495,6 +546,7 @@ impl QoderConversation {
             delivered: Vec::new(),
             last_completed_cleanly: false,
             prompt_steps: 0,
+            prompt_usage_updates: 0,
             config_payload: new_res,
             configured_mode,
             configured_model,
@@ -508,45 +560,24 @@ impl QoderConversation {
     }
 
     fn has_parked_results(&self, messages: &[Arc<Value>]) -> bool {
-        trailing_tool_messages(messages)
-            .filter_map(|m| m.get("tool_call_id").and_then(Value::as_str))
-            .any(|id| self.parked.contains_key(id))
+        has_parked_results(&self.parked, messages)
     }
 
     fn deliver_parked_results(&mut self, messages: &[Arc<Value>], dev_notes: &[String]) {
-        let mut deliveries: Vec<(oneshot::Sender<McpToolOutput>, String)> = Vec::new();
-        for msg in trailing_tool_messages(messages) {
-            let Some(id) = msg.get("tool_call_id").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some(reply) = self.parked.remove(id) {
-                let content = msg
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                deliveries.push((reply, content));
-            }
-        }
-        if !dev_notes.is_empty() {
-            if let Some((_, content)) = deliveries.last_mut() {
-                if !content.is_empty() {
-                    content.push_str("\n\n");
-                }
-                content.push_str("[developer]\n");
-                content.push_str(&dev_notes.join("\n\n"));
-            }
-        }
-        for (reply, content) in deliveries {
-            let _ = reply.send(McpToolOutput::text(content, false));
-        }
-        self.skip_parked_calls();
+        deliver_parked_results(
+            &mut self.parked,
+            messages,
+            dev_notes,
+            false,
+            |content, _| McpToolOutput::text(content, false),
+            || McpToolOutput::text("Tool call skipped by host.", true),
+        );
     }
 
     fn skip_parked_calls(&mut self) {
-        for (_, reply) in self.parked.drain() {
-            let _ = reply.send(McpToolOutput::text("Tool call skipped by host.", true));
-        }
+        skip_parked_calls(&mut self.parked, || {
+            McpToolOutput::text("Tool call skipped by host.", true)
+        });
     }
 
     async fn close_bridge(&self) {
@@ -561,6 +592,7 @@ impl QoderConversation {
         };
         self.last_completed_cleanly = false;
         self.prompt_steps = 0;
+        self.prompt_usage_updates = 0;
         self.skip_parked_calls();
         let settled = !matches!(
             response.try_recv(),
@@ -621,10 +653,10 @@ static SPAWN_MUTEX: AsyncMutex<()> = AsyncMutex::const_new(());
 static SERVER_POOL: OnceLock<StdMutex<HashMap<ServerKey, Arc<QoderServer>>>> = OnceLock::new();
 static CONVERSATION_POOL: OnceLock<StdMutex<HashMap<String, Arc<QoderSlot>>>> = OnceLock::new();
 static SPARE_POOL: OnceLock<StdMutex<HashMap<ServerKey, Arc<QoderSlot>>>> = OnceLock::new();
-static PREWARM_COOLDOWNS: OnceLock<StdMutex<HashMap<String, Instant>>> = OnceLock::new();
+static PREWARM_COOLDOWNS: OnceLock<PrewarmCooldownMap> = OnceLock::new();
 
-fn prewarm_cooldowns() -> &'static StdMutex<HashMap<String, Instant>> {
-    PREWARM_COOLDOWNS.get_or_init(StdMutex::default)
+fn prewarm_cooldowns() -> &'static PrewarmCooldownMap {
+    PREWARM_COOLDOWNS.get_or_init(|| PrewarmCooldownMap::new(PREWARM_COOLDOWN))
 }
 
 fn server_pool() -> &'static StdMutex<HashMap<ServerKey, Arc<QoderServer>>> {
@@ -778,10 +810,13 @@ pub(crate) fn release_conversation(account_key: &str, session_key: &str) {
     }
 }
 
-/// Gracefully shuts down every pooled Qoder session and shared ACP subprocess,
-/// working safely even when called from non-Tokio threads (such as `egui` UI).
-pub fn shutdown_qoder_cli_pool() {
-    lock_std(prewarm_cooldowns()).clear();
+fn take_pooled_qoder_state() -> (
+    Vec<Arc<QoderSlot>>,
+    Vec<Arc<QoderSlot>>,
+    Vec<Arc<QoderServer>>,
+    Option<tokio::runtime::Handle>,
+) {
+    prewarm_cooldowns().clear();
     let conv_slots: Vec<Arc<QoderSlot>> = {
         let mut p = lock_std(conversation_pool());
         p.drain().map(|(_, s)| s).collect()
@@ -794,12 +829,10 @@ pub fn shutdown_qoder_cli_pool() {
         let mut p = lock_std(server_pool());
         p.drain().map(|(_, s)| s).collect()
     };
-
     let mut fallback_handle: Option<tokio::runtime::Handle> = servers
         .first()
         .map(|s| s.runtime_handle.clone())
         .or_else(|| tokio::runtime::Handle::try_current().ok());
-
     for slot in conv_slots.iter().chain(spare_slots.iter()) {
         if let Some(h) = slot.begin_shutdown() {
             if fallback_handle.is_none() {
@@ -807,22 +840,49 @@ pub fn shutdown_qoder_cli_pool() {
             }
         }
     }
+    (conv_slots, spare_slots, servers, fallback_handle)
+}
 
-    if let Some(handle) = fallback_handle {
-        handle.spawn(async move {
-            for slot in conv_slots.into_iter().chain(spare_slots.into_iter()) {
-                let conv = { slot.mutex.lock().await.take() };
-                slot.clear_active();
-                if let Some(conv) = conv {
-                    conv.close_bridge().await;
-                    drop(conv);
+async fn finish_qoder_shutdown(
+    conv_slots: Vec<Arc<QoderSlot>>,
+    spare_slots: Vec<Arc<QoderSlot>>,
+    mut servers: Vec<Arc<QoderServer>>,
+) {
+    for slot in conv_slots.into_iter().chain(spare_slots.into_iter()) {
+        if let Ok(mut guard) = slot.mutex.try_lock() {
+            let conv = guard.take();
+            slot.clear_active();
+            drop(guard);
+            if let Some(conv) = conv {
+                if !servers.iter().any(|s| Arc::ptr_eq(s, &conv.server)) {
+                    servers.push(Arc::clone(&conv.server));
                 }
+                conv.close_bridge().await;
+                drop(conv);
             }
-            for server in servers {
-                server.shutdown_now().await;
-            }
-        });
+        } else {
+            slot.clear_active();
+        }
     }
+    for server in servers {
+        server.shutdown_now().await;
+    }
+}
+
+/// Gracefully shuts down every pooled Qoder session and shared ACP subprocess,
+/// working safely even when called from non-Tokio threads (such as `egui` UI).
+pub fn shutdown_qoder_cli_pool() {
+    let (conv_slots, spare_slots, servers, fallback_handle) = take_pooled_qoder_state();
+    if let Some(handle) = fallback_handle {
+        handle.spawn(finish_qoder_shutdown(conv_slots, spare_slots, servers));
+    }
+}
+
+/// Gracefully shuts down every pooled Qoder session and shared ACP subprocess,
+/// awaiting termination and reaping before returning.
+pub async fn shutdown_qoder_cli_pool_async() {
+    let (conv_slots, spare_slots, servers, _fallback_handle) = take_pooled_qoder_state();
+    finish_qoder_shutdown(conv_slots, spare_slots, servers).await;
 }
 
 async fn evict_idle_or_excess_conversations(keep_key: &str) {
@@ -835,16 +895,16 @@ async fn evict_idle_or_excess_conversations(keep_key: &str) {
     };
     let cap = max_procs();
     let mut active_idle: Vec<(String, Instant, Arc<QoderSlot>)> = Vec::new();
-    let mut to_drop: Vec<String> = Vec::new();
+    let mut to_drop: Vec<(String, Arc<QoderSlot>, bool)> = Vec::new();
 
     for (k, slot) in all {
         if let Ok(guard) = slot.mutex.try_lock() {
             match guard.as_ref() {
-                None => to_drop.push(k),
+                None => to_drop.push((k, Arc::clone(&slot), false)),
                 Some(conv)
                     if !conv.server.is_alive() || conv.last_used.elapsed() >= IDLE_RETIRE =>
                 {
-                    to_drop.push(k);
+                    to_drop.push((k, Arc::clone(&slot), false));
                 }
                 Some(conv) if conv.prompt.is_none() => {
                     active_idle.push((k, conv.last_used, Arc::clone(&slot)));
@@ -857,38 +917,54 @@ async fn evict_idle_or_excess_conversations(keep_key: &str) {
     if active_idle.len() >= cap {
         active_idle.sort_by_key(|(_, ts, _)| *ts);
         let excess = active_idle.len() + 1 - cap;
-        for (k, _, _) in active_idle.into_iter().take(excess) {
-            to_drop.push(k);
+        for (k, _, slot) in active_idle.into_iter().take(excess) {
+            to_drop.push((k, slot, true));
         }
     }
 
-    for k in to_drop {
-        let removed = lock_std(conversation_pool()).remove(&k);
-        if let Some(slot) = removed {
-            let _ = slot.begin_shutdown();
-            let conv = slot.mutex.lock().await.take();
-            slot.clear_active();
-            if let Some(conv) = conv {
-                conv.close_bridge().await;
-                drop(conv);
+    for (k, candidate_slot, is_excess) in to_drop {
+        let Ok(mut guard) = candidate_slot.mutex.try_lock() else {
+            continue;
+        };
+        let still_evictable = match guard.as_ref() {
+            None => true,
+            Some(conv) if !conv.server.is_alive() || conv.last_used.elapsed() >= IDLE_RETIRE => {
+                true
             }
+            Some(conv) if is_excess && conv.prompt.is_none() => true,
+            _ => false,
+        };
+        if !still_evictable {
+            continue;
+        }
+        let removed = {
+            let mut pool = lock_std(conversation_pool());
+            if pool
+                .get(&k)
+                .is_some_and(|current| Arc::ptr_eq(current, &candidate_slot))
+            {
+                pool.remove(&k)
+            } else {
+                None
+            }
+        };
+        let Some(slot) = removed else {
+            continue;
+        };
+        let _ = slot.begin_shutdown();
+        let conv = guard.take();
+        slot.clear_active();
+        drop(guard);
+        if let Some(conv) = conv {
+            conv.close_bridge().await;
+            drop(conv);
         }
     }
 }
 
 /// Prewarms a shared `qodercli --acp` server and pre-opens a session in the
-/// background so Turn 1 sends `session/prompt` without cold-start delay.
-pub fn prewarm_qoder_host(
-    pat_token: Option<String>,
-    session_key: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
-) {
-    prewarm_qoder_host_with_tools(pat_token, session_key, model, effort, Vec::new());
-}
-
-/// Same as [`prewarm_qoder_host`], pre-advertising `tools` so Turn 1 hits an
-/// exact `tools_key` match without opening a new ACP session.
+/// background, pre-advertising `tools` so Turn 1 hits an exact `tools_key`
+/// match without opening a new ACP session.
 pub fn prewarm_qoder_host_with_tools(
     pat_token: Option<String>,
     session_key: Option<String>,
@@ -913,22 +989,14 @@ pub fn prewarm_qoder_host_with_tools(
         model.as_deref().unwrap_or(""),
         effort.as_deref().unwrap_or("")
     );
-    let now = Instant::now();
-    {
-        let mut map = lock_std(prewarm_cooldowns());
-        if map.len() > 128 {
-            map.retain(|_, last| now.saturating_duration_since(*last) < PREWARM_COOLDOWN);
-        }
-        if map
-            .get(&cooldown_key)
-            .is_some_and(|last| now.saturating_duration_since(*last) < PREWARM_COOLDOWN)
-        {
-            return;
-        }
-        map.insert(cooldown_key, now);
+    if !prewarm_cooldowns().try_claim(cooldown_key.clone()) {
+        return;
     }
 
     handle.spawn(async move {
+        let mut release_on_failure = CancelOnDrop::new(|| {
+            prewarm_cooldowns().release(&cooldown_key);
+        });
         let Ok(server) = QoderServer::acquire(
             &account_key,
             pat_token.as_deref(),
@@ -951,6 +1019,7 @@ pub fn prewarm_qoder_host_with_tools(
         }
         if let Some(conv) = held.as_mut() {
             if !conv.delivered.is_empty() {
+                release_on_failure.disarm();
                 return;
             }
             if conv.server.is_alive()
@@ -959,8 +1028,9 @@ pub fn prewarm_qoder_host_with_tools(
                 && conv.last_used.elapsed() < IDLE_RETIRE
             {
                 let _ = configure_session(conv, model.as_deref().unwrap_or(""), effort.as_deref())
-                .await;
+                    .await;
                 conv.last_used = Instant::now();
+                release_on_failure.disarm();
                 return;
             }
         }
@@ -980,6 +1050,7 @@ pub fn prewarm_qoder_host_with_tools(
         {
             slot.set_active(Arc::clone(&conv.server), conv.session_id.clone());
             *held = Some(conv);
+            release_on_failure.disarm();
         }
     });
 }
@@ -1103,8 +1174,8 @@ async fn run_step(
                 input.pat_token.as_deref(),
                 &input.system_prompt,
             )
-                    .await
-                    .map_err(transport_error)?;
+            .await
+            .map_err(|msg| classify_acp_setup_error("Qoder CLI", msg))?;
 
             let mut conv_opt = if !input.ephemeral {
                 claim_spare_conversation(&server, &input.tools_key).await
@@ -1121,7 +1192,7 @@ async fn run_step(
                         input.effort.as_deref(),
                     )
                     .await
-                    .map_err(transport_error)?,
+                    .map_err(|msg| classify_acp_setup_error("Qoder CLI", msg))?,
                 );
             }
             let conv = conv_opt.expect("conversation just constructed");
@@ -1136,7 +1207,7 @@ async fn run_step(
     if !resumed {
         configure_session(conv, &input.model, input.effort.as_deref())
             .await
-            .map_err(transport_error)?;
+            .map_err(|msg| classify_acp_setup_error("Qoder CLI", msg))?;
         conv.server.touch();
 
         let first_prompt = conv.delivered.is_empty();
@@ -1150,6 +1221,7 @@ async fn run_step(
         let text = format_transcript(delta);
         conv.last_completed_cleanly = false;
         conv.prompt_steps = 1;
+        conv.prompt_usage_updates = 0;
 
         let response = conv
             .server
@@ -1160,7 +1232,7 @@ async fn run_step(
                     "prompt": build_prompt_blocks(pending_system, &text),
                 }),
             )
-            .map_err(transport_error)?;
+            .map_err(|msg| classify_acp_setup_error("Qoder CLI", msg))?;
         conv.prompt = Some(response);
     }
 
@@ -1171,16 +1243,17 @@ async fn run_step(
         elapsed_ms: elapsed_ms(started),
     });
 
-    let mut cancel = CancelOnDrop {
-        server: Arc::clone(&conv.server),
-        session_id: conv.session_id.clone(),
-        armed: true,
-    };
+    let cancel_server = Arc::clone(&conv.server);
+    let cancel_session_id = conv.session_id.clone();
+    let mut cancel = CancelOnDrop::new(move || {
+        cancel_server.cancel_session(&cancel_session_id);
+    });
     let result = drive_turn(conv, events_tx, started, resumed).await;
-    cancel.armed = false;
+    cancel.disarm();
     if result.is_ok() && conv.prompt.is_none() {
         conv.last_completed_cleanly = true;
         conv.prompt_steps = 0;
+        conv.prompt_usage_updates = 0;
     }
     result
 }
@@ -1219,18 +1292,22 @@ async fn configure_session(
             ),
         );
         let (mode_res, model_res) = tokio::join!(mode_fut, model_fut);
-        if let Ok(Ok(res)) = mode_res {
-            merge_config_options(&mut conv.config_payload, &res);
-            conv.configured_mode = Some("yolo".to_owned());
+        let mode_val = mode_res
+            .map_err(|_| "Qoder set mode 'yolo' timed out after 20s".to_owned())?
+            .map_err(|err| format!("Qoder set mode 'yolo' failed: {err}"))?;
+        merge_config_options(&mut conv.config_payload, &mode_val);
+        if let Some(confirmed_mode) = extract_config_current_value(&mode_val, "mode") {
+            conv.configured_mode = Some(confirmed_mode);
         }
         let mres = model_res
             .map_err(|_| format!("Qoder set model '{trimmed_model}' timed out after 20s"))??;
         merge_config_options(&mut conv.config_payload, &mres);
-        conv.configured_model = Some(trimmed_model.to_owned());
-        conv.configured_effort =
-            extract_config_current_value(&conv.config_payload, "reasoning_effort");
+        conv.configured_model = extract_config_current_value(&mres, "model")
+            .or_else(|| Some(trimmed_model.to_owned()));
+        conv.configured_effort = extract_config_current_value(&mres, "reasoning_effort")
+            .or_else(|| extract_config_current_value(&conv.config_payload, "reasoning_effort"));
     } else if need_mode {
-        if let Ok(Ok(res)) = tokio::time::timeout(
+        let mode_val = tokio::time::timeout(
             CONFIG_TIMEOUT,
             conv.server.rpc(
                 "session/set_config_option",
@@ -1242,9 +1319,11 @@ async fn configure_session(
             ),
         )
         .await
-        {
-            merge_config_options(&mut conv.config_payload, &res);
-            conv.configured_mode = Some("yolo".to_owned());
+        .map_err(|_| "Qoder set mode 'yolo' timed out after 20s".to_owned())?
+        .map_err(|err| format!("Qoder set mode 'yolo' failed: {err}"))?;
+        merge_config_options(&mut conv.config_payload, &mode_val);
+        if let Some(confirmed_mode) = extract_config_current_value(&mode_val, "mode") {
+            conv.configured_mode = Some(confirmed_mode);
         }
     } else if need_model {
         let mres = tokio::time::timeout(
@@ -1261,9 +1340,10 @@ async fn configure_session(
         .await
         .map_err(|_| format!("Qoder set model '{trimmed_model}' timed out after 20s"))??;
         merge_config_options(&mut conv.config_payload, &mres);
-        conv.configured_model = Some(trimmed_model.to_owned());
-        conv.configured_effort =
-            extract_config_current_value(&conv.config_payload, "reasoning_effort");
+        conv.configured_model = extract_config_current_value(&mres, "model")
+            .or_else(|| Some(trimmed_model.to_owned()));
+        conv.configured_effort = extract_config_current_value(&mres, "reasoning_effort")
+            .or_else(|| extract_config_current_value(&conv.config_payload, "reasoning_effort"));
     }
 
     let wanted_effort = effort
@@ -1297,32 +1377,24 @@ async fn configure_session(
                     "value": eff,
                 }),
             );
-            if let Ok(Ok(res)) = tokio::time::timeout(CONFIG_TIMEOUT, fut).await {
-                merge_config_options(&mut conv.config_payload, &res);
+            let res = tokio::time::timeout(CONFIG_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    format!("Qoder set reasoning_effort '{eff}' timed out after 20s")
+                })?
+                .map_err(|err| format!("Qoder set reasoning_effort '{eff}' failed: {err}"))?;
+            merge_config_options(&mut conv.config_payload, &res);
+            if let Some(applied) = extract_config_current_value(&res, "reasoning_effort") {
+                conv.configured_effort = Some(applied);
             }
-            conv.configured_effort = Some(eff);
         }
     }
     Ok(())
 }
 
-struct CancelOnDrop {
-    server: Arc<QoderServer>,
-    session_id: String,
-    armed: bool,
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if self.armed {
-            self.server.cancel_session(&self.session_id);
-        }
-    }
-}
-
 async fn recv_optional_call(
-    calls: &mut Option<mpsc::UnboundedReceiver<QoderParkedToolCall>>,
-) -> Option<QoderParkedToolCall> {
+    calls: &mut Option<mpsc::UnboundedReceiver<ParkedToolCall>>,
+) -> Option<ParkedToolCall> {
     match calls.as_mut() {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -1358,7 +1430,9 @@ async fn drive_turn(
         let Some(event) = event else {
             return Err(ProviderError::Transport {
                 safe_to_retry: !emitted_any,
-                message: "Qoder CLI subprocess exited unexpectedly".into(),
+                message: conv
+                    .server
+                    .with_stderr("Qoder CLI subprocess exited unexpectedly".into()),
             });
         };
 
@@ -1452,6 +1526,7 @@ async fn drive_turn(
                     if let Some((used_tokens, window_tokens)) =
                         crate::provider::antigravity::host::extract_acp_context_usage(&update)
                     {
+                        conv.prompt_usage_updates = conv.prompt_usage_updates.saturating_add(1);
                         let _ = events_tx.send(ProviderEvent::ContextUsage {
                             used_tokens,
                             window_tokens,
@@ -1502,26 +1577,21 @@ async fn drive_turn(
                     let _ = events_tx.send(ProviderEvent::ReasoningEnded);
                 }
                 let result = result.map_err(map_qoder_rpc_error)?;
-                if result.get("stopReason").and_then(Value::as_str) == Some("cancelled") {
-                    return Err(ProviderError::Transport {
-                        safe_to_retry: !emitted_any,
-                        message: "Qoder CLI cancelled the turn".into(),
-                    });
-                }
+                let stop_reason = map_acp_stop_reason("Qoder CLI", &result)?;
                 if let Some((breakdown, input_tokens, output_tokens)) = extract_qoder_usage(&result)
                 {
-                    if conv.prompt_steps > 1 {
+                    if conv.prompt_steps > 1 || conv.prompt_usage_updates > 1 {
                         let _ = events_tx.send(ProviderEvent::CumulativeUsage { usage: breakdown });
                     } else {
-                    let _ = events_tx.send(ProviderEvent::UsageBreakdown { usage: breakdown });
-                    let _ = events_tx.send(ProviderEvent::Usage {
-                        input_tokens,
-                        output_tokens,
-                    });
-                }
+                        let _ = events_tx.send(ProviderEvent::UsageBreakdown { usage: breakdown });
+                        let _ = events_tx.send(ProviderEvent::Usage {
+                            input_tokens,
+                            output_tokens,
+                        });
+                    }
                 }
                 let _ = events_tx.send(ProviderEvent::Stopped {
-                    reason: "stop".into(),
+                    reason: stop_reason,
                 });
                 return Ok(emitted_any);
             }
@@ -1675,14 +1745,7 @@ fn sort_canonical_efforts(raw: &[String]) -> Vec<String> {
 
 fn map_qoder_rpc_error(message: String) -> ProviderError {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("not logged in")
-        || lower.contains("unauthorized")
-        || lower.contains("authentication required")
-        || lower.contains("unauthenticated")
-        || lower.contains("invalid token")
-        || lower.contains("token expired")
-        || lower.contains("401")
-    {
+    if is_auth_error_message(&lower) {
         return ProviderError::Http {
             status: 401,
             retry_after: None,
@@ -1690,13 +1753,18 @@ fn map_qoder_rpc_error(message: String) -> ProviderError {
         };
     }
     if lower.contains("credit") || lower.contains("quota") {
-        return ProviderError::Http {
-            status: 402,
-            retry_after: None,
-            message,
-        };
+        return ProviderError::quota_exhausted(
+            Some(402),
+            format!("Qoder CLI quota exhausted: {}", message.trim()),
+        );
     }
-    if lower.contains("rate limit") || lower.contains("429") {
+    if lower.contains("resource_exhausted") || lower.contains("exhausted your capacity") {
+        return ProviderError::quota_exhausted(
+            Some(429),
+            format!("Qoder CLI quota exhausted: {}", message.trim()),
+        );
+    }
+    if lower.contains("rate limit") || contains_status_code(&lower, "429") {
         return ProviderError::Http {
             status: 429,
             retry_after: None,
@@ -1798,33 +1866,6 @@ fn extract_update_text(update: &Value) -> Option<String> {
         .get("text")
         .and_then(Value::as_str)
         .map(str::to_owned)
-}
-
-async fn write_loop(mut stdin: ChildStdin, mut outbox: mpsc::UnboundedReceiver<String>) {
-    while let Some(line) = outbox.recv().await {
-        if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
-            break;
-        }
-    }
-}
-
-async fn read_stderr_tail(stderr: tokio::process::ChildStderr, tail: Arc<StdMutex<String>>) {
-    let mut reader = BufReader::new(stderr);
-    let mut chunk = String::new();
-    loop {
-        chunk.clear();
-        match reader.read_line(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let mut g = lock_std(&tail);
-                g.push_str(&chunk);
-                if g.len() > STDERR_TAIL_CAP {
-                    let cut = g.ceil_char_boundary(g.len() - STDERR_TAIL_CAP);
-                    g.drain(..cut);
-                }
-            }
-        }
-    }
 }
 
 async fn read_loop(
@@ -1944,17 +1985,7 @@ async fn read_loop(
 }
 
 fn response_result(message: &mut Value) -> RpcResult {
-    if let Some(error) = message.get("error").filter(|e| !e.is_null()) {
-        return Err(error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("Qoder ACP error")
-            .to_owned());
-    }
-    Ok(message
-        .get_mut("result")
-        .map(Value::take)
-        .unwrap_or(Value::Null))
+    acp::response_result(message, "Qoder ACP error")
 }
 
 fn server_request_reply(
@@ -1963,32 +1994,21 @@ fn server_request_reply(
     params: &Value,
     allowed_mcp_tools: Option<&HashSet<String>>,
 ) -> String {
-    let payload = if method == "session/request_permission" {
+    if method == "session/request_permission" {
         if let Some(opt_id) =
             allowed_mcp_tools.and_then(|allowed| approve_slim_mcp_permission(params, allowed))
         {
-            json!({
+            acp::server_request_reply_line(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": { "outcome": { "outcome": "selected", "optionId": opt_id } },
-            })
+            }))
         } else {
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "outcome": { "outcome": "cancelled" } },
-            })
+            acp::permission_cancelled_reply(id)
         }
     } else {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": "Method not supported by host" },
-        })
-    };
-    let mut line = payload.to_string();
-    line.push('\n');
-    line
+        acp::unsupported_method_reply(id, "Method not supported by host".to_owned())
+    }
 }
 
 fn approve_slim_mcp_permission(
@@ -2028,58 +2048,6 @@ fn approve_slim_mcp_permission(
         .map(str::to_owned)
 }
 
-fn extends(messages: &[u64], delivered: &[u64]) -> bool {
-    messages.len() > delivered.len() && messages.starts_with(delivered)
-}
-
-fn trailing_tool_messages<T: Borrow<Value>>(messages: &[T]) -> impl Iterator<Item = &Value> {
-    messages
-        .iter()
-        .map(Borrow::borrow)
-        .rev()
-        .take_while(|m| {
-            matches!(
-                m.get("role").and_then(Value::as_str),
-                Some("tool" | "developer")
-            )
-        })
-        .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
-}
-
-fn collect_trailing_developer_notes(
-    messages: &[Arc<Value>],
-    already_delivered: usize,
-) -> Vec<String> {
-    let mut notes = Vec::new();
-    for (idx, msg) in messages.iter().enumerate().rev() {
-        let role = msg.get("role").and_then(Value::as_str);
-        if !matches!(role, Some("tool" | "developer")) {
-            break;
-        }
-        if idx >= already_delivered && role == Some("developer") {
-            if let Some(text) = msg.get("content").and_then(Value::as_str) {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    notes.push(trimmed.to_owned());
-                }
-            }
-        }
-    }
-    notes.reverse();
-    notes
-}
-
-fn elapsed_ms(since: Instant) -> u64 {
-    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-fn transport_error(message: String) -> ProviderError {
-    ProviderError::Transport {
-        safe_to_retry: false,
-        message,
-    }
-}
-
 fn lock_std<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -2100,5 +2068,316 @@ mod tests {
             matches!(auth, ProviderError::Http { status: 401, .. }),
             "expected HTTP 401, got {auth:?}"
         );
+        let quota = map_qoder_rpc_error("Insufficient credits / quota exceeded".into());
+        assert!(
+            matches!(
+                &quota,
+                ProviderError::Api { metadata, .. }
+                    if metadata.status == Some(402)
+                        && metadata.code.as_deref() == Some("quota_exceeded")
+            ),
+            "expected permanent quota_exceeded API error, got {quota:?}"
+        );
+        assert!(!quota.is_recoverable_for_retry());
+    }
+
+    #[tokio::test]
+    async fn qoder_drive_turn_maps_stop_reasons_and_marks_multi_usage_cumulative() {
+        let make_conv = |prompt_steps: u32,
+                         done_result: RpcResult,
+                         usage_updates: usize|
+         -> (
+            QoderConversation,
+            mpsc::UnboundedSender<SessionUpdateEvent>,
+        ) {
+            let (outbox, _outbox_rx) = mpsc::unbounded_channel();
+            let (updates_tx, updates_rx) = mpsc::unbounded_channel();
+            let (done_tx, done_rx) = oneshot::channel();
+            for i in 0..usage_updates {
+                updates_tx
+                    .send(SessionUpdateEvent::Other(json!({
+                        "sessionUpdate": "usage_update",
+                        "used": 1000 + i as u64 * 500,
+                        "size": 200_000,
+                    })))
+                    .unwrap();
+            }
+            done_tx.send(done_result).unwrap();
+            let runtime_handle = tokio::runtime::Handle::current();
+            let server = Arc::new(QoderServer {
+                key: ServerKey {
+                    account_key: "local".into(),
+                    bin_path: PathBuf::from("/mock"),
+                    system_hash: 0,
+                },
+                #[cfg(unix)]
+                pgid: StdMutex::new(None),
+                child: StdMutex::new(None),
+                outbox,
+                routes: Arc::new(StdMutex::new(ServerRoutes::default())),
+                stderr_tail: Arc::new(StdMutex::new(String::new())),
+                overflow_system: None,
+                runtime_handle: runtime_handle.clone(),
+                exited: Arc::new(AtomicBool::new(false)),
+                last_used: StdMutex::new(Instant::now()),
+                reader_task: runtime_handle.spawn(async {}),
+                writer_task: runtime_handle.spawn(async {}),
+                stderr_task: runtime_handle.spawn(async {}),
+            });
+            let conv = QoderConversation {
+                server,
+                session_id: "q-test".into(),
+                mcp_bridge: None,
+                tools_key: String::new(),
+                updates: updates_rx,
+                calls: None,
+                prompt: Some(done_rx),
+                parked: HashMap::new(),
+                delivered: Vec::new(),
+                last_completed_cleanly: false,
+                prompt_steps,
+                prompt_usage_updates: 0,
+                config_payload: json!({}),
+                configured_mode: Some("yolo".into()),
+                configured_model: Some("auto".into()),
+                configured_effort: None,
+                pending_system: None,
+                last_used: Instant::now(),
+            };
+            (conv, updates_tx)
+        };
+
+        // max_tokens, refusal, end_turn
+        for (raw, expected) in [
+            ("max_tokens", "max_tokens"),
+            ("refusal", "refusal"),
+            ("end_turn", "stop"),
+        ] {
+            let (mut conv, _updates_tx) = make_conv(
+                1,
+                Ok(json!({
+                    "stopReason": raw,
+                    "usage": { "inputTokens": 100, "outputTokens": 20 }
+                })),
+                2,
+            );
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            drive_turn(&mut conv, &tx, Instant::now(), false)
+                .await
+                .unwrap();
+            let mut events = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+            assert!(
+                events.contains(&ProviderEvent::Stopped {
+                    reason: expected.into(),
+                }),
+                "raw={raw}: {events:?}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, ProviderEvent::CumulativeUsage { .. })),
+                "multiple usage_update notifications must emit CumulativeUsage: {events:?}"
+            );
+        }
+
+        // cancelled -> Cancelled
+        let (mut conv, _updates_tx) = make_conv(1, Ok(json!({ "stopReason": "cancelled" })), 0);
+        let (tx, _) = mpsc::unbounded_channel();
+        let err = drive_turn(&mut conv, &tx, Instant::now(), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::Cancelled));
+
+        // unknown -> InvalidResponse
+        let (mut conv, _updates_tx) = make_conv(1, Ok(json!({ "stopReason": "weird_stop" })), 0);
+        let (tx, _) = mpsc::unbounded_channel();
+        let err = drive_turn(&mut conv, &tx, Instant::now(), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::InvalidResponse { .. }));
+    }
+
+    #[tokio::test]
+    async fn qoder_configure_session_does_not_update_effort_on_rpc_error() {
+        let (outbox, mut outbox_rx) = mpsc::unbounded_channel::<String>();
+        let routes = Arc::new(StdMutex::new(ServerRoutes::default()));
+        let routes_responder = Arc::clone(&routes);
+        let runtime_handle = tokio::runtime::Handle::current();
+        let responder = runtime_handle.spawn(async move {
+            if let Some(line) = outbox_rx.recv().await {
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                if let Some(tx) = lock_std(&routes_responder).responses.remove(&id) {
+                    let _ = tx.send(Err("reasoning_effort rejected".into()));
+                }
+            }
+        });
+        let server = Arc::new(QoderServer {
+            key: ServerKey {
+                account_key: "local".into(),
+                bin_path: PathBuf::from("/mock"),
+                system_hash: 0,
+            },
+            #[cfg(unix)]
+            pgid: StdMutex::new(None),
+            child: StdMutex::new(None),
+            outbox,
+            routes,
+            stderr_tail: Arc::new(StdMutex::new(String::new())),
+            overflow_system: None,
+            runtime_handle: runtime_handle.clone(),
+            exited: Arc::new(AtomicBool::new(false)),
+            last_used: StdMutex::new(Instant::now()),
+            reader_task: responder,
+            writer_task: runtime_handle.spawn(async {}),
+            stderr_task: runtime_handle.spawn(async {}),
+        });
+        let (_, updates_rx) = mpsc::unbounded_channel();
+        let mut conv = QoderConversation {
+            server,
+            session_id: "q-cfg".into(),
+            mcp_bridge: None,
+            tools_key: String::new(),
+            updates: updates_rx,
+            calls: None,
+            prompt: None,
+            parked: HashMap::new(),
+            delivered: Vec::new(),
+            last_completed_cleanly: false,
+            prompt_steps: 0,
+            prompt_usage_updates: 0,
+            config_payload: json!({
+                "configOptions": [
+                    { "id": "mode", "currentValue": "yolo", "options": [{ "value": "yolo" }] },
+                    { "id": "reasoning_effort", "currentValue": "medium", "options": [{ "value": "medium" }, { "value": "high" }] }
+                ]
+            }),
+            configured_mode: Some("yolo".into()),
+            configured_model: Some("ultimate".into()),
+            configured_effort: Some("medium".into()),
+            pending_system: None,
+            last_used: Instant::now(),
+        };
+        let err = configure_session(&mut conv, "ultimate", Some("high"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("reasoning_effort"), "unexpected err: {err}");
+        assert_eq!(conv.configured_effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn prewarm_cooldown_releases_key_on_failure() {
+        let map = PrewarmCooldownMap::new(Duration::from_secs(30));
+        assert!(map.try_claim("k1".into()));
+        assert!(!map.try_claim("k1".into()));
+        map.release("k1");
+        assert!(map.try_claim("k1".into()));
+    }
+
+    #[tokio::test]
+    async fn evict_idle_or_excess_conversations_skips_locked_slot_and_evicts_empty() {
+        let busy_key = format!("test-busy-{}", std::process::id());
+        let empty_key = format!("test-empty-{}", std::process::id());
+        let busy_slot = Arc::new(QoderSlot::new());
+        let empty_slot = Arc::new(QoderSlot::new());
+        {
+            let mut pool = lock_std(conversation_pool());
+            pool.insert(busy_key.clone(), Arc::clone(&busy_slot));
+            pool.insert(empty_key.clone(), Arc::clone(&empty_slot));
+        }
+
+        // Hold the mutex on `busy_slot` across eviction to simulate a concurrent activation.
+        let held_guard = busy_slot.mutex.lock().await;
+        evict_idle_or_excess_conversations("keep-other").await;
+        {
+            let pool = lock_std(conversation_pool());
+            assert!(
+                pool.get(&busy_key)
+                    .is_some_and(|s| Arc::ptr_eq(s, &busy_slot)),
+                "locked slot must not be evicted"
+            );
+            assert!(
+                !pool.contains_key(&empty_key),
+                "unlocked empty slot must be evicted"
+            );
+        }
+        drop(held_guard);
+        lock_std(conversation_pool()).remove(&busy_key);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn qoder_server_shutdown_kills_grandchild_process_group() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "slim-qoder-grandchild-{}-{}.pid",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!("sleep 30 & echo $! > '{}' && wait", pid_file.display()),
+        ])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let child = cmd.spawn().unwrap();
+        let pgid = child.id().unwrap() as i32;
+        crate::process::live_groups::register(pgid);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let grandchild_pid = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "grandchild pid not written");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let _ = std::fs::remove_file(&pid_file);
+
+        let runtime_handle = tokio::runtime::Handle::current();
+        let (outbox, _outbox_rx) = mpsc::unbounded_channel();
+        let server = QoderServer {
+            key: ServerKey {
+                account_key: "local".into(),
+                bin_path: PathBuf::from("/mock"),
+                system_hash: 0,
+            },
+            pgid: StdMutex::new(Some(pgid)),
+            child: StdMutex::new(Some(child)),
+            outbox,
+            routes: Arc::new(StdMutex::new(ServerRoutes::default())),
+            stderr_tail: Arc::new(StdMutex::new(String::new())),
+            overflow_system: None,
+            runtime_handle: runtime_handle.clone(),
+            exited: Arc::new(AtomicBool::new(false)),
+            last_used: StdMutex::new(Instant::now()),
+            reader_task: runtime_handle.spawn(std::future::pending()),
+            writer_task: runtime_handle.spawn(std::future::pending()),
+            stderr_task: runtime_handle.spawn(std::future::pending()),
+        };
+
+        server.shutdown_now().await;
+        let dead_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < dead_deadline,
+                "grandchild process {grandchild_pid} survived QoderServer::shutdown_now"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }

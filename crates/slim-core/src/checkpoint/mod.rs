@@ -58,6 +58,30 @@ impl RestoreSummary {
     }
 }
 
+pub(crate) fn is_unsafe_workspace_root(canonical_cwd: &Path) -> bool {
+    if canonical_cwd.parent().is_none() {
+        return true;
+    }
+    #[cfg(unix)]
+    if canonical_cwd == Path::new("/Users") || canonical_cwd == Path::new("/home") {
+        return true;
+    }
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let home_path = PathBuf::from(home);
+            let canonical_home = std::fs::canonicalize(&home_path).unwrap_or(home_path);
+            if canonical_cwd == canonical_home {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_unsafe_file_backup_root(canonical_cwd: &Path) -> bool {
+    is_unsafe_workspace_root(canonical_cwd)
+}
+
 /// Captures a reversible workspace checkpoint prior to executing a turn.
 pub fn capture_turn_checkpoint(
     cwd: &Path,
@@ -80,6 +104,9 @@ pub fn capture_turn_checkpoint(
             cwd: canonical_cwd.display().to_string(),
             payload,
         });
+    }
+    if is_unsafe_file_backup_root(&canonical_cwd) {
+        return Err("skipping file backup checkpoint for home or root directory".to_owned());
     }
     let payload = file_backup::capture(&canonical_cwd, session_id, first_seq)?;
     Ok(TurnCheckpoint {

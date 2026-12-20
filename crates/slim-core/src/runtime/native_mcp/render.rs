@@ -9,7 +9,7 @@
 //! * audio becomes `[audio <mime> omitted]`, resource links one line that
 //!   says how to read them;
 //! * `structuredContent` is shown only when the result has no content
-//!   blocks (codemode keeps the full result); `isError` fails the call;
+//!   blocks; `isError` fails the call;
 //! * text over the inline budget is stored whole as an artifact and the
 //!   model sees its head and tail with a marker ([`limit_text`]).
 //!

@@ -5,7 +5,11 @@ pub mod callback;
 mod codex;
 mod devin;
 pub mod pkce;
+#[cfg(test)]
+pub(crate) mod store;
+#[cfg(not(test))]
 mod store;
+mod token;
 mod types;
 mod xai;
 
@@ -31,6 +35,8 @@ const MAX_OAUTH_RESPONSE_BYTES: usize = 64 * 1024;
 const OAUTH_BLOCKING_REFRESH_MS: u64 = 30_000;
 const OAUTH_BACKGROUND_REFRESH_MS: u64 = 10 * 60 * 1000;
 const OAUTH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(35);
+const SHUTTING_DOWN_BIT: usize = 1usize << (usize::BITS - 1);
+const OWNER_COUNT_MASK: usize = !SHUTTING_DOWN_BIT;
 const REFRESH_WAITING: u8 = 0;
 const REFRESH_DISPATCHED: u8 = 1;
 const REFRESH_COMPLETE: u8 = 2;
@@ -125,6 +131,8 @@ fn oauth_http_client() -> Result<reqwest::Client, OAuthError> {
     Ok(CLIENT.get_or_init(|| client).clone())
 }
 
+type SharedWorkerCell = Mutex<Option<(std::path::PathBuf, OAuthWorker)>>;
+
 pub struct OAuthService {
     worker: OAuthWorker,
     lifecycle: Arc<OAuthLifecycle>,
@@ -132,9 +140,7 @@ pub struct OAuthService {
 
 impl Clone for OAuthService {
     fn clone(&self) -> Self {
-        self.lifecycle
-            .external_owners
-            .fetch_add(1, Ordering::AcqRel);
+        self.lifecycle.acquire_owner();
         Self {
             worker: self.worker.clone(),
             lifecycle: Arc::clone(&self.lifecycle),
@@ -144,12 +150,7 @@ impl Clone for OAuthService {
 
 impl Drop for OAuthService {
     fn drop(&mut self) {
-        if self
-            .lifecycle
-            .external_owners
-            .fetch_sub(1, Ordering::AcqRel)
-            == 1
-        {
+        if self.lifecycle.release_owner() {
             self.lifecycle.request_shutdown();
         }
     }
@@ -159,12 +160,18 @@ impl OAuthService {
     pub fn production() -> Result<Self, OAuthError> {
         // Share one production OAuthService across embedded engines so
         // `last_verified` stat caches and refresh gates are shared process-wide
-        // without artificially pinning `external_owners` (`OA-2`).
-        static SHARED: std::sync::OnceLock<Mutex<Option<(std::path::PathBuf, OAuthWorker)>>> =
-            std::sync::OnceLock::new();
+        // without artificially pinning owner count (`OA-2`).
+        static SHARED: std::sync::OnceLock<SharedWorkerCell> = std::sync::OnceLock::new();
         let store = OAuthStore::default_path()?;
-        let path = store.path().to_path_buf();
         let cell = SHARED.get_or_init(|| Mutex::new(None));
+        Self::acquire_shared_production(cell, store)
+    }
+
+    fn acquire_shared_production(
+        cell: &SharedWorkerCell,
+        store: OAuthStore,
+    ) -> Result<Self, OAuthError> {
+        let path = store.path().to_path_buf();
         {
             let guard = lock_mutex(cell);
             if let Some((cached_path, worker)) = guard.as_ref() {
@@ -401,6 +408,15 @@ impl OAuthService {
         provider: OAuthProvider,
         credential: OAuthCredential,
     ) -> Result<OAuthCredentialRequest, OAuthError> {
+        self.request_fresh_credential_with_options(provider, credential, true)
+    }
+
+    fn request_fresh_credential_with_options(
+        &self,
+        provider: OAuthProvider,
+        credential: OAuthCredential,
+        allow_background: bool,
+    ) -> Result<OAuthCredentialRequest, OAuthError> {
         let control = Arc::new(RefreshControl::new(provider));
         let (sender, receiver) = oneshot::channel();
         let worker = self.worker.clone();
@@ -413,7 +429,7 @@ impl OAuthService {
                     credential,
                     task_control,
                     OAUTH_BLOCKING_REFRESH_MS,
-                    true,
+                    allow_background,
                 )
                 .await;
             let _ = sender.send(result);
@@ -429,7 +445,7 @@ impl OAuthService {
     /// Zero-allocation synchronous fast path: returns immediately without
     /// spawning a supervisor task or running `fs::symlink_metadata` when the
     /// in-memory credential is well clear of background refresh and was
-    /// verified within the last 5 seconds.
+    /// verified within the last 30 seconds.
     pub fn try_fast_cached_credential(
         &self,
         provider: OAuthProvider,
@@ -448,7 +464,7 @@ impl OAuthService {
             && state.volatile[slot].is_none()
             && !state.reconciling[slot]
             && state.last_verified[slot].as_ref().is_some_and(|v| {
-                v.verified_at.elapsed() < Duration::from_secs(5) && v.credential == *fallback
+                v.verified_at.elapsed() < Duration::from_secs(30) && v.credential == *fallback
             });
         drop(state);
         hit.then(|| self.worker.fresh_result(fallback.clone(), None))
@@ -463,6 +479,21 @@ impl OAuthService {
             return Ok(fresh);
         }
         self.request_fresh_credential(provider, credential)?
+            .wait()
+            .await
+    }
+
+    /// Resolves a fresh credential without spawning an unawaited background
+    /// refresh task. Intended for short-lived handles that may drop immediately.
+    pub async fn fresh_credential_no_background_refresh(
+        &self,
+        provider: OAuthProvider,
+        credential: OAuthCredential,
+    ) -> Result<FreshCredential, OAuthError> {
+        if let Some(fresh) = self.try_fast_cached_credential(provider, &credential) {
+            return Ok(fresh);
+        }
+        self.request_fresh_credential_with_options(provider, credential, false)?
             .wait()
             .await
     }
@@ -501,11 +532,10 @@ impl OAuthService {
 
     async fn shutdown_until(&self, deadline: tokio::time::Instant) -> Vec<String> {
         // Never poison a shared singleton (`OAuthService::production()`) while
-        // other embedded engines or the static cache still hold owners.
-        if self.lifecycle.external_owners.load(Ordering::Acquire) > 1 {
+        // other embedded engines still hold owners.
+        if !self.lifecycle.try_begin_shutdown() {
             return self.worker.take_warnings();
         }
-        self.lifecycle.request_shutdown();
         let mut warnings = self.lifecycle.join_tasks_until(deadline).await;
         match tokio::time::timeout_at(deadline, self.worker.finalize_pending(deadline)).await {
             Ok(final_warnings) => warnings.extend(final_warnings),
@@ -643,16 +673,16 @@ struct LifecycleState {
 }
 
 struct OAuthLifecycle {
-    shutting_down: AtomicBool,
-    external_owners: AtomicUsize,
+    /// High bit (`SHUTTING_DOWN_BIT`) indicates shutdown has started; the
+    /// remaining bits (`OWNER_COUNT_MASK`) hold the live `OAuthService` count.
+    owner_and_state: AtomicUsize,
     state: Mutex<LifecycleState>,
 }
 
 impl OAuthLifecycle {
     fn new() -> Self {
         Self {
-            shutting_down: AtomicBool::new(false),
-            external_owners: AtomicUsize::new(1),
+            owner_and_state: AtomicUsize::new(1),
             state: Mutex::new(LifecycleState {
                 tasks: Vec::new(),
                 controls: Vec::new(),
@@ -666,7 +696,7 @@ impl OAuthLifecycle {
         task: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), OAuthError> {
         let mut state = lock_mutex(&self.state);
-        if self.shutting_down.load(Ordering::Acquire) {
+        if self.is_shutting_down() {
             control.cancel_before_dispatch();
             return Err(OAuthError::Cancelled);
         }
@@ -680,7 +710,37 @@ impl OAuthLifecycle {
     }
 
     fn request_shutdown(&self) {
-        self.shutting_down.store(true, Ordering::Release);
+        self.owner_and_state
+            .fetch_or(SHUTTING_DOWN_BIT, Ordering::AcqRel);
+        self.cancel_all_controls();
+    }
+
+    fn try_begin_shutdown(&self) -> bool {
+        let mut current = self.owner_and_state.load(Ordering::Acquire);
+        loop {
+            let owners = current & OWNER_COUNT_MASK;
+            if owners > 1 {
+                return false;
+            }
+            if current & SHUTTING_DOWN_BIT != 0 {
+                return true;
+            }
+            match self.owner_and_state.compare_exchange_weak(
+                current,
+                current | SHUTTING_DOWN_BIT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.cancel_all_controls();
+                    return true;
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn cancel_all_controls(&self) {
         let state = lock_mutex(&self.state);
         for control in state.controls.iter().filter_map(Weak::upgrade) {
             control.cancel_before_dispatch();
@@ -688,16 +748,66 @@ impl OAuthLifecycle {
     }
 
     fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::Acquire)
+        self.owner_and_state.load(Ordering::Acquire) & SHUTTING_DOWN_BIT != 0
+    }
+
+    fn acquire_owner(&self) {
+        let mut current = self.owner_and_state.load(Ordering::Acquire);
+        loop {
+            let owners = current & OWNER_COUNT_MASK;
+            assert!(
+                owners < OWNER_COUNT_MASK,
+                "OAuthService owner count overflow"
+            );
+            match self.owner_and_state.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn release_owner(&self) -> bool {
+        let mut current = self.owner_and_state.load(Ordering::Acquire);
+        loop {
+            let owners = current & OWNER_COUNT_MASK;
+            debug_assert!(owners > 0, "OAuthService owner count underflow");
+            if owners == 0 {
+                return false;
+            }
+            let next = if owners == 1 {
+                SHUTTING_DOWN_BIT
+            } else {
+                current - 1
+            };
+            match self.owner_and_state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return owners == 1,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     fn try_acquire_owner(&self) -> bool {
-        let mut current = self.external_owners.load(Ordering::Acquire);
+        let mut current = self.owner_and_state.load(Ordering::Acquire);
         loop {
-            if current == 0 || self.is_shutting_down() {
+            let owners = current & OWNER_COUNT_MASK;
+            if current & SHUTTING_DOWN_BIT != 0 || owners == 0 {
                 return false;
             }
-            match self.external_owners.compare_exchange_weak(
+            assert!(
+                owners < OWNER_COUNT_MASK,
+                "OAuthService owner count overflow"
+            );
+            match self.owner_and_state.compare_exchange_weak(
                 current,
                 current + 1,
                 Ordering::AcqRel,
@@ -893,7 +1003,7 @@ impl OAuthWorker {
             return Ok(self.fresh_result(fallback, None));
         }
         let mut selected = self
-            .select_credential(provider, fallback.clone(), Some(Arc::clone(&control)))
+            .select_credential(provider, fallback.clone(), Some(Arc::clone(&control)), true)
             .await?;
         if control.cancelled() {
             return Err(OAuthError::Cancelled);
@@ -946,6 +1056,7 @@ impl OAuthWorker {
                 provider,
                 selected.credential.clone(),
                 Some(Arc::clone(&control)),
+                true,
             )
             .await?;
         if control.cancelled() {
@@ -1006,7 +1117,7 @@ impl OAuthWorker {
         )?;
         self.spawn_reconciler(provider);
         let selected = self
-            .select_credential(provider, refreshed.clone(), Some(Arc::clone(&control)))
+            .select_credential(provider, refreshed.clone(), None, false)
             .await?;
         if selected.generation != generation || selected.credential != refreshed {
             return Err(OAuthError::CredentialsChanged);
@@ -1054,10 +1165,11 @@ impl OAuthWorker {
         provider: OAuthProvider,
         fallback: OAuthCredential,
         control: Option<Arc<RefreshControl>>,
+        cancel_on_shutdown: bool,
     ) -> Result<SelectedCredential, OAuthError> {
         let store = self.store.clone();
         let shared = Arc::clone(&self.shared);
-        let lifecycle = Arc::clone(&self.lifecycle);
+        let lifecycle = cancel_on_shutdown.then(|| Arc::clone(&self.lifecycle));
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         tokio::task::spawn_blocking(move || {
             select_credential_sync(
@@ -1067,7 +1179,7 @@ impl OAuthWorker {
                 fallback,
                 deadline,
                 control,
-                Some(lifecycle),
+                lifecycle,
             )
         })
         .await
@@ -1255,8 +1367,13 @@ impl OAuthWorker {
                 }
                 Err(error) => {
                     add_warning(&worker.shared, &worker.warning_notify, error.to_string());
+                    let not_before = if token::is_permanent_refresh_error(&error) {
+                        u64::MAX
+                    } else {
+                        now_ms().saturating_add(60_000)
+                    };
                     lock_mutex(&worker.shared).refresh_windows[slot] =
-                        Some((bg_credential, now_ms().saturating_add(60_000)));
+                        Some((bg_credential, not_before));
                     finish.succeeded = true;
                 }
             }
@@ -1317,7 +1434,6 @@ impl OAuthWorker {
             loop {
                 if worker.lifecycle.is_shutting_down() {
                     let _ = worker.reconcile_pending(provider).await;
-                    worker.release_pending_at_shutdown(provider);
                     break;
                 }
                 tokio::time::sleep(delay).await;
@@ -1332,7 +1448,6 @@ impl OAuthWorker {
                 }
                 if worker.lifecycle.is_shutting_down() {
                     let _ = worker.reconcile_pending(provider).await;
-                    worker.release_pending_at_shutdown(provider);
                     break;
                 }
             }
@@ -1355,7 +1470,9 @@ impl OAuthWorker {
         let _gate = self.refresh_gate[background_inflight_slot(provider)]
             .lock()
             .await;
-        let selected = self.select_credential(provider, fallback, None).await?;
+        let selected = self
+            .select_credential(provider, fallback, None, false)
+            .await?;
         Ok(selected.pending)
     }
 
@@ -1434,8 +1551,15 @@ impl OAuthWorker {
             OAuthProvider::AntigravityCli,
         ];
         let mut warnings = Vec::new();
-        for provider in providers {
-            if let Err(error) = self.reconcile_pending_until(provider, deadline).await {
+        for (idx, provider) in providers.iter().copied().enumerate() {
+            let now = tokio::time::Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
+            let slots_left = (providers.len() - idx) as u32;
+            let per_provider_deadline = now + (remaining / slots_left);
+            if let Err(error) = self
+                .reconcile_pending_until(provider, per_provider_deadline)
+                .await
+            {
                 if !matches!(error, OAuthError::CredentialsChanged) {
                     warnings.push(error.to_string());
                 }
@@ -1817,7 +1941,7 @@ fn push_warning(warnings: &mut Vec<String>, warning: String) -> bool {
 
 async fn parse_json_response_bounded<T: DeserializeOwned>(
     mut response: reqwest::Response,
-    invalid_message: &'static str,
+    invalid_message: &str,
 ) -> Result<T, OAuthError> {
     if response
         .content_length()
@@ -1856,14 +1980,14 @@ impl OAuthService {
     }
 }
 
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
 }
 
-pub(super) async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
     while !*cancel.borrow() {
         if cancel.changed().await.is_err() {
             std::future::pending::<()>().await;
@@ -1892,5 +2016,222 @@ fn lock_mutex<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     value
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    static TEST_DIR_NONCE: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempAuthDir {
+        dir: PathBuf,
+        auth_path: PathBuf,
+    }
+
+    impl TempAuthDir {
+        fn new(label: &str) -> Self {
+            let nonce = TEST_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "slim-oauth-test-{label}-{}-{nonce}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp auth dir");
+            let auth_path = dir.join("auth.json");
+            Self { dir, auth_path }
+        }
+    }
+
+    impl Drop for TempAuthDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn spawn_mock_token_server(body: String) -> (String, Arc<AtomicUsize>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback token server");
+        let addr = listener.local_addr().expect("loopback local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::AcqRel);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/token"), hits, handle)
+    }
+
+    fn test_endpoints(token_url: String) -> OAuthEndpoints {
+        OAuthEndpoints {
+            anthropic_token: token_url,
+            ..OAuthEndpoints::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_persists_rotated_token_after_transient_persistence_failure() {
+        let temp = TempAuthDir::new("shutdown-persist");
+        let store = OAuthStore::at(&temp.auth_path);
+        let expired = OAuthCredential {
+            access: "old-access".into(),
+            refresh: "old-refresh".into(),
+            expires: now_ms().saturating_sub(1_000),
+            account_id: None,
+        };
+        store
+            .save(OAuthProvider::Anthropic, &expired)
+            .expect("seed auth store");
+
+        let body = r#"{"access_token":"rotated-access","refresh_token":"rotated-refresh","expires_in":3600}"#.to_owned();
+        let (token_url, _hits, server) = spawn_mock_token_server(body).await;
+        let service = OAuthService::new(
+            test_endpoints(token_url),
+            Arc::new(SystemBrowser),
+            store.clone(),
+        )
+        .expect("create oauth service");
+
+        store.fail_refresh_persistence(true);
+        let fresh = service
+            .fresh_credential(OAuthProvider::Anthropic, expired)
+            .await
+            .expect("refresh succeeds in memory");
+        assert_eq!(fresh.credential.access, "rotated-access");
+        assert!(fresh.persistence_warning.is_some());
+
+        store.fail_refresh_persistence(false);
+        let warnings = service.shutdown().await;
+        server.abort();
+
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let persisted = store
+            .credential(OAuthProvider::Anthropic)
+            .expect("read store")
+            .expect("rotated credential must be persisted");
+        assert_eq!(persisted.access, "rotated-access");
+        assert_eq!(persisted.refresh, "rotated-refresh");
+    }
+
+    #[tokio::test]
+    async fn ephemeral_fast_client_skips_background_refresh_and_does_not_abort_persistence() {
+        let temp = TempAuthDir::new("fast-client");
+        let store = OAuthStore::at(&temp.auth_path);
+        let near_expiry = OAuthCredential {
+            access: "near-access".into(),
+            refresh: "near-refresh".into(),
+            expires: now_ms().saturating_add(5 * 60 * 1000),
+            account_id: None,
+        };
+        store
+            .save(OAuthProvider::Anthropic, &near_expiry)
+            .expect("seed near-expiry credential");
+
+        let body = r#"{"access_token":"rotated-access","refresh_token":"rotated-refresh","expires_in":3600}"#.to_owned();
+        let (token_url, hits, server) = spawn_mock_token_server(body).await;
+        let service = OAuthService::new(
+            test_endpoints(token_url),
+            Arc::new(SystemBrowser),
+            store.clone(),
+        )
+        .expect("create oauth service");
+
+        let fresh = service
+            .fresh_credential_no_background_refresh(OAuthProvider::Anthropic, near_expiry.clone())
+            .await
+            .expect("return near-expiry credential without background refresh");
+        assert_eq!(fresh.credential.access, near_expiry.access);
+        assert_eq!(hits.load(Ordering::Acquire), 0);
+        assert!(!service.worker.background_inflight[0].load(Ordering::Acquire));
+
+        let expired = OAuthCredential {
+            access: "expired-access".into(),
+            refresh: "expired-refresh".into(),
+            expires: now_ms().saturating_sub(1_000),
+            account_id: None,
+        };
+        store
+            .save(OAuthProvider::Anthropic, &expired)
+            .expect("seed expired credential");
+        store.fail_refresh_persistence(true);
+        let rotated = service
+            .fresh_credential_no_background_refresh(OAuthProvider::Anthropic, expired)
+            .await
+            .expect("blocking refresh succeeds in memory");
+        assert_eq!(rotated.credential.access, "rotated-access");
+        assert!(rotated.persistence_warning.is_some());
+
+        store.fail_refresh_persistence(false);
+        service.lifecycle.request_shutdown();
+        let pending = service
+            .worker
+            .reconcile_pending(OAuthProvider::Anthropic)
+            .await
+            .expect("reconcile_pending must not cancel on shutdown");
+        assert!(!pending);
+
+        let persisted = store
+            .credential(OAuthProvider::Anthropic)
+            .expect("read store")
+            .expect("rotated credential must persist despite shutdown flag");
+        assert_eq!(persisted.access, "rotated-access");
+        assert_eq!(persisted.refresh, "rotated-refresh");
+        let _ = service.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_production_acquire_and_shutdown_never_returns_shutting_down_service() {
+        let lifecycle = OAuthLifecycle::new();
+        assert!(!lifecycle.is_shutting_down());
+        assert!(lifecycle.try_acquire_owner());
+        assert!(!lifecycle.try_begin_shutdown());
+        assert!(!lifecycle.is_shutting_down());
+        assert!(!lifecycle.release_owner());
+        assert!(lifecycle.try_begin_shutdown());
+        assert!(lifecycle.is_shutting_down());
+        assert!(!lifecycle.try_acquire_owner());
+        assert!(lifecycle.release_owner());
+
+        let temp = TempAuthDir::new("concurrent-prod");
+        let store = OAuthStore::at(&temp.auth_path);
+        let cell = Arc::new(SharedWorkerCell::new(None));
+        let mut join_set = tokio::task::JoinSet::new();
+        for worker_idx in 0..4usize {
+            let cell = Arc::clone(&cell);
+            let store = store.clone();
+            let do_shutdown = worker_idx % 2 == 1;
+            join_set.spawn(async move {
+                for _ in 0..150 {
+                    let service = OAuthService::acquire_shared_production(&cell, store.clone())
+                        .expect("acquire shared production service");
+                    assert!(!service.lifecycle.is_shutting_down());
+                    tokio::task::yield_now().await;
+                    assert!(!service.lifecycle.is_shutting_down());
+                    if do_shutdown {
+                        let _ = service.shutdown().await;
+                    }
+                    drop(service);
+                }
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            res.expect("concurrent worker must not panic");
+        }
+    }
 }
 

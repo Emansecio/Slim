@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use slim_core::provider::ProviderKind;
+use slim_core::provider::{provider_kind_name, ProviderKind};
 
 const MAX_AUTH_FILE_BYTES: usize = 1024 * 1024;
 
@@ -66,85 +67,58 @@ struct AuthDocument {
     providers: AuthProviders,
 }
 
-#[derive(Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct AuthProviders {
-    #[serde(
-        rename = "openai-compatible",
-        alias = "openai_compatible",
-        alias = "openai"
-    )]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    openai_compatible: Option<AuthProvider>,
-    #[serde(
-        rename = "openai-codex",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    openai_codex: Option<AuthProvider>,
-    #[serde(
-        rename = "opencode-go",
-        alias = "opencode_go",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    opencode_go: Option<AuthProvider>,
-    #[serde(
-        rename = "opencode-zen",
-        alias = "opencode_zen",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    opencode_zen: Option<AuthProvider>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    anthropic: Option<AuthProvider>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    xai: Option<AuthProvider>,
-    #[serde(
-        rename = "clinepass",
-        alias = "cline-pass",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    clinepass: Option<AuthProvider>,
-    #[serde(
-        rename = "command-code",
-        alias = "commandcode",
-        alias = "command_code",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    command_code: Option<AuthProvider>,
-    #[serde(
-        rename = "open-design",
-        alias = "opendesign",
-        alias = "open_design",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    open_design: Option<AuthProvider>,
-    #[serde(rename = "devin", default, skip_serializing_if = "Option::is_none")]
-    devin: Option<AuthProvider>,
-    #[serde(
-        rename = "antigravity-cli",
-        alias = "antigravity",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    antigravity_cli: Option<AuthProvider>,
-    #[serde(
-        rename = "qoder-cli",
-        alias = "qoder",
-        alias = "qoder_cli",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    qoder_cli: Option<AuthProvider>,
-    /// Legacy controller credential. Slim no longer reads or writes it, but the
-    /// entry is preserved so existing auth files keep parsing under
-    /// `deny_unknown_fields` and no stored model credential is lost.
-    #[serde(rename = "typesafe", default, skip_serializing_if = "Option::is_none")]
-    legacy_controller: Option<AuthProvider>,
+/// Legacy controller credential. Slim no longer reads or writes it, but the
+/// entry is preserved so existing auth files keep parsing and no stored model
+/// credential is lost.
+const LEGACY_CONTROLLER_KEY: &str = "typesafe";
+
+const KNOWN_AUTH_KEYS: &[&str] = &[
+    "openai-compatible",
+    "openai-codex",
+    "anthropic",
+    "opencode-go",
+    "opencode-zen",
+    "clinepass",
+    "command-code",
+    "xai",
+    "open-design",
+    "devin",
+    "antigravity-cli",
+    "qoder-cli",
+    "google-vertex",
+    LEGACY_CONTROLLER_KEY,
+];
+
+fn canonical_auth_key(key: &str) -> Option<&'static str> {
+    if key == LEGACY_CONTROLLER_KEY {
+        return Some(LEGACY_CONTROLLER_KEY);
+    }
+    crate::provider_registry::find_by_alias(key).map(|desc| desc.key)
+}
+
+#[derive(Default, Serialize)]
+#[serde(transparent)]
+struct AuthProviders(BTreeMap<String, AuthProvider>);
+
+impl<'de> Deserialize<'de> for AuthProviders {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = BTreeMap::<String, AuthProvider>::deserialize(deserializer)?;
+        let mut normalized = BTreeMap::new();
+        for (key, value) in raw {
+            let Some(canonical) = canonical_auth_key(&key) else {
+                return Err(serde::de::Error::unknown_field(&key, KNOWN_AUTH_KEYS));
+            };
+            if normalized.insert(canonical.to_owned(), value).is_some() {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate auth provider entry for `{canonical}`"
+                )));
+            }
+        }
+        Ok(Self(normalized))
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -294,31 +268,13 @@ pub(crate) fn resolve_env_credential_scoped(
     kind: ProviderKind,
     ignore_generic_slim_api_key: bool,
 ) -> Option<ProviderCredential> {
-    let provider_variable = match kind {
-        ProviderKind::OpenAiCompatible => "OPENAI_API_KEY",
-        ProviderKind::OpenAiCodex => "CODEX_ACCESS_TOKEN",
-        ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
-        ProviderKind::OpenCodeGo => "OPENCODE_API_KEY",
-        // The Zen account key is the same OPENCODE_API_KEY issued for Go.
-        ProviderKind::OpenCodeZen => "OPENCODE_API_KEY",
-        ProviderKind::ClinePass => "CLINEPASS_API_KEY",
-        ProviderKind::CommandCode => "COMMANDCODE_API_KEY",
-        ProviderKind::Xai => "XAI_API_KEY",
-        ProviderKind::OpenDesign => "OPEN_DESIGN_API_KEY",
-        ProviderKind::Devin => "DEVIN_API_KEY",
-        ProviderKind::AntigravityCli => "ANTIGRAVITY_CLI_TOKEN",
-        ProviderKind::QoderCli => "QODER_PERSONAL_ACCESS_TOKEN",
-    };
     if !ignore_generic_slim_api_key {
         if let Some(value) = non_empty_environment_value("SLIM_API_KEY") {
             return Some(env_credential(value));
         }
     }
-    if let Some(value) = non_empty_environment_value(provider_variable) {
-        return Some(env_credential(value));
-    }
-    if kind == ProviderKind::CommandCode {
-        if let Some(value) = non_empty_environment_value("CMD_API_KEY") {
+    for &var in crate::provider_registry::descriptor(kind).env_vars {
+        if let Some(value) = non_empty_environment_value(var) {
             return Some(env_credential(value));
         }
     }
@@ -372,12 +328,7 @@ impl AuthSnapshot {
         let Some(document) = self.0.as_ref() else {
             return Ok(None);
         };
-        let kind = match provider {
-            crate::oauth::OAuthProvider::Anthropic => ProviderKind::Anthropic,
-            crate::oauth::OAuthProvider::OpenAiCodex => ProviderKind::OpenAiCodex,
-            crate::oauth::OAuthProvider::Xai => ProviderKind::Xai,
-            crate::oauth::OAuthProvider::AntigravityCli => ProviderKind::AntigravityCli,
-        };
+        let kind = provider_kind_for_oauth(provider);
         let Some(entry) = provider_slot(&document.providers, kind) else {
             return Ok(None);
         };
@@ -402,14 +353,12 @@ impl AuthSnapshot {
         &self,
     ) -> Result<Option<(crate::oauth::OAuthProvider, crate::oauth::OAuthCredential)>, AuthError>
     {
-        let provider = match self.active_provider_key() {
-            Some("anthropic") => crate::oauth::OAuthProvider::Anthropic,
-            Some("openai-codex") => crate::oauth::OAuthProvider::OpenAiCodex,
-            Some("xai") => crate::oauth::OAuthProvider::Xai,
-            Some("antigravity-cli" | "antigravity") => {
-                crate::oauth::OAuthProvider::AntigravityCli
-            }
-            _ => return Ok(None),
+        let Some(provider) = self
+            .active_provider_key()
+            .and_then(crate::config::parse_provider_key)
+            .and_then(oauth_provider_for_kind)
+        else {
+            return Ok(None);
         };
         Ok(self
             .oauth_credential(provider)?
@@ -503,8 +452,12 @@ pub fn save_api_key_file(path: &Path, kind: ProviderKind, api_key: &str) -> Resu
         return Err(AuthError::InvalidSchema);
     }
     update_auth_file(path, |document| {
-        let provider =
-            provider_slot_mut(&mut document.providers, kind).get_or_insert_with(|| AuthProvider {
+        let key = provider_kind_name(kind);
+        let provider = document
+            .providers
+            .0
+            .entry(key.to_owned())
+            .or_insert_with(|| AuthProvider {
                 api_key: None,
                 oauth: None,
                 preferred_method: PreferredAuthMethodConfig::Unset,
@@ -512,7 +465,7 @@ pub fn save_api_key_file(path: &Path, kind: ProviderKind, api_key: &str) -> Resu
         provider.api_key = Some(api_key.to_owned());
         provider.preferred_method =
             PreferredAuthMethodConfig::Selected(PreferredAuthMethod::ApiKey);
-        document.active_provider = Some(provider_name(kind).to_owned());
+        document.active_provider = Some(key.to_owned());
     })
 }
 
@@ -531,24 +484,25 @@ pub fn delete_api_key_file(path: &Path, kind: ProviderKind) -> Result<(), AuthEr
         return Err(AuthError::InvalidPath);
     }
     update_auth_file(path, |document| {
-        let provider_slot = provider_slot_mut(&mut document.providers, kind);
-        if let Some(provider) = provider_slot.as_mut() {
+        let key = provider_kind_name(kind);
+        if let Some(provider) = document.providers.0.get_mut(key) {
             provider.api_key = None;
             if provider.oauth.is_none() {
                 provider.preferred_method = PreferredAuthMethodConfig::Unset;
             }
         }
-        if provider_slot.as_ref().is_some_and(|provider| {
+        let remove_entry = document.providers.0.get(key).is_some_and(|provider| {
             provider.oauth.is_none() && provider.preferred_method.is_unset()
-        }) {
-            *provider_slot = None;
+        });
+        if remove_entry {
+            document.providers.0.remove(key);
         }
-        let selected_credential_exists = provider_slot
-            .as_ref()
+        let selected_credential_exists = document
+            .providers
+            .0
+            .get(key)
             .is_some_and(provider_has_selected_credential);
-        if !selected_credential_exists
-            && document.active_provider.as_deref() == Some(provider_name(kind))
-        {
+        if !selected_credential_exists && document.active_provider.as_deref() == Some(key) {
             document.active_provider = None;
         }
     })
@@ -601,30 +555,29 @@ pub(crate) fn validate_auth_document_value(value: &serde_json::Value) -> Result<
 }
 
 pub(crate) fn provider_aliases(canonical: &str) -> &'static [&'static str] {
-    match canonical {
-        "openai-compatible" => &["openai_compatible", "openai"],
-        "opencode-go" => &["opencode_go"],
-        "opencode-zen" => &["opencode_zen"],
-        "clinepass" => &["cline-pass"],
-        "command-code" => &["commandcode", "command_code"],
-        "open-design" => &["opendesign", "open_design"],
-        "antigravity-cli" => &["antigravity"],
-        "qoder-cli" => &["qoder", "qoder_cli"],
-        _ => &[],
-    }
+    crate::provider_registry::PROVIDERS
+        .iter()
+        .find(|d| d.key == canonical)
+        .map_or(&[], |d| d.aliases)
 }
 
-/// Merges any legacy alias entry into `canonical` and removes the alias keys so
+/// Merges any legacy alias entry into `canonical` and removes all alias keys so
 /// saving never leaves duplicate fields that brick `AuthProviders` decoding (`OA-3`).
 pub(crate) fn canonicalize_provider_entry(document: &mut serde_json::Value, canonical: &str) {
     let aliases = provider_aliases(canonical);
     if aliases.is_empty() {
         return;
     }
+    let matches_alias = |key: &str| {
+        let trimmed = key.trim();
+        aliases
+            .iter()
+            .any(|alias| trimmed.eq_ignore_ascii_case(alias))
+    };
     if document
         .get("active_provider")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|active| aliases.contains(&active))
+        .is_some_and(matches_alias)
     {
         document["active_provider"] = serde_json::Value::String(canonical.to_owned());
     }
@@ -634,9 +587,14 @@ pub(crate) fn canonicalize_provider_entry(document: &mut serde_json::Value, cano
     else {
         return;
     };
+    let matching_keys: Vec<String> = providers
+        .keys()
+        .filter(|key| matches_alias(key))
+        .cloned()
+        .collect();
     let mut alias_objects = Vec::new();
-    for &alias in aliases {
-        if let Some(serde_json::Value::Object(obj)) = providers.remove(alias) {
+    for key in matching_keys {
+        if let Some(serde_json::Value::Object(obj)) = providers.remove(&key) {
             alias_objects.push(obj);
         }
     }
@@ -655,58 +613,58 @@ pub(crate) fn canonicalize_provider_entry(document: &mut serde_json::Value, cano
     }
 }
 
-fn provider_name(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::OpenAiCompatible => "openai-compatible",
-        ProviderKind::OpenAiCodex => "openai-codex",
-        ProviderKind::Anthropic => "anthropic",
-        ProviderKind::OpenCodeGo => "opencode-go",
-        ProviderKind::OpenCodeZen => "opencode-zen",
-        ProviderKind::ClinePass => "clinepass",
-        ProviderKind::CommandCode => "command-code",
-        ProviderKind::Xai => "xai",
-        ProviderKind::OpenDesign => "open-design",
-        ProviderKind::Devin => "devin",
-        ProviderKind::AntigravityCli => "antigravity-cli",
-        ProviderKind::QoderCli => "qoder-cli",
+pub(crate) fn oauth_provider_for_kind(kind: ProviderKind) -> Option<crate::oauth::OAuthProvider> {
+    crate::provider_registry::descriptor(kind).oauth_provider
+}
+
+pub(crate) fn provider_kind_for_oauth(provider: crate::oauth::OAuthProvider) -> ProviderKind {
+    crate::provider_registry::find_by_oauth(provider).kind
+}
+
+pub(crate) fn zen_public_credential() -> ProviderCredential {
+    ProviderCredential {
+        access: slim_core::provider::OPENCODE_ZEN_PUBLIC_KEY.into(),
+        account_id: None,
+        oauth: false,
     }
+}
+
+pub(crate) fn qoder_local_credential() -> ProviderCredential {
+    ProviderCredential {
+        access: slim_core::provider::QODER_LOCAL_CLI_SENTINEL.into(),
+        account_id: None,
+        oauth: false,
+    }
+}
+
+pub(crate) fn vertex_adc_credential() -> ProviderCredential {
+    ProviderCredential {
+        access: slim_core::provider::VERTEX_ADC_MARKER.into(),
+        account_id: None,
+        oauth: false,
+    }
+}
+
+pub(crate) fn resolve_codex_account_id(stored: Option<&str>, access: &str) -> Option<String> {
+    stored
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .or_else(|| crate::oauth::codex_account_id(access).ok())
+}
+
+pub(crate) fn agy_credential_json(credential: &crate::oauth::OAuthCredential) -> String {
+    serde_json::to_string(&slim_core::provider::AgyCredential {
+        access: credential.access.clone(),
+        refresh: credential.refresh.clone(),
+        expires_ms: credential.expires,
+        email: credential.account_id.clone(),
+        account_id: credential.account_id.clone(),
+    })
+    .unwrap_or_default()
 }
 
 fn provider_slot(providers: &AuthProviders, kind: ProviderKind) -> Option<&AuthProvider> {
-    match kind {
-        ProviderKind::OpenAiCompatible => providers.openai_compatible.as_ref(),
-        ProviderKind::OpenAiCodex => providers.openai_codex.as_ref(),
-        ProviderKind::Anthropic => providers.anthropic.as_ref(),
-        ProviderKind::OpenCodeGo => providers.opencode_go.as_ref(),
-        ProviderKind::OpenCodeZen => providers.opencode_zen.as_ref(),
-        ProviderKind::ClinePass => providers.clinepass.as_ref(),
-        ProviderKind::CommandCode => providers.command_code.as_ref(),
-        ProviderKind::Xai => providers.xai.as_ref(),
-        ProviderKind::OpenDesign => providers.open_design.as_ref(),
-        ProviderKind::Devin => providers.devin.as_ref(),
-        ProviderKind::AntigravityCli => providers.antigravity_cli.as_ref(),
-        ProviderKind::QoderCli => providers.qoder_cli.as_ref(),
-    }
-}
-
-fn provider_slot_mut(
-    providers: &mut AuthProviders,
-    kind: ProviderKind,
-) -> &mut Option<AuthProvider> {
-    match kind {
-        ProviderKind::OpenAiCompatible => &mut providers.openai_compatible,
-        ProviderKind::OpenAiCodex => &mut providers.openai_codex,
-        ProviderKind::Anthropic => &mut providers.anthropic,
-        ProviderKind::OpenCodeGo => &mut providers.opencode_go,
-        ProviderKind::OpenCodeZen => &mut providers.opencode_zen,
-        ProviderKind::ClinePass => &mut providers.clinepass,
-        ProviderKind::CommandCode => &mut providers.command_code,
-        ProviderKind::Xai => &mut providers.xai,
-        ProviderKind::OpenDesign => &mut providers.open_design,
-        ProviderKind::Devin => &mut providers.devin,
-        ProviderKind::AntigravityCli => &mut providers.antigravity_cli,
-        ProviderKind::QoderCli => &mut providers.qoder_cli,
-    }
+    providers.0.get(provider_kind_name(kind))
 }
 
 fn provider_has_selected_credential(provider: &AuthProvider) -> bool {
@@ -1102,6 +1060,34 @@ pub(crate) fn update_secure_json(
     atomic_write_secure(path, ".secure-json-", &bytes)
 }
 
+#[cfg(any(windows, test))]
+fn token_user_buffer_words(required: u32, min_len: usize) -> Result<usize, AuthError> {
+    let required = required as usize;
+    if required < min_len {
+        return Err(AuthError::UnsafePermissions);
+    }
+    let words = required.div_ceil(std::mem::size_of::<usize>());
+    words
+        .checked_mul(std::mem::size_of::<usize>())
+        .ok_or(AuthError::UnsafePermissions)?;
+    Ok(words)
+}
+
+#[cfg(any(windows, test))]
+fn alloc_aligned_token_buffer(required: u32, min_len: usize) -> Result<Vec<usize>, AuthError> {
+    let words = token_user_buffer_words(required, min_len)?;
+    Ok(vec![0usize; words])
+}
+
+#[cfg(any(windows, test))]
+fn validate_token_user_len(returned: u32, min_len: usize, capacity: u32) -> Result<(), AuthError> {
+    let returned = returned as usize;
+    if returned < min_len || returned > capacity as usize {
+        return Err(AuthError::UnsafePermissions);
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 mod native_acl {
     use super::{AuthError, MAX_AUTH_FILE_BYTES};
@@ -1132,7 +1118,7 @@ mod native_acl {
         CreateFileW, FileAttributeTagInfo, GetFileInformationByHandleEx, GetFileSizeEx,
         GetFileType, ReadFile, CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ, FILE_TYPE_DISK, OPEN_EXISTING,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_TYPE_DISK, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -1213,7 +1199,7 @@ mod native_acl {
                 CreateFileW(
                     path_wide.as_ptr(),
                     desired_access,
-                    FILE_SHARE_READ,
+                    FILE_SHARE_READ | FILE_SHARE_DELETE,
                     null(),
                     OPEN_EXISTING,
                     FILE_FLAG_OPEN_REPARSE_POINT,
@@ -1305,19 +1291,27 @@ mod native_acl {
         if first != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || required == 0 {
             return Err(AuthError::UnsafePermissions);
         }
-        let mut buffer = vec![0u8; required as usize];
+        let min_len = size_of::<TOKEN_USER>();
+        const _: () = assert!(std::mem::align_of::<TOKEN_USER>() <= std::mem::align_of::<usize>());
+        let mut buffer = super::alloc_aligned_token_buffer(required, min_len)?;
+        let mut returned = 0u32;
         let ok = unsafe {
             GetTokenInformation(
                 token.0,
                 TokenUser,
                 buffer.as_mut_ptr() as *mut core::ffi::c_void,
                 required,
-                &mut required,
+                &mut returned,
             )
         };
         if ok == 0 {
             return Err(AuthError::UnsafePermissions);
         }
+        super::validate_token_user_len(returned, min_len, required)?;
+        debug_assert_eq!(
+            buffer.as_ptr() as usize % std::mem::align_of::<TOKEN_USER>(),
+            0
+        );
         let token_user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
         copy_sid(token_user.User.Sid)
     }
@@ -1569,4 +1563,114 @@ mod native_acl {
 
 #[cfg(windows)]
 use native_acl::NativeAuthFile;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonicalize_provider_entry_removes_all_registry_aliases_without_duplicates() {
+        let mut document = serde_json::json!({
+            "version": 1,
+            "active_provider": "agy",
+            "providers": {
+                "anthropic": { "api_key": "canonical-anthropic" },
+                "claude": { "api_key": "alias-claude", "preferred_method": "api_key" },
+                "codex": { "oauth": { "access": "c" } },
+                "grok": { "api_key": "alias-grok" },
+                "google_vertex": { "api_key": "alias-vertex" },
+                "agy": { "oauth": { "access": "a" } },
+                "cline_pass": { "api_key": "alias-cline-pass" },
+                "cp": { "preferred_method": "api_key" }
+            }
+        });
+
+        for canonical in [
+            "anthropic",
+            "openai-codex",
+            "xai",
+            "google-vertex",
+            "antigravity-cli",
+            "cline-pass",
+        ] {
+            canonicalize_provider_entry(&mut document, canonical);
+        }
+
+        assert_eq!(document["active_provider"], "antigravity-cli");
+        let providers = document["providers"].as_object().expect("providers object");
+        for removed in ["claude", "codex", "grok", "google_vertex", "agy", "cline_pass", "cp"] {
+            assert!(
+                !providers.contains_key(removed),
+                "alias `{removed}` should have been removed"
+            );
+        }
+        assert_eq!(providers["anthropic"]["api_key"], "canonical-anthropic");
+        assert_eq!(providers["anthropic"]["preferred_method"], "api_key");
+        assert_eq!(providers["openai-codex"]["oauth"]["access"], "c");
+        assert_eq!(providers["xai"]["api_key"], "alias-grok");
+        assert_eq!(providers["google-vertex"]["api_key"], "alias-vertex");
+        assert_eq!(providers["antigravity-cli"]["oauth"]["access"], "a");
+        assert_eq!(providers["cline-pass"]["api_key"], "alias-cline-pass");
+        assert_eq!(providers["cline-pass"]["preferred_method"], "api_key");
+    }
+
+    #[test]
+    fn canonicalize_provider_entry_handles_mixed_case_alias() {
+        let mut document = serde_json::json!({
+            "version": 1,
+            "active_provider": "Claude",
+            "providers": {
+                "Claude": { "api_key": "mixed-case-key" }
+            }
+        });
+        canonicalize_provider_entry(&mut document, "anthropic");
+        assert_eq!(document["active_provider"], "anthropic");
+        let providers = document["providers"].as_object().expect("providers object");
+        assert!(!providers.contains_key("Claude"));
+        assert_eq!(providers["anthropic"]["api_key"], "mixed-case-key");
+    }
+
+    #[test]
+    fn token_user_buffer_enforces_alignment_and_minimum_size() {
+        let word = std::mem::size_of::<usize>();
+        let min_len = word * 2;
+
+        assert_eq!(token_user_buffer_words(0, min_len), Err(AuthError::UnsafePermissions));
+        assert_eq!(
+            token_user_buffer_words((min_len - 1) as u32, min_len),
+            Err(AuthError::UnsafePermissions)
+        );
+        assert!(alloc_aligned_token_buffer((min_len - 1) as u32, min_len).is_err());
+
+        assert_eq!(token_user_buffer_words(min_len as u32, min_len), Ok(2));
+        assert_eq!(token_user_buffer_words((min_len + 1) as u32, min_len), Ok(3));
+        assert_eq!(
+            token_user_buffer_words((min_len + word - 1) as u32, min_len),
+            Ok(3)
+        );
+
+        let buf = alloc_aligned_token_buffer((min_len + 1) as u32, min_len)
+            .expect("allocate aligned token buffer");
+        assert_eq!(buf.len(), 3);
+        assert_eq!(buf.as_ptr() as usize % std::mem::align_of::<usize>(), 0);
+        assert!(buf.len() * word >= min_len + 1);
+
+        assert_eq!(
+            validate_token_user_len((min_len - 1) as u32, min_len, (min_len + word) as u32),
+            Err(AuthError::UnsafePermissions)
+        );
+        assert_eq!(
+            validate_token_user_len((min_len + word + 1) as u32, min_len, (min_len + word) as u32),
+            Err(AuthError::UnsafePermissions)
+        );
+        assert_eq!(
+            validate_token_user_len(min_len as u32, min_len, (min_len + word) as u32),
+            Ok(())
+        );
+        assert_eq!(
+            validate_token_user_len((min_len + word) as u32, min_len, (min_len + word) as u32),
+            Ok(())
+        );
+    }
+}
 

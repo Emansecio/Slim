@@ -418,12 +418,6 @@ impl ProcessRunner {
         command
             .args(&request.args)
             .current_dir(&request.cwd)
-            // Tool text is UTF-8. Python otherwise uses the Windows ANSI code
-            // page for pipes; preserve an explicitly configured override.
-            .env(
-                "PYTHONIOENCODING",
-                std::env::var_os("PYTHONIOENCODING").unwrap_or_else(|| "utf-8".into()),
-            )
             // Tools are noninteractive; runtime input must remain with the UI.
             // Only a job that declared a stdin slot gets a pipe, and its bytes
             // arrive through `shell_job input`, never through the UI.
@@ -439,6 +433,19 @@ impl ProcessRunner {
             )
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // UTF-8 pipes for Python plus anti-noise CLI defaults; preserve explicit overrides.
+        for (key, default) in [
+            ("PYTHONIOENCODING", "utf-8"),
+            ("NO_COLOR", "1"),
+            ("CLICOLOR", "0"),
+            ("GIT_PAGER", "cat"),
+            ("PAGER", "cat"),
+            ("CARGO_TERM_PROGRESS_WHEN", "never"),
+        ] {
+            if std::env::var_os(key).is_none() {
+                command.env(key, default);
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -882,6 +889,55 @@ fn child_exited_without_reap(pid: u32) -> io::Result<bool> {
 }
 
 #[cfg(unix)]
+fn drain_pipes_bounded<O: Read + PipeHandle, E: Read + PipeHandle>(
+    out_state: &mut UnixPipeState<O>,
+    err_state: &mut UnixPipeState<E>,
+    chunk: &mut [u8],
+    progress: &mut PipeProgress,
+    observer: Option<&ProcessObserver>,
+) {
+    let drain_until = Instant::now() + INTERRUPTED_PIPE_DRAIN_LIMIT;
+    while (!out_state.eof || !err_state.eof) && Instant::now() < drain_until {
+        let more_out = out_state.drain_ready(chunk, progress, observer);
+        let more_err = err_state.drain_ready(chunk, progress, observer);
+        if out_state.eof && err_state.eof {
+            break;
+        }
+        if more_out || more_err {
+            continue;
+        }
+        let mut pfds = [
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let mut nfds = 0usize;
+        if let Some(fd) = out_state.fd() {
+            pfds[nfds].fd = fd;
+            nfds += 1;
+        }
+        if let Some(fd) = err_state.fd() {
+            pfds[nfds].fd = fd;
+            nfds += 1;
+        }
+        if nfds == 0 {
+            break;
+        }
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, 0) };
+        if ready <= 0 {
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
 fn run_unix_observed(
     child: &mut std::process::Child,
     pid: u32,
@@ -966,37 +1022,7 @@ fn run_unix_observed(
                 if let Some(status) = child.try_wait()? {
                     let _ = status;
                     // Status reaped after PGID termination.
-                    let drain_until = Instant::now() + INTERRUPTED_PIPE_DRAIN_LIMIT;
-                    while (!out_state.eof || !err_state.eof) && Instant::now() < drain_until {
-                        let more_out = out_state.drain_ready(&mut chunk, &mut progress, observer);
-                        let more_err = err_state.drain_ready(&mut chunk, &mut progress, observer);
-                        if out_state.eof && err_state.eof {
-                            break;
-                        }
-                        if more_out || more_err {
-                            continue;
-                        }
-                        let mut pfds = [
-                            libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 },
-                            libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 },
-                        ];
-                        let mut nfds = 0usize;
-                        if let Some(fd) = out_state.fd() {
-                            pfds[nfds].fd = fd;
-                            nfds += 1;
-                        }
-                        if let Some(fd) = err_state.fd() {
-                            pfds[nfds].fd = fd;
-                            nfds += 1;
-                        }
-                        if nfds == 0 {
-                            break;
-                        }
-                        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, 0) };
-                        if ready <= 0 {
-                            break;
-                        }
-                    }
+                    drain_pipes_bounded(&mut out_state, &mut err_state, &mut chunk, &mut progress, observer);
                     tree_result.map_err(|error| io::Error::other(format!(
                         "process interrupted; descendant termination unconfirmed; side effects may still occur: {error}"
                     )))?;
@@ -1005,37 +1031,7 @@ fn run_unix_observed(
                 let _ = child.kill();
                 let status = wait_for_exit(child, Duration::from_millis(500))?;
                 // Brief non-blocking drain after interruption, bounded to INTERRUPTED_PIPE_DRAIN_LIMIT.
-                let drain_until = Instant::now() + INTERRUPTED_PIPE_DRAIN_LIMIT;
-                while (!out_state.eof || !err_state.eof) && Instant::now() < drain_until {
-                    let more_out = out_state.drain_ready(&mut chunk, &mut progress, observer);
-                    let more_err = err_state.drain_ready(&mut chunk, &mut progress, observer);
-                    if out_state.eof && err_state.eof {
-                        break;
-                    }
-                    if more_out || more_err {
-                        continue;
-                    }
-                    let mut pfds = [
-                        libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 },
-                        libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 },
-                    ];
-                    let mut nfds = 0usize;
-                    if let Some(fd) = out_state.fd() {
-                        pfds[nfds].fd = fd;
-                        nfds += 1;
-                    }
-                    if let Some(fd) = err_state.fd() {
-                        pfds[nfds].fd = fd;
-                        nfds += 1;
-                    }
-                    if nfds == 0 {
-                        break;
-                    }
-                    let ready = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, 0) };
-                    if ready <= 0 {
-                        break;
-                    }
-                }
+                drain_pipes_bounded(&mut out_state, &mut err_state, &mut chunk, &mut progress, observer);
                 tree_result.map_err(|error| io::Error::other(format!(
                     "process interrupted; descendant termination unconfirmed; side effects may still occur: {error}"
                 )))?;
@@ -1448,7 +1444,7 @@ fn ready_bytes(pipe: &impl PipeHandle) -> io::Result<usize> {
     }
 }
 
-#[cfg(any(not(unix), test))]
+#[cfg(all(unix, test))]
 fn ready_bytes(pipe: &impl PipeHandle, timeout_ms: libc::c_int) -> io::Result<usize> {
     let mut descriptor = libc::pollfd {
         fd: pipe.as_raw_fd(),
@@ -2246,5 +2242,62 @@ mod tests {
 
         assert_eq!(resolver.resolve("bare").expect("resolve"), Some(executable));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn process_runner_applies_anti_noise_env_defaults() {
+        let runner = ProcessRunner::default();
+        let (program, args): (PathBuf, Vec<OsString>) = if cfg!(windows) {
+            (
+                PathBuf::from("cmd.exe"),
+                [
+                    "/C",
+                    "echo PYTHONIOENCODING=%PYTHONIOENCODING%&echo NO_COLOR=%NO_COLOR%&echo CLICOLOR=%CLICOLOR%&echo GIT_PAGER=%GIT_PAGER%&echo PAGER=%PAGER%&echo CARGO_TERM_PROGRESS_WHEN=%CARGO_TERM_PROGRESS_WHEN%",
+                ]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+            )
+        } else {
+            (
+                PathBuf::from("/bin/sh"),
+                [
+                    "-c",
+                    "printf 'PYTHONIOENCODING=%s\\nNO_COLOR=%s\\nCLICOLOR=%s\\nGIT_PAGER=%s\\nPAGER=%s\\nCARGO_TERM_PROGRESS_WHEN=%s\\n' \"$PYTHONIOENCODING\" \"$NO_COLOR\" \"$CLICOLOR\" \"$GIT_PAGER\" \"$PAGER\" \"$CARGO_TERM_PROGRESS_WHEN\"",
+                ]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+            )
+        };
+        let out = runner
+            .run_observed(
+                ProcessRequest {
+                    cwd: std::env::temp_dir(),
+                    program,
+                    args,
+                    timeout: Duration::from_secs(5),
+                    cancellation: None,
+                    output_budget: ProcessOutputBudget::per_stream(16 * 1024),
+                },
+                |_| {},
+                None,
+            )
+            .expect("spawn child");
+        let stdout = String::from_utf8_lossy(&out.output.stdout);
+        for (key, default) in [
+            ("PYTHONIOENCODING", "utf-8"),
+            ("NO_COLOR", "1"),
+            ("CLICOLOR", "0"),
+            ("GIT_PAGER", "cat"),
+            ("PAGER", "cat"),
+            ("CARGO_TERM_PROGRESS_WHEN", "never"),
+        ] {
+            let expected = std::env::var(key).unwrap_or_else(|_| default.to_owned());
+            assert!(
+                stdout.contains(&format!("{key}={expected}")),
+                "missing {key}={expected} in {stdout:?}"
+            );
+        }
     }
 }

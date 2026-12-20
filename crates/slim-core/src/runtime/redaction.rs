@@ -1,7 +1,72 @@
 use super::*;
 
 #[derive(Clone, Default)]
-pub(super) struct SensitiveValues(pub(super) Vec<String>);
+pub(super) struct SensitiveValues(
+    pub(super) Vec<String>,
+    Option<Arc<aho_corasick::AhoCorasick>>,
+);
+
+impl SensitiveValues {
+    fn rebuild_matcher(&mut self) {
+        self.1 = (!self.0.is_empty()).then(|| {
+            aho_corasick::AhoCorasick::builder()
+                .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+                .build(&self.0)
+                .ok()
+                .map(Arc::new)
+        }).flatten();
+    }
+
+    fn contains_match(&self, input: &str) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        match &self.1 {
+            Some(ac) => ac.find(input).is_some(),
+            None => self.0.iter().any(|v| !v.is_empty() && input.contains(v.as_str())),
+        }
+    }
+
+    fn redact_in_place(&self, input: &mut String) {
+        if self.0.is_empty() {
+            return;
+        }
+        match &self.1 {
+            Some(ac) => {
+                if ac.find(input.as_str()).is_none() {
+                    return;
+                }
+                let mut out = String::with_capacity(input.len());
+                ac.replace_all_with(input.as_str(), &mut out, |_, _, dst| {
+                    dst.push_str("[REDACTED]");
+                    true
+                });
+                *input = out;
+            }
+            None => redact_in_place(&self.0, input),
+        }
+    }
+
+    fn redact_str(&self, input: &str) -> String {
+        if self.0.is_empty() {
+            return input.to_owned();
+        }
+        match &self.1 {
+            Some(ac) => {
+                if ac.find(input).is_none() {
+                    return input.to_owned();
+                }
+                let mut out = String::with_capacity(input.len());
+                ac.replace_all_with(input, &mut out, |_, _, dst| {
+                    dst.push_str("[REDACTED]");
+                    true
+                });
+                out
+            }
+            None => redact_values(&self.0, input),
+        }
+    }
+}
 
 pub(super) fn redact_task_value(value: &mut Value, sensitive_values: &[String]) {
     if sensitive_values.is_empty() {
@@ -19,8 +84,35 @@ pub(super) fn redact_task_value(value: &mut Value, sensitive_values: &[String]) 
     }
 }
 
+fn build_matcher(sensitive_values: &[String]) -> Option<aho_corasick::AhoCorasick> {
+    let active: Vec<&str> = sensitive_values
+        .iter()
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .collect();
+    if active.len() <= 2 {
+        return None;
+    }
+    aho_corasick::AhoCorasick::builder()
+        .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+        .build(active)
+        .ok()
+}
+
 pub(crate) fn redact_in_place(sensitive_values: &[String], input: &mut String) {
     if sensitive_values.is_empty() {
+        return;
+    }
+    if let Some(ac) = build_matcher(sensitive_values) {
+        if ac.find(input.as_str()).is_none() {
+            return;
+        }
+        let mut out = String::with_capacity(input.len());
+        ac.replace_all_with(input.as_str(), &mut out, |_, _, dst| {
+            dst.push_str("[REDACTED]");
+            true
+        });
+        *input = out;
         return;
     }
     let active = || sensitive_values.iter().filter(|value| !value.is_empty());
@@ -37,6 +129,17 @@ pub(crate) fn redact_in_place(sensitive_values: &[String], input: &mut String) {
 pub(crate) fn redact_values(sensitive_values: &[String], input: &str) -> String {
     if sensitive_values.is_empty() {
         return input.to_owned();
+    }
+    if let Some(ac) = build_matcher(sensitive_values) {
+        if ac.find(input).is_none() {
+            return input.to_owned();
+        }
+        let mut out = String::with_capacity(input.len());
+        ac.replace_all_with(input, &mut out, |_, _, dst| {
+            dst.push_str("[REDACTED]");
+            true
+        });
+        return out;
     }
     // An empty value matches everywhere and would splice the marker between
     // every character.
@@ -65,18 +168,19 @@ impl Runtime {
             self.sensitive_values
                 .0
                 .sort_by_key(|value| std::cmp::Reverse(value.len()));
+            self.sensitive_values.rebuild_matcher();
         }
     }
 
     /// Replaces every exact registered sensitive value in `input`.
     pub fn redact_sensitive(&self, input: &str) -> String {
-        redact_values(&self.sensitive_values.0, input)
+        self.sensitive_values.redact_str(input)
     }
 
     /// Replaces registered sensitive values in `input` in place without
     /// allocating when no sensitive values are registered or matched.
     pub(crate) fn redact_sensitive_in_place(&self, input: &mut String) {
-        redact_in_place(&self.sensitive_values.0, input);
+        self.sensitive_values.redact_in_place(input);
     }
 
     /// The display diff quotes file lines, so it is redacted like output.
@@ -116,24 +220,28 @@ impl Runtime {
         if self.sensitive_values.0.is_empty() {
             return message;
         }
-        message.content = self.redact_sensitive(&message.content);
-        message.recorded_content = message
-            .recorded_content
-            .map(|recorded| Arc::from(self.redact_sensitive(&recorded)));
-        message.name = message.name.map(|value| self.redact_sensitive(&value));
-        message.tool_call_id = message
-            .tool_call_id
-            .map(|value| self.redact_sensitive(&value));
+        self.redact_sensitive_in_place(&mut message.content);
+        if let Some(recorded) = message.recorded_content.as_ref() {
+            if self.sensitive_values.contains_match(recorded) {
+                message.recorded_content = Some(Arc::from(self.redact_sensitive(recorded)));
+            }
+        }
+        if let Some(name) = message.name.as_mut() {
+            self.redact_sensitive_in_place(name);
+        }
+        if let Some(call_id) = message.tool_call_id.as_mut() {
+            self.redact_sensitive_in_place(call_id);
+        }
         for call in &mut message.tool_calls {
-            call.id = self.redact_sensitive(&call.id);
-            call.name = self.redact_sensitive(&call.name);
-            call.arguments = self.redact_sensitive(&call.arguments);
+            self.redact_sensitive_in_place(&mut call.id);
+            self.redact_sensitive_in_place(&mut call.name);
+            self.redact_sensitive_in_place(&mut call.arguments);
         }
         for block in &mut message.content_blocks {
             match block {
                 crate::provider::ProviderContentBlock::Text(text)
                 | crate::provider::ProviderContentBlock::Unsupported { kind: text } => {
-                    *text = self.redact_sensitive(text);
+                    self.redact_sensitive_in_place(text);
                 }
                 crate::provider::ProviderContentBlock::Image { .. }
                 | crate::provider::ProviderContentBlock::Audio { .. }
@@ -180,5 +288,26 @@ mod tests {
                 ProviderContentBlock::image("image/png", "AAASECRETBBB"),
             ]
         );
+    }
+
+    #[test]
+    fn aho_corasick_redaction_prefers_longest_match_and_reuses_clean_arc() {
+        let mut runtime = Runtime::new();
+        runtime.register_sensitive_value("tok");
+        runtime.register_sensitive_value("token_long");
+        runtime.register_sensitive_value("other_secret");
+        assert_eq!(
+            runtime.redact_sensitive("a=token_long b=tok c=other_secret"),
+            "a=[REDACTED] b=[REDACTED] c=[REDACTED]"
+        );
+
+        let clean_recorded: Arc<str> = Arc::from("no secrets here");
+        let mut msg = ProviderMessage::tool("read", "c1", "plain output");
+        msg.recorded_content = Some(Arc::clone(&clean_recorded));
+        let redacted = runtime.redact_message(msg);
+        assert!(Arc::ptr_eq(
+            redacted.recorded_content.as_ref().unwrap(),
+            &clean_recorded
+        ));
     }
 }

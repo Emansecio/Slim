@@ -20,7 +20,7 @@
 use crate::tools::{
     read_page_lines, PreparedToolArguments, PreparedToolInvocation, ToolEffectClass,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -103,8 +103,10 @@ enum Pending {
 pub(super) struct RunGuards {
     /// What this run read of each file.
     reads: HashMap<PathBuf, Seen>,
+    reads_order: VecDeque<PathBuf>,
     /// Consecutive failures of each shell command.
     shell_failures: HashMap<String, u32>,
+    shell_failures_order: VecDeque<String>,
     /// The shell command that failed last, with `effects` when it ran.
     last_failed: Option<(String, u64)>,
     /// Calls admitted that may change something: every one but a read.
@@ -371,7 +373,9 @@ impl RunGuards {
         match self.pending.remove(call_id)? {
             Pending::Shell { command, at, read } => {
                 if success {
-                    self.shell_failures.remove(&command);
+                    if self.shell_failures.remove(&command).is_some() {
+                        self.shell_failures_order.retain(|item| item != &command);
+                    }
                     if self
                         .last_failed
                         .as_ref()
@@ -386,6 +390,7 @@ impl RunGuards {
                     let fails = self.shell_failures.get(&command).copied().unwrap_or(0);
                     insert_bounded(
                         &mut self.shell_failures,
+                        &mut self.shell_failures_order,
                         command.clone(),
                         fails.saturating_add(1),
                     );
@@ -417,6 +422,7 @@ impl RunGuards {
             }
             _ => insert_bounded(
                 &mut self.reads,
+                &mut self.reads_order,
                 read.path,
                 Seen {
                     stamp: read.stamp,
@@ -427,10 +433,23 @@ impl RunGuards {
     }
 }
 
-fn insert_bounded<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
-    if map.len() >= MAX_TRACKED && !map.contains_key(&key) {
-        map.clear();
+fn insert_bounded<K: Eq + Hash + Clone, V>(
+    map: &mut HashMap<K, V>,
+    order: &mut VecDeque<K>,
+    key: K,
+    value: V,
+) {
+    if map.contains_key(&key) {
+        map.insert(key, value);
+        return;
     }
+    while map.len() >= MAX_TRACKED {
+        let Some(oldest) = order.pop_front() else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+    order.push_back(key.clone());
     map.insert(key, value);
 }
 

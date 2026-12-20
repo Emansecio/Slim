@@ -11,11 +11,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use slim_core::mcp::{McpManager, McpServerStatus};
 use slim_core::provider::{
     clinepass_model, fetch_clinepass_catalog, is_clinepass_model_id, is_command_code_model_id,
-    is_devin_model_id, is_open_design_model_id, is_xai_model_id, zen_model, ProviderKind,
-    CLINEPASS_BASE_URL, CLINEPASS_DEFAULT_MODEL, COMMANDCODE_BASE_URL, COMMANDCODE_DEFAULT_MODEL,
-    DEVIN_DEFAULT_BASE_URL, DEVIN_DEFAULT_MODEL, OPENCODE_GO_BASE_URL, OPENCODE_GO_DEFAULT_MODEL,
-    OPENCODE_ZEN_BASE_URL, OPENCODE_ZEN_DEFAULT_MODEL, OPENCODE_ZEN_PUBLIC_KEY,
-    OPEN_DESIGN_BASE_URL, OPEN_DESIGN_DEFAULT_MODEL, XAI_BASE_URL, XAI_DEFAULT_MODEL,
+    is_devin_model_id, is_open_design_model_id, is_vertex_model_id, is_xai_model_id, zen_model,
+    ProviderKind, CLINEPASS_BASE_URL, CLINEPASS_DEFAULT_MODEL, COMMANDCODE_BASE_URL,
+    COMMANDCODE_DEFAULT_MODEL, DEVIN_DEFAULT_BASE_URL, DEVIN_DEFAULT_MODEL, OPENCODE_GO_BASE_URL,
+    OPENCODE_GO_DEFAULT_MODEL, OPENCODE_ZEN_BASE_URL, OPENCODE_ZEN_DEFAULT_MODEL,
+    OPENCODE_ZEN_PUBLIC_KEY, OPEN_DESIGN_BASE_URL, OPEN_DESIGN_DEFAULT_MODEL,
+    VERTEX_ADC_MARKER, VERTEX_DEFAULT_BASE_URL, VERTEX_DEFAULT_MODEL, XAI_BASE_URL,
+    XAI_DEFAULT_MODEL,
 };
 use slim_core::runtime::CancellationToken;
 use slim_core::session::{DurableSessionHeader, JsonlRepo, SessionFormat, SessionPreflight};
@@ -24,12 +26,10 @@ use slim_core::{
     InteractionResponder, ProviderError, ProviderMessage, SessionEvent, SessionEventSender,
 };
 use slim_tui::api::{
-    ClinePassCatalogSource, CodexCatalogSource, CommandCodeCatalogSource, ContentHandle,
-    ContentRequestId, DevinCatalogSource, InteractionRequestId, LoginProvider, McpServerView,
-    McpStatusView, ModelAlias, OpenCodeCatalogSource, OpenCodeModelView, OpenDesignCatalogSource,
-    PageCursor, PromptAdmission, ReasoningEffort, ToolBatchId, ToolCallId, TranscriptMessage,
-    TranscriptRole, UiChannels, UiCommand, UiEvent, WakeSignal, ZenCatalogSource,
-    STREAM_EVENT_CAPACITY,
+    CatalogSource as UiCatalogSource, ContentHandle, ContentRequestId, InteractionRequestId,
+    LoginProvider, McpServerView, McpStatusView, ModelAlias, OpenCodeModelView, PageCursor,
+    PromptAdmission, ReasoningEffort, ToolBatchId, ToolCallId, TranscriptMessage, TranscriptRole,
+    UiChannels, UiCommand, UiEvent, WakeSignal, STREAM_EVENT_CAPACITY,
 };
 
 use crate::cli::parse_cli_args;
@@ -142,7 +142,7 @@ struct TuiStartup {
     persist_sessions: bool,
     mode: slim_core::OperatingMode,
     effort: ReasoningEffort,
-    endpoint_override: Option<String>,
+    endpoint_override: Option<EndpointOverride>,
     model_override: Option<String>,
     timeout: Duration,
     layered_config: Option<crate::config::LayeredConfig>,
@@ -150,6 +150,35 @@ struct TuiStartup {
     trust_notice: Option<String>,
     queue_bridge: Option<slim_tui::QueueJournalBridge>,
     subagent_factory: Option<Arc<crate::subagent_client::CliSubagentClientFactory>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct EndpointOverride {
+    provider: Option<ProviderKind>,
+    url: String,
+}
+
+impl TuiStartup {
+    fn endpoint_override_for(&self, kind: ProviderKind) -> Option<&str> {
+        self.endpoint_override
+            .as_ref()
+            .filter(|ov| ov.provider.is_none_or(|owner| owner == kind))
+            .map(|ov| ov.url.as_str())
+    }
+
+    fn bind_or_clear_endpoint_override(&mut self, kind: ProviderKind) {
+        if let Some(ov) = self.endpoint_override.as_mut() {
+            match ov.provider {
+                Some(owner) if owner != kind => {
+                    self.endpoint_override = None;
+                }
+                None => {
+                    ov.provider = Some(kind);
+                }
+                Some(_) => {}
+            }
+        }
+    }
 }
 
 fn reset_turn_routing(startup: &mut TuiStartup) {
@@ -168,8 +197,16 @@ fn turn_routing_fingerprint_for(
     request.model.hash(&mut hasher);
     request.api_key.hash(&mut hasher);
     request.account_id.hash(&mut hasher);
+    request.oauth.hash(&mut hasher);
     std::mem::discriminant(&request.mode).hash(&mut hasher);
     options.reasoning_effort.hash(&mut hasher);
+    options.codex_fast.hash(&mut hasher);
+    options.anthropic_fast.hash(&mut hasher);
+    options
+        .thinking_display
+        .map(|display| std::mem::discriminant(&display))
+        .hash(&mut hasher);
+    options.adaptive_reasoning.hash(&mut hasher);
     resume_path.hash(&mut hasher);
     options.provider_session_id.hash(&mut hasher);
     hasher.finish()
@@ -448,13 +485,16 @@ impl SkillNameMemo {
 fn resolve_slash_skill_command(
     workspace_root: &Path,
     prompt: &str,
+    known_skills: &[String],
 ) -> Result<Option<SlashSkillCommand>, String> {
     let trimmed = prompt.trim();
     let mut candidates = trimmed
         .split_whitespace()
         .filter_map(|token| {
             let name = token.strip_prefix('/')?;
-            (valid_slash_skill_name(name) && !slim_tui::reducer::is_native_slash_command(name))
+            (valid_slash_skill_name(name)
+                && !slim_tui::reducer::is_native_slash_command(name)
+                && known_skills.iter().any(|known| known == name))
                 .then_some((token, name))
         })
         .peekable();
@@ -722,147 +762,7 @@ fn read_session_header_and_metadata(
     Some((header, metadata))
 }
 
-#[derive(Default)]
-struct CodemodeStepRecord {
-    key: String,
-    parent_call_id: String,
-    batch_prefix: String,
-    name: String,
-    arguments: String,
-    status: String,
-    duration_ms: Option<u64>,
-    result: Option<serde_json::Value>,
-    error: Option<String>,
-    error_bytes: Option<u64>,
-}
-
-impl CodemodeStepRecord {
-    fn summary_text(&self) -> String {
-        let mut lines = Vec::new();
-        let status = if self.status.is_empty() {
-            "unknown"
-        } else {
-            self.status.as_str()
-        };
-        let duration = self
-            .duration_ms
-            .map(|ms| format!(" ({ms}ms)"))
-            .unwrap_or_default();
-        lines.push(format!("status: {status}{duration}"));
-        if let Some(error) = &self.error {
-            let truncated = self
-                .error_bytes
-                .is_some_and(|total| total as usize > error.len());
-            if truncated {
-                lines.push(format!("error: {error}…"));
-            } else {
-                lines.push(format!("error: {error}"));
-            }
-        } else if let Some(result) = &self.result {
-            if !result.is_null() {
-                lines.push(format!("result: {result}"));
-            }
-        }
-        lines.join("\n")
-    }
-}
-
-fn codemode_steps_by_parent(
-    records: &[slim_core::session::DurableRecord],
-) -> std::collections::HashMap<String, std::collections::VecDeque<Vec<CodemodeStepRecord>>> {
-    let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut ordered: Vec<CodemodeStepRecord> = Vec::new();
-    for record in records {
-        let slim_core::session::DurableRecord::Fact { fact, .. } = record else {
-            continue;
-        };
-        if fact.namespace != "codemode.call.v1" {
-            continue;
-        }
-        let Some(parent_call_id) = fact
-            .value
-            .get("parent_call_id")
-            .and_then(serde_json::Value::as_str)
-        else {
-            continue;
-        };
-        let index = *by_key.entry(fact.key.clone()).or_insert_with(|| {
-            let batch_prefix = fact
-                .key
-                .rsplit_once(':')
-                .map_or(fact.key.as_str(), |(prefix, _)| prefix)
-                .to_owned();
-            ordered.push(CodemodeStepRecord {
-                key: fact.key.clone(),
-                parent_call_id: parent_call_id.to_owned(),
-                batch_prefix,
-                ..CodemodeStepRecord::default()
-            });
-            ordered.len() - 1
-        });
-        let step = &mut ordered[index];
-        if let Some(name) = fact.value.get("name").and_then(serde_json::Value::as_str) {
-            step.name = name.to_owned();
-        }
-        if let Some(arguments) = fact.value.get("arguments") {
-            step.arguments = arguments.to_string();
-        }
-        if let Some(status) = fact.value.get("status").and_then(serde_json::Value::as_str) {
-            step.status = status.to_owned();
-        }
-        if let Some(duration_ms) = fact
-            .value
-            .get("duration_ms")
-            .and_then(serde_json::Value::as_u64)
-        {
-            step.duration_ms = Some(duration_ms);
-        }
-        if let Some(result) = fact.value.get("result") {
-            step.result = Some(result.clone());
-        }
-        if let Some(error) = fact.value.get("error").and_then(serde_json::Value::as_str) {
-            step.error = Some(error.to_owned());
-        }
-        if let Some(error_bytes) = fact
-            .value
-            .get("error_bytes")
-            .and_then(serde_json::Value::as_u64)
-        {
-            step.error_bytes = Some(error_bytes);
-        }
-    }
-    let mut grouped: std::collections::HashMap<
-        String,
-        std::collections::VecDeque<Vec<CodemodeStepRecord>>,
-    > = std::collections::HashMap::new();
-    for step in ordered {
-        let queue = grouped.entry(step.parent_call_id.clone()).or_default();
-        let same_batch = queue
-            .back()
-            .and_then(|group| group.last())
-            .is_some_and(|last| last.batch_prefix == step.batch_prefix);
-        if same_batch {
-            queue.back_mut().unwrap().push(step);
-        } else {
-            queue.push_back(vec![step]);
-        }
-    }
-    grouped
-}
-
-#[cfg(test)]
 fn transcript_messages(history: &[ProviderMessage]) -> Vec<TranscriptMessage> {
-    let mut empty = std::collections::HashMap::new();
-    transcript_messages_with_steps(history, &mut empty)
-}
-
-fn transcript_messages_with_steps(
-    history: &[ProviderMessage],
-    steps_by_parent: &mut std::collections::HashMap<
-        String,
-        std::collections::VecDeque<Vec<CodemodeStepRecord>>,
-    >,
-) -> Vec<TranscriptMessage> {
     let mut restored = Vec::new();
     let mut pending = std::collections::BTreeMap::new();
     for (index, message) in history.iter().enumerate() {
@@ -890,33 +790,6 @@ fn transcript_messages_with_steps(
                         },
                         text: String::new(),
                     });
-                    if matches!(call.name.as_str(), "codemode" | "batch_code") {
-                        if let Some(steps) = steps_by_parent
-                            .get_mut(&call.id)
-                            .and_then(std::collections::VecDeque::pop_front)
-                        {
-                            for step in steps {
-                                let name = slim_tui::api::codemode_step_tool(&step.name).to_owned();
-                                let arguments = match step.name.strip_prefix("mcp.") {
-                                    Some(target) if step.arguments.is_empty() => target.to_owned(),
-                                    Some(target) => format!("{target} {}", step.arguments),
-                                    None => step.arguments.clone(),
-                                };
-                                let text = step.summary_text();
-                                restored.push(TranscriptMessage {
-                                    role: TranscriptRole::Tool {
-                                        batch_id: batch_id.clone(),
-                                        call_id: ToolCallId(
-                                            format!("history-{index}:{}", step.key).into(),
-                                        ),
-                                        name,
-                                        arguments,
-                                    },
-                                    text,
-                                });
-                            }
-                        }
-                    }
                 }
             }
             "tool" => {
@@ -943,8 +816,7 @@ fn session_transcript(
     if skip {
         return Ok(Vec::new());
     }
-    let mut steps = codemode_steps_by_parent(&preflight.records);
-    Ok(transcript_messages_with_steps(&history, &mut steps))
+    Ok(transcript_messages(&history))
 }
 
 /// Persists a `/rename` made before the session file existed, then tells the
@@ -1205,14 +1077,14 @@ fn prepare_tui_in(
         .map_err(|output| TuiError::new(output.code, output.stderr.trim_end().to_owned()))?;
     if parsed.format == OutputFormat::Jsonl {
         return Err(TuiError::new(
-            ExitCode::Internal,
+            ExitCode::InputRequired,
             "--jsonl is available only in headless mode",
         ));
     }
     if parsed.session_path.is_some() {
         return Err(TuiError::new(
             ExitCode::InputRequired,
-            "TUI session resume/persistence is scheduled for the session milestone",
+            "--session is only available in headless mode; TUI creates sessions automatically (use --resume PATH to continue an existing session)",
         ));
     }
     if parsed.recover_path.is_some() {
@@ -1222,17 +1094,6 @@ fn prepare_tui_in(
         ));
     }
     let (resume_path, resume_preflight) = if let Some(path) = parsed.resume_path.as_deref() {
-        if parsed
-            .prompt
-            .as_deref()
-            .or_else(|| (!parsed.positional.is_empty()).then_some("positional"))
-            .is_none()
-        {
-            return Err(TuiError::new(
-                ExitCode::InputRequired,
-                "resume requires an explicit --prompt",
-            ));
-        }
         let preflight = durable_resume_preflight(path)
             .map_err(|message| TuiError::new(ExitCode::Blocked, message))?;
         (Some(preflight.path.clone()), Some(preflight))
@@ -1261,7 +1122,7 @@ fn prepare_tui_in(
             ExitCode::InputRequired,
             match error {
                 ProviderError::InvalidResponse { message } => message,
-                other => format!("{other:?}"),
+                other => other.to_string(),
             },
         )
     })?;
@@ -1303,13 +1164,16 @@ fn prepare_tui_in(
         .or_else(|| std::env::var("SLIM_PROVIDER").ok());
 
     let mut auth_resolver = StartupAuthResolver::new(oauth);
+    let mut explicit_provider_kind = None;
     let (mut request, oauth_session) = if let Some(provider_name) = explicit_provider {
         let kind = provider_kind(&provider_name)?;
+        explicit_provider_kind = Some(kind);
         auth_resolver.request_for_kind(
             kind,
             parsed.mode,
             endpoint_override.as_deref(),
             model_override.as_deref(),
+            timeout,
             |resolver| {
                 let active = resolver.active_oauth()?;
                 // An embedded host runs several conversations at once, each
@@ -1322,14 +1186,21 @@ fn prepare_tui_in(
                 oauth_session_for_kind(kind, active, |provider| resolver.oauth_credential(provider))
             },
         )?
-    } else if let Some(request) = auth_resolver.api_key_request(
-        ProviderKind::OpenAiCompatible,
-        parsed.mode,
-        endpoint_override.as_deref(),
-        model_override.as_deref(),
-    )? {
-        (Some(request), None)
+    } else if std::env::var_os("SLIM_API_KEY")
+        .is_some_and(|v| !v.is_empty())
+    {
+        let request = auth_resolver.api_key_request(
+            ProviderKind::OpenAiCompatible,
+            parsed.mode,
+            endpoint_override.as_deref(),
+            model_override.as_deref(),
+            timeout,
+        )?;
+        (request, None)
     } else {
+        // Respect an explicit `active_provider` or `active_oauth` in auth.json
+        // before falling back to OPENAI_API_KEY so OPENAI_API_KEY cannot hijack
+        // a saved provider selection when no --provider flag was passed.
         let active_provider = auth_resolver.active_provider_key()?;
         let active_oauth = auth_resolver.active_oauth()?;
         if let Some(provider_name) = active_provider {
@@ -1339,6 +1210,7 @@ fn prepare_tui_in(
                 parsed.mode,
                 endpoint_override.as_deref(),
                 model_override.as_deref(),
+                timeout,
                 |_| Ok(active_oauth),
             )?
         } else if let Some((provider, credential)) = active_oauth {
@@ -1348,8 +1220,17 @@ fn prepare_tui_in(
                 parsed.mode,
                 endpoint_override.as_deref(),
                 model_override.as_deref(),
+                timeout,
             )?;
             (Some(request), Some((provider, credential)))
+        } else if let Some(request) = auth_resolver.api_key_request(
+            ProviderKind::OpenAiCompatible,
+            parsed.mode,
+            endpoint_override.as_deref(),
+            model_override.as_deref(),
+            timeout,
+        )? {
+            (Some(request), None)
         } else {
             (None, None)
         }
@@ -1359,6 +1240,12 @@ fn prepare_tui_in(
             return Err(TuiError::new(
                 ExitCode::InputRequired,
                 "--fast/--normal require the openai-codex provider",
+            ));
+        }
+        if parsed.anthropic_fast && request.kind != ProviderKind::Anthropic {
+            return Err(TuiError::new(
+                ExitCode::InputRequired,
+                "--anthropic-fast requires the anthropic provider",
             ));
         }
         if request.kind == ProviderKind::OpenAiCodex
@@ -1485,6 +1372,10 @@ fn prepare_tui_in(
     if let Some(adaptive) = parsed.adaptive_reasoning {
         options = options.with_adaptive_reasoning(adaptive);
     }
+    let endpoint_override = endpoint_override.map(|url| EndpointOverride {
+        provider: request.as_ref().map(|r| r.kind).or(explicit_provider_kind),
+        url,
+    });
     Ok(TuiStartup {
         request,
         oauth_session,
@@ -1556,15 +1447,7 @@ struct ApiKeyProviderSpec {
 
 const API_KEY_UNAVAILABLE: &str = "API-key login is unavailable for this provider.";
 
-fn is_open_code_go_model(id: &str) -> bool {
-    crate::opencode_go_catalog::known_model(id)
-}
-
-fn is_open_code_zen_model(id: &str) -> bool {
-    zen_model(id).is_some()
-}
-
-static API_KEY_PROVIDERS: [ApiKeyProviderSpec; 7] = [
+static API_KEY_PROVIDERS: [ApiKeyProviderSpec; 8] = [
     ApiKeyProviderSpec {
         login: LoginProvider::OpenCodeGo,
         kind: ProviderKind::OpenCodeGo,
@@ -1574,7 +1457,7 @@ static API_KEY_PROVIDERS: [ApiKeyProviderSpec; 7] = [
         default_model: OPENCODE_GO_DEFAULT_MODEL,
         public_key: None,
         env_keys: &["OPENCODE_API_KEY"],
-        is_model: is_open_code_go_model,
+        is_model: crate::opencode_go_catalog::known_model,
     },
     ApiKeyProviderSpec {
         login: LoginProvider::OpenCodeZen,
@@ -1585,12 +1468,12 @@ static API_KEY_PROVIDERS: [ApiKeyProviderSpec; 7] = [
         default_model: OPENCODE_ZEN_DEFAULT_MODEL,
         public_key: Some(OPENCODE_ZEN_PUBLIC_KEY),
         env_keys: &["OPENCODE_API_KEY"],
-        is_model: is_open_code_zen_model,
+        is_model: |id| zen_model(id).is_some(),
     },
     ApiKeyProviderSpec {
         login: LoginProvider::ClinePass,
         kind: ProviderKind::ClinePass,
-        store_key: "clinepass",
+        store_key: "cline-pass",
         label: "ClinePass",
         base_url: CLINEPASS_BASE_URL,
         default_model: CLINEPASS_DEFAULT_MODEL,
@@ -1642,6 +1525,17 @@ static API_KEY_PROVIDERS: [ApiKeyProviderSpec; 7] = [
         env_keys: &["XAI_API_KEY"],
         is_model: is_xai_model_id,
     },
+    ApiKeyProviderSpec {
+        login: LoginProvider::GoogleVertex,
+        kind: ProviderKind::GoogleVertex,
+        store_key: "google-vertex",
+        label: "Google Vertex AI",
+        base_url: VERTEX_DEFAULT_BASE_URL,
+        default_model: VERTEX_DEFAULT_MODEL,
+        public_key: None,
+        env_keys: &["GOOGLE_CLOUD_API_KEY", "VERTEX_API_KEY"],
+        is_model: is_vertex_model_id,
+    },
 ];
 
 fn api_key_spec(login: LoginProvider) -> Option<&'static ApiKeyProviderSpec> {
@@ -1664,12 +1558,13 @@ fn api_key_provider_request(
         mode: startup.mode,
         kind: spec.kind,
         endpoint: startup
-            .endpoint_override
-            .clone()
+            .endpoint_override_for(spec.kind)
+            .map(str::to_owned)
             .unwrap_or_else(|| spec.base_url.into()),
         model,
         api_key,
         account_id: None,
+        oauth: false,
         timeout: startup.timeout,
     }
 }
@@ -1885,8 +1780,15 @@ fn switch_api_key_model(
     if let Some(effort) = effort {
         startup.effort = effort;
     }
-    startup.options.reasoning_effort =
-        effort.and_then(|effort| switched_reasoning_effort(spec, &model, effort));
+    startup.options.reasoning_effort = match effort {
+        Some(effort) => switched_reasoning_effort(spec, &model, effort),
+        None => startup
+            .options
+            .reasoning_effort
+            .as_deref()
+            .and_then(ReasoningEffort::parse)
+            .and_then(|current| switched_reasoning_effort(spec, &model, current)),
+    };
     startup.options.context_window_tokens = None;
     let _ = sink.send(UiEvent::Notification {
         message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
@@ -1916,7 +1818,13 @@ fn activate_api_key_provider(
         .activate_api_key(spec.store_key)
         .map_err(|error| format!("Authentication: {error}"))?
         .or_else(|| spec.public_key.map(str::to_owned))
+        .or_else(|| {
+            (spec.kind == ProviderKind::GoogleVertex
+                && slim_core::provider::has_vertex_adc_config())
+            .then(|| VERTEX_ADC_MARKER.to_owned())
+        })
         .ok_or_else(|| format!("{} login is not saved. Use /login.", spec.label))?;
+    startup.bind_or_clear_endpoint_override(spec.kind);
     startup.request = Some(api_key_provider_request(
         startup,
         spec,
@@ -2024,6 +1932,7 @@ impl<'a> StartupAuthResolver<'a> {
         mode: slim_core::OperatingMode,
         endpoint: Option<&str>,
         model: Option<&str>,
+        timeout: Duration,
     ) -> Result<Option<ProviderRequest>, TuiError> {
         let credential = if let Some(credential) = crate::auth::resolve_env_credential(kind) {
             Some(credential)
@@ -2036,11 +1945,7 @@ impl<'a> StartupAuthResolver<'a> {
             Some(credential) => credential,
             // Zen's free tier answers the literal `public` bearer; the adapter
             // still sends the required `x-opencode-session` header.
-            None if kind == ProviderKind::OpenCodeZen => crate::auth::ProviderCredential {
-                access: OPENCODE_ZEN_PUBLIC_KEY.into(),
-                account_id: None,
-                oauth: false,
-            },
+            None if kind == ProviderKind::OpenCodeZen => crate::auth::zen_public_credential(),
             None => return Ok(None),
         };
         if credential.oauth {
@@ -2048,7 +1953,14 @@ impl<'a> StartupAuthResolver<'a> {
         }
         let api_key = credential.access;
         let account_id = if kind == ProviderKind::OpenAiCodex {
-            Some(crate::oauth::codex_account_id(&api_key).map_err(tui_auth_error)?)
+            Some(
+                crate::auth::resolve_codex_account_id(credential.account_id.as_deref(), &api_key)
+                    .ok_or_else(|| {
+                        tui_auth_error(
+                            "Codex OAuth account id is required; use a ChatGPT access token JWT or TUI /login",
+                        )
+                    })?,
+            )
         } else {
             None
         };
@@ -2064,7 +1976,8 @@ impl<'a> StartupAuthResolver<'a> {
             model,
             api_key,
             account_id,
-            timeout: Duration::from_secs(120),
+            oauth: false,
+            timeout,
         }))
     }
 
@@ -2108,9 +2021,10 @@ impl<'a> StartupAuthResolver<'a> {
         mode: slim_core::OperatingMode,
         endpoint: Option<&str>,
         model: Option<&str>,
+        timeout: Duration,
         active_oauth: impl FnOnce(&mut Self) -> Result<Option<OAuthSession>, TuiError>,
     ) -> Result<(Option<ProviderRequest>, Option<OAuthSession>), TuiError> {
-        if let Some(request) = self.api_key_request(kind, mode, endpoint, model)? {
+        if let Some(request) = self.api_key_request(kind, mode, endpoint, model, timeout)? {
             return Ok((Some(request), None));
         }
         let Some((provider, credential)) =
@@ -2118,7 +2032,7 @@ impl<'a> StartupAuthResolver<'a> {
         else {
             return Ok((None, None));
         };
-        let request = oauth_request(provider, &credential, mode, endpoint, model)?;
+        let request = oauth_request(provider, &credential, mode, endpoint, model, timeout)?;
         Ok((Some(request), Some((provider, credential))))
     }
 }
@@ -2159,29 +2073,22 @@ fn oauth_request(
     mode: slim_core::OperatingMode,
     endpoint: Option<&str>,
     model: Option<&str>,
+    timeout: Duration,
 ) -> Result<ProviderRequest, TuiError> {
     let kind = provider_kind_for_oauth(provider);
     let default_endpoint = crate::cli::default_provider_endpoint(kind);
     // G248: a configured model only applies when it belongs to this provider.
     let model = crate::cli::resolve_provider_model(kind, model);
-    let account_id =
-        match provider {
-            OAuthProvider::Anthropic => Some(String::new()),
-            OAuthProvider::OpenAiCodex => Some(credential.account_id.clone().ok_or_else(|| {
-                TuiError::new(ExitCode::Auth, "Codex OAuth account id is missing")
-            })?),
-            OAuthProvider::Xai => None,
-            OAuthProvider::AntigravityCli => credential.account_id.clone(),
-        };
+    let account_id = match provider {
+        OAuthProvider::Anthropic => credential.account_id.clone(),
+        OAuthProvider::OpenAiCodex => Some(credential.account_id.clone().ok_or_else(|| {
+            TuiError::new(ExitCode::Auth, "Codex OAuth account id is missing")
+        })?),
+        OAuthProvider::Xai => None,
+        OAuthProvider::AntigravityCli => credential.account_id.clone(),
+    };
     let api_key = if provider == OAuthProvider::AntigravityCli {
-        serde_json::to_string(&slim_core::provider::AgyCredential {
-            access: credential.access.clone(),
-            refresh: credential.refresh.clone(),
-            expires_ms: credential.expires,
-            email: credential.account_id.clone(),
-            account_id: credential.account_id.clone(),
-        })
-        .unwrap_or_else(|_| credential.access.clone())
+        crate::auth::agy_credential_json(credential)
     } else {
         credential.access.clone()
     };
@@ -2193,17 +2100,13 @@ fn oauth_request(
         model,
         api_key,
         account_id,
-        timeout: Duration::from_secs(120),
+        oauth: true,
+        timeout,
     })
 }
 
 fn provider_kind_for_oauth(provider: OAuthProvider) -> ProviderKind {
-    match provider {
-        OAuthProvider::Anthropic => ProviderKind::Anthropic,
-        OAuthProvider::OpenAiCodex => ProviderKind::OpenAiCodex,
-        OAuthProvider::Xai => ProviderKind::Xai,
-        OAuthProvider::AntigravityCli => ProviderKind::AntigravityCli,
-    }
+    crate::auth::provider_kind_for_oauth(provider)
 }
 
 impl TuiRuntimeHandle {
@@ -2392,7 +2295,6 @@ pub struct EmbeddedRuntimeExtras {
     pub in_process_mcp: Vec<crate::headless::InProcessMcpServer>,
     pub readonly_mcp_allowlist: Vec<String>,
     pub stable_tool_envelope: Option<bool>,
-    pub cache_keep_alive: Option<bool>,
     pub shared_mcp: Option<crate::headless::McpHandle>,
     pub skip_restored_transcript: bool,
     pub disable_subagents: bool,
@@ -2481,9 +2383,6 @@ pub fn spawn_embedded_runtime_deferred_with_extras(
         && std::env::var_os("SLIM_STABLE_TOOL_ENVELOPE").is_none()
     {
         startup.options.stable_tool_envelope = Some(true);
-    }
-    if extras.cache_keep_alive.is_some() {
-        startup.options.cache_keep_alive = extras.cache_keep_alive;
     }
     if !extras.in_process_mcp.is_empty() {
         startup
@@ -2745,6 +2644,7 @@ struct ActiveRunLaunch {
     request: ProviderRequest,
     options: ProviderRunOptions,
     skill_instructions: Option<SkillInstructions>,
+    initial_skill_names: Option<Vec<String>>,
 }
 
 fn is_job_command(command: &UiCommand) -> bool {
@@ -3135,14 +3035,23 @@ async fn start_prompt_run(
     }
     // Before any session or run event exists: a refused mention fails the
     // prompt while the draft is still the user's.
-    let mentions = match startup
-        .options
-        .workspace_root
-        .clone()
-        .or_else(|| std::env::current_dir().ok())
-    {
-        Some(root) => load_prompt_mentions(&root, &prompt)?,
-        None => MentionAttachments::default(),
+    let mentions = if prompt.contains('@') {
+        match startup
+            .options
+            .workspace_root
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+        {
+            Some(root) => {
+                let prompt_copy = prompt.clone();
+                tokio::task::spawn_blocking(move || load_prompt_mentions(&root, &prompt_copy))
+                    .await
+                    .map_err(|error| format!("mention loading task failed: {error}"))??
+            }
+            None => MentionAttachments::default(),
+        }
+    } else {
+        MentionAttachments::default()
     };
     match create_tui_session_with_queue(startup, Some(prompt.clone())).await {
         Ok(Some((session_id, cwd))) => {
@@ -3253,6 +3162,7 @@ async fn start_prompt_run(
     } else {
         startup.resume_preflight.take()
     };
+    let initial_skill_names = Some(skill_memo.names(startup.options.workspace_root.clone()));
     match start_active_run(
         run_id,
         admission,
@@ -3260,6 +3170,7 @@ async fn start_prompt_run(
             request,
             options: run_options,
             skill_instructions,
+            initial_skill_names,
         },
         startup.resume_path.clone(),
         resume_preflight,
@@ -3431,6 +3342,7 @@ struct ActiveLogin {
     task: tokio::task::JoinHandle<Result<OAuthCredential, OAuthError>>,
     progress: tokio::task::JoinHandle<()>,
     cancel: tokio::sync::watch::Sender<bool>,
+    manual_code_tx: Option<tokio::sync::oneshot::Sender<String>>,
 }
 
 enum ActiveEvent {
@@ -3601,7 +3513,7 @@ pub(crate) fn agy_credential_from_oauth(
 
 pub(crate) async fn resolve_antigravity_prewarm_credential(
 ) -> Option<slim_core::provider::AgyCredential> {
-    const PROACTIVE_REFRESH_MS: u64 = 5 * 60 * 1000;
+    const PROACTIVE_REFRESH_MS: u64 = 10 * 60 * 1000;
     if let Some(env_cred) = crate::auth::resolve_env_credential(ProviderKind::AntigravityCli) {
         return slim_core::provider::AntigravityCliAdapter::credential_from_api_key(
             &env_cred.access,
@@ -3764,7 +3676,13 @@ pub fn prewarm_provider_with_flags(
                 }
             }
             _ => {
-                if let Some(ep) = endpoint.as_deref() {
+                let resolved_endpoint = endpoint.as_deref().or_else(|| {
+                    crate::cli::parse_provider_kind(&provider)
+                        .ok()
+                        .map(crate::cli::default_provider_endpoint)
+                        .filter(|ep| !ep.is_empty())
+                });
+                if let Some(ep) = resolved_endpoint {
                     slim_core::provider::prewarm_connection(ep, connect);
                 }
                 let oauth_provider = match provider.as_str() {
@@ -3783,6 +3701,162 @@ pub fn prewarm_provider_with_flags(
             }
         }
     });
+}
+
+type StartupOAuthRx = tokio::sync::oneshot::Receiver<(OAuthProvider, FreshCredential)>;
+
+fn spawn_startup_prewarm(startup: &TuiStartup, oauth: &OAuthService) -> Option<StartupOAuthRx> {
+    let prewarm_cwd = startup
+        .options
+        .workspace_root
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(std::env::temp_dir);
+    let ws_cwd = prewarm_cwd.clone();
+    tokio::task::spawn_blocking(move || {
+        slim_core::runtime::prewarm_workspace_context(&ws_cwd);
+    });
+    let mcp_enabled = startup.options.mcp.is_some();
+    let resumed_session_key = startup
+        .resume_preflight
+        .as_ref()
+        .and_then(|p| p.header.as_ref())
+        .map(|h| h.id.clone());
+    let request = startup.request.as_ref()?;
+    let connect = slim_core::provider::ProviderTimeouts::production(startup.timeout).connect;
+    match request.kind {
+        ProviderKind::Devin => {
+            slim_core::provider::prewarm_devin_auth(&request.endpoint, &request.api_key, connect);
+            None
+        }
+        ProviderKind::QoderCli => {
+            slim_core::provider::prewarm_qoder_host_with_tools(
+                Some(request.api_key.clone()),
+                resumed_session_key,
+                Some(request.model.clone()),
+                Some(startup.effort.id().to_owned()),
+                antigravity_prewarm_tools_for(startup.mode, mcp_enabled),
+            );
+            None
+        }
+        ProviderKind::AntigravityCli => {
+            let model = request.model.clone();
+            let effort = startup.effort.id().to_owned();
+            let tools = antigravity_prewarm_tools_for(startup.mode, mcp_enabled);
+            if let Some((OAuthProvider::AntigravityCli, cred)) = startup.oauth_session.clone() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let oauth = oauth.clone();
+                let fallback_api_key = request.api_key.clone();
+                tokio::spawn(async move {
+                    match oauth
+                        .fresh_credential(OAuthProvider::AntigravityCli, cred)
+                        .await
+                    {
+                        Ok(fresh) => {
+                            let agy_cred = agy_credential_from_oauth(&fresh.credential);
+                            slim_core::provider::prewarm_antigravity_host_with_tools(
+                                agy_cred,
+                                prewarm_cwd,
+                                resumed_session_key,
+                                Some(model),
+                                Some(effort),
+                                tools,
+                            );
+                            let _ = tx.send((OAuthProvider::AntigravityCli, fresh));
+                        }
+                        Err(_) => {
+                            if let Ok(agy_cred) =
+                                slim_core::provider::AntigravityCliAdapter::credential_from_api_key(
+                                    &fallback_api_key,
+                                )
+                            {
+                                slim_core::provider::prewarm_antigravity_host_with_tools(
+                                    agy_cred,
+                                    prewarm_cwd,
+                                    resumed_session_key,
+                                    Some(model),
+                                    Some(effort),
+                                    tools,
+                                );
+                            }
+                        }
+                    }
+                });
+                Some(rx)
+            } else {
+                if let Ok(agy_cred) =
+                    slim_core::provider::AntigravityCliAdapter::credential_from_api_key(
+                        &request.api_key,
+                    )
+                {
+                    slim_core::provider::prewarm_antigravity_host_with_tools(
+                        agy_cred,
+                        prewarm_cwd,
+                        resumed_session_key,
+                        Some(model),
+                        Some(effort),
+                        tools,
+                    );
+                }
+                None
+            }
+        }
+        _ => {
+            slim_core::provider::prewarm_connection(&request.endpoint, connect);
+            if let Some((provider, cred)) = startup.oauth_session.clone() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let oauth = oauth.clone();
+                tokio::spawn(async move {
+                    if let Ok(fresh) = oauth.fresh_credential(provider, cred).await {
+                        let _ = tx.send((provider, fresh));
+                    }
+                });
+                Some(rx)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn apply_startup_oauth_refresh(
+    startup: &mut TuiStartup,
+    rx: &mut Option<StartupOAuthRx>,
+) -> Option<String> {
+    let outcome = match rx.as_mut() {
+        Some(receiver) => match receiver.try_recv() {
+            Ok(pair) => Some(pair),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return None,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => None,
+        },
+        None => return None,
+    };
+    *rx = None;
+    let (provider, fresh) = outcome?;
+    if !startup
+        .oauth_session
+        .as_ref()
+        .is_some_and(|(current, _)| *current == provider)
+    {
+        return None;
+    }
+    let model = startup
+        .model_override
+        .as_deref()
+        .or_else(|| startup.request.as_ref().map(|r| r.model.as_str()));
+    if let Ok(request) = oauth_request(
+        provider,
+        &fresh.credential,
+        startup.mode,
+        startup.endpoint_override_for(provider_kind_for_oauth(provider)),
+        model,
+        startup.timeout,
+    ) {
+        startup.request = Some(request);
+        startup.oauth_session = Some((provider, fresh.credential));
+        return fresh.persistence_warning;
+    }
+    None
 }
 
 fn run_worker(
@@ -3816,58 +3890,9 @@ fn run_worker(
         tokio::task::spawn_blocking(|| {
             let _ = crate::headless::executable_identity();
         });
-        // The first message reuses a connection opened while the user types.
-        if let Some(request) = &startup.request {
-            let connect = slim_core::provider::ProviderTimeouts::production(startup.timeout).connect;
-            if request.kind == ProviderKind::Devin {
-                slim_core::provider::prewarm_devin_auth(&request.endpoint, &request.api_key, connect);
-            } else if request.kind == ProviderKind::AntigravityCli {
-                if let Ok(cred) =
-                    slim_core::provider::AntigravityCliAdapter::credential_from_api_key(&request.api_key)
-                {
-                    let prewarm_cwd = startup
-                        .options
-                        .workspace_root
-                        .clone()
-                        .or_else(|| std::env::current_dir().ok())
-                        .unwrap_or_else(std::env::temp_dir);
-                    let resumed_session_key = startup
-                        .resume_preflight
-                        .as_ref()
-                        .and_then(|p| p.header.as_ref())
-                        .map(|h| h.id.clone());
-                    slim_core::provider::prewarm_antigravity_host_with_tools(
-                        cred,
-                        prewarm_cwd,
-                        resumed_session_key,
-                        Some(request.model.clone()),
-                        Some(startup.effort.id().to_owned()),
-                        antigravity_prewarm_tools_for(
-                            startup.mode,
-                                                        startup.options.mcp.is_some(),
-                        ),
-                    );
-                }
-            } else if request.kind == ProviderKind::QoderCli {
-                let resumed_session_key = startup
-                    .resume_preflight
-                    .as_ref()
-                    .and_then(|p| p.header.as_ref())
-                    .map(|h| h.id.clone());
-                slim_core::provider::prewarm_qoder_host_with_tools(
-                    Some(request.api_key.clone()),
-                    resumed_session_key,
-                    Some(request.model.clone()),
-                    Some(startup.effort.id().to_owned()),
-                    antigravity_prewarm_tools_for(
-                        startup.mode,
-                                                startup.options.mcp.is_some(),
-                    ),
-                );
-            } else {
-                slim_core::provider::prewarm_connection(&request.endpoint, connect);
-            }
-        }
+        // Connection, workspace, OAuth, and ACP prewarm run right after
+        // `startup.options.mcp` is initialized so ACP tool envelopes match
+        // Turn 1 and refreshed OAuth tokens feed the warm host directly.
         let jobs = match slim_core::runtime::ShellJobs::new(startup.options.shell_job_limits.clone()) {
             Ok(jobs) => jobs,
             Err(message) => { sink.send(UiEvent::RunFailed { run_id: None, message }); return Vec::new(); }
@@ -3999,6 +4024,37 @@ fn run_worker(
             .unwrap_or_default();
         let skill_names = skill_memo.names(startup.options.workspace_root.clone());
         sink.send(UiEvent::WorkspaceChanged { cwd, skill_names });
+        sink.send(UiEvent::ModeChanged { mode: startup.mode });
+        let provider = startup
+            .oauth_session
+            .as_ref()
+            .map(|(provider, _)| login_provider(*provider))
+            .or_else(|| {
+                // G241: API-key providers must report their identity on boot
+                // so the status bar reflects who is connected.
+                startup.request.as_ref().and_then(|request| match request.kind {
+                    ProviderKind::OpenAiCodex => Some(LoginProvider::OpenAiCodex),
+                    ProviderKind::QoderCli => Some(LoginProvider::QoderCli),
+                    kind => api_key_spec_for_kind(kind).map(|spec| spec.login),
+                })
+            });
+        let _ = sink.send(UiEvent::AuthStateChanged {
+            provider,
+            authenticated: startup.request.is_some(),
+        });
+        let model = startup
+            .request
+            .as_ref()
+            .map(|request| request.model.clone())
+            .or_else(|| startup.model_override.clone())
+            .unwrap_or_else(|| ModelAlias::Sol.id().into());
+        let _ = sink.send(UiEvent::ModelChanged { model });
+        let _ = sink.send(UiEvent::EffortChanged {
+            effort: startup.effort,
+        });
+        let _ = sink.send(UiEvent::CodexSpeedChanged {
+            fast: startup.options.codex_fast,
+        });
         if let Some(preflight) = startup.resume_preflight.as_ref() {
             match session_transcript(preflight, startup.options.skip_restored_transcript) {
                 Ok(messages) => {
@@ -4056,37 +4112,6 @@ fn run_worker(
         if !skill_memo.warnings.is_empty() {
             sink.send(UiEvent::Notification { message: skill_memo.warnings.clone() });
         }
-        sink.send(UiEvent::ModeChanged { mode: startup.mode });
-        let provider = startup
-            .oauth_session
-            .as_ref()
-            .map(|(provider, _)| login_provider(*provider))
-            .or_else(|| {
-                // G241: API-key providers must report their identity on boot
-                // so the status bar reflects who is connected.
-                startup.request.as_ref().and_then(|request| match request.kind {
-                    ProviderKind::OpenAiCodex => Some(LoginProvider::OpenAiCodex),
-                    ProviderKind::QoderCli => Some(LoginProvider::QoderCli),
-                    kind => api_key_spec_for_kind(kind).map(|spec| spec.login),
-                })
-            });
-        let _ = sink.send(UiEvent::AuthStateChanged {
-            provider,
-            authenticated: startup.request.is_some(),
-        });
-        let model = startup
-            .request
-            .as_ref()
-            .map(|request| request.model.clone())
-            .or_else(|| startup.model_override.clone())
-            .unwrap_or_else(|| ModelAlias::Sol.id().into());
-        let _ = sink.send(UiEvent::ModelChanged { model });
-        let _ = sink.send(UiEvent::EffortChanged {
-            effort: startup.effort,
-        });
-        let _ = sink.send(UiEvent::CodexSpeedChanged {
-            fast: startup.options.codex_fast,
-        });
         if !startup.image_labels.is_empty() {
             let _ = sink.send(UiEvent::AttachmentsChanged {
                 labels: startup.image_labels.clone(),
@@ -4109,6 +4134,8 @@ fn run_worker(
         let mut command_code_catalog: Option<CommandCodeCatalog> = None;
         let mut open_design_catalog: Option<OpenDesignCatalog> = None;
         let mut devin_catalog: Option<crate::devin_catalog::DevinCatalog> = None;
+        let mut antigravity_catalog: Option<crate::antigravity_catalog::AntigravityCatalog> = None;
+        let mut qoder_catalog: Option<crate::qoder_catalog::QoderCatalog> = None;
         let mut cline_client: Option<reqwest::Client> = None;
         let open_code_refresh = RefreshGate::default();
         let codex_refresh = RefreshGate::default();
@@ -4117,11 +4144,13 @@ fn run_worker(
         let command_code_refresh = RefreshGate::default();
         let open_design_refresh = RefreshGate::default();
         let devin_refresh = RefreshGate::default();
+        let antigravity_refresh = RefreshGate::default();
+        let qoder_refresh = RefreshGate::default();
         // Project LSP launch overrides held back by trust are announced once;
         // the manager was built at startup, so trusting takes a restart.
         if let Some(notice) = startup.trust_notice.take() {
             let _ = sink.send(UiEvent::Notification {
-                message: format!("{notice}; /mcp trust e reinicie o Slim para aplicar"),
+                message: notice,
             });
         }
         // Application-scoped MCP manager: built once from layered config,
@@ -4213,6 +4242,7 @@ fn run_worker(
                 }
             }
         }
+        let mut startup_oauth_rx = spawn_startup_prewarm(&startup, &oauth);
         let mut mcp_manager = startup
             .options
             .mcp
@@ -4308,6 +4338,14 @@ fn run_worker(
                         );
                         preparing = Some(prompt_prep);
                     }
+                    PromptPreparationEvent::Command(Some(
+                        UiCommand::StartLogin(_) | UiCommand::SaveApiKey { .. },
+                    )) => {
+                        let _ = sink.send(UiEvent::LoginFailed {
+                            message: "Aguarde ou cancele a preparação ativa".into(),
+                        });
+                        preparing = Some(prompt_prep);
+                    }
                     PromptPreparationEvent::Command(Some(_)) => {
                         let _ = sink.send(UiEvent::Notification {
                             message: "Aguarde ou cancele a preparação ativa".into(),
@@ -4336,8 +4374,9 @@ fn run_worker(
                                     provider,
                                     &credential,
                                     startup.mode,
-                                    startup.endpoint_override.as_deref(),
+                                    startup.endpoint_override_for(provider_kind_for_oauth(provider)),
                                     startup.model_override.as_deref(),
+                                    startup.timeout,
                                 ) {
                                     Ok(request) => {
                                         startup.request = Some(request);
@@ -4438,6 +4477,14 @@ fn run_worker(
                     if finished {
                         let result = run.result.take().expect("pending result");
                         if run.cancel_requested {
+                            for acknowledgement in std::mem::take(&mut run.delivery)
+                                .into_iter()
+                                .filter(|event| {
+                                    matches!(event, UiEvent::InteractionAcknowledged { .. })
+                                })
+                            {
+                                sink.send_control(acknowledgement);
+                            }
                             send_cancel_result(run.run_id, run.admission, result, &sink);
                             continue;
                         }
@@ -4541,6 +4588,14 @@ fn run_worker(
                             message: "Login cancelled".into(),
                         });
                     }
+                    LoginEvent::Command(Some(UiCommand::SubmitLoginCode { code })) => {
+                        if let Some(tx) = login
+                            .as_mut()
+                            .and_then(|current| current.manual_code_tx.take())
+                        {
+                            let _ = tx.send(code.expose().to_owned());
+                        }
+                    }
                     LoginEvent::Command(Some(UiCommand::Shutdown)) | LoginEvent::Command(None) => {
                         cancel_login(&mut login).await;
                         let _ = sink.send(UiEvent::Shutdown);
@@ -4577,6 +4632,13 @@ fn run_worker(
                             "Conclua ou cancele o login",
                         );
                     }
+                    LoginEvent::Command(Some(
+                        UiCommand::StartLogin(_) | UiCommand::SaveApiKey { .. },
+                    )) => {
+                        let _ = sink.send(UiEvent::LoginFailed {
+                            message: "login is already active".into(),
+                        });
+                    }
                     LoginEvent::Command(Some(_)) => {
                         let _ = sink.send(UiEvent::Notification {
                             message: "login is already active".into(),
@@ -4590,27 +4652,40 @@ fn run_worker(
                                 finish_devin_login(&mut startup, &sink, credential.access).await;
                             }
                             (Some(provider), Ok(Ok(credential))) => {
+                                let kind = provider_kind_for_oauth(provider);
                                 match oauth_request(
                                     provider,
                                     &credential,
                                     startup.mode,
-                                    startup.endpoint_override.as_deref(),
+                                    startup.endpoint_override_for(kind),
                                     startup.model_override.as_deref(),
+                                    startup.timeout,
                                 ) {
                                     Ok(request) => {
+                                        let model = request.model.clone();
+                                        startup.bind_or_clear_endpoint_override(kind);
                                         startup.request = Some(request);
                                         startup.oauth_session = Some((provider, credential));
                                         let _ = sink.send(UiEvent::AuthStateChanged {
                                             provider: Some(login_provider(provider)),
                                             authenticated: true,
                                         });
+                                        if provider == OAuthProvider::AntigravityCli {
+                                            let _ = sink.send(UiEvent::ModelChanged { model });
+                                            if let Ok(catalog) =
+                                                crate::antigravity_catalog::AntigravityCatalog::production()
+                                            {
+                                                let _ = sink.send(antigravity_catalog_event(
+                                                    catalog.load_or_fallback(),
+                                                ));
+                                            }
+                                        }
                                         let _ = sink.send(UiEvent::Notification {
                                             message: format!("Connected: {}", provider.label()),
                                         });
                                     }
                                     Err(error) => {
-                                        let _ = sink.send(UiEvent::RunFailed {
-                                            run_id: None,
+                                        let _ = sink.send(UiEvent::LoginFailed {
                                             message: error.to_string(),
                                         });
                                     }
@@ -4811,6 +4886,19 @@ fn run_worker(
                             });
                         }
                     }
+                    ActiveEvent::Command(Some(command))
+                        if sessions::is_readonly_session_command(&command) =>
+                    {
+                        match command {
+                            UiCommand::ListSessions { request_id } => {
+                                sessions::serve_session_list(&startup, &sink, request_id);
+                            }
+                            UiCommand::ListTurns { request_id } => {
+                                sessions::serve_turn_list(&startup, &sink, request_id);
+                            }
+                            _ => {}
+                        }
+                    }
                     ActiveEvent::Command(Some(command)) if sessions::is_session_command(&command) => {
                         sessions::refuse_session_command(
                             &sink,
@@ -4831,6 +4919,13 @@ fn run_worker(
                     }
                     ActiveEvent::Command(Some(command)) if mcp_manage::is_mutation(&command) => {
                         mcp_manage::refuse_mutation(&sink);
+                    }
+                    ActiveEvent::Command(Some(
+                        UiCommand::StartLogin(_) | UiCommand::SaveApiKey { .. },
+                    )) => {
+                        let _ = sink.send(UiEvent::LoginFailed {
+                            message: "Já há uma execução ativa".into(),
+                        });
                     }
                     ActiveEvent::Command(Some(_)) => {
                         let _ = sink.send(UiEvent::Notification {
@@ -4996,30 +5091,39 @@ fn run_worker(
                 UiCommand::PreparePrompt { prompt, admission }
                     if !prompt.trim().is_empty() =>
                 {
-                    let skill_instructions = match startup.options.workspace_root.as_deref() {
-                        Some(workspace_root) => match resolve_slash_skill_command(workspace_root, &prompt) {
-                            Ok(Some(SlashSkillCommand::Selected { name })) => {
-                                let _ = sink.send(UiEvent::PromptPreparationHandled {
-                                    admission,
-                                    restore_draft: Some(format!("/{name} ")),
-                                });
-                                let _ = sink.send(UiEvent::Notification {
-                                    message: format!("Skill /{name} selected. Add a task and send."),
-                                });
-                                continue;
+                    let skill_instructions = match startup.options.workspace_root.clone() {
+                        Some(workspace_root) => {
+                            let known_skills = skill_memo.names(Some(workspace_root.clone()));
+                            match resolve_slash_skill_command(
+                                &workspace_root,
+                                &prompt,
+                                &known_skills,
+                            ) {
+                                Ok(Some(SlashSkillCommand::Selected { name })) => {
+                                    let _ = sink.send(UiEvent::PromptPreparationHandled {
+                                        admission,
+                                        restore_draft: Some(format!("/{name} ")),
+                                    });
+                                    let _ = sink.send(UiEvent::Notification {
+                                        message: format!(
+                                            "Skill /{name} selected. Add a task and send."
+                                        ),
+                                    });
+                                    continue;
+                                }
+                                Ok(Some(SlashSkillCommand::Invoke { name, body, source })) => {
+                                    Some(SkillInstructions { name, body, source })
+                                }
+                                Ok(None) => None,
+                                Err(message) => {
+                                    let _ = sink.send(UiEvent::PromptPreparationFailed {
+                                        admission,
+                                        message,
+                                    });
+                                    continue;
+                                }
                             }
-                            Ok(Some(SlashSkillCommand::Invoke { name, body, source })) => {
-                                Some(SkillInstructions { name, body, source })
-                            }
-                            Ok(None) => None,
-                            Err(message) => {
-                                let _ = sink.send(UiEvent::PromptPreparationFailed {
-                                    admission,
-                                    message,
-                                });
-                                continue;
-                            }
-                        },
+                        }
                         None => None,
                     };
 
@@ -5054,6 +5158,11 @@ fn run_worker(
                         continue;
                     }
 
+                    if let Some(message) =
+                        apply_startup_oauth_refresh(&mut startup, &mut startup_oauth_rx)
+                    {
+                        let _ = sink.send(UiEvent::Notification { message });
+                    }
                     let Some((provider, credential)) = startup.oauth_session.clone() else {
                         if startup.request.is_none() {
                             let _ = sink.send(UiEvent::PromptPreparationFailed {
@@ -5062,27 +5171,75 @@ fn run_worker(
                             });
                             continue;
                         }
-                        let task = tokio::spawn(async {
-                            Ok::<Option<FreshCredential>, OAuthError>(None)
-                        });
-                        preparing = Some(ActivePromptPreparation {
-                            admission,
-                            prompt,
-                            skill_instructions,
-                            task,
-                        });
+                        if let Err(message) = start_prompt_run(
+                            PromptRunInput {
+                                prompt,
+                                admission: Some(admission),
+                                skill_instructions,
+                                user_shell_context: user_shell_context.clone(),
+                            },
+                            &mut startup,
+                            &sink,
+                            content_store.clone(),
+                            &mut next_run_id,
+                            &mut active,
+                            &mut skill_memo,
+                        )
+                        .await
+                        {
+                            let _ = sink.send(UiEvent::PromptPreparationFailed {
+                                admission,
+                                message,
+                            });
+                        }
                         continue;
                     };
                     if let Some(fresh) = oauth.try_fast_cached_credential(provider, &credential) {
-                        let task = tokio::spawn(async move {
-                            Ok::<Option<FreshCredential>, OAuthError>(Some(fresh))
-                        });
-                        preparing = Some(ActivePromptPreparation {
-                            admission,
-                            prompt,
-                            skill_instructions,
-                            task,
-                        });
+                        if let Some(message) = fresh.persistence_warning {
+                            let _ = sink.send(UiEvent::Notification { message });
+                        }
+                        let fresh_cred = fresh.credential;
+                        match oauth_request(
+                            provider,
+                            &fresh_cred,
+                            startup.mode,
+                            startup.endpoint_override_for(provider_kind_for_oauth(provider)),
+                            startup.model_override.as_deref(),
+                            startup.timeout,
+                        ) {
+                            Ok(request) => {
+                                startup.request = Some(request);
+                                startup.oauth_session = Some((provider, fresh_cred));
+                            }
+                            Err(error) => {
+                                let _ = sink.send(UiEvent::PromptPreparationFailed {
+                                    admission,
+                                    message: error.to_string(),
+                                });
+                                continue;
+                            }
+                        }
+                        if let Err(message) = start_prompt_run(
+                            PromptRunInput {
+                                prompt,
+                                admission: Some(admission),
+                                skill_instructions,
+                                user_shell_context: user_shell_context.clone(),
+                            },
+                            &mut startup,
+                            &sink,
+                            content_store.clone(),
+                            &mut next_run_id,
+                            &mut active,
+                            &mut skill_memo,
+                        )
+                        .await
+                        {
+                            let _ = sink.send(UiEvent::PromptPreparationFailed {
+                                admission,
+                                message,
+                            });
+                        }
                         continue;
                     }
                     let request = match oauth.request_fresh_credential(provider, credential) {
@@ -5222,6 +5379,44 @@ fn run_worker(
                         login = Some(start_login(oauth.clone(), Some(provider), sink.clone()));
                     } else if provider == LoginProvider::Devin {
                         login = Some(start_login(oauth.clone(), None, sink.clone()));
+                    } else if provider == LoginProvider::QoderCli {
+                        if let Some(pat) = resolve_qoder_prewarm_pat().await {
+                            let api_key = pat
+                                .unwrap_or_else(|| slim_core::provider::QODER_LOCAL_CLI_SENTINEL.into());
+                            let model = startup
+                                .model_override
+                                .as_deref()
+                                .filter(|m| slim_core::provider::is_qoder_model_id(m))
+                                .unwrap_or(slim_core::provider::QODER_DEFAULT_MODEL)
+                                .to_owned();
+                            startup.request = Some(ProviderRequest {
+                                prompt: String::new(),
+                                mode: startup.mode,
+                                kind: ProviderKind::QoderCli,
+                                endpoint: slim_core::provider::QODER_DEFAULT_BASE_URL.into(),
+                                model: model.clone(),
+                                api_key,
+                                account_id: None,
+                                oauth: false,
+                                timeout: startup.timeout,
+                            });
+                            startup.oauth_session = None;
+                            let _ = sink.send(UiEvent::AuthStateChanged {
+                                provider: Some(LoginProvider::QoderCli),
+                                authenticated: true,
+                            });
+                            let _ = sink.send(UiEvent::ModelChanged { model });
+                            if let Ok(catalog) = crate::qoder_catalog::QoderCatalog::production() {
+                                let _ = sink.send(qoder_catalog_event(catalog.load_or_fallback()));
+                            }
+                            let _ = sink.send(UiEvent::Notification {
+                                message: "Connected: Qoder CLI".into(),
+                            });
+                        } else {
+                            let _ = sink.send(UiEvent::LoginFailed {
+                                message: "Qoder CLI não autenticado. Rode `qodercli login` ou defina QODER_PERSONAL_ACCESS_TOKEN.".into(),
+                            });
+                        }
                     } else {
                         let _ = sink.send(UiEvent::LoginFailed {
                             message: "This provider uses the API-key form.".into(),
@@ -5231,8 +5426,33 @@ fn run_worker(
                 UiCommand::SaveApiKey { provider, api_key } => {
                     match api_key_spec(provider) {
                         Some(spec) => {
-                            save_api_key_login(spec, &mut startup, &sink, api_key.expose().to_owned())
-                                .await;
+                            let raw_key = api_key.expose().trim().to_owned();
+                            let effective_key = if spec.kind == ProviderKind::GoogleVertex
+                                && (raw_key.is_empty()
+                                    || raw_key.eq_ignore_ascii_case(VERTEX_ADC_MARKER)
+                                    || raw_key
+                                        .get(..4)
+                                        .is_some_and(|p| p.eq_ignore_ascii_case("adc:")))
+                            {
+                                let explicit_proj = raw_key
+                                    .get(4..)
+                                    .and_then(|rest| rest.split(':').next())
+                                    .is_some_and(|s| !s.trim().is_empty());
+                                if !explicit_proj && !slim_core::provider::has_vertex_adc_config() {
+                                    let _ = sink.send(UiEvent::LoginFailed {
+                                        message: "ADC não encontrado ou sem projeto GCP. Rode `gcloud auth application-default login` ou informe `adc:<projeto>:<região>`.".into(),
+                                    });
+                                    continue;
+                                }
+                                if raw_key.is_empty() {
+                                    VERTEX_ADC_MARKER.to_owned()
+                                } else {
+                                    raw_key
+                                }
+                            } else {
+                                api_key.expose().to_owned()
+                            };
+                            save_api_key_login(spec, &mut startup, &sink, effective_key).await;
                         }
                         None => {
                             let _ = sink.send(UiEvent::LoginFailed {
@@ -5241,8 +5461,10 @@ fn run_worker(
                         }
                     }
                 }
+                UiCommand::SubmitLoginCode { .. } => {}
                 UiCommand::CancelLogin => {}
-                UiCommand::RefreshCodexModels => {
+                UiCommand::RefreshModels { provider } => match provider {
+                    LoginProvider::OpenAiCodex => {
                     if codex_catalog.is_none() {
                         codex_catalog = crate::codex_catalog::CodexCatalog::production().ok();
                     }
@@ -5268,15 +5490,15 @@ fn run_worker(
                         if let Ok(Some(snapshot)) = catalog.load_cached(endpoint, account_id) {
                             let _ = sink.send(codex_catalog_event(
                                 snapshot.entries,
-                                CodexCatalogSource::Cache,
+                                UiCatalogSource::Cache,
                             ));
                         }
                     }
                     let seeded_from_req = matches!(&req_info, Some((_, _, Some(_))));
                     let oauth_handle = oauth.clone();
                     let default_endpoint = startup
-                        .endpoint_override
-                        .clone()
+                        .endpoint_override_for(ProviderKind::OpenAiCodex)
+                        .map(str::to_owned)
                         .or_else(|| {
                             startup
                                 .layered_config
@@ -5342,7 +5564,7 @@ fn run_worker(
                                 {
                                     let _ = sink_cached.send(codex_catalog_event(
                                         snapshot.entries,
-                                        CodexCatalogSource::Cache,
+                                        UiCatalogSource::Cache,
                                     ));
                                 }
                             }
@@ -5355,14 +5577,14 @@ fn run_worker(
                             let _ = sink_live.send(match result {
                                 Ok(snapshot) => codex_catalog_event(
                                     snapshot.entries,
-                                    CodexCatalogSource::Live,
+                                    UiCatalogSource::Live,
                                 ),
                                 Err(error) => live_catalog_unavailable("OpenAI Codex", error),
                             });
                         },
                     );
                 }
-                UiCommand::RefreshOpenCodeModels => {
+                    LoginProvider::OpenCodeGo => {
                     if open_code_catalog.is_none() {
                         open_code_catalog = OpenCodeCatalog::production().ok();
                     }
@@ -5373,7 +5595,10 @@ fn run_worker(
                         continue;
                     };
                     let _ = sink.send(open_code_catalog_event(catalog.load_or_fallback()));
-                    let api_key = if startup.endpoint_override.is_some() {
+                    let api_key = if startup
+                        .endpoint_override_for(ProviderKind::OpenCodeGo)
+                        .is_some()
+                    {
                         None
                     } else {
                         match startup
@@ -5402,7 +5627,7 @@ fn run_worker(
                         },
                     );
                 }
-                UiCommand::RefreshZenModels => {
+                    LoginProvider::OpenCodeZen => {
                     if zen_catalog.is_none() {
                         zen_catalog = OpenCodeZenCatalog::production().ok();
                     }
@@ -5421,7 +5646,7 @@ fn run_worker(
                         });
                     });
                 }
-                UiCommand::RefreshClinePassModels => {
+                    LoginProvider::ClinePass => {
                     if cline_client.is_none() {
                         cline_client =
                             slim_core::provider::shared_http_client(Duration::from_secs(15)).ok();
@@ -5442,8 +5667,8 @@ fn run_worker(
                         .or_else(|| crate::auth::resolve_api_key(ProviderKind::ClinePass).ok().flatten())
                         .unwrap_or_default();
                     let catalog_endpoint = startup
-                        .endpoint_override
-                        .clone()
+                        .endpoint_override_for(ProviderKind::ClinePass)
+                        .map(str::to_owned)
                         .unwrap_or_else(|| CLINEPASS_BASE_URL.into());
                     let authenticated = !api_key.is_empty();
                     if !authenticated {
@@ -5460,7 +5685,7 @@ fn run_worker(
                             .collect::<Vec<_>>();
                         let _ = sink.send(UiEvent::ClinePassCatalogLoaded {
                             models,
-                            source: ClinePassCatalogSource::Cache,
+                            source: UiCatalogSource::Cache,
                         });
                         continue;
                     }
@@ -5520,16 +5745,16 @@ fn run_worker(
                                             accepts_images: m.accepts_images,
                                         })
                                         .collect::<Vec<_>>(),
-                                    ClinePassCatalogSource::Cache,
+                                    UiCatalogSource::Cache,
                                 )
                             } else {
-                                (live, ClinePassCatalogSource::Live)
+                                (live, UiCatalogSource::Live)
                             };
                             let _ = sink.send(UiEvent::ClinePassCatalogLoaded { models, source });
                         },
                     );
                 }
-                UiCommand::RefreshOpenDesignModels => {
+                    LoginProvider::OpenDesign => {
                     if open_design_catalog.is_none() {
                         open_design_catalog = OpenDesignCatalog::production().ok();
                     }
@@ -5544,7 +5769,10 @@ fn run_worker(
                     // the active request's, else the saved or environment one.
                     // A custom endpoint is another gateway: the key stays off
                     // the Open Design catalog.
-                    if startup.endpoint_override.is_some() {
+                    if startup
+                        .endpoint_override_for(ProviderKind::OpenDesign)
+                        .is_some()
+                    {
                         continue;
                     }
                     let api_key = match startup
@@ -5578,7 +5806,7 @@ fn run_worker(
                         },
                     );
                 }
-                UiCommand::RefreshDevinModels => {
+                    LoginProvider::Devin => {
                     if devin_catalog.is_none() {
                         devin_catalog = crate::devin_catalog::DevinCatalog::production().ok();
                     }
@@ -5589,7 +5817,10 @@ fn run_worker(
                         continue;
                     };
                     let _ = sink.send(devin_catalog_event(catalog.load_or_fallback()));
-                    if startup.endpoint_override.is_some() {
+                    if startup
+                        .endpoint_override_for(ProviderKind::Devin)
+                        .is_some()
+                    {
                         continue;
                     }
                     let api_key = match startup
@@ -5623,7 +5854,7 @@ fn run_worker(
                         },
                     );
                 }
-                UiCommand::RefreshCommandCodeModels => {
+                    LoginProvider::CommandCode => {
                     if command_code_catalog.is_none() {
                         command_code_catalog = CommandCodeCatalog::production().ok();
                     }
@@ -5641,443 +5872,316 @@ fn run_worker(
                             let _ = sink.send(match result {
                                 Ok(snapshot) => command_code_catalog_event(snapshot),
                                 Err(error) => {
-                                    let detail = match error {
-                                        slim_core::ProviderError::InvalidResponse { message }
-                                        | slim_core::ProviderError::Api { message, .. }
-                                        | slim_core::ProviderError::TransientRemote { message }
-                                        | slim_core::ProviderError::Remote { message }
-                                        | slim_core::ProviderError::Http { message, .. } => message,
-                                        _ => "Command Code catalog request failed".into(),
-                                    };
+                                    let detail =
+                                        crate::headless::provider_error_details(&error, false).2;
                                     live_catalog_unavailable("Command Code", detail)
                                 }
                             });
                         },
                     );
                 }
-                UiCommand::SetOpenCodeModel { model, effort } => {
-                    switch_api_key_model(LoginProvider::OpenCodeGo, &mut startup, &oauth, &sink, model, Some(effort));
-                }
-                UiCommand::SetZenModel { model, effort } => {
-                    switch_api_key_model(LoginProvider::OpenCodeZen, &mut startup, &oauth, &sink, model, Some(effort));
-                }
-                UiCommand::SetClinePassModel { model, effort } => {
-                    switch_api_key_model(LoginProvider::ClinePass, &mut startup, &oauth, &sink, model, Some(effort));
-                }
-                UiCommand::SetCommandCodeModel { model, effort } => {
-                    switch_api_key_model(LoginProvider::CommandCode, &mut startup, &oauth, &sink, model, Some(effort));
-                }
-                UiCommand::SetOpenDesignModel { model, effort } => {
-                    switch_api_key_model(LoginProvider::OpenDesign, &mut startup, &oauth, &sink, model, Some(effort));
-                }
-                UiCommand::SetDevinModel { model, effort } => {
-                    switch_api_key_model(LoginProvider::Devin, &mut startup, &oauth, &sink, model, effort);
-                }
-                UiCommand::SetAntigravityModel { model, effort } => {
-                    let resolved_model = if model.trim().is_empty() {
-                        crate::cli::resolve_provider_model(ProviderKind::AntigravityCli, None)
-                    } else {
-                        model.trim().to_owned()
-                    };
-                    if !crate::provider_compatible_model(ProviderKind::AntigravityCli, &resolved_model)
-                    {
-                        let _ = sink.send(UiEvent::Notification {
-                            message: "Unsupported Antigravity CLI model".into(),
-                        });
-                        continue;
-                    }
-                    let switching_provider = !startup
-                        .request
-                        .as_ref()
-                        .is_some_and(|request| request.kind == ProviderKind::AntigravityCli);
-                    if switching_provider {
-                        let activated = match oauth.credential(OAuthProvider::AntigravityCli) {
-                            Ok(Some(credential)) => {
-                                match oauth_request(
-                                    OAuthProvider::AntigravityCli,
-                                    &credential,
-                                    startup.mode,
-                                    None,
-                                    Some(&resolved_model),
-                                )
-                                .and_then(|request| {
-                                    oauth
-                                        .activate(OAuthProvider::AntigravityCli, &credential)
-                                        .map_err(tui_auth_error)
-                                        .map(|()| {
-                                            (request, Some((OAuthProvider::AntigravityCli, credential)))
-                                        })
-                                }) {
-                                    Ok(pair) => Ok(pair),
-                                    Err(error) => Err(error.to_string()),
-                                }
-                            }
-                            Ok(None) => match oauth.activate_api_key("antigravity-cli") {
-                                Ok(Some(api_key)) => Ok((
-                                    ProviderRequest {
-                                        prompt: String::new(),
-                                        mode: startup.mode,
-                                        kind: ProviderKind::AntigravityCli,
-                                        endpoint: crate::cli::default_provider_endpoint(
-                                            ProviderKind::AntigravityCli,
-                                        )
-                                        .into(),
-                                        model: resolved_model.clone(),
-                                        api_key,
-                                        account_id: None,
-                                        timeout: startup.timeout,
-                                    },
-                                    None,
-                                )),
-                                Ok(None) => match crate::auth::resolve_env_credential(
-                                    ProviderKind::AntigravityCli,
-                                ) {
-                                    Some(credential) => Ok((
-                                        ProviderRequest {
-                                            prompt: String::new(),
-                                            mode: startup.mode,
-                                            kind: ProviderKind::AntigravityCli,
-                                            endpoint: crate::cli::default_provider_endpoint(
-                                                ProviderKind::AntigravityCli,
-                                            )
-                                            .into(),
-                                            model: resolved_model.clone(),
-                                            api_key: credential.access,
-                                            account_id: credential.account_id,
-                                            timeout: startup.timeout,
-                                        },
-                                        None,
-                                    )),
-                                    None => Err(
-                                        "Antigravity CLI login is not saved. Use /login.".into(),
-                                    ),
-                                },
-                                Err(error) => Err(format!("Authentication: {error}")),
-                            },
-                            Err(error) => Err(format!("Authentication: {error}")),
+                    LoginProvider::AntigravityCli => {
+                        if antigravity_catalog.is_none() {
+                            antigravity_catalog =
+                                crate::antigravity_catalog::AntigravityCatalog::production().ok();
+                        }
+                        let Some(catalog) = antigravity_catalog.clone() else {
+                            let _ = sink.send(UiEvent::Notification {
+                                message: "Antigravity catalog path is unavailable".into(),
+                            });
+                            continue;
                         };
-                        match activated {
-                            Ok((request, oauth_session)) => {
-                                startup.request = Some(request);
-                                startup.oauth_session = oauth_session;
-                                let _ = sink.send(UiEvent::AuthStateChanged {
-                                    provider: Some(LoginProvider::AntigravityCli),
-                                    authenticated: true,
+                        let _ = sink.send(antigravity_catalog_event(catalog.load_or_fallback()));
+                        let Some(cred) = resolve_antigravity_prewarm_credential().await else {
+                            continue;
+                        };
+                        let sink = sink.clone();
+                        antigravity_refresh.spawn(
+                            async move { catalog.refresh(&cred).await },
+                            move |result| {
+                                let _ = sink.send(match result {
+                                    Ok(snapshot) => antigravity_catalog_event(snapshot),
+                                    Err(error) => live_catalog_unavailable(
+                                        "Antigravity CLI",
+                                        provider_error_message(error),
+                                    ),
                                 });
-                                let _ = sink.send(UiEvent::Notification {
-                                    message: "Connected: Antigravity CLI".into(),
+                            },
+                        );
+                    }
+                    LoginProvider::QoderCli => {
+                        if qoder_catalog.is_none() {
+                            qoder_catalog = crate::qoder_catalog::QoderCatalog::production().ok();
+                        }
+                        let Some(catalog) = qoder_catalog.clone() else {
+                            let _ = sink.send(UiEvent::Notification {
+                                message: "Qoder catalog path is unavailable".into(),
+                            });
+                            continue;
+                        };
+                        let _ = sink.send(qoder_catalog_event(catalog.load_or_fallback()));
+                        let Some(pat) = resolve_qoder_prewarm_pat().await else {
+                            continue;
+                        };
+                        let sink = sink.clone();
+                        qoder_refresh.spawn(
+                            async move { catalog.refresh(pat.as_deref()).await },
+                            move |result| {
+                                let _ = sink.send(match result {
+                                    Ok(snapshot) => qoder_catalog_event(snapshot),
+                                    Err(error) => live_catalog_unavailable(
+                                        "Qoder CLI",
+                                        provider_error_message(error),
+                                    ),
                                 });
-                            }
-                            Err(message) => {
-                                let _ = sink.send(UiEvent::Notification { message });
-                                continue;
+                            },
+                        );
+                    }
+                    LoginProvider::GoogleVertex => {
+                        let _ = sink.send(vertex_catalog_event());
+                    }
+                    LoginProvider::Anthropic | LoginProvider::Xai => {}
+                },
+                UiCommand::SetModel {
+                    provider,
+                    model,
+                    effort,
+                    fast,
+                } => match provider {
+                    LoginProvider::OpenCodeGo
+                    | LoginProvider::OpenCodeZen
+                    | LoginProvider::ClinePass
+                    | LoginProvider::CommandCode
+                    | LoginProvider::OpenDesign
+                    | LoginProvider::Devin
+                    | LoginProvider::GoogleVertex => {
+                        switch_api_key_model(provider, &mut startup, &oauth, &sink, model, effort);
+                    }
+                    LoginProvider::AntigravityCli => {
+                    if let Some(resolved_model) = switch_provider_model(
+                        &ANTIGRAVITY_MODEL_SWITCH,
+                        &mut startup,
+                        &oauth,
+                        &sink,
+                        model,
+                        effort,
+                    )
+                    .await
+                    {
+                        if let Some(request) = startup.request.as_ref() {
+                            if let Ok(cred) =
+                                slim_core::provider::AntigravityCliAdapter::credential_from_api_key(
+                                    &request.api_key,
+                                )
+                            {
+                                let prewarm_cwd = startup
+                                    .options
+                                    .workspace_root
+                                    .clone()
+                                    .or_else(|| std::env::current_dir().ok())
+                                    .unwrap_or_else(std::env::temp_dir);
+                                let session_key = startup
+                                    .options
+                                    .provider_session_id
+                                    .clone()
+                                    .or_else(|| {
+                                        startup
+                                            .resume_preflight
+                                            .as_ref()
+                                            .and_then(|p| p.header.as_ref())
+                                            .map(|h| h.id.clone())
+                                    });
+                                slim_core::provider::prewarm_antigravity_host_with_tools(
+                                    cred,
+                                    prewarm_cwd,
+                                    session_key,
+                                    Some(resolved_model),
+                                    Some(startup.effort.id().to_owned()),
+                                    antigravity_prewarm_tools_for(
+                                        startup.mode,
+                                        startup.options.mcp.is_some(),
+                                    ),
+                                );
                             }
                         }
-                    } else if let Some(req) = startup.request.as_mut() {
-                        req.model.clone_from(&resolved_model);
                     }
-                    startup.model_override = Some(resolved_model.clone());
-                    if let Some(eff) = effort {
-                        startup.effort = eff;
-                        startup.options.reasoning_effort = Some(eff.id().to_owned());
-                    }
-                    startup.options.context_window_tokens = None;
-                    if let Some(request) = startup.request.as_ref() {
-                        if let Ok(cred) =
-                            slim_core::provider::AntigravityCliAdapter::credential_from_api_key(
-                                &request.api_key,
-                            )
-                        {
-                            let prewarm_cwd = startup
-                                .options
-                                .workspace_root
-                                .clone()
-                                .or_else(|| std::env::current_dir().ok())
-                                .unwrap_or_else(std::env::temp_dir);
+                }
+                    LoginProvider::QoderCli => {
+                    if let Some(resolved_model) = switch_provider_model(
+                        &QODER_MODEL_SWITCH,
+                        &mut startup,
+                        &oauth,
+                        &sink,
+                        model,
+                        effort,
+                    )
+                    .await
+                    {
+                        if let Some(request) = startup.request.as_ref() {
                             let session_key = startup
-                                .resume_preflight
-                                .as_ref()
-                                .and_then(|p| p.header.as_ref())
-                                .map(|h| h.id.clone());
-                            slim_core::provider::prewarm_antigravity_host_with_tools(
-                                cred,
-                                prewarm_cwd,
+                                .options
+                                .provider_session_id
+                                .clone()
+                                .or_else(|| {
+                                    startup
+                                        .resume_preflight
+                                        .as_ref()
+                                        .and_then(|p| p.header.as_ref())
+                                        .map(|h| h.id.clone())
+                                });
+                            slim_core::provider::prewarm_qoder_host_with_tools(
+                                Some(request.api_key.clone()),
                                 session_key,
-                                Some(resolved_model.clone()),
+                                Some(resolved_model),
                                 Some(startup.effort.id().to_owned()),
                                 antigravity_prewarm_tools_for(
                                     startup.mode,
-                                                                        startup.options.mcp.is_some(),
+                                    startup.options.mcp.is_some(),
                                 ),
                             );
                         }
                     }
-                    let _ = sink.send(UiEvent::Notification {
-                        message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
-                    });
-                    let _ = sink.send(UiEvent::ModelChanged {
-                        model: resolved_model,
-                    });
-                    if let Some(eff) = effort {
-                        let _ = sink.send(UiEvent::EffortChanged { effort: eff });
-                    }
                 }
-                UiCommand::SetQoderModel { model, effort } => {
-                    let resolved_model = if model.trim().is_empty() {
-                        crate::cli::resolve_provider_model(ProviderKind::QoderCli, None)
-                    } else {
-                        model.trim().to_owned()
-                    };
-                    if !crate::provider_compatible_model(ProviderKind::QoderCli, &resolved_model) {
-                        let _ = sink.send(UiEvent::Notification {
-                            message: "Unsupported Qoder CLI model".into(),
-                        });
-                        continue;
-                    }
-                    let switching_provider = !startup
-                        .request
-                        .as_ref()
-                        .is_some_and(|request| request.kind == ProviderKind::QoderCli);
-                    if switching_provider {
-                        let activated = match oauth.activate_api_key("qoder-cli") {
-                            Ok(Some(api_key)) => Ok(api_key),
-                            Ok(None) => match crate::auth::resolve_env_credential(
-                                ProviderKind::QoderCli,
-                            ) {
-                                Some(credential) => Ok(credential.access),
-                                None => {
-                                    let logged_in = tokio::task::spawn_blocking(
-                                        slim_core::provider::probe_qoder_cli_status_cached,
-                                    )
-                                    .await
-                                    .ok()
-                                    .and_then(Result::ok)
-                                    .is_some_and(|status| status.logged_in);
-                                    if logged_in {
-                                        Ok(slim_core::provider::QODER_LOCAL_CLI_SENTINEL.into())
-                                    } else {
-                                        Err(
-                                            "Qoder CLI login is not saved. Run qodercli login or connect in Settings."
-                                                .into(),
-                                        )
-                                    }
-                                }
-                            },
-                            Err(error) => Err(format!("Authentication: {error}")),
-                        };
-                        match activated {
-                            Ok(api_key) => {
-                                startup.request = Some(ProviderRequest {
-                                    prompt: String::new(),
-                                    mode: startup.mode,
-                                    kind: ProviderKind::QoderCli,
-                                    endpoint: crate::cli::default_provider_endpoint(
-                                        ProviderKind::QoderCli,
-                                    )
-                                    .into(),
-                                    model: resolved_model.clone(),
-                                    api_key,
-                                    account_id: None,
-                                    timeout: startup.timeout,
-                                });
-                                startup.oauth_session = None;
-                                let _ = sink.send(UiEvent::AuthStateChanged {
-                                    provider: Some(LoginProvider::QoderCli),
-                                    authenticated: true,
-                                });
-                                let _ = sink.send(UiEvent::Notification {
-                                    message: "Connected: Qoder CLI".into(),
-                                });
-                            }
-                            Err(message) => {
-                                let _ = sink.send(UiEvent::Notification { message });
-                                continue;
-                            }
+                    LoginProvider::Xai => {
+                        let effort = effort.unwrap_or(startup.effort);
+                        if !try_switch_oauth_model(
+                            &XAI_MODEL_SWITCH,
+                            &mut startup,
+                            &oauth,
+                            &sink,
+                            &model,
+                            Some(effort),
+                        )
+                        .await
+                        {
+                            switch_api_key_model(
+                                LoginProvider::Xai,
+                                &mut startup,
+                                &oauth,
+                                &sink,
+                                model,
+                                Some(effort),
+                            );
                         }
-                    } else if let Some(req) = startup.request.as_mut() {
-                        req.model.clone_from(&resolved_model);
                     }
-                    startup.model_override = Some(resolved_model.clone());
-                    if let Some(eff) = effort {
-                        startup.effort = eff;
-                        startup.options.reasoning_effort = Some(eff.id().to_owned());
+                    LoginProvider::Anthropic => {
+                        let effort = effort.unwrap_or(startup.effort);
+                        let _ = switch_provider_model(
+                            &ANTHROPIC_MODEL_SWITCH,
+                            &mut startup,
+                            &oauth,
+                            &sink,
+                            model,
+                            Some(effort),
+                        )
+                        .await;
                     }
-                    startup.options.context_window_tokens = None;
-                    if let Some(request) = startup.request.as_ref() {
-                        let session_key = startup
-                            .resume_preflight
+                    LoginProvider::OpenAiCodex => {
+                        let effort = effort.unwrap_or(startup.effort);
+                        let model = if model.trim().is_empty() {
+                            crate::cli::resolve_provider_model(ProviderKind::OpenAiCodex, None)
+                        } else {
+                            model.trim().to_owned()
+                        };
+                        // A slug the bundled list does not know is the account
+                        // catalog's: the effort ladder came from it too.
+                        if slim_core::provider::codex_model(&model)
+                            .is_some_and(|known| !known.reasoning_levels.contains(&effort.id()))
+                        {
+                            let _ = sink.send(UiEvent::Notification {
+                                message: "Unsupported reasoning effort for this Codex model".into(),
+                            });
+                            continue;
+                        }
+                        let switching_provider = !startup
+                            .request
                             .as_ref()
-                            .and_then(|p| p.header.as_ref())
-                            .map(|h| h.id.clone());
-                        slim_core::provider::prewarm_qoder_host_with_tools(
-                            Some(request.api_key.clone()),
-                            session_key,
-                            Some(resolved_model.clone()),
-                            Some(startup.effort.id().to_owned()),
-                            antigravity_prewarm_tools_for(
-                                startup.mode,
-                                                                startup.options.mcp.is_some(),
-                            ),
-                        );
-                    }
-                    let _ = sink.send(UiEvent::Notification {
-                        message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
-                    });
-                    let _ = sink.send(UiEvent::ModelChanged {
-                        model: resolved_model,
-                    });
-                    if let Some(eff) = effort {
-                        let _ = sink.send(UiEvent::EffortChanged { effort: eff });
-                    }
-                }
-                UiCommand::SetXaiModel { model, effort } => {
-                    let switching_provider = !startup
-                        .request
-                        .as_ref()
-                        .is_some_and(|request| request.kind == ProviderKind::Xai);
-                    if switching_provider {
-                        if let Ok(Some(credential)) = oauth.credential(OAuthProvider::Xai) {
-                            if let Ok(request) = oauth_request(
-                                OAuthProvider::Xai,
-                                &credential,
-                                startup.mode,
-                                None,
-                                Some(&model),
-                            ) {
-                                if oauth.activate(OAuthProvider::Xai, &credential).is_ok() {
-                                    let connect = slim_core::provider::ProviderTimeouts::production(startup.timeout).connect;
-                                    slim_core::provider::prewarm_connection(&request.endpoint, connect);
-                                    startup.request = Some(request);
-                                    startup.oauth_session = Some((OAuthProvider::Xai, credential));
-                                    startup.model_override = Some(model.clone());
-                                    startup.effort = effort;
-                                    startup.options.reasoning_effort = Some(effort.id().into());
-                                    startup.options.context_window_tokens = None;
-                                    let _ = sink.send(UiEvent::AuthStateChanged {
-                                        provider: Some(LoginProvider::Xai),
-                                        authenticated: true,
-                                    });
+                            .is_some_and(|request| request.kind == ProviderKind::OpenAiCodex);
+                        if switching_provider {
+                            let provider = OAuthProvider::OpenAiCodex;
+                            let credential = match oauth.credential(provider) {
+                                Ok(Some(credential)) => credential,
+                                Ok(None) => {
                                     let _ = sink.send(UiEvent::Notification {
-                                        message: "Connected: xAI".into(),
+                                        message: "OpenAI Codex login is not saved. Use /login.".into(),
                                     });
-                                    let _ = sink.send(UiEvent::Notification {
-                                        message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
-                                    });
-                                    let _ = sink.send(UiEvent::ModelChanged { model });
-                                    let _ = sink.send(UiEvent::EffortChanged { effort });
                                     continue;
                                 }
-                            }
-                        }
-                    }
-                    switch_api_key_model(LoginProvider::Xai, &mut startup, &oauth, &sink, model, Some(effort));
-                }
-                UiCommand::SetAnthropicModel { model, effort } => {
-                    let resolved_model = if model.trim().is_empty() {
-                        crate::cli::resolve_provider_model(ProviderKind::Anthropic, None)
-                    } else {
-                        model.trim().to_owned()
-                    };
-                    let switching_provider = !startup
-                        .request
-                        .as_ref()
-                        .is_some_and(|request| request.kind == ProviderKind::Anthropic);
-                    if switching_provider {
-                        let activated = match oauth.credential(OAuthProvider::Anthropic) {
-                            Ok(Some(credential)) => {
-                                match oauth_request(
-                                    OAuthProvider::Anthropic,
-                                    &credential,
-                                    startup.mode,
-                                    None,
-                                    Some(&resolved_model),
-                                )
-                                .and_then(|request| {
-                                    oauth
-                                        .activate(OAuthProvider::Anthropic, &credential)
-                                        .map_err(|error| tui_auth_error(error))
-                                        .map(|()| (request, Some((OAuthProvider::Anthropic, credential))))
-                                }) {
-                                    Ok(pair) => Ok(pair),
-                                    Err(error) => Err(error.to_string()),
+                                Err(error) => {
+                                    let _ = sink.send(UiEvent::Notification {
+                                        message: format!("Authentication: {error}"),
+                                    });
+                                    continue;
                                 }
-                            }
-                            Ok(None) => match oauth.activate_api_key("anthropic") {
-                                Ok(Some(api_key)) => Ok((
-                                    ProviderRequest {
-                                        prompt: String::new(),
-                                        mode: startup.mode,
-                                        kind: ProviderKind::Anthropic,
-                                        endpoint: crate::cli::default_provider_endpoint(
-                                            ProviderKind::Anthropic,
-                                        )
-                                        .into(),
-                                        model: resolved_model.clone(),
-                                        api_key,
-                                        account_id: None,
-                                        timeout: Duration::from_secs(120),
-                                    },
-                                    None,
-                                )),
-                                Ok(None) => match std::env::var("ANTHROPIC_API_KEY")
-                                    .ok()
-                                    .filter(|v| !v.trim().is_empty())
-                                {
-                                    Some(api_key) => Ok((
-                                        ProviderRequest {
-                                            prompt: String::new(),
-                                            mode: startup.mode,
-                                            kind: ProviderKind::Anthropic,
-                                            endpoint: crate::cli::default_provider_endpoint(
-                                                ProviderKind::Anthropic,
-                                            )
-                                            .into(),
-                                            model: resolved_model.clone(),
-                                            api_key,
-                                            account_id: None,
-                                            timeout: Duration::from_secs(120),
-                                        },
-                                        None,
-                                    )),
-                                    None => Err("Anthropic login is not saved. Use /login.".into()),
-                                },
-                                Err(error) => Err(format!("Authentication: {error}")),
-                            },
-                            Err(error) => Err(format!("Authentication: {error}")),
-                        };
-                        match activated {
-                            Ok((request, oauth_session)) => {
-                                let connect = slim_core::provider::ProviderTimeouts::production(startup.timeout).connect;
-                                slim_core::provider::prewarm_connection(&request.endpoint, connect);
-                                startup.request = Some(request);
-                                startup.oauth_session = oauth_session;
-                                let _ = sink.send(UiEvent::AuthStateChanged {
-                                    provider: Some(LoginProvider::Anthropic),
-                                    authenticated: true,
-                                });
+                            };
+                            let credential = match oauth.fresh_credential(provider, credential).await {
+                                Ok(fresh) => {
+                                    if let Some(message) = fresh.persistence_warning {
+                                        let _ = sink.send(UiEvent::Notification { message });
+                                    }
+                                    fresh.credential
+                                }
+                                Err(error) => {
+                                    let _ = sink.send(UiEvent::Notification {
+                                        message: format!("Authentication: {error}"),
+                                    });
+                                    continue;
+                                }
+                            };
+                            let request = match oauth_request(
+                                provider,
+                                &credential,
+                                startup.mode,
+                                startup.endpoint_override_for(ProviderKind::OpenAiCodex),
+                                Some(&model),
+                                startup.timeout,
+                            ) {
+                                Ok(request) => request,
+                                Err(error) => {
+                                    let _ = sink.send(UiEvent::Notification {
+                                        message: error.to_string(),
+                                    });
+                                    continue;
+                                }
+                            };
+                            if let Err(error) = oauth.activate(provider, &credential) {
                                 let _ = sink.send(UiEvent::Notification {
-                                    message: "Connected: Anthropic".into(),
+                                    message: format!("Authentication: {error}"),
                                 });
-                            }
-                            Err(message) => {
-                                let _ = sink.send(UiEvent::Notification { message });
                                 continue;
                             }
+                            let connect = slim_core::provider::ProviderTimeouts::production(startup.timeout).connect;
+                            slim_core::provider::prewarm_connection(&request.endpoint, connect);
+                            startup.bind_or_clear_endpoint_override(ProviderKind::OpenAiCodex);
+                            startup.request = Some(request);
+                            startup.oauth_session = Some((provider, credential));
+                            let _ = sink.send(UiEvent::AuthStateChanged {
+                                provider: Some(LoginProvider::OpenAiCodex),
+                                authenticated: true,
+                            });
+                            let _ = sink.send(UiEvent::Notification {
+                                message: "Connected: OpenAI Codex".into(),
+                            });
                         }
+                        startup.model_override = Some(model.clone());
+                        startup.effort = effort;
+                        startup.options.reasoning_effort = Some(effort.id().into());
+                        startup.options.context_window_tokens = None;
+                        if let Some(request) = startup.request.as_mut() {
+                            request.model.clone_from(&model);
+                        }
+                        startup.options.codex_fast = fast;
+                        if let Some(factory) = &startup.subagent_factory {
+                            factory.set_codex_fast(fast);
+                        }
+                        let _ = sink.send(UiEvent::Notification {
+                            message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
+                        });
+                        let _ = sink.send(UiEvent::CodexSpeedChanged { fast });
+                        let _ = sink.send(UiEvent::ModelChanged { model });
+                        let _ = sink.send(UiEvent::EffortChanged { effort });
                     }
-                    startup.model_override = Some(resolved_model.clone());
-                    startup.effort = effort;
-                    startup.options.reasoning_effort = Some(effort.id().into());
-                    startup.options.context_window_tokens = None;
-                    if let Some(request) = startup.request.as_mut() {
-                        request.model.clone_from(&resolved_model);
-                    }
-                    let _ = sink.send(UiEvent::Notification {
-                        message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
-                    });
-                    let _ = sink.send(UiEvent::ModelChanged { model: resolved_model });
-                    let _ = sink.send(UiEvent::EffortChanged { effort });
-                }
+                },
                 UiCommand::SetThinkingDisplay { show } => {
                     startup.options.thinking_display = Some(if show {
                         slim_core::provider::ThinkingDisplay::Summarized
@@ -6168,9 +6272,14 @@ fn run_worker(
                         });
                         continue;
                     }
-                    let skill_instructions = match startup.options.workspace_root.as_deref() {
+                    let skill_instructions = match startup.options.workspace_root.clone() {
                         Some(workspace_root) => {
-                            match resolve_slash_skill_command(workspace_root, &prompt) {
+                            let known_skills = skill_memo.names(Some(workspace_root.clone()));
+                            match resolve_slash_skill_command(
+                                &workspace_root,
+                                &prompt,
+                                &known_skills,
+                            ) {
                                 Ok(Some(SlashSkillCommand::Selected { name })) => {
                                     let _ = sink.send(UiEvent::RestoreDraft {
                                         text: format!("/{name} "),
@@ -6214,8 +6323,9 @@ fn run_worker(
                                     provider,
                                     &credential,
                                     startup.mode,
-                                    startup.endpoint_override.as_deref(),
+                                    startup.endpoint_override_for(provider_kind_for_oauth(provider)),
                                     startup.model_override.as_deref(),
+                                    startup.timeout,
                                 ) {
                                     Ok(request) => startup.request = Some(request),
                                     Err(error) => {
@@ -6340,6 +6450,8 @@ fn run_worker(
                     );
                     let run_options = startup.options.clone();
                     let resume_preflight = if startup.options.shell_jobs.as_ref().is_some_and(|j| j.is_dirty()) { startup.resume_preflight = None; None } else { startup.resume_preflight.take() };
+                    let initial_skill_names =
+                        Some(skill_memo.names(startup.options.workspace_root.clone()));
                     match start_active_run(
                         run_id,
                         None,
@@ -6347,6 +6459,7 @@ fn run_worker(
                             request: request_snapshot,
                             options: run_options,
                             skill_instructions,
+                            initial_skill_names,
                         },
                         startup.resume_path.clone(),
                         resume_preflight,
@@ -6507,98 +6620,6 @@ fn run_worker(
                 }
                 UiCommand::SetMode(mode) => {
                     apply_mode_change(&mut startup, &sink, mode);
-                }
-                UiCommand::SetModel {
-                    model,
-                    effort,
-                    fast,
-                } => {
-                    let model = if model.trim().is_empty() {
-                        crate::cli::resolve_provider_model(ProviderKind::OpenAiCodex, None)
-                    } else {
-                        model.trim().to_owned()
-                    };
-                    // A slug the bundled list does not know is the account
-                    // catalog's: the effort ladder came from it too.
-                    if slim_core::provider::codex_model(&model)
-                        .is_some_and(|known| !known.reasoning_levels.contains(&effort.id()))
-                    {
-                        let _ = sink.send(UiEvent::Notification {
-                            message: "Unsupported reasoning effort for this Codex model".into(),
-                        });
-                        continue;
-                    }
-                    let switching_provider = !startup
-                        .request
-                        .as_ref()
-                        .is_some_and(|request| request.kind == ProviderKind::OpenAiCodex);
-                    if switching_provider {
-                        let provider = OAuthProvider::OpenAiCodex;
-                        let credential = match oauth.credential(provider) {
-                            Ok(Some(credential)) => credential,
-                            Ok(None) => {
-                                let _ = sink.send(UiEvent::Notification {
-                                    message: "OpenAI Codex login is not saved. Use /login.".into(),
-                                });
-                                continue;
-                            }
-                            Err(error) => {
-                                let _ = sink.send(UiEvent::Notification {
-                                    message: format!("Authentication: {error}"),
-                                });
-                                continue;
-                            }
-                        };
-                        let request = match oauth_request(
-                            provider,
-                            &credential,
-                            startup.mode,
-                            None,
-                            Some(&model),
-                        ) {
-                            Ok(request) => request,
-                            Err(error) => {
-                                let _ = sink.send(UiEvent::Notification {
-                                    message: error.to_string(),
-                                });
-                                continue;
-                            }
-                        };
-                        if let Err(error) = oauth.activate(provider, &credential) {
-                            let _ = sink.send(UiEvent::Notification {
-                                message: format!("Authentication: {error}"),
-                            });
-                            continue;
-                        }
-                        let connect = slim_core::provider::ProviderTimeouts::production(startup.timeout).connect;
-                        slim_core::provider::prewarm_connection(&request.endpoint, connect);
-                        startup.request = Some(request);
-                        startup.oauth_session = Some((provider, credential));
-                        let _ = sink.send(UiEvent::AuthStateChanged {
-                            provider: Some(LoginProvider::OpenAiCodex),
-                            authenticated: true,
-                        });
-                        let _ = sink.send(UiEvent::Notification {
-                            message: "Connected: OpenAI Codex".into(),
-                        });
-                    }
-                    startup.model_override = Some(model.clone());
-                    startup.effort = effort;
-                    startup.options.reasoning_effort = Some(effort.id().into());
-                    startup.options.context_window_tokens = None;
-                    if let Some(request) = startup.request.as_mut() {
-                        request.model.clone_from(&model);
-                    }
-                    startup.options.codex_fast = fast;
-                    if let Some(factory) = &startup.subagent_factory {
-                        factory.set_codex_fast(fast);
-                    }
-                    let _ = sink.send(UiEvent::Notification {
-                        message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
-                    });
-                    let _ = sink.send(UiEvent::CodexSpeedChanged { fast });
-                    let _ = sink.send(UiEvent::ModelChanged { model });
-                    let _ = sink.send(UiEvent::EffortChanged { effort });
                 }
                 UiCommand::McpWatch { on } => {
                     mcp_watch = on;
@@ -6949,6 +6970,8 @@ fn run_worker(
                 manager.disconnect_all().await;
             }
         }
+        slim_core::provider::shutdown_antigravity_cli_pool().await;
+        slim_core::provider::shutdown_qoder_cli_pool_async().await;
         let _ = oauth_warning_stop.send(true);
         let _ = oauth_warning_forwarder.await;
         oauth.shutdown().await
@@ -7238,8 +7261,19 @@ fn dispatch_pending_command(
                 "Aguarde a execução terminar antes de rodar um comando com !",
             );
         }
+        Some(UiCommand::PreparePrompt { admission, .. }) => {
+            let _ = sink.send(UiEvent::PromptPreparationFailed {
+                admission,
+                message: "Aguarde a execução terminar antes de enviar um prompt".into(),
+            });
+        }
+        Some(UiCommand::Steer(text)) => {
+            run.delivery
+                .push_back(UiEvent::QueuedUserAdded { text, position: 0 });
+        }
         Some(
             UiCommand::AnswerInput { request_id, .. }
+            | UiCommand::AnswerQuestion { request_id, .. }
             | UiCommand::Approve { request_id }
             | UiCommand::Reject { request_id },
         ) => run.delivery.push_back(unbound_interaction_ack(request_id)),
@@ -7263,6 +7297,11 @@ fn dispatch_pending_command(
         Some(command) if mcp_manage::is_mutation(&command) => mcp_manage::refuse_mutation(sink),
         Some(command) if sessions::is_session_command(&command) => {
             sessions::refuse_session_command(sink, &command, "Aguarde a execução terminar");
+        }
+        Some(UiCommand::StartLogin(_) | UiCommand::SaveApiKey { .. }) => {
+            let _ = sink.send(UiEvent::LoginFailed {
+                message: "Aguarde a execução terminar antes de alterar o login".into(),
+            });
         }
         Some(UiCommand::Shutdown) | None => {
             run.request_cancel();
@@ -7369,17 +7408,29 @@ fn start_login(
             sink.send(event);
         }
     });
-    let task = tokio::spawn(async move {
-        match provider {
-            Some(provider) => oauth.login(provider, progress_tx, cancel_rx).await,
-            None => oauth.login_devin(progress_tx, cancel_rx).await,
+    let (manual_code_tx, task) = match provider {
+        Some(OAuthProvider::AntigravityCli) => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                oauth.login_antigravity_cli(progress_tx, cancel_rx, rx).await
+            });
+            (Some(tx), task)
         }
-    });
+        Some(provider) => (
+            None,
+            tokio::spawn(async move { oauth.login(provider, progress_tx, cancel_rx).await }),
+        ),
+        None => (
+            None,
+            tokio::spawn(async move { oauth.login_devin(progress_tx, cancel_rx).await }),
+        ),
+    };
     ActiveLogin {
         provider,
         task,
         progress,
         cancel: cancel_tx,
+        manual_code_tx,
     }
 }
 
@@ -7416,11 +7467,19 @@ fn persist_model(sink: &EventSink, model: &str, effort: &str, codex_fast: Option
     }
 }
 
+fn ui_catalog_source(source: CatalogSource) -> UiCatalogSource {
+    match source {
+        CatalogSource::Live => UiCatalogSource::Live,
+        CatalogSource::Cache => UiCatalogSource::Cache,
+        CatalogSource::Fallback => UiCatalogSource::Fallback,
+    }
+}
+
 /// The Codex group of the model picker: the signed-in account's catalog, with
 /// the bundled names of the same slugs and `max_output_tokens` filled in.
 fn codex_catalog_event(
     entries: Vec<slim_core::provider::CodexCatalogEntry>,
-    source: CodexCatalogSource,
+    source: UiCatalogSource,
 ) -> UiEvent {
     let listed: Vec<_> = entries.iter().filter(|entry| entry.visible).collect();
     // An account that hides everything still needs a pickable list.
@@ -7481,11 +7540,7 @@ fn open_code_catalog_event(snapshot: CatalogSnapshot) -> UiEvent {
             accepts_images: model.accepts_images,
         })
         .collect();
-    let source = match snapshot.source {
-        CatalogSource::Live => OpenCodeCatalogSource::Live,
-        CatalogSource::Cache => OpenCodeCatalogSource::Cache,
-        CatalogSource::Fallback => OpenCodeCatalogSource::Fallback,
-    };
+    let source = ui_catalog_source(snapshot.source);
     UiEvent::OpenCodeCatalogLoaded { models, source }
 }
 
@@ -7507,11 +7562,7 @@ fn zen_catalog_event(snapshot: crate::opencode_zen_catalog::CatalogSnapshot) -> 
             accepts_images: model.accepts_images,
         })
         .collect();
-    let source = match snapshot.source {
-        crate::opencode_zen_catalog::CatalogSource::Live => ZenCatalogSource::Live,
-        crate::opencode_zen_catalog::CatalogSource::Cache => ZenCatalogSource::Cache,
-        crate::opencode_zen_catalog::CatalogSource::Fallback => ZenCatalogSource::Fallback,
-    };
+    let source = ui_catalog_source(snapshot.source);
     UiEvent::ZenCatalogLoaded { models, source }
 }
 
@@ -7534,11 +7585,7 @@ fn command_code_catalog_event(snapshot: crate::command_code_catalog::CatalogSnap
             accepts_images: false,
         })
         .collect();
-    let source = match snapshot.source {
-        crate::command_code_catalog::CatalogSource::Live => CommandCodeCatalogSource::Live,
-        crate::command_code_catalog::CatalogSource::Cache => CommandCodeCatalogSource::Cache,
-        crate::command_code_catalog::CatalogSource::Fallback => CommandCodeCatalogSource::Fallback,
-    };
+    let source = ui_catalog_source(snapshot.source);
     UiEvent::CommandCodeCatalogLoaded { models, source }
 }
 
@@ -7563,11 +7610,7 @@ fn open_design_catalog_event(
             accepts_images: model.accepts_images,
         })
         .collect();
-    let source = match snapshot.source {
-        crate::command_code_catalog::CatalogSource::Live => OpenDesignCatalogSource::Live,
-        crate::command_code_catalog::CatalogSource::Cache => OpenDesignCatalogSource::Cache,
-        crate::command_code_catalog::CatalogSource::Fallback => OpenDesignCatalogSource::Fallback,
-    };
+    let source = ui_catalog_source(snapshot.source);
     UiEvent::OpenDesignCatalogLoaded { models, source }
 }
 
@@ -7588,12 +7631,74 @@ fn devin_catalog_event(snapshot: crate::devin_catalog::DevinCatalogSnapshot) -> 
             accepts_images: model.accepts_images,
         })
         .collect();
-    let source = match snapshot.source {
-        crate::command_code_catalog::CatalogSource::Live => DevinCatalogSource::Live,
-        crate::command_code_catalog::CatalogSource::Cache => DevinCatalogSource::Cache,
-        crate::command_code_catalog::CatalogSource::Fallback => DevinCatalogSource::Fallback,
-    };
+    let source = ui_catalog_source(snapshot.source);
     UiEvent::DevinCatalogLoaded { models, source }
+}
+
+fn antigravity_catalog_event(
+    snapshot: crate::antigravity_catalog::AntigravityCatalogSnapshot,
+) -> UiEvent {
+    let models = snapshot
+        .models
+        .into_iter()
+        .map(|model| OpenCodeModelView {
+            reasoning_levels: model
+                .reasoning_levels
+                .iter()
+                .filter_map(|level| ReasoningEffort::parse(level))
+                .collect(),
+            id: model.id,
+            name: model.display_name,
+            context_window_tokens: model.context_window,
+            max_output_tokens: u64::from(model.max_output_tokens),
+            accepts_images: true,
+        })
+        .collect();
+    let source = ui_catalog_source(snapshot.source);
+    UiEvent::AntigravityCatalogLoaded { models, source }
+}
+
+fn qoder_catalog_event(snapshot: crate::qoder_catalog::QoderCatalogSnapshot) -> UiEvent {
+    let models = snapshot
+        .models
+        .into_iter()
+        .map(|model| OpenCodeModelView {
+            reasoning_levels: model
+                .reasoning_levels
+                .iter()
+                .filter_map(|level| ReasoningEffort::parse(level))
+                .collect(),
+            id: model.id,
+            name: model.display_name,
+            context_window_tokens: model.context_window,
+            max_output_tokens: u64::from(model.max_output_tokens),
+            accepts_images: true,
+        })
+        .collect();
+    let source = ui_catalog_source(snapshot.source);
+    UiEvent::QoderCatalogLoaded { models, source }
+}
+
+fn vertex_catalog_event() -> UiEvent {
+    let models = slim_core::provider::vertex_models()
+        .iter()
+        .map(|model| OpenCodeModelView {
+            reasoning_levels: model
+                .reasoning_levels
+                .iter()
+                .filter_map(|level| ReasoningEffort::parse(level))
+                .collect(),
+            id: model.id.to_owned(),
+            name: model.name.to_owned(),
+            context_window_tokens: model.context_window,
+            max_output_tokens: u64::from(model.max_output_tokens),
+            accepts_images: model.accepts_images,
+        })
+        .collect();
+    UiEvent::VertexCatalogLoaded {
+        models,
+        source: UiCatalogSource::Fallback,
+    }
 }
 
 fn oauth_provider(provider: LoginProvider) -> Option<OAuthProvider> {
@@ -7608,7 +7713,8 @@ fn oauth_provider(provider: LoginProvider) -> Option<OAuthProvider> {
         | LoginProvider::CommandCode
         | LoginProvider::OpenDesign
         | LoginProvider::Devin
-        | LoginProvider::QoderCli => None,
+        | LoginProvider::QoderCli
+        | LoginProvider::GoogleVertex => None,
     }
 }
 
@@ -7661,6 +7767,8 @@ fn namespace_projected_ids(mut event: UiEvent, scope: &str) -> UiEvent {
     };
     match &mut event {
         UiEvent::ToolStarted { batch_id, call_id, .. }
+        | UiEvent::ToolPrepared { batch_id, call_id, .. }
+        | UiEvent::ToolAdmitted { batch_id, call_id, .. }
         | UiEvent::ToolProgress { batch_id, call_id, .. }
         | UiEvent::ToolOutput { batch_id, call_id, .. }
         | UiEvent::ToolDiff { batch_id, call_id, .. }
@@ -8014,7 +8122,7 @@ fn load_prompt_mentions(root: &Path, prompt: &str) -> Result<MentionAttachments,
     let mut attachments = MentionAttachments::default();
     let mut total = 0usize;
     for spec in specs {
-        let budget = MENTION_FILE_BYTES.min(MENTION_TOTAL_BYTES - total);
+        let budget = MENTION_FILE_BYTES.min(MENTION_TOTAL_BYTES.saturating_sub(total));
         if budget == 0 {
             return Err(format!(
                 "Limite de {} de arquivos anexados por prompt excedido em @{}",
@@ -8035,7 +8143,7 @@ fn load_prompt_mentions(root: &Path, prompt: &str) -> Result<MentionAttachments,
             };
             format!("@{}: {reason}", spec.raw)
         })?;
-        total += file.bytes;
+        total = total.saturating_add(file.bytes);
         let note = if file.truncated {
             format!(" (truncado em {})", format_mention_size(file.bytes))
         } else {
@@ -8113,40 +8221,6 @@ fn serve_content_head_tail(
         },
     };
     sink.send(event);
-}
-
-fn project_codemode_source(event: &SessionEvent) -> Option<UiEvent> {
-    let EventKind::ToolStarted {
-        batch_id,
-        call_id,
-        name,
-        arguments,
-    } = &event.kind
-    else {
-        return None;
-    };
-    if !matches!(name.as_str(), "codemode" | "batch_code")
-        || batch_id.is_empty()
-        || call_id.is_empty()
-    {
-        return None;
-    }
-    let code = serde_json::from_str::<serde_json::Value>(arguments)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("code")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })?;
-    if code.trim().is_empty() {
-        return None;
-    }
-    Some(UiEvent::ToolSource {
-        batch_id: ToolBatchId(batch_id.clone().into()),
-        call_id: ToolCallId(call_id.clone().into()),
-        source: code,
-    })
 }
 
 fn project_context_telemetry(event: &SessionEvent) -> Option<UiEvent> {
@@ -8258,11 +8332,32 @@ fn request_manual_compaction(options: &ProviderRunOptions, instructions: String,
     let _ = sink.send(UiEvent::Notification { message });
 }
 
+#[derive(Default)]
+struct SpeculativeWriteCoord {
+    cancelled: bool,
+    writing: bool,
+}
+
+struct SpeculativeWriteGuard {
+    coord: Arc<std::sync::Mutex<SpeculativeWriteCoord>>,
+    done: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for SpeculativeWriteGuard {
+    fn drop(&mut self) {
+        self.coord
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .writing = false;
+        self.done.notify_waiters();
+    }
+}
+
 struct SpeculativeJob {
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<()>,
     updated_preflight: Arc<std::sync::Mutex<Option<SessionPreflight>>>,
-    writing_to_disk: Arc<std::sync::atomic::AtomicBool>,
+    write_coord: Arc<std::sync::Mutex<SpeculativeWriteCoord>>,
     write_done: Arc<tokio::sync::Notify>,
 }
 
@@ -8291,22 +8386,50 @@ fn adopt_speculative_preflight_from_slot(
     }
 }
 
+async fn wait_speculative_write_done(
+    write_coord: &std::sync::Mutex<SpeculativeWriteCoord>,
+    write_done: &tokio::sync::Notify,
+    timeout: Duration,
+) -> bool {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let notified = write_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let writing = write_coord
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .writing;
+            if !writing {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
 async fn cancel_and_adopt_speculative(startup: &mut TuiStartup, job: &mut Option<SpeculativeJob>) {
     let Some(current) = job.take() else {
         return;
     };
     current.cancel.cancel();
     current.task.abort();
-    if current.writing_to_disk.load(Ordering::SeqCst) {
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            while current.writing_to_disk.load(Ordering::SeqCst) {
-                let notified = current.write_done.notified();
-                if !current.writing_to_disk.load(Ordering::SeqCst) {
-                    break;
-                }
-                notified.await;
-            }
-        })
+    let wait_needed = {
+        let mut coord = current
+            .write_coord
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        coord.cancelled = true;
+        coord.writing
+    };
+    if wait_needed {
+        let _ = wait_speculative_write_done(
+            &current.write_coord,
+            &current.write_done,
+            Duration::from_secs(5),
+        )
         .await;
     }
     adopt_speculative_preflight_from_slot(startup, &current.updated_preflight);
@@ -8320,16 +8443,6 @@ fn cancels_speculative_job(command: &UiCommand) -> bool {
             | UiCommand::Logout
             | UiCommand::SetMode(_)
             | UiCommand::SetModel { .. }
-            | UiCommand::SetAnthropicModel { .. }
-            | UiCommand::SetOpenCodeModel { .. }
-            | UiCommand::SetZenModel { .. }
-            | UiCommand::SetClinePassModel { .. }
-            | UiCommand::SetCommandCodeModel { .. }
-            | UiCommand::SetOpenDesignModel { .. }
-            | UiCommand::SetDevinModel { .. }
-            | UiCommand::SetAntigravityModel { .. }
-            | UiCommand::SetQoderModel { .. }
-            | UiCommand::SetXaiModel { .. }
             | UiCommand::SetThinkingDisplay { .. }
             | UiCommand::SetAnthropicFast { .. }
             | UiCommand::ResumePrevious
@@ -8403,9 +8516,9 @@ fn maybe_spawn_speculative(
     };
     let current_tokens = slim_core::context::estimate_context_tokens(history, usage).tokens;
     let effective_settings = policy.effective_settings_for_window(effective_window);
-    // Run only when >=68% full (before the threshold) so normal short
-    // conversations spend zero extra tokens.
-    if current_tokens.saturating_mul(100) < effective_window.saturating_mul(68)
+    // Run only when >=55% full (before the threshold) so normal short
+    // conversations spend zero extra tokens while longer ones hit cache.
+    if current_tokens.saturating_mul(100) < effective_window.saturating_mul(55)
         || slim_core::context::should_compact(current_tokens, effective_window, &effective_settings)
     {
         return;
@@ -8433,8 +8546,8 @@ fn maybe_spawn_speculative(
     let updated_preflight: Arc<std::sync::Mutex<Option<SessionPreflight>>> =
         Arc::new(std::sync::Mutex::new(None));
     let updated_preflight_tx = Arc::clone(&updated_preflight);
-    let writing_to_disk = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let writing_to_disk_task = Arc::clone(&writing_to_disk);
+    let write_coord = Arc::new(std::sync::Mutex::new(SpeculativeWriteCoord::default()));
+    let write_coord_task = Arc::clone(&write_coord);
     let write_done = Arc::new(tokio::sync::Notify::new());
     let write_done_task = Arc::clone(&write_done);
     let task = tokio::spawn(async move {
@@ -8449,27 +8562,19 @@ fn maybe_spawn_speculative(
                 if let (Some(path), Some(spec)) = (persist_path, spec_for_disk) {
                     let cancel_blocking = job_cancel.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        struct WriteGuard {
-                            flag: Arc<std::sync::atomic::AtomicBool>,
-                            done: Arc<tokio::sync::Notify>,
-                        }
-                        impl Drop for WriteGuard {
-                            fn drop(&mut self) {
-                                self.flag.store(false, Ordering::SeqCst);
-                                self.done.notify_waiters();
+                        {
+                            let mut coord = write_coord_task
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if coord.cancelled || cancel_blocking.is_cancelled() {
+                                return;
                             }
+                            coord.writing = true;
                         }
-                        if cancel_blocking.is_cancelled() {
-                            return;
-                        }
-                        writing_to_disk_task.store(true, Ordering::SeqCst);
-                        let _guard = WriteGuard {
-                            flag: writing_to_disk_task,
+                        let _guard = SpeculativeWriteGuard {
+                            coord: write_coord_task,
                             done: write_done_task,
                         };
-                        if cancel_blocking.is_cancelled() {
-                            return;
-                        }
                         use slim_core::session::DurableRepo as _;
                         let Ok(mut repo) = slim_core::session::JsonlRepo::open(&path) else {
                             return;
@@ -8507,7 +8612,7 @@ fn maybe_spawn_speculative(
         cancel,
         task,
         updated_preflight,
-        writing_to_disk,
+        write_coord,
         write_done,
     });
 }
@@ -8605,6 +8710,7 @@ async fn maybe_start_job_wake(
             request,
             options,
             skill_instructions: None,
+            initial_skill_names: None,
         },
         startup.resume_path.clone(),
         resume_preflight,
@@ -8646,14 +8752,28 @@ async fn start_idle_compaction(
         notify("No provider connected. Use /login.".into());
         return;
     }
+    let Some(handle) = startup.options.compaction.clone() else {
+        notify("compaction is unavailable".into());
+        return;
+    };
+    let mut emitted_checking_auth = false;
+    let clear_checking_auth = |emitted: bool| {
+        if emitted {
+            let _ = sink.send(UiEvent::ActivityChanged {
+                label: String::new(),
+            });
+        }
+    };
     if let Some((provider, credential)) = startup.oauth_session.take() {
         let _ = sink.send(UiEvent::ActivityChanged {
             label: "Checking authentication".into(),
         });
+        emitted_checking_auth = true;
         let fresh = match oauth.fresh_credential(provider, credential.clone()).await {
             Ok(fresh) => fresh,
             Err(error) => {
                 startup.oauth_session = Some((provider, credential));
+                clear_checking_auth(emitted_checking_auth);
                 let _ = sink.send(UiEvent::RunFailed {
                     run_id: None,
                     message: error.to_string(),
@@ -8669,13 +8789,15 @@ async fn start_idle_compaction(
             provider,
             &credential,
             startup.mode,
-            startup.endpoint_override.as_deref(),
+            startup.endpoint_override_for(provider_kind_for_oauth(provider)),
             startup.model_override.as_deref(),
+            startup.timeout,
         );
         startup.oauth_session = Some((provider, credential));
         match request {
             Ok(request) => startup.request = Some(request),
             Err(error) => {
+                clear_checking_auth(emitted_checking_auth);
                 let _ = sink.send(UiEvent::RunFailed {
                     run_id: None,
                     message: error.to_string(),
@@ -8685,18 +8807,17 @@ async fn start_idle_compaction(
         }
     }
     let Some(request) = startup.request.clone() else {
-        return;
-    };
-    let Some(handle) = startup.options.compaction.clone() else {
-        notify("compaction is unavailable".into());
+        clear_checking_auth(emitted_checking_auth);
         return;
     };
     if let Err(error) = handle.request_manual(instructions) {
+        clear_checking_auth(emitted_checking_auth);
         notify(error.to_owned());
         return;
     }
     let Some(run_id) = take_run_id(next_run_id) else {
         handle.clear_manual();
+        clear_checking_auth(emitted_checking_auth);
         let _ = sink.send(UiEvent::FatalError {
             run_id: None,
             message: "TUI run identity exhausted".into(),
@@ -8711,6 +8832,7 @@ async fn start_idle_compaction(
         (Ok(max_mutating), Ok(max_read), Ok(max_turns)) => (max_mutating, max_read, max_turns),
         (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
             handle.clear_manual();
+            clear_checking_auth(emitted_checking_auth);
             let _ = sink.send(UiEvent::RunFailed {
                 run_id: None,
                 message: provider_error_message(error),
@@ -8745,6 +8867,7 @@ async fn start_idle_compaction(
             request,
             options,
             skill_instructions: None,
+            initial_skill_names: None,
         },
         startup.resume_path.clone(),
         resume_preflight,
@@ -8775,6 +8898,7 @@ fn start_active_run(
         request,
         mut options,
         skill_instructions,
+        initial_skill_names,
     } = launch;
     let workspace_root = options.workspace_root.clone().map_or_else(
         || std::env::current_dir().map_err(|error| format!("current directory: {error}")),
@@ -8802,25 +8926,19 @@ fn start_active_run(
             let _done = NotifyOnDrop(projector_done_tx);
             let run_scope = format!("run-{run_id}");
             for event in core_rx {
-                let extra_source = project_codemode_source(&event);
                 let extra_telemetry = project_context_telemetry(&event);
                 if let Some(event) = project_core_event(event, run_id, &projector_content_store) {
                     let mut event = attach_workspace_to_snapshot(event, &cwd_display);
                     if let UiEvent::SessionSnapshot { skill_names, .. } = &mut event {
-                        // Fresh discovery per run (off the UI thread): skills added
-                        // mid-session appear on the next prompt.
-                        *skill_names =
-                            workspace_skill_names(&projector_workspace_root, &mut String::new());
+                        // Reuse the cached discovery names when supplied; fall
+                        // back to workspace discovery on background launches.
+                        *skill_names = initial_skill_names.clone().unwrap_or_else(|| {
+                            workspace_skill_names(&projector_workspace_root, &mut String::new())
+                        });
                     }
                     let event = associate_projected_run_with_scope(event, run_id, &run_scope);
                     if !sink.send_projected(event, &projector_cancellation) {
                         break;
-                    }
-                    if let Some(source) = extra_source {
-                        let source = associate_projected_run_with_scope(source, run_id, &run_scope);
-                        if !sink.send_projected(source, &projector_cancellation) {
-                            break;
-                        }
                     }
                     if let Some(telemetry) = extra_telemetry {
                         let telemetry =
@@ -9067,6 +9185,344 @@ fn run_stop_message(execution: &ProviderExecution) -> String {
     )
 }
 
+struct ModelSwitchSpec {
+    kind: ProviderKind,
+    login: LoginProvider,
+    store_key: &'static str,
+    label: &'static str,
+    validate_model: bool,
+    unsupported_message: &'static str,
+    missing_login_message: &'static str,
+    probe_qoder_cli: bool,
+    prewarm_http: bool,
+}
+
+const ANTIGRAVITY_MODEL_SWITCH: ModelSwitchSpec = ModelSwitchSpec {
+    kind: ProviderKind::AntigravityCli,
+    login: LoginProvider::AntigravityCli,
+    store_key: "antigravity-cli",
+    label: "Antigravity CLI",
+    validate_model: true,
+    unsupported_message: "Unsupported Antigravity CLI model",
+    missing_login_message: "Antigravity CLI login is not saved. Use /login.",
+    probe_qoder_cli: false,
+    prewarm_http: false,
+};
+
+const QODER_MODEL_SWITCH: ModelSwitchSpec = ModelSwitchSpec {
+    kind: ProviderKind::QoderCli,
+    login: LoginProvider::QoderCli,
+    store_key: "qoder-cli",
+    label: "Qoder CLI",
+    validate_model: true,
+    unsupported_message: "Unsupported Qoder CLI model",
+    missing_login_message: "Qoder CLI login is not saved. Run qodercli login or connect in Settings.",
+    probe_qoder_cli: true,
+    prewarm_http: false,
+};
+
+const ANTHROPIC_MODEL_SWITCH: ModelSwitchSpec = ModelSwitchSpec {
+    kind: ProviderKind::Anthropic,
+    login: LoginProvider::Anthropic,
+    store_key: "anthropic",
+    label: "Anthropic",
+    validate_model: false,
+    unsupported_message: "",
+    missing_login_message: "Anthropic login is not saved. Use /login.",
+    probe_qoder_cli: false,
+    prewarm_http: true,
+};
+
+const XAI_MODEL_SWITCH: ModelSwitchSpec = ModelSwitchSpec {
+    kind: ProviderKind::Xai,
+    login: LoginProvider::Xai,
+    store_key: "xai",
+    label: "xAI",
+    validate_model: false,
+    unsupported_message: "",
+    missing_login_message: "xAI login is not saved. Use /login.",
+    probe_qoder_cli: false,
+    prewarm_http: true,
+};
+
+fn emit_model_applied(
+    sink: &EventSink,
+    model: String,
+    effort: Option<ReasoningEffort>,
+) {
+    let _ = sink.send(UiEvent::Notification {
+        message: "Modelo aplicado nesta sessão · /model --default para salvar o padrão".into(),
+    });
+    let _ = sink.send(UiEvent::ModelChanged { model });
+    if let Some(eff) = effort {
+        let _ = sink.send(UiEvent::EffortChanged { effort: eff });
+    }
+}
+
+async fn try_switch_oauth_model(
+    spec: &ModelSwitchSpec,
+    startup: &mut TuiStartup,
+    oauth: &OAuthService,
+    sink: &EventSink,
+    model: &str,
+    effort: Option<ReasoningEffort>,
+) -> bool {
+    let switching_provider = !startup
+        .request
+        .as_ref()
+        .is_some_and(|request| request.kind == spec.kind);
+    if !switching_provider {
+        return false;
+    }
+    let Some(oauth_kind) = crate::auth::oauth_provider_for_kind(spec.kind) else {
+        return false;
+    };
+    let credential = match oauth.credential(oauth_kind) {
+        Ok(Some(credential)) => credential,
+        Ok(None) => return false,
+        Err(error) => {
+            let _ = sink.send(UiEvent::Notification {
+                message: format!("Authentication: {error}"),
+            });
+            return true;
+        }
+    };
+    let credential = match oauth.fresh_credential(oauth_kind, credential).await {
+        Ok(fresh) => {
+            if let Some(message) = fresh.persistence_warning {
+                let _ = sink.send(UiEvent::Notification { message });
+            }
+            fresh.credential
+        }
+        Err(error) => {
+            let _ = sink.send(UiEvent::Notification {
+                message: format!("Authentication: {error}"),
+            });
+            return true;
+        }
+    };
+    let request = match oauth_request(
+        oauth_kind,
+        &credential,
+        startup.mode,
+        None,
+        Some(model),
+        startup.timeout,
+    ) {
+        Ok(request) => request,
+        Err(error) => {
+            let _ = sink.send(UiEvent::Notification {
+                message: error.to_string(),
+            });
+            return true;
+        }
+    };
+    if let Err(error) = oauth.activate(oauth_kind, &credential) {
+        let _ = sink.send(UiEvent::Notification {
+            message: format!("Authentication: {error}"),
+        });
+        return true;
+    }
+    let connect = slim_core::provider::ProviderTimeouts::production(startup.timeout).connect;
+    slim_core::provider::prewarm_connection(&request.endpoint, connect);
+    startup.bind_or_clear_endpoint_override(spec.kind);
+    startup.request = Some(request);
+    startup.oauth_session = Some((oauth_kind, credential));
+    startup.model_override = Some(model.to_owned());
+    if let Some(eff) = effort {
+        startup.effort = eff;
+        startup.options.reasoning_effort = Some(eff.id().to_owned());
+    }
+    startup.options.context_window_tokens = None;
+    let _ = sink.send(UiEvent::AuthStateChanged {
+        provider: Some(spec.login),
+        authenticated: true,
+    });
+    let _ = sink.send(UiEvent::Notification {
+        message: format!("Connected: {}", spec.label),
+    });
+    emit_model_applied(sink, model.to_owned(), effort);
+    true
+}
+
+async fn switch_provider_model(
+    spec: &ModelSwitchSpec,
+    startup: &mut TuiStartup,
+    oauth: &OAuthService,
+    sink: &EventSink,
+    model: String,
+    effort: Option<ReasoningEffort>,
+) -> Option<String> {
+    let resolved_model = if model.trim().is_empty() {
+        crate::cli::resolve_provider_model(spec.kind, None)
+    } else {
+        model.trim().to_owned()
+    };
+    if spec.validate_model && !crate::provider_compatible_model(spec.kind, &resolved_model) {
+        let _ = sink.send(UiEvent::Notification {
+            message: spec.unsupported_message.into(),
+        });
+        return None;
+    }
+    let switching_provider = !startup
+        .request
+        .as_ref()
+        .is_some_and(|request| request.kind == spec.kind);
+    if switching_provider {
+        // Precedence on switch matches startup: SLIM_API_KEY (unscoped) /
+        // provider env var > auth.json (respecting preferred_method).
+        let activated = if let Some(credential) = crate::auth::resolve_env_credential(spec.kind) {
+            Ok((
+                ProviderRequest {
+                    prompt: String::new(),
+                    mode: startup.mode,
+                    kind: spec.kind,
+                    endpoint: crate::cli::default_provider_endpoint(spec.kind).into(),
+                    model: resolved_model.clone(),
+                    api_key: credential.access,
+                    account_id: credential.account_id,
+                    oauth: false,
+                    timeout: startup.timeout,
+                },
+                None,
+            ))
+        } else {
+            let oauth_activated = match crate::auth::oauth_provider_for_kind(spec.kind) {
+                Some(oauth_kind) => match oauth.credential(oauth_kind) {
+                    Ok(Some(credential)) => {
+                        let refreshed = oauth.fresh_credential(oauth_kind, credential).await;
+                        let result = refreshed
+                            .map_err(|error| format!("Authentication: {error}"))
+                            .and_then(|fresh| {
+                                if let Some(message) = fresh.persistence_warning {
+                                    let _ = sink.send(UiEvent::Notification { message });
+                                }
+                                let credential = fresh.credential;
+                                oauth_request(
+                                    oauth_kind,
+                                    &credential,
+                                    startup.mode,
+                                    None,
+                                    Some(&resolved_model),
+                                    startup.timeout,
+                                )
+                                .and_then(|request| {
+                                    oauth
+                                        .activate(oauth_kind, &credential)
+                                        .map_err(tui_auth_error)
+                                        .map(|()| (request, Some((oauth_kind, credential))))
+                                })
+                                .map_err(|error| error.to_string())
+                            });
+                        Some(result)
+                    }
+                    Ok(None) => None,
+                    Err(error) => Some(Err(format!("Authentication: {error}"))),
+                },
+                None => None,
+            };
+            match oauth_activated {
+                Some(result) => result,
+                None => match oauth.activate_api_key(spec.store_key) {
+                    Ok(Some(api_key)) => Ok((
+                        ProviderRequest {
+                            prompt: String::new(),
+                            mode: startup.mode,
+                            kind: spec.kind,
+                            endpoint: crate::cli::default_provider_endpoint(spec.kind).into(),
+                            model: resolved_model.clone(),
+                            api_key,
+                            account_id: None,
+                            oauth: false,
+                            timeout: startup.timeout,
+                        },
+                        None,
+                    )),
+                    Ok(None) if spec.probe_qoder_cli => {
+                        let logged_in = tokio::task::spawn_blocking(
+                            slim_core::provider::probe_qoder_cli_status_cached,
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_some_and(|status| status.logged_in);
+                        if logged_in {
+                            let credential = crate::auth::qoder_local_credential();
+                            Ok((
+                                ProviderRequest {
+                                    prompt: String::new(),
+                                    mode: startup.mode,
+                                    kind: spec.kind,
+                                    endpoint: crate::cli::default_provider_endpoint(spec.kind)
+                                        .into(),
+                                    model: resolved_model.clone(),
+                                    api_key: credential.access,
+                                    account_id: None,
+                                    oauth: false,
+                                    timeout: startup.timeout,
+                                },
+                                None,
+                            ))
+                        } else {
+                            Err(spec.missing_login_message.into())
+                        }
+                    }
+                    Ok(None) => Err(spec.missing_login_message.into()),
+                    Err(error) => Err(format!("Authentication: {error}")),
+                },
+            }
+        };
+        match activated {
+            Ok((request, oauth_session)) => {
+                if spec.prewarm_http {
+                    let connect =
+                        slim_core::provider::ProviderTimeouts::production(startup.timeout).connect;
+                    slim_core::provider::prewarm_connection(&request.endpoint, connect);
+                }
+                startup.bind_or_clear_endpoint_override(spec.kind);
+                startup.request = Some(request);
+                startup.oauth_session = oauth_session;
+                let _ = sink.send(UiEvent::AuthStateChanged {
+                    provider: Some(spec.login),
+                    authenticated: true,
+                });
+                let _ = sink.send(UiEvent::Notification {
+                    message: format!("Connected: {}", spec.label),
+                });
+            }
+            Err(message) => {
+                let _ = sink.send(UiEvent::Notification { message });
+                return None;
+            }
+        }
+    } else if let Some(req) = startup.request.as_mut() {
+        req.model.clone_from(&resolved_model);
+    }
+    startup.model_override = Some(resolved_model.clone());
+    if let Some(eff) = effort {
+        startup.effort = eff;
+        startup.options.reasoning_effort = Some(eff.id().to_owned());
+    }
+    startup.options.context_window_tokens = None;
+    emit_model_applied(sink, resolved_model.clone(), effort);
+    Some(resolved_model)
+}
+
+fn execution_terminal_event(run_id: u64, execution: &ProviderExecution) -> UiEvent {
+    match execution.result.code {
+        ExitCode::Success => UiEvent::RunCompleted { run_id },
+        ExitCode::Cancelled => UiEvent::RunCancelled { run_id },
+        _ if execution.result.stop == "provider_error" => UiEvent::RunFailed {
+            run_id: Some(run_id),
+            message: run_stop_message(execution),
+        },
+        _ => UiEvent::RunStopped {
+            run_id,
+            message: run_stop_message(execution),
+        },
+    }
+}
+
 fn send_cancel_result(
     run_id: u64,
     admission: Option<PromptAdmission>,
@@ -9074,18 +9530,7 @@ fn send_cancel_result(
     sink: &EventSink,
 ) {
     let event = match result {
-        Ok(Ok(execution)) => match execution.result.code {
-            ExitCode::Success => UiEvent::RunCompleted { run_id },
-            ExitCode::Cancelled => UiEvent::RunCancelled { run_id },
-            _ if execution.result.stop == "provider_error" => UiEvent::RunFailed {
-                run_id: Some(run_id),
-                message: run_stop_message(&execution),
-            },
-            _ => UiEvent::RunStopped {
-                run_id,
-                message: run_stop_message(&execution),
-            },
-        },
+        Ok(Ok(execution)) => execution_terminal_event(run_id, &execution),
         Ok(Err(ProviderError::Cancelled)) => UiEvent::RunCancelled { run_id },
         Ok(Err(error)) => UiEvent::RunFailed {
             run_id: Some(run_id),
@@ -9122,18 +9567,7 @@ fn execution_result_events(
                     message: execution.result.text.clone(),
                 });
             }
-            match execution.result.code {
-                ExitCode::Success => UiEvent::RunCompleted { run_id },
-                ExitCode::Cancelled => UiEvent::RunCancelled { run_id },
-                _ if execution.result.stop == "provider_error" => UiEvent::RunFailed {
-                    run_id: Some(run_id),
-                    message: run_stop_message(&execution),
-                },
-                _ => UiEvent::RunStopped {
-                    run_id,
-                    message: run_stop_message(&execution),
-                },
-            }
+            execution_terminal_event(run_id, &execution)
         }
         Ok(Err(error)) => UiEvent::RunFailed {
             run_id: Some(run_id),
@@ -9177,30 +9611,12 @@ fn redact_for_ui(input: &str, secret: &str) -> String {
 }
 
 fn tui_provider_error(error: ProviderError) -> TuiError {
-    let code = match &error {
-        ProviderError::Cancelled => ExitCode::Cancelled,
-        ProviderError::Transport { .. }
-        | ProviderError::MalformedToolCall
-        | ProviderError::TransientRemote { .. }
-        | ProviderError::Remote { .. }
-        | ProviderError::Api { .. }
-        | ProviderError::Http { .. } => ExitCode::Provider,
-        ProviderError::InvalidResponse { .. } => ExitCode::Internal,
-    };
-    TuiError::new(code, provider_error_message(error))
+    let (code, _, message) = crate::headless::provider_error_details(&error, false);
+    TuiError::new(code, message)
 }
 
 fn provider_error_message(error: ProviderError) -> String {
-    match error {
-        ProviderError::Cancelled => "provider request cancelled".into(),
-        ProviderError::Transport { message, .. } => format!("provider transport failed: {message}"),
-        ProviderError::MalformedToolCall => "provider returned a malformed tool call".into(),
-        ProviderError::TransientRemote { message }
-        | ProviderError::Remote { message }
-        | ProviderError::Api { message, .. }
-        | ProviderError::Http { message, .. }
-        | ProviderError::InvalidResponse { message } => message,
-    }
+    crate::headless::provider_error_details(&error, false).2
 }
 
 mod sessions;
@@ -9208,6 +9624,557 @@ mod sessions;
 mod mcp_login;
 
 mod mcp_manage;
+
+#[cfg(test)]
+mod batch_d_tests {
+    use super::*;
+
+    fn test_startup(endpoint_override: Option<EndpointOverride>) -> TuiStartup {
+        TuiStartup {
+            request: None,
+            oauth_session: None,
+            options: ProviderRunOptions::default(),
+            initial_prompt: None,
+            image_labels: Vec::new(),
+            resume_path: None,
+            resume_preflight: None,
+            pending_session_title: None,
+            persist_sessions: false,
+            mode: slim_core::OperatingMode::Auto,
+            effort: ReasoningEffort::High,
+            endpoint_override,
+            model_override: None,
+            timeout: Duration::from_secs(45),
+            layered_config: None,
+            trust_notice: None,
+            queue_bridge: None,
+            subagent_factory: None,
+        }
+    }
+
+    #[test]
+    fn endpoint_override_does_not_leak_across_provider_switch() {
+        let mut startup = test_startup(Some(EndpointOverride {
+            provider: Some(ProviderKind::OpenAiCompatible),
+            url: "https://custom-a.example/v1".into(),
+        }));
+        assert_eq!(
+            startup.endpoint_override_for(ProviderKind::OpenAiCompatible),
+            Some("https://custom-a.example/v1")
+        );
+        assert_eq!(startup.endpoint_override_for(ProviderKind::Anthropic), None);
+        startup.bind_or_clear_endpoint_override(ProviderKind::Anthropic);
+        assert!(startup.endpoint_override.is_none());
+        assert_eq!(
+            startup.endpoint_override_for(ProviderKind::OpenAiCompatible),
+            None
+        );
+    }
+
+    #[test]
+    fn oauth_request_uses_explicit_oauth_flag_without_anthropic_sentinel() {
+        let cred = OAuthCredential {
+            access: "ant-token".into(),
+            refresh: "ant-refresh".into(),
+            expires: u64::MAX,
+            account_id: None,
+        };
+        let req = oauth_request(
+            OAuthProvider::Anthropic,
+            &cred,
+            slim_core::OperatingMode::Auto,
+            None,
+            Some("claude-sonnet-4-6"),
+            Duration::from_secs(77),
+        )
+        .expect("anthropic oauth request");
+        assert!(req.oauth);
+        assert_eq!(req.account_id, None);
+        assert_eq!(req.timeout, Duration::from_secs(77));
+    }
+
+    #[test]
+    fn turn_routing_fingerprint_reacts_to_mode_and_thinking_flags() {
+        let req = ProviderRequest {
+            prompt: String::new(),
+            mode: slim_core::OperatingMode::Auto,
+            kind: ProviderKind::Anthropic,
+            endpoint: crate::cli::default_provider_endpoint(ProviderKind::Anthropic).into(),
+            model: "claude-sonnet-4-6".into(),
+            api_key: "key".into(),
+            account_id: None,
+            oauth: false,
+            timeout: Duration::from_secs(30),
+        };
+        let base_opts = ProviderRunOptions::default();
+        let base = turn_routing_fingerprint_for(&base_opts, None, &req);
+
+        let mut codex_fast = base_opts.clone();
+        codex_fast.codex_fast = true;
+        assert_ne!(base, turn_routing_fingerprint_for(&codex_fast, None, &req));
+
+        let mut anthropic_fast = base_opts.clone();
+        anthropic_fast.anthropic_fast = true;
+        assert_ne!(
+            base,
+            turn_routing_fingerprint_for(&anthropic_fast, None, &req)
+        );
+
+        let thinking = base_opts
+            .clone()
+            .with_thinking_display(slim_core::provider::ThinkingDisplay::Omitted);
+        assert_ne!(base, turn_routing_fingerprint_for(&thinking, None, &req));
+
+        let adaptive = base_opts.clone().with_adaptive_reasoning(true);
+        assert_ne!(base, turn_routing_fingerprint_for(&adaptive, None, &req));
+    }
+
+    #[test]
+    fn apply_startup_oauth_refresh_updates_matching_session_and_ignores_stale() {
+        let mut startup = test_startup(None);
+        let initial = OAuthCredential {
+            access: "old-token".into(),
+            refresh: "refresh-token".into(),
+            expires: u64::MAX,
+            account_id: Some("acct-1".into()),
+        };
+        let refreshed = OAuthCredential {
+            access: "new-token".into(),
+            refresh: "refresh-token".into(),
+            expires: u64::MAX,
+            account_id: Some("acct-1".into()),
+        };
+        startup.oauth_session = Some((OAuthProvider::AntigravityCli, initial.clone()));
+        startup.request = Some(
+            oauth_request(
+                OAuthProvider::AntigravityCli,
+                &initial,
+                slim_core::OperatingMode::Auto,
+                None,
+                Some("gemini-4-neon"),
+                Duration::from_secs(60),
+            )
+            .expect("request"),
+        );
+
+        // Matching provider updates both oauth_session and request while keeping model.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send((
+            OAuthProvider::AntigravityCli,
+            FreshCredential {
+                credential: refreshed,
+                persistence_warning: Some("warn".into()),
+            },
+        ))
+        .unwrap();
+        let mut rx = Some(rx);
+        let warning = apply_startup_oauth_refresh(&mut startup, &mut rx);
+        assert_eq!(warning.as_deref(), Some("warn"));
+        assert!(rx.is_none());
+        assert_eq!(
+            startup.oauth_session.as_ref().map(|(_, c)| c.access.as_str()),
+            Some("new-token")
+        );
+        assert_eq!(
+            startup.request.as_ref().map(|r| r.model.as_str()),
+            Some("gemini-4-neon")
+        );
+
+        // Stale refresh for a different provider must not overwrite current session.
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        let stale = OAuthCredential {
+            access: "stale-anthropic".into(),
+            refresh: "r".into(),
+            expires: u64::MAX,
+            account_id: None,
+        };
+        tx2.send((
+            OAuthProvider::Anthropic,
+            FreshCredential {
+                credential: stale,
+                persistence_warning: None,
+            },
+        ))
+        .unwrap();
+        let mut rx2 = Some(rx2);
+        assert!(apply_startup_oauth_refresh(&mut startup, &mut rx2).is_none());
+        assert!(rx2.is_none());
+        assert_eq!(
+            startup
+                .oauth_session
+                .as_ref()
+                .map(|(p, c)| (*p, c.access.as_str())),
+            Some((OAuthProvider::AntigravityCli, "new-token"))
+        );
+    }
+
+    fn test_sink(
+        control_cap: usize,
+        data_cap: usize,
+    ) -> (
+        EventSink,
+        mpsc::Receiver<UiEvent>,
+        mpsc::Receiver<UiEvent>,
+    ) {
+        let (control_tx, control_rx) = mpsc::sync_channel(control_cap);
+        let (data_tx, data_rx) = mpsc::sync_channel(data_cap);
+        let sink = EventSink {
+            control: Some(control_tx),
+            data: Some(data_tx),
+            wake: WakeSignal::new().expect("wake"),
+            lane_space: WakeSignal::new().expect("lane space"),
+        };
+        (sink, control_rx, data_rx)
+    }
+
+    fn test_pending_run(run_id: u64, admission: Option<PromptAdmission>) -> PendingRun {
+        PendingRun {
+            run_id,
+            admission,
+            result: None,
+            projector: None,
+            projector_done: Arc::new(tokio::sync::Notify::new()),
+            delivery: VecDeque::new(),
+            cancellation: CancellationToken::new(),
+            durable: false,
+            cancel_requested: false,
+            content_store: SharedContentStore::default(),
+            workspace_root: None,
+        }
+    }
+
+    #[test]
+    fn advance_pending_delivery_sends_prompt_run_completed_on_control_on_cancel() {
+        let admission = PromptAdmission {
+            id: slim_tui::api::PromptId(1),
+            generation: slim_tui::api::PromptGeneration(1),
+            origin: slim_tui::api::PromptOrigin::Direct,
+        };
+        let (sink, control_rx, _data_rx) = test_sink(8, 1);
+        sink.data()
+            .try_send(UiEvent::AssistantDelta {
+                text: "fill".into(),
+            })
+            .expect("fill data lane");
+
+        let mut run = test_pending_run(1, Some(admission));
+        run.delivery.push_back(UiEvent::AssistantDelta {
+            text: "tail".into(),
+        });
+        run.delivery.push_back(UiEvent::PromptRunCompleted {
+            admission,
+            run_id: 1,
+        });
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        cmd_tx.send(UiCommand::CancelRun).unwrap();
+        let mut mcp_watch = false;
+        let mcp_logins = mcp_login::McpLogins::default();
+
+        let step = advance_pending_delivery(
+            &mut run,
+            &mut cmd_rx,
+            &sink,
+            &mut mcp_watch,
+            &None,
+            &mcp_logins,
+            None,
+        );
+        assert_eq!(step, PendingDeliveryStep::Complete);
+        let control_events: Vec<_> = control_rx.try_iter().collect();
+        assert!(
+            control_events.iter().any(|event| matches!(
+                event,
+                UiEvent::PromptRunCompleted {
+                    admission: got_admission,
+                    run_id: 1,
+                } if *got_admission == admission
+            )),
+            "expected PromptRunCompleted on control lane, got {control_events:?}"
+        );
+    }
+
+    #[test]
+    fn clinepass_store_key_uses_canonical_hyphenated_name() {
+        let spec = api_key_spec(LoginProvider::ClinePass).expect("clinepass spec");
+        assert_eq!(spec.store_key, "cline-pass");
+    }
+
+    #[test]
+    fn load_prompt_mentions_saturates_budget_without_underflow() {
+        let root = std::env::temp_dir().join(format!(
+            "slim-mentions-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let payload = "a".repeat(MENTION_FILE_BYTES + 1024);
+        let mut prompt_parts = Vec::new();
+        for i in 0..5 {
+            let name = format!("f{i}.txt");
+            std::fs::write(root.join(&name), &payload).unwrap();
+            prompt_parts.push(format!("@{name}"));
+        }
+        let prompt = prompt_parts.join(" ");
+        let err = load_prompt_mentions(&root, &prompt).expect_err("5th file exceeds 1 MB budget");
+        assert!(err.contains("excedido"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_speculative_write_done_does_not_miss_wakeup() {
+        for _ in 0..200 {
+            let coord = Arc::new(std::sync::Mutex::new(SpeculativeWriteCoord {
+                cancelled: false,
+                writing: true,
+            }));
+            let done = Arc::new(tokio::sync::Notify::new());
+            let coord_writer = Arc::clone(&coord);
+            let done_writer = Arc::clone(&done);
+            let writer = std::thread::spawn(move || {
+                let _guard = SpeculativeWriteGuard {
+                    coord: coord_writer,
+                    done: done_writer,
+                };
+            });
+            let start = Instant::now();
+            let completed = wait_speculative_write_done(&coord, &done, Duration::from_secs(5)).await;
+            writer.join().unwrap();
+            assert!(completed, "speculative write waiter timed out");
+            assert!(
+                start.elapsed() < Duration::from_millis(100),
+                "speculative write waiter took {:?}",
+                start.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_pending_command_handles_prepare_steer_question_and_login() {
+        let admission = PromptAdmission {
+            id: slim_tui::api::PromptId(5),
+            generation: slim_tui::api::PromptGeneration(1),
+            origin: slim_tui::api::PromptOrigin::Direct,
+        };
+        let (sink, control_rx, _data_rx) = test_sink(16, 16);
+        let mut run = test_pending_run(3, Some(admission));
+        let mut mcp_watch = false;
+        let mcp_logins = mcp_login::McpLogins::default();
+
+        // PreparePrompt -> PromptPreparationFailed
+        assert!(!dispatch_pending_command(
+            &mut run,
+            Some(UiCommand::PreparePrompt {
+                prompt: "next".into(),
+                admission,
+            }),
+            &sink,
+            &mut mcp_watch,
+            &None,
+            &mcp_logins,
+            None,
+        ));
+        assert!(control_rx.try_iter().any(|event| matches!(
+            event,
+            UiEvent::PromptPreparationFailed {
+                admission: got,
+                ..
+            } if got == admission
+        )));
+
+        // Steer -> QueuedUserAdded { text, position: 0 }
+        assert!(!dispatch_pending_command(
+            &mut run,
+            Some(UiCommand::Steer("steer me".into())),
+            &sink,
+            &mut mcp_watch,
+            &None,
+            &mcp_logins,
+            None,
+        ));
+        assert!(run.delivery.iter().any(|event| matches!(
+            event,
+            UiEvent::QueuedUserAdded { text, position: 0 } if text == "steer me"
+        )));
+
+        // AnswerQuestion -> queued unbound InteractionAcknowledged
+        let request_id = InteractionRequestId("q-1".into());
+        let answer = slim_core::QuestionAnswer::option(0, "yes").expect("answer");
+        assert!(!dispatch_pending_command(
+            &mut run,
+            Some(UiCommand::AnswerQuestion {
+                request_id: request_id.clone(),
+                answer,
+            }),
+            &sink,
+            &mut mcp_watch,
+            &None,
+            &mcp_logins,
+            None,
+        ));
+        assert!(run.delivery.iter().any(|event| matches!(
+            event,
+            UiEvent::InteractionAcknowledged {
+                request_id: got,
+                accepted: false,
+                ..
+            } if *got == request_id
+        )));
+
+        // StartLogin and SaveApiKey while pending -> LoginFailed
+        assert!(!dispatch_pending_command(
+            &mut run,
+            Some(UiCommand::StartLogin(LoginProvider::OpenAiCodex)),
+            &sink,
+            &mut mcp_watch,
+            &None,
+            &mcp_logins,
+            None,
+        ));
+        assert!(!dispatch_pending_command(
+            &mut run,
+            Some(UiCommand::SaveApiKey {
+                provider: LoginProvider::ClinePass,
+                api_key: "sk-test".to_owned().into(),
+            }),
+            &sink,
+            &mut mcp_watch,
+            &None,
+            &mcp_logins,
+            None,
+        ));
+        let login_failures = control_rx
+            .try_iter()
+            .filter(|event| matches!(event, UiEvent::LoginFailed { .. }))
+            .count();
+        assert_eq!(login_failures, 2);
+    }
+
+    #[test]
+    fn namespace_projected_ids_prefixes_tool_prepared_and_admitted() {
+        let prepared = namespace_projected_ids(
+            UiEvent::ToolPrepared {
+                batch_id: ToolBatchId("b1".into()),
+                call_id: ToolCallId("c1".into()),
+                name: "read".into(),
+            },
+            "run-7",
+        );
+        assert!(matches!(
+            prepared,
+            UiEvent::ToolPrepared { batch_id, call_id, .. }
+                if batch_id.0.as_ref() == "run-7:b1" && call_id.0.as_ref() == "run-7:c1"
+        ));
+
+        let admitted = namespace_projected_ids(
+            UiEvent::ToolAdmitted {
+                batch_id: ToolBatchId("b2".into()),
+                call_id: ToolCallId("c2".into()),
+                name: "edit".into(),
+            },
+            "run-7",
+        );
+        assert!(matches!(
+            admitted,
+            UiEvent::ToolAdmitted { batch_id, call_id, .. }
+                if batch_id.0.as_ref() == "run-7:b2" && call_id.0.as_ref() == "run-7:c2"
+        ));
+    }
+
+    #[tokio::test]
+    async fn start_idle_compaction_checks_compaction_and_clears_activity_on_error() {
+        let store_path = std::env::temp_dir().join(format!(
+            "slim-oauth-test-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let oauth = OAuthService::new(
+            crate::oauth::OAuthEndpoints::default(),
+            Arc::new(crate::oauth::SystemBrowser),
+            crate::oauth::OAuthStore::at(store_path),
+        )
+        .expect("oauth service");
+        let cred = OAuthCredential {
+            access: "token".into(),
+            refresh: "refresh".into(),
+            expires: u64::MAX,
+            account_id: None,
+        };
+
+        // Missing compaction handle must not emit "Checking authentication".
+        let mut startup = test_startup(None);
+        startup.oauth_session = Some((OAuthProvider::Anthropic, cred.clone()));
+        startup.request = Some(
+            oauth_request(
+                OAuthProvider::Anthropic,
+                &cred,
+                slim_core::OperatingMode::Auto,
+                None,
+                Some("claude-sonnet-4-6"),
+                Duration::from_secs(30),
+            )
+            .expect("request"),
+        );
+        let (sink, control_rx, data_rx) = test_sink(16, 16);
+        let mut next_run_id = 1u64;
+        let mut active = None;
+        start_idle_compaction(
+            String::new(),
+            &mut startup,
+            &oauth,
+            &sink,
+            SharedContentStore::default(),
+            &mut next_run_id,
+            &mut active,
+        )
+        .await;
+        let events: Vec<_> = control_rx.try_iter().chain(data_rx.try_iter()).collect();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, UiEvent::ActivityChanged { .. })),
+            "must not emit ActivityChanged when compaction is unavailable: {events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::Notification { message } if message == "compaction is unavailable"
+        )));
+
+        // Failing request_manual after emitting "Checking authentication" must clear activity.
+        let policy = slim_core::context::CompactionPolicy::default();
+        let max_bytes = policy.manual_instructions_max_bytes;
+        startup.options.compaction = Some(slim_core::context::CompactionHandle::new(policy));
+        let (sink2, control_rx2, data_rx2) = test_sink(16, 16);
+        start_idle_compaction(
+            "x".repeat(max_bytes + 1),
+            &mut startup,
+            &oauth,
+            &sink2,
+            SharedContentStore::default(),
+            &mut next_run_id,
+            &mut active,
+        )
+        .await;
+        let data_events: Vec<_> = data_rx2.try_iter().collect();
+        let _control_events: Vec<_> = control_rx2.try_iter().collect();
+        let activities: Vec<_> = data_events
+            .iter()
+            .filter_map(|event| match event {
+                UiEvent::ActivityChanged { label } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(activities, vec!["Checking authentication", ""]);
+
+        oauth.shutdown().await;
+    }
+}
 
 
 

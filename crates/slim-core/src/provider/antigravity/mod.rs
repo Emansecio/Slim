@@ -13,28 +13,27 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub use binary::{agy_gemini_dir, agy_platform_key, agy_root_dir, resolve_agy_binary};
+pub use binary::{agy_gemini_dir, resolve_agy_binary};
 pub use credentials::{
-    agy_authorization_code, agy_credential_env, agy_credential_key, agy_credential_version,
-    export_agy_credentials, parse_agy_stored_credentials, refresh_agy_credentials,
-    stage_agy_credentials, AgyAuthUrlParser, AgyCredential, AGY_OAUTH_CLIENT_ID,
+    agy_authorization_code, agy_credential_env, agy_credential_key, export_agy_credentials,
+    refresh_agy_credentials, AgyAuthUrlParser, AgyCredential,
 };
-pub use host::{
-    agy_model_value, prewarm_antigravity_host, prewarm_antigravity_host_with_tools,
-    probe_antigravity_models, quota_notice_error,
-};
+pub use host::{prewarm_antigravity_host_with_tools, probe_antigravity_models};
 pub use mcp_bridge::McpToolDefinition;
 
+use super::acp::{
+    acp_message_fingerprint, add_acp_component_bytes, build_cached_acp_message,
+    serialize_acp_messages, CachedAcpMessage, PendingAcpPayload, SessionLease,
+};
 use super::{
-    HttpRequest, PreparedProviderRequest, ProviderAdapter, ProviderCapabilities, ProviderConfig,
-    ProviderError, ProviderEvent, ProviderKind, ProviderMessage, StreamWire,
+    acp, HttpRequest, PreparedProviderRequest, ProviderAdapter, ProviderCapabilities,
+    ProviderConfig, ProviderError, ProviderEvent, ProviderKind, ProviderMessage, StreamWire,
 };
 
 pub const ANTIGRAVITY_DEFAULT_BASE_URL: &str = "acp://antigravity-cli";
@@ -115,43 +114,6 @@ static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 /// cache hit) is evicted by later ones.
 const MAX_PENDING_REQUESTS: usize = 8;
 
-#[derive(Clone)]
-pub(crate) struct PendingAcpPayload {
-    pub(crate) model: String,
-    pub(crate) effort: Option<String>,
-    pub(crate) system_prompt: String,
-    pub(crate) messages: Vec<Arc<Value>>,
-    pub(crate) message_ids: Vec<u64>,
-    pub(crate) tools: Arc<Vec<McpToolDefinition>>,
-    pub(crate) tools_key: String,
-    pub(crate) ephemeral: bool,
-}
-
-/// The adapter's key into the host's live ACP sessions.
-struct SessionLease {
-    account_key: String,
-    session_key: String,
-    /// Whether the key is this adapter's alone, so its ACP session ends with it.
-    owned: bool,
-}
-
-impl Drop for SessionLease {
-    fn drop(&mut self) {
-        if self.owned {
-            host::release_conversation(&self.account_key, &self.session_key);
-        }
-    }
-}
-
-pub(crate) struct CachedAcpMessage {
-    pub(crate) fp: u64,
-    pub(crate) msg_id: u64,
-    pub(crate) value: Arc<Value>,
-    /// 0 = system/developer, 1 = tool, 2 = history (user/assistant).
-    pub(crate) bucket: u8,
-    pub(crate) estimated_bytes: u64,
-}
-
 pub struct AntigravityCliAdapter {
     config: ProviderConfig,
     credential: AgyCredential,
@@ -160,7 +122,7 @@ pub struct AntigravityCliAdapter {
     default_ephemeral: bool,
     /// Prepared payloads keyed by `connect_request_id`, so the turn and a
     /// compaction prepared side by side never take each other's.
-    pending: Mutex<HashMap<u64, PendingAcpPayload>>,
+    pending: Mutex<HashMap<u64, PendingAcpPayload<McpToolDefinition>>>,
     tools_cache: Mutex<Option<(u64, String, Arc<Vec<McpToolDefinition>>)>>,
     wire_prefix_cache: Mutex<Vec<Arc<CachedAcpMessage>>>,
 }
@@ -168,11 +130,11 @@ pub struct AntigravityCliAdapter {
 impl AntigravityCliAdapter {
     pub fn new(config: ProviderConfig, credential: AgyCredential, cwd: PathBuf) -> Self {
         let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-        let session = SessionLease {
-            account_key: agy_credential_key(&credential),
-            session_key: format!("slim-{}-{seq}", std::process::id()),
-            owned: true,
-        };
+        let session = SessionLease::new(
+            agy_credential_key(&credential),
+            format!("slim-{}-{seq}", std::process::id()),
+            host::release_conversation,
+        );
         Self {
             config,
             credential,
@@ -321,7 +283,7 @@ impl AntigravityCliAdapter {
         type GlobalToolsEntry = (usize, String, Arc<Vec<McpToolDefinition>>);
         static GLOBAL_TOOLS_CACHE: std::sync::OnceLock<Mutex<HashMap<u64, GlobalToolsEntry>>> =
             std::sync::OnceLock::new();
-        let fp = tools_value_fingerprint(tools);
+        let fp = super::tools_value_fingerprint(tools);
         if let Ok(guard) = self.tools_cache.lock() {
             if let Some((cached_fp, cached_key, cached)) = guard.as_ref() {
                 if *cached_fp == fp && cached.len() == tools.len() {
@@ -369,11 +331,7 @@ impl AntigravityCliAdapter {
     /// Binds this adapter to a persistent Slim session ID: later adapters of
     /// the same session continue its live ACP session.
     pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
-        let id = session_id.into();
-        if !id.trim().is_empty() {
-            self.session.session_key = id;
-            self.session.owned = false;
-        }
+        self.session.bind_shared(session_id.into());
         self
     }
 
@@ -453,18 +411,7 @@ impl ProviderAdapter for AntigravityCliAdapter {
         request: PreparedProviderRequest,
         model: &str,
     ) -> PreparedProviderRequest {
-        let trimmed = model.trim();
-        if trimmed.is_empty() || trimmed == self.config.model {
-            return request;
-        }
-        if let Some(id) = request.connect_request_id {
-            if let Ok(mut pending) = self.pending.lock() {
-                if let Some(payload) = pending.get_mut(&id) {
-                    payload.model = trimmed.to_owned();
-                }
-            }
-        }
-        request
+        acp::apply_model_override(&self.pending, request, &self.config.model, model)
     }
 
     fn with_adaptive_reasoning_effort(
@@ -477,31 +424,7 @@ impl ProviderAdapter for AntigravityCliAdapter {
         if self.config.model.to_ascii_lowercase().contains("claude") {
             return request;
         }
-        let Some(target_rank) = acp_effort_rank(effort) else {
-            return request;
-        };
-        let Some(id) = request.connect_request_id else {
-            return request;
-        };
-        let mut lowered = false;
-        if let Ok(mut pending) = self.pending.lock() {
-            if let Some(payload) = pending.get_mut(&id) {
-                let current_rank = payload
-                    .effort
-                    .as_deref()
-                    .and_then(acp_effort_rank)
-                    .unwrap_or(2); // Antigravity sessions default to "high"
-                if target_rank < current_rank {
-                    payload.effort = Some(effort.to_owned());
-                    lowered = true;
-                }
-            }
-        }
-        if lowered {
-            request.with_reasoning_effort(Some(effort.to_owned()))
-        } else {
-            request
-        }
+        acp::apply_adaptive_reasoning_effort(&self.pending, request, effort)
     }
 
     /// A subagent runs in its own ACP session of the same `agy` process,
@@ -607,17 +530,7 @@ impl ProviderAdapter for AntigravityCliAdapter {
                 ephemeral: payload.ephemeral,
             };
             let result = host::run_acp_step(client, step, events_tx).await;
-            let keep_for_retry = result.as_ref().is_err_and(|err| {
-                err.is_retryable()
-                    || matches!(
-                        err,
-                        ProviderError::TransientRemote { .. }
-                            | ProviderError::Http {
-                                status: 429 | 500..=599,
-                                ..
-                            }
-                    )
-            });
+            let keep_for_retry = acp::keep_pending_for_retry(&result);
             if !keep_for_retry {
                 if let Some(id) = request.connect_request_id {
                     if let Ok(mut map) = self.pending.lock() {
@@ -635,26 +548,13 @@ impl ProviderAdapter for AntigravityCliAdapter {
 /// session: replayed for another request it would answer from a different
 /// conversation and leave this one's session waiting on its tool results.
 fn unique_wire_body(request_id: u64) -> Vec<u8> {
-    static RUN_STARTED_NANOS: OnceLock<u128> = OnceLock::new();
-    let run = RUN_STARTED_NANOS.get_or_init(|| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos())
-    });
-    format!("agy-{}-{run}-{request_id}", std::process::id()).into_bytes()
+    acp::unique_wire_body("agy", request_id)
 }
 
-pub(crate) fn acp_effort_rank(effort: &str) -> Option<u8> {
-    match effort.trim().to_ascii_lowercase().as_str() {
-        "low" => Some(0),
-        "medium" => Some(1),
-        "high" => Some(2),
-        "xhigh" | "max" => Some(3),
-        _ => None,
-    }
-}
-
-fn parse_acp_body(body: &[u8], default_model: &str) -> Result<PendingAcpPayload, ProviderError> {
+fn parse_acp_body(
+    body: &[u8],
+    default_model: &str,
+) -> Result<PendingAcpPayload<McpToolDefinition>, ProviderError> {
     let body: Value = serde_json::from_slice(body)
         .map_err(|_| ProviderError::invalid("Antigravity ACP request body is invalid JSON"))?;
     let text = |field: &str| body.get(field).and_then(Value::as_str);
@@ -700,218 +600,12 @@ pub fn parse_antigravity_tool_definitions(tools: &[Value]) -> Vec<McpToolDefinit
         .collect()
 }
 
-pub(crate) fn acp_message_fingerprint(m: &ProviderMessage) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    m.role.hash(&mut h);
-    m.content.hash(&mut h);
-    m.name.hash(&mut h);
-    m.tool_call_id.hash(&mut h);
-    m.content_blocks.len().hash(&mut h);
-    for block in &m.content_blocks {
-        match block {
-            super::ProviderContentBlock::Text(t) => {
-                1u8.hash(&mut h);
-                t.hash(&mut h);
-            }
-            super::ProviderContentBlock::Image { media_type, data } => {
-                2u8.hash(&mut h);
-                media_type.hash(&mut h);
-                data.hash(&mut h);
-            }
-            super::ProviderContentBlock::Audio { media_type, data } => {
-                3u8.hash(&mut h);
-                media_type.hash(&mut h);
-                data.hash(&mut h);
-            }
-            super::ProviderContentBlock::File { media_type, data } => {
-                4u8.hash(&mut h);
-                media_type.hash(&mut h);
-                data.hash(&mut h);
-            }
-            super::ProviderContentBlock::Unsupported { kind } => {
-                5u8.hash(&mut h);
-                kind.hash(&mut h);
-            }
-        }
-    }
-    h.finish()
-}
-
-pub(crate) fn add_acp_component_bytes(
-    components: &mut super::ProviderRequestComponents,
-    bucket: u8,
-    bytes: u64,
-) {
-    match bucket {
-        0 => components.system_bytes = components.system_bytes.saturating_add(bytes),
-        1 => components.tool_result_bytes = components.tool_result_bytes.saturating_add(bytes),
-        _ => components.history_bytes = components.history_bytes.saturating_add(bytes),
-    }
-}
-
-pub(crate) fn build_cached_acp_message(m: &ProviderMessage, fp: u64) -> CachedAcpMessage {
-    let bucket = match m.role.as_str() {
-        "system" | "developer" => 0,
-        "tool" => 1,
-        _ => 2,
-    };
-    let mut extra_bytes = m
-        .name
-        .as_ref()
-        .map_or(0, String::len)
-        .saturating_add(m.tool_call_id.as_ref().map_or(0, String::len))
-        .saturating_add(m.role.len())
-        .saturating_add(32);
-    for block in &m.content_blocks {
-        match block {
-            super::ProviderContentBlock::Text(t) => {
-                extra_bytes = extra_bytes.saturating_add(t.len())
-            }
-            super::ProviderContentBlock::Image { data, .. }
-            | super::ProviderContentBlock::Audio { data, .. }
-            | super::ProviderContentBlock::File { data, .. } => {
-                extra_bytes = extra_bytes.saturating_add(data.len());
-            }
-            super::ProviderContentBlock::Unsupported { kind } => {
-                extra_bytes = extra_bytes.saturating_add(kind.len());
-            }
-        }
-    }
-    let estimated_bytes = (m.content.len().saturating_add(extra_bytes)) as u64;
-    let value = serialize_acp_message(m);
-    let msg_id = host::message_id_from_value(&value);
-    CachedAcpMessage {
-        fp,
-        msg_id,
-        value: Arc::new(value),
-        bucket,
-        estimated_bytes,
-    }
-}
-
-fn serialize_acp_message(m: &ProviderMessage) -> Value {
-    let mut images = Vec::new();
-    let text = if m.content_blocks.is_empty() {
-        m.content.clone()
-    } else {
-        let mut buf = String::new();
-        if !m.content.is_empty() {
-            buf.push_str(&m.content);
-        }
-        for block in super::normalized_blocks_for_request(&m.content_blocks) {
-            match block {
-                super::NormalizedContentBlock::Text(t) => {
-                    if !buf.is_empty() && !t.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(&t);
-                }
-                super::NormalizedContentBlock::Image { media_type, data } => {
-                    images.push(json!({
-                        "media_type": media_type,
-                        "data": data,
-                    }));
-                }
-                super::NormalizedContentBlock::Audio { media_type, .. } => {
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(&format!("[audio {media_type} omitted]"));
-                }
-                super::NormalizedContentBlock::File { media_type, .. } => {
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(&format!("[file {media_type} omitted]"));
-                }
-                super::NormalizedContentBlock::Placeholder { kind } => {
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(&format!("[{kind} content unavailable offline]"));
-                }
-            }
-        }
-        if buf.is_empty() {
-            m.content.clone()
-        } else {
-            buf
-        }
-    };
-    let mut obj = json!({
-        "role": m.role,
-        "content": text,
-        "name": m.name,
-        "tool_call_id": m.tool_call_id,
-    });
-    if !images.is_empty() {
-        obj["images"] = Value::Array(images);
-    }
-    obj
-}
-
-pub(crate) fn serialize_acp_messages(messages: &[ProviderMessage]) -> Vec<Value> {
-    messages.iter().map(serialize_acp_message).collect()
-}
-
-fn hash_json_value(hasher: &mut impl std::hash::Hasher, value: &Value) {
-    use std::hash::Hash;
-    match value {
-        Value::Null => 0u8.hash(hasher),
-        Value::Bool(b) => {
-            1u8.hash(hasher);
-            b.hash(hasher);
-        }
-        Value::Number(n) => {
-            2u8.hash(hasher);
-            if let Some(u) = n.as_u64() {
-                0u8.hash(hasher);
-                u.hash(hasher);
-            } else if let Some(i) = n.as_i64() {
-                1u8.hash(hasher);
-                i.hash(hasher);
-            } else if let Some(f) = n.as_f64() {
-                2u8.hash(hasher);
-                f.to_bits().hash(hasher);
-            }
-        }
-        Value::String(s) => {
-            3u8.hash(hasher);
-            s.len().hash(hasher);
-            hasher.write(s.as_bytes());
-        }
-        Value::Array(items) => {
-            4u8.hash(hasher);
-            items.len().hash(hasher);
-            for item in items {
-                hash_json_value(hasher, item);
-            }
-        }
-        Value::Object(map) => {
-            5u8.hash(hasher);
-            map.len().hash(hasher);
-            for (k, v) in map {
-                k.len().hash(hasher);
-                hasher.write(k.as_bytes());
-                hash_json_value(hasher, v);
-            }
-        }
-    }
-}
-
-pub(crate) fn tools_value_fingerprint(tools: &[Value]) -> u64 {
-    use std::hash::Hasher;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    hasher.write_usize(tools.len());
-    for tool in tools {
-        hash_json_value(&mut hasher, tool);
-    }
-    hasher.finish()
-}
-
 #[cfg(test)]
 mod tests {
+    use super::credentials::{
+        parse_agy_stored_credentials, stage_agy_credentials, AGY_OAUTH_CLIENT_ID,
+    };
+    use super::host::{agy_model_value, quota_notice_error};
     use super::mcp_bridge::{McpBridge, McpToolOutput};
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -989,7 +683,7 @@ mod tests {
             }
         });
         let raw_bytes = serde_json::to_vec(&raw).unwrap();
-        let b64 = encode_b64_std(&raw_bytes);
+        let b64 = crate::provider::encode_standard_base64(&raw_bytes);
         let prefixed =
             credentials::parse_agy_keychain_credentials(&format!("go-keyring-base64:{b64}\n"))
                 .unwrap();
@@ -1026,39 +720,6 @@ mod tests {
         assert_eq!(second, vec![json!({ "type": "text", "text": "again" })]);
     }
 
-    fn encode_b64_std(bytes: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-        for chunk in bytes.chunks(3) {
-            let b0 = u32::from(chunk[0]);
-            let b1 = if chunk.len() > 1 {
-                u32::from(chunk[1])
-            } else {
-                0
-            };
-            let b2 = if chunk.len() > 2 {
-                u32::from(chunk[2])
-            } else {
-                0
-            };
-            let n = (b0 << 16) | (b1 << 8) | b2;
-            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                TABLE[((n >> 6) & 0x3f) as usize] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                TABLE[(n & 0x3f) as usize] as char
-            } else {
-                '='
-            });
-        }
-        out
-    }
-
     #[test]
     fn model_value_and_quota_notice_work() {
         let advertised = vec![
@@ -1073,10 +734,18 @@ mod tests {
             agy_model_value("gemini-4-hydrogen", Some("high"), Some(&advertised)),
             "gemini-4-hydrogen-high"
         );
-        assert!(matches!(
-            quota_notice_error("⚠ API error: RESOURCE_EXHAUSTED (code 429)"),
-            Some(ProviderError::Http { status: 429, .. })
-        ));
+        let err = quota_notice_error("⚠ API error: RESOURCE_EXHAUSTED (code 429)")
+            .expect("expected quota error");
+        assert!(
+            matches!(
+                &err,
+                ProviderError::Api { metadata, .. }
+                    if metadata.status == Some(429)
+                        && metadata.code.as_deref() == Some("quota_exceeded")
+            ),
+            "expected permanent quota_exceeded API error, got: {err:?}"
+        );
+        assert!(!err.is_recoverable_for_retry());
     }
 
     #[tokio::test]
@@ -1097,6 +766,15 @@ mod tests {
             .unwrap();
         let (r, mut w) = stream.into_split();
         let mut lines = BufReader::new(r).lines();
+
+        w.write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n",
+        )
+        .await
+        .unwrap();
+        let initialized: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(initialized["id"], 0);
 
         w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n")
             .await
@@ -1337,15 +1015,15 @@ mod tests {
             ]
         });
         assert_eq!(
-            host::extract_config_current_value(&payload, "model").as_deref(),
+            acp::extract_config_current_value(&payload, "model").as_deref(),
             Some("gemini-4-carbon")
         );
         assert_eq!(
-            host::extract_config_current_value(&payload, "thought_level").as_deref(),
+            acp::extract_config_current_value(&payload, "thought_level").as_deref(),
             Some("high")
         );
         assert_eq!(
-            host::extract_config_current_value(&payload, "missing"),
+            acp::extract_config_current_value(&payload, "missing"),
             None
         );
     }
@@ -1538,11 +1216,11 @@ mod tests {
         ];
         let serialized = serialize_acp_messages(&msgs);
         assert_eq!(
-            host::extract_message_images(&serialized[0]),
+            acp::extract_message_images(&serialized[0]),
             vec![("image/png".into(), "AQID".into())]
         );
         assert_eq!(
-            host::extract_message_images(&serialized[2]),
+            acp::extract_message_images(&serialized[2]),
             vec![("image/png".into(), "BAUG".into())]
         );
         let transcript = host::format_transcript(&serialized[..1]);
@@ -1550,7 +1228,7 @@ mod tests {
         let blocks = host::build_prompt_blocks_with_images(
             None,
             &transcript,
-            &host::extract_message_images(&serialized[0]),
+            &acp::extract_message_images(&serialized[0]),
         );
         assert_eq!(
             blocks.last().unwrap(),
@@ -1649,9 +1327,51 @@ mod tests {
         assert_eq!(warm_payload.messages, cold_payload.messages);
     }
 
+    #[test]
+    fn keep_pending_for_retry_matches_is_recoverable_for_retry() {
+        let http_408 = Err(ProviderError::Http {
+            status: 408,
+            retry_after: None,
+            message: "request timeout".into(),
+        });
+        assert!(acp::keep_pending_for_retry(&http_408));
+        assert!(http_408.as_ref().unwrap_err().is_recoverable_for_retry());
+
+        let quota = Err(ProviderError::quota_exhausted(Some(429), "quota exceeded"));
+        assert!(!acp::keep_pending_for_retry(&quota));
+        assert!(!quota.as_ref().unwrap_err().is_recoverable_for_retry());
+
+        let transient = Err(ProviderError::Transport {
+            safe_to_retry: true,
+            message: "connection reset".into(),
+        });
+        assert!(acp::keep_pending_for_retry(&transient));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn stream_acp_retains_pending_payload_for_retryable_error() {
-        let _dir_guard = std::env::temp_dir().join("slim-agy-retry-preserve-test");
+        use std::os::unix::fs::PermissionsExt;
+
+        let nc_available = std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).any(|d| d.join("nc").is_file()))
+            .unwrap_or_else(|| std::path::Path::new("/usr/bin/nc").is_file());
+        if !nc_available {
+            return;
+        }
+        let _env_guard = binary::test_env_lock().lock().await;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "slim-agy-retry-preserve-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let mock_bin = tmp_dir.join("agy-exit.sh");
+        std::fs::write(&mock_bin, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_bin, perms).unwrap();
+
         let adapter = AntigravityCliAdapter::new(
             ProviderConfig::openai(ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL, ""),
             AgyCredential {
@@ -1661,22 +1381,21 @@ mod tests {
                 email: None,
                 account_id: None,
             },
-            std::env::temp_dir(),
+            tmp_dir.clone(),
         );
         let req = adapter
             .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &[])
             .unwrap();
         let id = req.connect_request_id.expect("request id");
-        // Point to an impossible binary path so pre-output spawn fails with a retryable Transport error.
-        let prev = std::env::var_os("SLIM_AGY_BINARY");
+        let prev = std::env::var_os("SLIM_AGY_PATH");
         unsafe {
-            std::env::set_var("SLIM_AGY_BINARY", "/nonexistent-slim-agy-binary-for-test");
+            std::env::set_var("SLIM_AGY_PATH", &mock_bin);
         }
         let client = Client::new();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let first_err = adapter.stream_acp(&client, req, tx).await.unwrap_err();
         assert!(
-            first_err.is_retryable(),
+            first_err.is_recoverable_for_retry(),
             "expected retryable transport error, got: {first_err:?}"
         );
         assert!(
@@ -1694,8 +1413,38 @@ mod tests {
             "retry must not fail with invalid JSON: {second_err:?}"
         );
         match prev {
-            Some(v) => unsafe { std::env::set_var("SLIM_AGY_BINARY", v) },
-            None => unsafe { std::env::remove_var("SLIM_AGY_BINARY") },
+            Some(v) => unsafe { std::env::set_var("SLIM_AGY_PATH", v) },
+            None => unsafe { std::env::remove_var("SLIM_AGY_PATH") },
         }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn stream_acp_drops_pending_payload_for_missing_slim_agy_path() {
+        let _env_guard = binary::test_env_lock().lock().await;
+        let adapter = test_adapter();
+        let req = adapter
+            .prepare_messages_request_with_tools_checked(&[ProviderMessage::user("hi")], &[])
+            .unwrap();
+        let id = req.connect_request_id.expect("request id");
+        let prev = std::env::var_os("SLIM_AGY_PATH");
+        unsafe {
+            std::env::set_var("SLIM_AGY_PATH", "/nonexistent-slim-agy-binary-for-test");
+        }
+        let client = Client::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let err = adapter.stream_acp(&client, req, tx).await.unwrap_err();
+        match prev {
+            Some(v) => unsafe { std::env::set_var("SLIM_AGY_PATH", v) },
+            None => unsafe { std::env::remove_var("SLIM_AGY_PATH") },
+        }
+        assert!(
+            !err.is_recoverable_for_retry(),
+            "missing SLIM_AGY_PATH must be non-retryable, got: {err:?}"
+        );
+        assert!(
+            !adapter.pending.lock().unwrap().contains_key(&id),
+            "pending payload must be dropped on non-retryable errors"
+        );
     }
 }

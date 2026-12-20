@@ -66,7 +66,7 @@ fn wide_disconnected_welcome_has_only_name_state_and_action() {
     let frame = text(&buffer);
 
     assert!(frame.contains("SLIM"));
-    assert!(frame.contains("○  Não conectado"));
+    assert!(frame.contains("○ Não conectado"));
     assert!(frame.contains("Use /login para conectar"));
     assert!(!frame.contains("Native coding agent"));
     assert!(!frame
@@ -96,10 +96,9 @@ fn ansi16_connected_welcome_colors_only_the_status_dot() {
     let buffer = render(&state, 60, 16, caps(ColorDepth::Ansi16, false));
     let frame = text(&buffer);
 
-    assert!(frame.contains("Conectado · OpenAI Codex — ChatGPT Plus/Pro"));
-    assert!(frame.contains("Descreva uma tarefa para começar"));
-    assert_eq!(cell_at_token(&buffer, "●").fg, Color::LightGreen);
-    assert_ne!(cell_at_token(&buffer, "Conectado").fg, Color::LightGreen);
+    assert!(frame.contains("SLIM"));
+    assert!(!frame.contains("Conectado · "));
+    assert!(!frame.contains("Descreva uma tarefa para começar"));
 }
 
 #[test]
@@ -128,8 +127,9 @@ fn welcome_keeps_path_and_leaves_shortcuts_to_the_footer() {
     let frame = text(&render(&state, 120, 30, caps(ColorDepth::TrueColor, false)));
     let lines: Vec<&str> = frame.lines().collect();
     let body = lines[..lines.len().saturating_sub(2)].join("\n");
-    assert!(body.contains("Descreva uma tarefa para começar"), "{body}");
+    assert!(body.contains("SLIM"), "{body}");
     assert!(body.contains(r"D:\Slim"), "{body}");
+    assert!(!body.contains("Descreva uma tarefa para começar"), "{body}");
     assert!(
         !body.contains("Ctrl+P commands"),
         "welcome must not repeat footer shortcuts\n{body}"
@@ -168,7 +168,7 @@ fn very_short_welcome_removes_spacing_before_content() {
 }
 
 #[test]
-fn roomy_welcome_draws_the_wordmark_above_the_name_and_a_tip_below() {
+fn roomy_welcome_draws_quiet_centered_lines_without_wordmark_or_tip() {
     let frame = text(&render(
         &AppState::new(),
         120,
@@ -176,25 +176,27 @@ fn roomy_welcome_draws_the_wordmark_above_the_name_and_a_tip_below() {
         caps(ColorDepth::TrueColor, false),
     ));
     let lines: Vec<&str> = frame.lines().collect();
-    let mark = lines
-        .iter()
-        .position(|line| line.contains('\u{2588}'))
-        .expect("wordmark rendered");
+    assert!(!frame.contains('\u{2588}'), "{frame}");
+    assert!(!frame.contains("Dica"), "{frame}");
     let name = lines
         .iter()
         .position(|line| line.contains("SLIM"))
         .expect("name rendered");
-    let tip = lines
+    let state = lines
         .iter()
-        .position(|line| line.contains("Dica"))
-        .expect("tip rendered");
-    assert!(mark < name && name < tip, "{frame}");
+        .position(|line| line.contains("Não conectado"))
+        .expect("state rendered");
+    let action = lines
+        .iter()
+        .position(|line| line.contains("/login"))
+        .expect("action rendered");
+    assert!(name < state && state < action, "{frame}");
     // Centered: the name sits away from the left edge.
     assert!(lines[name].find("SLIM").expect("name") > 40, "{frame}");
 }
 
 #[test]
-fn no_color_welcome_keeps_the_wordmark_and_every_row() {
+fn no_color_welcome_keeps_every_row_without_wordmark() {
     let plain = text(&render(
         &AppState::new(),
         120,
@@ -207,6 +209,7 @@ fn no_color_welcome_keeps_the_wordmark_and_every_row() {
         30,
         caps(ColorDepth::TrueColor, false),
     ));
-    assert!(plain.contains('\u{2588}'), "{plain}");
-    assert_eq!(plain, colored);
+    assert!(!plain.contains('\u{2588}'), "{plain}");
+    assert!(plain.contains("SLIM") && plain.contains("Não conectado") && plain.contains("/login"));
+    assert_eq!(plain.replace("> ", "❯ "), colored);
 }

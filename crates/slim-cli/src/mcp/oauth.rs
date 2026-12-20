@@ -21,13 +21,13 @@ use slim_core::mcp::{
     AuthorizationResponse, CallbackHint, LoginSummary, McpAuth, McpAuthHandle, McpOAuthError,
     McpOAuthSpec, McpOAuthState, McpOAuthStore,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc as async_mpsc, watch};
 
 use crate::auth::{read_secure_json, update_secure_json, AuthError};
+use crate::oauth::callback::{accept_callback_loop, sanitize_error_text, CallbackConfig};
 use crate::oauth::pkce::{generate_pkce, generate_state};
-use crate::oauth::BrowserLauncher;
+use crate::oauth::{BrowserLauncher, OAuthError};
 
 const STORE_VERSION: u64 = 1;
 #[cfg(not(test))]
@@ -39,8 +39,6 @@ const REFRESH_LOCK_RETRY: Duration = Duration::from_millis(100);
 /// How long the sign-in waits for the browser by default.
 pub(crate) const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_PATH: &str = "/callback";
-const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
-const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------
 // Credential store
@@ -466,7 +464,7 @@ pub(crate) fn parse_redirect_input(
         let description = params.get("error_description").unwrap_or(error);
         return Err(format!(
             "authorization failed: {}",
-            sanitize(description, 200)
+            sanitize_error_text(description, 200)
         ));
     }
     if params.get("state").map(String::as_str) != Some(expected_state) {
@@ -483,138 +481,37 @@ pub(crate) fn parse_redirect_input(
     })
 }
 
-fn sanitize(text: &str, max_chars: usize) -> String {
-    text.chars()
-        .filter(|ch| !ch.is_control())
-        .take(max_chars)
-        .collect()
-}
-
-fn escape_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Waits on the loopback listener for the browser's redirect. Requests that
-/// are not this sign-in's response (other paths, other peers, a wrong
-/// `state`) are answered and ignored: a stray or forged request cannot abort
-/// the sign-in.
+/// Waits on the loopback listener via the shared `oauth::callback` server.
 async fn accept_callback(
     listener: &TcpListener,
     expected_state: &str,
 ) -> Result<AuthorizationResponse, LoginError> {
-    loop {
-        let (mut stream, peer) = listener
-            .accept()
-            .await
-            .map_err(|_| LoginError::Failed("OAuth callback accept failed".into()))?;
-        if !peer.ip().is_loopback() {
-            continue;
-        }
-        let Some(target) = read_request_target(&mut stream).await else {
-            respond(&mut stream, 400, "Invalid OAuth callback").await;
-            continue;
-        };
-        let Ok(url) = reqwest::Url::parse(&format!("http://localhost{target}")) else {
-            respond(&mut stream, 400, "Invalid OAuth callback").await;
-            continue;
-        };
-        if url.path() != CALLBACK_PATH {
-            respond(&mut stream, 404, "OAuth callback route not found").await;
-            continue;
-        }
-        let params: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
-        if params.get("state").map(String::as_str) != Some(expected_state) {
-            respond(&mut stream, 400, "Invalid or expired OAuth state").await;
-            continue;
-        }
-        if let Some(error) = params.get("error") {
-            let description = sanitize(params.get("error_description").unwrap_or(error), 200);
-            respond(
-                &mut stream,
-                200,
-                &format!("Authorization failed. You may close this window. ({description})"),
-            )
-            .await;
-            return Err(LoginError::Failed(format!(
-                "authorization failed: {description}"
-            )));
-        }
-        let Some(code) = params.get("code").filter(|code| !code.is_empty()) else {
-            respond(&mut stream, 400, "Missing authorization code").await;
-            return Err(LoginError::Failed(
-                "the OAuth callback did not include an authorization code".into(),
-            ));
-        };
-        respond(
-            &mut stream,
-            200,
-            "Signed in to the MCP server. You may now close this page.",
-        )
-        .await;
-        return Ok(AuthorizationResponse {
-            code: code.clone(),
-            state: Some(expected_state.to_owned()),
-            iss: params.get("iss").cloned(),
-        });
-    }
-}
-
-/// Request target of a GET, bounded in size and time.
-async fn read_request_target(stream: &mut TcpStream) -> Option<String> {
-    let read = async {
-        let mut bytes = Vec::with_capacity(1024);
-        loop {
-            if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
-            if bytes.len() >= MAX_CALLBACK_REQUEST_BYTES {
-                return None;
-            }
-            let mut chunk = [0_u8; 1024];
-            let limit = chunk.len().min(MAX_CALLBACK_REQUEST_BYTES - bytes.len());
-            match stream.read(&mut chunk[..limit]).await {
-                Ok(0) | Err(_) => return None,
-                Ok(size) => bytes.extend_from_slice(&chunk[..size]),
-            }
-        }
-        let request = std::str::from_utf8(&bytes).ok()?;
-        let mut parts = request.lines().next()?.split_whitespace();
-        (parts.next()? == "GET").then_some(())?;
-        parts.next().map(str::to_owned)
+    let config = CallbackConfig {
+        path: CALLBACK_PATH,
+        expected_state,
+        success_message: "Signed in to the MCP server. You may now close this page.",
+        error_status: 200,
+        invalid_state_message: "Invalid or expired OAuth state",
+        fail_on_missing_code: true,
     };
-    tokio::time::timeout(CALLBACK_READ_TIMEOUT, read)
+    let response = accept_callback_loop(listener, &config)
         .await
-        .ok()
-        .flatten()
-}
-
-async fn respond(stream: &mut TcpStream, status: u16, message: &str) {
-    let reason = match status {
-        200 => "OK",
-        404 => "Not Found",
-        _ => "Bad Request",
-    };
-    let body = format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>Slim</title><body>{}</body>",
-        escape_html(message)
-    );
-    let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
+        .map_err(|error| match error {
+            OAuthError::Callback(message) => {
+                let message = message
+                    .strip_prefix("OAuth authorization failed: ")
+                    .map_or(message.clone(), |detail| {
+                        format!("authorization failed: {detail}")
+                    });
+                LoginError::Failed(message)
+            }
+            other => LoginError::Failed(other.to_string()),
+        })?;
+    Ok(AuthorizationResponse {
+        code: response.code,
+        state: Some(expected_state.to_owned()),
+        iss: response.iss,
+    })
 }
 
 // ---------------------------------------------------------------------------

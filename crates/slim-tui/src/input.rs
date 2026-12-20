@@ -143,9 +143,11 @@ pub struct PasteStreamDecoder {
     payload_chars: usize,
     /// Text already seen in the current input burst; an `Enter` that follows
     /// it (or precedes more queued input) is a paste newline, not a submit.
+    #[cfg(windows)]
     burst_text: bool,
     /// ConPTY maps CRLF to Enter + Ctrl+Enter, sometimes in separate drains.
     /// Only coalesce the adjacent LF immediately following a burst CR.
+    #[cfg(windows)]
     burst_cr_at: Option<std::time::Instant>,
 }
 
@@ -157,6 +159,7 @@ impl PasteStreamDecoder {
         if key.kind != KeyEventKind::Press {
             return vec![DecodedEvent::Event(event)];
         }
+        #[cfg(windows)]
         if let Some(cr_at) = self.burst_cr_at.take() {
             if key.code == KeyCode::Enter
                 && key.modifiers == KeyModifiers::CONTROL
@@ -178,7 +181,10 @@ impl PasteStreamDecoder {
     /// typed-text heuristic and flushes a marker prefix that turned out to be
     /// literal input (e.g. a lone `Esc`).
     pub fn end_of_input(&mut self) -> Vec<DecodedEvent> {
-        self.burst_text = false;
+        #[cfg(windows)]
+        {
+            self.burst_text = false;
+        }
         if self.pasting || self.marker_progress == 0 {
             return Vec::new();
         }
@@ -195,19 +201,24 @@ impl PasteStreamDecoder {
             self.marker_progress = 1;
             return Vec::new();
         }
-        if key.code == KeyCode::Enter
-            && key.modifiers == KeyModifiers::NONE
-            && (more_input || self.burst_text)
+        #[cfg(windows)]
         {
-            self.burst_text = true;
-            self.burst_cr_at = Some(std::time::Instant::now());
-            return vec![DecodedEvent::Event(Event::Key(KeyEvent::new(
-                KeyCode::Char('\n'),
-                KeyModifiers::NONE,
-            )))];
+            if key.code == KeyCode::Enter
+                && key.modifiers == KeyModifiers::NONE
+                && (more_input || self.burst_text)
+            {
+                self.burst_text = true;
+                self.burst_cr_at = Some(std::time::Instant::now());
+                return vec![DecodedEvent::Event(Event::Key(KeyEvent::new(
+                    KeyCode::Char('\n'),
+                    KeyModifiers::NONE,
+                )))];
+            }
+            self.burst_text |= matches!(key.code, KeyCode::Char(_) | KeyCode::Tab)
+                && !key.modifiers.contains(KeyModifiers::CONTROL);
         }
-        self.burst_text |= matches!(key.code, KeyCode::Char(_) | KeyCode::Tab)
-            && !key.modifiers.contains(KeyModifiers::CONTROL);
+        #[cfg(not(windows))]
+        let _ = more_input;
         vec![DecodedEvent::Event(Event::Key(key))]
     }
 
@@ -324,6 +335,7 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    #[cfg(windows)]
     #[test]
     fn crlf_coalescing_preserves_deliberate_newlines() {
         let mut decoder = PasteStreamDecoder::default();
@@ -504,6 +516,20 @@ mod tests {
         assert!(
             key_events.is_empty(),
             "overflow paste must emit 0 Enter/Esc key events, got {key_events:?}"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_char_followed_by_enter_preserves_enter_key() {
+        let mut decoder = PasteStreamDecoder::default();
+        assert_eq!(
+            decoder.feed(Event::Key(key(KeyCode::Char('a'))), true),
+            vec![DecodedEvent::Event(Event::Key(key(KeyCode::Char('a'))))]
+        );
+        assert_eq!(
+            decoder.feed(Event::Key(key(KeyCode::Enter)), false),
+            vec![DecodedEvent::Event(Event::Key(key(KeyCode::Enter)))]
         );
     }
 }

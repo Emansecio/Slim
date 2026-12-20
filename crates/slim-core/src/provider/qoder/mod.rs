@@ -11,32 +11,30 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub use binary::{
-    cached_qoder_cli_status, invalidate_qoder_cli_status_cache, probe_qoder_cli_status_cached,
-    probe_qoder_cli_status_sync, resolve_qoder_cli_binary, run_qoder_cli_login, QoderCliStatus,
-    QODER_LOCAL_CLI_SENTINEL,
-};
-pub use host::{
-    prewarm_qoder_host, prewarm_qoder_host_with_tools, probe_qoder_models, shutdown_qoder_cli_pool,
-};
+pub use binary::{probe_qoder_cli_status_cached, QoderCliStatus, QODER_LOCAL_CLI_SENTINEL};
+#[cfg(test)]
+use binary::{invalidate_qoder_cli_status_cache, probe_qoder_cli_status_sync};
+pub use host::{prewarm_qoder_host_with_tools, probe_qoder_models};
+#[cfg(test)]
+use host::shutdown_qoder_cli_pool;
 
 use crate::provider::antigravity::host::tools_fingerprint;
 use crate::provider::antigravity::mcp_bridge::McpToolDefinition;
-use crate::provider::antigravity::{
-    acp_effort_rank, acp_message_fingerprint, add_acp_component_bytes, build_cached_acp_message,
-    parse_antigravity_tool_definitions, serialize_acp_messages, tools_value_fingerprint,
-    CachedAcpMessage, PendingAcpPayload,
-};
+use crate::provider::antigravity::parse_antigravity_tool_definitions;
 
+use super::acp::{
+    acp_message_fingerprint, add_acp_component_bytes, build_cached_acp_message,
+    serialize_acp_messages, CachedAcpMessage, PendingAcpPayload, SessionLease,
+};
 use super::{
-    HttpRequest, PreparedProviderRequest, ProviderAdapter, ProviderCapabilities, ProviderConfig,
-    ProviderError, ProviderEvent, ProviderKind, ProviderMessage, StreamWire,
+    acp, tools_value_fingerprint, HttpRequest, PreparedProviderRequest, ProviderAdapter,
+    ProviderCapabilities, ProviderConfig, ProviderError, ProviderEvent, ProviderKind,
+    ProviderMessage, StreamWire,
 };
 
 pub const QODER_DEFAULT_BASE_URL: &str = "acp://qoder-cli";
@@ -224,26 +222,12 @@ static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_PENDING_REQUESTS: usize = 8;
 
-struct SessionLease {
-    account_key: String,
-    session_key: String,
-    owned: bool,
-}
-
-impl Drop for SessionLease {
-    fn drop(&mut self) {
-        if self.owned {
-            host::release_conversation(&self.account_key, &self.session_key);
-        }
-    }
-}
-
 pub struct QoderCliAdapter {
     config: ProviderConfig,
     pat_token: Option<String>,
     session: SessionLease,
     default_ephemeral: bool,
-    pending: Mutex<HashMap<u64, PendingAcpPayload>>,
+    pending: Mutex<HashMap<u64, PendingAcpPayload<McpToolDefinition>>>,
     tools_cache: Mutex<Option<(u64, String, Arc<Vec<McpToolDefinition>>)>>,
     wire_prefix_cache: Mutex<Vec<Arc<CachedAcpMessage>>>,
 }
@@ -254,11 +238,11 @@ impl QoderCliAdapter {
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty() && t != QODER_LOCAL_CLI_SENTINEL);
         let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-        let session = SessionLease {
-            account_key: host::account_key_for_pat(pat_token.as_deref()),
-            session_key: format!("slim-qoder-{}-{seq}", std::process::id()),
-            owned: true,
-        };
+        let session = SessionLease::new(
+            host::account_key_for_pat(pat_token.as_deref()),
+            format!("slim-qoder-{}-{seq}", std::process::id()),
+            host::release_conversation,
+        );
         Self {
             config,
             pat_token,
@@ -276,11 +260,7 @@ impl QoderCliAdapter {
     }
 
     pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
-        let id = session_id.into();
-        if !id.trim().is_empty() {
-            self.session.session_key = id;
-            self.session.owned = false;
-        }
+        self.session.bind_shared(session_id.into());
         self
     }
 
@@ -502,18 +482,7 @@ impl ProviderAdapter for QoderCliAdapter {
         request: PreparedProviderRequest,
         model: &str,
     ) -> PreparedProviderRequest {
-        let trimmed = model.trim();
-        if trimmed.is_empty() || trimmed == self.config.model {
-            return request;
-        }
-        if let Some(id) = request.connect_request_id {
-            if let Ok(mut pending) = self.pending.lock() {
-                if let Some(payload) = pending.get_mut(&id) {
-                    payload.model = trimmed.to_owned();
-                }
-            }
-        }
-        request
+        acp::apply_model_override(&self.pending, request, &self.config.model, model)
     }
 
     fn with_adaptive_reasoning_effort(
@@ -521,31 +490,7 @@ impl ProviderAdapter for QoderCliAdapter {
         request: PreparedProviderRequest,
         effort: &str,
     ) -> PreparedProviderRequest {
-        let Some(target_rank) = acp_effort_rank(effort) else {
-            return request;
-        };
-        let Some(id) = request.connect_request_id else {
-            return request;
-        };
-        let mut lowered = false;
-        if let Ok(mut pending) = self.pending.lock() {
-            if let Some(payload) = pending.get_mut(&id) {
-                let current_rank = payload
-                    .effort
-                    .as_deref()
-                    .and_then(acp_effort_rank)
-                    .unwrap_or(2);
-                if target_rank < current_rank {
-                    payload.effort = Some(effort.to_owned());
-                    lowered = true;
-                }
-            }
-        }
-        if lowered {
-            request.with_reasoning_effort(Some(effort.to_owned()))
-        } else {
-            request
-        }
+        acp::apply_adaptive_reasoning_effort(&self.pending, request, effort)
     }
 
     fn fork_conversation(&self) -> Option<Self> {
@@ -645,17 +590,7 @@ impl ProviderAdapter for QoderCliAdapter {
                 ephemeral: payload.ephemeral,
             };
             let result = host::run_qoder_acp_step(step, events_tx).await;
-            let keep_for_retry = result.as_ref().is_err_and(|err| {
-                err.is_retryable()
-                    || matches!(
-                        err,
-                        ProviderError::TransientRemote { .. }
-                            | ProviderError::Http {
-                                status: 429 | 500..=599,
-                                ..
-                            }
-                    )
-            });
+            let keep_for_retry = acp::keep_pending_for_retry(&result);
             if !keep_for_retry {
                 if let Some(id) = request.connect_request_id {
                     if let Ok(mut map) = self.pending.lock() {
@@ -669,19 +604,13 @@ impl ProviderAdapter for QoderCliAdapter {
 }
 
 fn unique_wire_body(request_id: u64) -> Vec<u8> {
-    static RUN_STARTED_NANOS: OnceLock<u128> = OnceLock::new();
-    let run = RUN_STARTED_NANOS.get_or_init(|| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos())
-    });
-    format!("qoder-{}-{run}-{request_id}", std::process::id()).into_bytes()
+    acp::unique_wire_body("qoder", request_id)
 }
 
 fn parse_qoder_acp_body(
     body: &[u8],
     default_model: &str,
-) -> Result<PendingAcpPayload, ProviderError> {
+) -> Result<PendingAcpPayload<McpToolDefinition>, ProviderError> {
     let body: Value = serde_json::from_slice(body)
         .map_err(|_| ProviderError::invalid("Qoder ACP request body is invalid JSON"))?;
     let text = |field: &str| body.get(field).and_then(Value::as_str);

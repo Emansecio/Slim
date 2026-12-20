@@ -106,7 +106,7 @@ impl FullscreenBackend {
         });
         if mouse_enabled {
             // Ensure rollback disables mouse capture if queued or flush fails.
-            let _ = guard.enable_mouse_capture_queued(&mut io::sink());
+            guard.set_mouse_capture(true);
         }
         if let Err(error) = entry {
             drop(writer);

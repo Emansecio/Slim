@@ -31,7 +31,8 @@ pub fn composer_height(viewport_height: u16) -> u16 {
 
 pub fn composer_height_for_lines(viewport_height: u16, content_lines: usize) -> u16 {
     if viewport_height >= 16 {
-        (content_lines.clamp(1, 5) as u16) + 2
+        let max_box = (viewport_height / 3).clamp(3, 7);
+        ((content_lines.clamp(1, 5) as u16) + 2).min(max_box)
     } else if viewport_height >= 8 {
         3
     } else {
@@ -45,6 +46,20 @@ pub fn operational_height(viewport_height: u16) -> u16 {
         2
     } else {
         u16::from(viewport_height > 0)
+    }
+}
+
+/// `fx`-style single split status bar when wide enough (`width >= 72`),
+/// keeping two rows on narrower supported viewports so `ctx` and controls stay readable.
+pub(crate) fn operational_height_for(width: u16, height: u16) -> u16 {
+    if height == 0 {
+        0
+    } else if width >= 72 && height >= 12 {
+        1
+    } else if height >= 12 {
+        2
+    } else {
+        1
     }
 }
 
@@ -78,8 +93,8 @@ fn plan_checked_internal(
     if width < 40 || height < 8 {
         return Err(LayoutError::TerminalTooSmall);
     }
-    let mut session = u16::from(show_session_rail && width >= 80 && height >= 12);
-    let mut operational = operational_height(height);
+    let mut session = u16::from(show_session_rail && width >= 50 && height >= 12);
+    let mut operational = operational_height_for(width, height);
     let composer = composer_height_for_lines(height, composer_lines);
     let mut todo = todo_rows;
     let mut use_dividers = true;
@@ -242,14 +257,4 @@ pub fn plan_with_session_rail_and_composer(
             height: operational_height,
         },
     }
-}
-
-pub fn visible_range(
-    total_rows: usize,
-    offset: usize,
-    viewport_rows: usize,
-) -> std::ops::Range<usize> {
-    let start = offset.min(total_rows);
-    let end = start.saturating_add(viewport_rows).min(total_rows);
-    start..end
 }

@@ -4,12 +4,9 @@ use super::hosted_chat::{HostedChatAdapter, HostedChatFlavor, HostedModel};
 use super::{ProviderError, ProviderKind};
 
 pub const CLINEPASS_BASE_URL: &str = "https://api.cline.bot/api/v1/chat/completions";
-pub const CLINEPASS_MODELS_URL: &str = "https://api.cline.bot/api/v1/models";
 pub const CLINEPASS_DEFAULT_MODEL: &str = "cline-pass/qwen3.7-max";
 
-use super::catalog_fetch::MAX_CATALOG_BYTES;
-const MAX_CATALOG_ENTRIES: usize = 256;
-const MAX_MODEL_ID_BYTES: usize = 128;
+use super::catalog_fetch::{parse_catalog_list, validate_model_id, MAX_CATALOG_ENTRIES};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClinePassModel {
@@ -121,7 +118,7 @@ pub fn clinepass_model(id: &str) -> Option<&'static ClinePassModel> {
 }
 
 pub fn is_clinepass_model_id(id: &str) -> bool {
-    id.starts_with("cline-pass/") && validate_model_id(id)
+    id.starts_with("cline-pass/") && validate_model_id(id, false)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -129,13 +126,6 @@ pub struct ClinePassCatalogEntry {
     pub id: String,
     pub name: String,
     pub context_window: u64,
-}
-
-#[derive(Deserialize)]
-struct CatalogDocument {
-    #[serde(default)]
-    object: Option<String>,
-    data: Vec<CatalogEntry>,
 }
 
 #[derive(Deserialize)]
@@ -148,21 +138,10 @@ struct CatalogEntry {
 }
 
 pub fn parse_clinepass_catalog(bytes: &[u8]) -> Result<Vec<ClinePassCatalogEntry>, ProviderError> {
-    if bytes.len() > MAX_CATALOG_BYTES {
-        return Err(ProviderError::invalid("ClinePass catalog exceeds its bound"));
-    }
-    let document: CatalogDocument =
-        serde_json::from_slice(bytes).map_err(|_| ProviderError::invalid("ClinePass catalog schema is invalid"))?;
-    if document
-        .object
-        .as_deref()
-        .is_some_and(|object| object != "list")
-    {
-        return Err(ProviderError::invalid("ClinePass catalog schema is invalid"));
-    }
+    let entries: Vec<CatalogEntry> = parse_catalog_list(bytes, "ClinePass", false)?;
     let mut models = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for entry in document.data {
+    for entry in entries {
         if !is_clinepass_model_id(&entry.id) {
             continue;
         }
@@ -204,14 +183,6 @@ pub async fn fetch_clinepass_catalog(
     let bytes =
         super::catalog_fetch::fetch_bounded_catalog(client, url, api_key, "ClinePass").await?;
     parse_clinepass_catalog(&bytes)
-}
-
-fn validate_model_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_MODEL_ID_BYTES
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'))
 }
 
 /// ClinePass routes bare `cline-pass/` ids through one Chat Completions

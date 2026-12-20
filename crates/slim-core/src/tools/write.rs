@@ -10,6 +10,7 @@ use std::time::Duration;
 use crate::runtime::CancellationToken;
 use sha2::{Digest, Sha256};
 
+use super::execution::{hex_digest, utf8_ceil_boundary, utf8_floor_boundary};
 use super::{
     check_cancellation, digest_bytes, lock_mutex, DependencyKind, DependencyObservation, FastStamp,
     ToolError, ToolExecutionError,
@@ -377,7 +378,7 @@ fn replace_observed_file_with_options(
     if compat_patch_digest && !unchanged_content {
         // Distinct from bare-hex `digest_bytes` so changed patches always
         // differ from `patch.rs`'s `before_digest` without a second SHA-256.
-        after.operation_digest = Some(format!("sha256:{}", sha256_hex(&written_digest)));
+        after.operation_digest = Some(format!("sha256:{}", hex_digest(written_digest)));
     }
     // Publication swaps in a new inode, so the replacement must carry the mode
     // (for example the executable bit) of the file it displaces.
@@ -435,7 +436,7 @@ fn replace_observed_file_with_options(
     } else {
         let before_sha =
             precomputed_before_sha256.unwrap_or_else(|| content_sha256(before.as_bytes()));
-        Some(sha256_hex(&before_sha))
+        Some(hex_digest(before_sha))
     };
     Ok(WriteReceipt {
         recovery_note,
@@ -529,7 +530,7 @@ fn prepare_replacement(
     };
     let bytes = content.as_bytes();
     let written_digest = content_sha256(bytes);
-    let op_digest = op_digest_override.unwrap_or_else(|| sha256_hex(&written_digest));
+    let op_digest = op_digest_override.unwrap_or_else(|| hex_digest(written_digest));
     let stamp = FastStamp::from_file(DependencyKind::File, &file, &metadata, Some(op_digest));
     Ok((temp, file, stamp, written_digest))
 }
@@ -708,15 +709,9 @@ fn recovery_head_tail(content: &str, keep: usize) -> String {
     if content.len() <= keep {
         return content.to_owned();
     }
-    let mut head_end = keep / 2;
-    let tail_len = keep - head_end;
-    let mut tail_start = content.len() - tail_len;
-    while !content.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    while !content.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
+    let head_end = utf8_floor_boundary(content, keep / 2);
+    let tail_len = keep - keep / 2;
+    let tail_start = utf8_ceil_boundary(content, content.len() - tail_len);
     let omitted = content
         .len()
         .saturating_sub(head_end)
@@ -733,22 +728,8 @@ pub(super) fn content_sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn sha256_hex(digest: &[u8; 32]) -> String {
-    let mut output = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write;
-        write!(output, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    output
-}
-
 pub(super) fn sha256_prefix(digest: &[u8; 32]) -> String {
-    let mut output = String::with_capacity(12);
-    for byte in &digest[..6] {
-        use std::fmt::Write;
-        write!(output, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    output
+    hex_digest(&digest[..6])
 }
 
 pub(super) fn ensure_mutation_size(bytes: usize) -> Result<(), ToolError> {

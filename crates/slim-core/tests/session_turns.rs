@@ -1,9 +1,9 @@
 use slim_core::session::{
-    drive_manual, fork_session_before_turn, fork_session_completed, list_turns, peek_session,
+    fork_session_before_turn, fork_session_completed, list_turns, peek_session,
     preflight_session, provider_messages_from_records, CompactionCheckpoint, CompactionReason,
-    DurableEntry, DurableEntryRole, DurableRecord, DurableRepo, DurableSessionHeader, Effect,
-    JsonlRepo, ManualExecutor, ManualRunSpec, PreflightStatus, ProviderResponse, SessionFormat,
-    TurnError,
+    DurableEntry, DurableEntryRole, DurableErrorClass, DurableOperation, DurableOperationKind,
+    DurableOutcome, DurableRecord, DurableRepo, DurableSessionHeader, JsonlRepo, PreflightStatus,
+    SessionFormat, TurnError,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,24 +41,18 @@ impl Drop for Sessions {
 }
 
 struct Answer;
-
-impl ManualExecutor for Answer {
-    type Error = &'static str;
-
-    fn execute(&mut self, effect: &Effect) -> Result<ProviderResponse, Self::Error> {
-        let Effect::ProviderRequest { id, .. } = effect;
-        Ok(ProviderResponse::new(format!("answer to {id:?}"), None))
-    }
-}
-
 struct Fail;
 
-impl ManualExecutor for Fail {
-    type Error = &'static str;
+trait TurnOutcome {
+    const TERMINAL: bool;
+}
 
-    fn execute(&mut self, _effect: &Effect) -> Result<ProviderResponse, Self::Error> {
-        Err("provider unavailable")
-    }
+impl TurnOutcome for Answer {
+    const TERMINAL: bool = true;
+}
+
+impl TurnOutcome for Fail {
+    const TERMINAL: bool = false;
 }
 
 fn header(id: &str) -> DurableSessionHeader {
@@ -67,25 +61,107 @@ fn header(id: &str) -> DurableSessionHeader {
 
 /// Append one prompt the way a TUI prompt is persisted (operation id
 /// `resume-{session}-{first_seq}`).
-fn run_turn<E: ManualExecutor>(repo: &mut JsonlRepo, prompt: &str, executor: &mut E) {
+fn run_turn<T: TurnOutcome>(repo: &mut JsonlRepo, prompt: &str, _outcome: &mut T) {
     let first_seq = repo.next_seq().expect("next seq");
     let id = repo.header().id.clone();
     let operation = format!("resume-{id}-{first_seq}");
-    let mut spec = ManualRunSpec::new(
-        operation.clone(),
-        format!("{operation}-attempt"),
-        format!("{operation}-input"),
-        format!("{operation}-assistant"),
-        prompt,
-        first_seq,
-    );
-    if let Some(parent) = repo.records().iter().rev().find_map(|record| match record {
+    let attempt_id = format!("{operation}-attempt");
+    let input_entry_id = format!("{operation}-input");
+    let assistant_entry_id = format!("{operation}-assistant");
+    let parent_entry_id = repo.records().iter().rev().find_map(|record| match record {
         DurableRecord::Entry { entry, .. } => Some(entry.entry_id.clone()),
         _ => None,
-    }) {
-        spec = spec.with_parent_entry_id(parent);
+    });
+    let mut seq = first_seq;
+    repo.append(DurableRecord::Entry {
+        seq,
+        entry: DurableEntry {
+            entry_id: input_entry_id.clone(),
+            role: DurableEntryRole::User,
+            content: prompt.to_owned(),
+            parent_entry_id,
+            operation_id: operation.clone(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            content_blocks: Vec::new(),
+        },
+    })
+    .expect("user entry");
+    seq += 1;
+    repo.append(DurableRecord::Operation {
+        seq,
+        operation: DurableOperation {
+            operation_id: operation.clone(),
+            kind: DurableOperationKind::Started {
+                input_entry_id: input_entry_id.clone(),
+            },
+        },
+    })
+    .expect("started");
+    seq += 1;
+    repo.append(DurableRecord::Operation {
+        seq,
+        operation: DurableOperation {
+            operation_id: operation.clone(),
+            kind: DurableOperationKind::ProviderAttemptStarted {
+                attempt_id: attempt_id.clone(),
+                ordinal: 1,
+            },
+        },
+    })
+    .expect("attempt started");
+    seq += 1;
+    if T::TERMINAL {
+        repo.append(DurableRecord::Entry {
+            seq,
+            entry: DurableEntry {
+                entry_id: assistant_entry_id,
+                role: DurableEntryRole::Assistant,
+                content: format!("answer to {operation}"),
+                parent_entry_id: Some(input_entry_id),
+                operation_id: operation.clone(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                content_blocks: Vec::new(),
+            },
+        })
+        .expect("assistant entry");
+        seq += 1;
+        repo.append(DurableRecord::Operation {
+            seq,
+            operation: DurableOperation {
+                operation_id: operation.clone(),
+                kind: DurableOperationKind::ProviderAttemptFinished {
+                    attempt_id,
+                    outcome: DurableOutcome::Success,
+                },
+            },
+        })
+        .expect("attempt finished");
+        seq += 1;
+        repo.append(DurableRecord::Operation {
+            seq,
+            operation: DurableOperation {
+                operation_id: operation,
+                kind: DurableOperationKind::Finished {
+                    outcome: DurableOutcome::Success,
+                },
+            },
+        })
+        .expect("finished");
+    } else {
+        repo.append(DurableRecord::Operation {
+            seq,
+            operation: DurableOperation {
+                operation_id: operation,
+                kind: DurableOperationKind::ProviderAttemptFailed {
+                    attempt_id,
+                    error: DurableErrorClass::Unknown,
+                },
+            },
+        })
+        .expect("attempt failed");
     }
-    let _ = drive_manual(repo, executor, spec);
 }
 
 fn session_with_turns(sessions: &Sessions, id: &str, prompts: &[&str]) -> PathBuf {

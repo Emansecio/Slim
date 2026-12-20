@@ -14,7 +14,7 @@ use slim_core::provider::{
 };
 
 use super::browser::{open_async, BrowserLauncher};
-use super::{OAuthCredential, OAuthError, OAuthProgress};
+use super::{wait_cancelled, OAuthCredential, OAuthError, OAuthProgress};
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -107,6 +107,42 @@ impl Drop for LoginCleanup {
     }
 }
 
+fn ensure_private_dir(path: &Path, label: &str) -> Result<(), OAuthError> {
+    #[cfg(unix)]
+    {
+        use std::fs::DirBuilder;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(OAuthError::Store(format!(
+                    "Refusing symlinked {label}: {}",
+                    path.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(OAuthError::Store(format!(
+                    "Expected directory for {label}: {}",
+                    path.display()
+                )));
+            }
+        } else {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+                .map_err(|e| OAuthError::Store(format!("Failed to create {label}: {e}")))?;
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| OAuthError::Store(format!("Failed to set permissions on {label}: {e}")))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+            .map_err(|e| OAuthError::Store(format!("Failed to create {label}: {e}")))
+    }
+}
+
 pub async fn login(
     client: &reqwest::Client,
     browser: Arc<dyn BrowserLauncher>,
@@ -118,7 +154,7 @@ pub async fn login(
         return Err(OAuthError::Cancelled);
     }
     let _ = progress.send(OAuthProgress::Message(
-        "Preparando o Antigravity CLI (agy)…".into(),
+        "Preparing Antigravity CLI (agy)…".into(),
     ));
     let binary = tokio::select! {
         res = resolve_agy_binary(client) => res.map_err(OAuthError::Transport)?,
@@ -127,18 +163,10 @@ pub async fn login(
 
     let temp_dir = tokio::task::spawn_blocking(|| {
         let logins_root = agy_gemini_dir().join("logins");
-        std::fs::create_dir_all(&logins_root)
-            .map_err(|e| OAuthError::Store(format!("Failed to create agy login dir: {e}")))?;
+        ensure_private_dir(&logins_root, "agy login dir")?;
         let nonce = LOGIN_NONCE.fetch_add(1, Ordering::Relaxed);
         let temp_dir = logins_root.join(format!("login-{}-{nonce}", std::process::id()));
-        std::fs::create_dir_all(&temp_dir)
-            .map_err(|e| OAuthError::Store(format!("Failed to create temp agy login dir: {e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&logins_root, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o700));
-        }
+        ensure_private_dir(&temp_dir, "temp agy login dir")?;
         Ok::<_, OAuthError>(temp_dir)
     })
     .await
@@ -181,13 +209,7 @@ async fn run_agy_login(
     let home_dir = temp_dir.join("home");
     let mk_home = home_dir.clone();
     tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(&mk_home)
-            .map_err(|e| OAuthError::Store(format!("Failed to create isolated agy HOME: {e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&mk_home, std::fs::Permissions::from_mode(0o700));
-        }
+        ensure_private_dir(&mk_home, "isolated agy HOME")?;
         Ok::<_, OAuthError>(())
     })
     .await
@@ -306,7 +328,7 @@ async fn run_agy_login(
         }
     };
     let _ = progress.send(OAuthProgress::Message(
-        "Concluindo login no Antigravity CLI…".into(),
+        "Finishing Antigravity CLI sign-in…".into(),
     ));
     let _ = stdin.write_all(format!("{code}\n").as_bytes()).await;
     let _ = stdin.shutdown().await;
@@ -334,8 +356,8 @@ async fn run_agy_login(
         }
         let detail = diag.lock().unwrap_or_else(|e| e.into_inner()).summary();
         let message = match detail {
-            Some(d) => format!("Antigravity CLI sign-in failed ({d}); tente entrar novamente"),
-            None => "Antigravity CLI sign-in failed; tente entrar novamente".into(),
+            Some(d) => format!("Antigravity CLI sign-in failed ({d}); please try signing in again"),
+            None => "Antigravity CLI sign-in failed; please try signing in again".into(),
         };
         return Err(OAuthError::InvalidResponse(message));
     }
@@ -395,14 +417,6 @@ fn spawn_url_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     })
 }
 
-async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
-    while !*cancel.borrow() {
-        if cancel.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    }
-}
-
 pub async fn refresh_with_dispatch(
     client: &reqwest::Client,
     credential: &OAuthCredential,
@@ -446,6 +460,51 @@ fn map_agy_refresh_error(err: String) -> OAuthError {
         OAuthError::Transport(err)
     } else {
         OAuthError::InvalidResponse(err)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn ensure_private_dir_tightens_mode_and_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "slim-oauth-agy-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let created = base.join("fresh");
+        ensure_private_dir(&created, "fresh dir").expect("create private dir");
+        assert_eq!(
+            std::fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let existing = base.join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&existing, "existing dir").expect("tighten dir");
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let target = base.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = base.join("link");
+        symlink(&target, &link).unwrap();
+        assert!(ensure_private_dir(&link, "linked dir").is_err());
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

@@ -848,7 +848,7 @@ fn answer_arriving(later: u64) -> AppState {
     });
     state.apply_event(UiEvent::run_started(1));
     state.clock = FrameClock {
-        frame: ARRIVED_MS / 83,
+        frame: ARRIVED_MS / 50,
         elapsed_ms: ARRIVED_MS,
     };
     state.apply_event(UiEvent::AssistantDelta {
@@ -856,7 +856,7 @@ fn answer_arriving(later: u64) -> AppState {
     });
     let elapsed_ms = ARRIVED_MS + later;
     state.clock = FrameClock {
-        frame: elapsed_ms / 83,
+        frame: elapsed_ms / 50,
         elapsed_ms,
     };
     state
@@ -1023,7 +1023,7 @@ fn thinking_motion() -> Vec<(String, AppState)> {
             state.apply_event(UiEvent::run_started(1));
             state.apply_event(UiEvent::ThinkingStarted);
             state.clock = FrameClock {
-                frame: ARRIVED_MS / 83,
+                frame: ARRIVED_MS / 50,
                 elapsed_ms: ARRIVED_MS,
             };
             state.apply_event(UiEvent::ThinkingDelta {
@@ -1031,7 +1031,7 @@ fn thinking_motion() -> Vec<(String, AppState)> {
             });
             let elapsed_ms = ARRIVED_MS + later;
             state.clock = FrameClock {
-                frame: elapsed_ms / 83,
+                frame: elapsed_ms / 50,
                 elapsed_ms,
             };
             (format!("thinking-motion-{later:03}"), state)

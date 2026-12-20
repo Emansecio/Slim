@@ -1,6 +1,6 @@
 //! Three-stage speculative execution during SSE streaming:
-//! - Stage 1 (streaming deltas): non-blocking slab + LSP `didOpen` pre-warm
-//!   and QuickJS worker pre-warm before tool arguments finish streaming.
+//! - Stage 1 (streaming deltas): non-blocking slab pre-warm before tool
+//!   arguments finish streaming.
 //! - Stage 2 (call completion across all wires): speculatively dispatch
 //!   read-only `read`/`list`/`search`, and allowlisted readonly
 //!   `git` shell calls on `Responses`, `Anthropic`, and `Chat`/`Devin` wires.
@@ -115,10 +115,6 @@ struct StreamingCallBuffer {
     args: String,
     initial_args: Option<String>,
     scanned_offset: usize,
-    codemode_list_paren_depth: usize,
-    codemode_list_start: usize,
-    codemode_depth_offset: usize,
-    wants_index: bool,
     dispatched: bool,
     tracker: JsonObjectTracker,
 }
@@ -131,10 +127,6 @@ impl StreamingCallBuffer {
             args: String::new(),
             initial_args: None,
             scanned_offset: 0,
-            codemode_list_paren_depth: 0,
-            codemode_list_start: 0,
-            codemode_depth_offset: 0,
-            wants_index: false,
             dispatched: false,
             tracker: JsonObjectTracker::default(),
         }
@@ -236,7 +228,6 @@ pub(crate) struct StreamSpeculator {
     cfg: StreamSpeculatorConfig,
     prewarm_sem: Arc<Semaphore>,
     warmed_paths: HashSet<String>,
-    prewarmed_index: bool,
     anthropic_blocks: HashMap<u32, StreamingCallBuffer>,
     /// Tracks the just-opened Anthropic `tool_use` block so its paired
     /// `ProviderEvent::ToolCall` from `content_block_start` does not trip the
@@ -262,7 +253,6 @@ impl StreamSpeculator {
             cfg,
             prewarm_sem: Arc::new(Semaphore::new(MAX_PREWARM_CONCURRENCY)),
             warmed_paths: HashSet::new(),
-            prewarmed_index: false,
             anthropic_blocks: HashMap::new(),
             last_anthropic_start: None,
             chat_slots: HashMap::new(),
@@ -340,9 +330,6 @@ impl StreamSpeculator {
             ProviderEvent::ToolCallStart { index, id, name } => {
                 if !self.is_readonly_direct_mcp(name) {
                     self.hazards.on_call_started(&format!("a:{index}"), name);
-                }
-                if matches!(name.as_str(), "codemode" | "batch_code") {
-                    self.trigger_codemode_prewarm();
                 }
                 self.anthropic_blocks
                     .insert(*index, StreamingCallBuffer::new(id.clone(), name.clone()));
@@ -432,27 +419,22 @@ impl StreamSpeculator {
                     }
                 }
                 self.active_chat_index = Some(effective_index);
-                let mut need_codemode_prewarm = false;
-                let closed =
-                    {
-                        let slot = self.chat_slots.entry(effective_index).or_insert_with(|| {
-                            StreamingCallBuffer::new(String::new(), String::new())
-                        });
+                let closed = {
+                    let slot = self.chat_slots.entry(effective_index).or_insert_with(|| {
+                        StreamingCallBuffer::new(String::new(), String::new())
+                    });
                     if let Some(id_val) = id.as_deref().filter(|s| !s.is_empty()) {
                         slot.id = id_val.to_owned();
                     }
                     if let Some(name_val) = name.as_deref().filter(|s| !s.is_empty()) {
                         slot.name = name_val.to_owned();
                         if !super::native_mcp_direct::is_direct_mcp_call(name_val)
-                                || !self.cfg.mcp.as_ref().is_some_and(|manager| {
-                                    manager.is_direct_tool_read_only(name_val)
-                                })
+                            || !self.cfg.mcp.as_ref().is_some_and(|manager| {
+                                manager.is_direct_tool_read_only(name_val)
+                            })
                         {
                             self.hazards
                                 .on_call_started(&format!("c:{effective_index}"), name_val);
-                        }
-                        if matches!(name_val, "codemode" | "batch_code") {
-                            need_codemode_prewarm = true;
                         }
                     }
                     if !arguments.is_empty() {
@@ -462,9 +444,6 @@ impl StreamSpeculator {
                         false
                     }
                 };
-                if need_codemode_prewarm {
-                    self.trigger_codemode_prewarm();
-                }
                 if !arguments.is_empty() {
                     self.scan_buffer_for_prewarm_chat(effective_index);
                     if closed {
@@ -551,48 +530,23 @@ impl StreamSpeculator {
     }
 
     fn scan_buffer_for_prewarm_anthropic(&mut self, index: u32) {
-        let (wants_index, paths) = {
+        let paths = {
             let Some(buf) = self.anthropic_blocks.get_mut(&index) else {
                 return;
             };
-            let paths = extract_paths_from_buffer(buf);
-            (buf.wants_index, paths)
+            extract_paths_from_buffer(buf)
         };
-        if wants_index {
-            self.trigger_index_prewarm();
-        }
         self.enqueue_path_prewarms(&paths);
     }
 
     fn scan_buffer_for_prewarm_chat(&mut self, index: u32) {
-        let (wants_index, paths) = {
+        let paths = {
             let Some(buf) = self.chat_slots.get_mut(&index) else {
                 return;
             };
-            let paths = extract_paths_from_buffer(buf);
-            (buf.wants_index, paths)
+            extract_paths_from_buffer(buf)
         };
-        if wants_index {
-            self.trigger_index_prewarm();
-        }
         self.enqueue_path_prewarms(&paths);
-    }
-
-    fn trigger_codemode_prewarm(&mut self) {}
-
-    fn trigger_index_prewarm(&mut self) {
-        if !self.prewarmed_index {
-            self.prewarmed_index = true;
-            if let Some(root) = self.cfg.canonical_workspace.clone() {
-                let handle = tokio::spawn(async move {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = crate::project_index::for_workspace(&root);
-                    })
-                    .await;
-                });
-                self.prewarm_handles.push(handle);
-            }
-        }
     }
 
     fn enqueue_path_prewarms(&mut self, raw_paths: &[String]) {
@@ -668,10 +622,6 @@ impl StreamSpeculator {
             return;
         }
         if self.is_readonly_direct_mcp(name) {
-            return;
-        }
-        if matches!(name, "codemode" | "batch_code") {
-            self.hazards.force_barrier();
             return;
         }
 
@@ -860,88 +810,8 @@ fn contains_sensitive(secrets: &[String], text: &str) -> bool {
 
 fn extract_paths_from_buffer(buf: &mut StreamingCallBuffer) -> Vec<String> {
     let mut paths = Vec::new();
-    let is_codemode = matches!(buf.name.as_str(), "codemode" | "batch_code");
     let bytes = buf.args.as_bytes();
     let mut cursor = buf.scanned_offset.min(bytes.len());
-
-    if is_codemode {
-        let slice = &buf.args[cursor..];
-        collect_codemode_read_literals(slice, &mut paths);
-
-        // Track nested `(` / `)` depth for `slim.readMany(...)` / `slim.outlineMany(...)`
-        // incrementally over newly arrived bytes only (`buf.codemode_depth_offset..`)
-        // so inner brackets like `ranges: [[1,50]]` never prematurely stop Stage-1 prewarming.
-        let mut scan_pos = buf.codemode_depth_offset.min(bytes.len());
-        let mut list_extract_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut active_span_start =
-            (buf.codemode_list_paren_depth > 0).then_some(cursor.max(buf.codemode_list_start));
-        while scan_pos < bytes.len() {
-            if buf.codemode_list_paren_depth == 0 {
-                let lookback = buf.args.floor_char_boundary(scan_pos.saturating_sub(24));
-                let next_open = ["slim.readMany(", "slim.outlineMany("]
-                    .into_iter()
-                    .filter_map(|needle| {
-                        let mut from = lookback;
-                        while let Some(rel) = buf.args[from..].find(needle) {
-                            let after_paren = from + rel + needle.len();
-                            if after_paren > scan_pos {
-                                return Some(after_paren);
-                            }
-                            from = after_paren;
-                        }
-                        None
-                    })
-                    .min();
-                if let Some(after_paren) = next_open {
-                    buf.codemode_list_paren_depth = 1;
-                    buf.codemode_list_start = after_paren;
-                    active_span_start = Some(after_paren);
-                    scan_pos = after_paren;
-                } else {
-                    scan_pos = bytes.len();
-                }
-            } else {
-                match bytes[scan_pos] {
-                    b'(' => {
-                        buf.codemode_list_paren_depth =
-                            buf.codemode_list_paren_depth.saturating_add(1);
-                    }
-                    b')' => {
-                        buf.codemode_list_paren_depth =
-                            buf.codemode_list_paren_depth.saturating_sub(1);
-                        if buf.codemode_list_paren_depth == 0 {
-                            if let Some(span_start) = active_span_start.take() {
-                                list_extract_ranges.push((span_start, scan_pos));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                scan_pos += 1;
-            }
-        }
-        if let Some(span_start) = active_span_start {
-            list_extract_ranges.push((span_start, bytes.len()));
-        }
-        buf.codemode_depth_offset = bytes.len();
-        for (start, end) in list_extract_ranges {
-            if start < end {
-                collect_quoted_path_literals(&buf.args[start..end], &mut paths);
-            }
-        }
-
-        if slice.contains("slim.grepIndex(")
-            || slice.contains("slim.graph(")
-            || slice.contains("slim.glob(")
-            || slice.contains("slim.outlineMany(")
-        {
-            buf.wants_index = true;
-        }
-        buf.scanned_offset = buf
-            .args
-            .floor_char_boundary(buf.args.len().saturating_sub(256));
-        return paths;
-    }
 
     while let Some(rel_pos) = buf.args[cursor..].find("\"path\"") {
         let key_pos = cursor + rel_pos;
@@ -998,69 +868,6 @@ fn extract_paths_from_buffer(buf: &mut StreamingCallBuffer) -> Vec<String> {
     paths
 }
 
-fn collect_quoted_path_literals(window: &str, out: &mut Vec<String>) {
-    let mut quote_scan = 0;
-    let wb = window.as_bytes();
-    while quote_scan < wb.len() && out.len() < MAX_PREWARM_PATHS_PER_TURN {
-        if wb[quote_scan] == b'\\' && wb.get(quote_scan + 1) == Some(&b'"') {
-            let start = quote_scan + 2;
-            let mut end = start;
-            while end < wb.len() && wb[end] != b'\\' && wb[end] != b'"' && wb[end] != b'\n' {
-                end += 1;
-            }
-            if wb.get(end) == Some(&b'\\') && wb.get(end + 1) == Some(&b'"') {
-                let cand = &window[start..end];
-                if (cand.contains('/') || cand.contains('.')) && !cand.contains(' ') {
-                    out.push(cand.to_owned());
-                }
-                quote_scan = end + 2;
-                continue;
-            }
-        } else if wb[quote_scan] == b'\'' || wb[quote_scan] == b'"' {
-            let q = wb[quote_scan];
-            let start = quote_scan + 1;
-            let mut end = start;
-            while end < wb.len() && wb[end] != q && wb[end] != b'\\' && wb[end] != b'\n' {
-                end += 1;
-            }
-            if end < wb.len() && wb[end] == q {
-                let cand = &window[start..end];
-                if (cand.contains('/') || cand.contains('.')) && !cand.contains(' ') {
-                    out.push(cand.to_owned());
-                }
-                quote_scan = end + 1;
-                continue;
-            }
-        }
-        quote_scan += 1;
-    }
-}
-
-fn collect_codemode_read_literals(snippet: &str, out: &mut Vec<String>) {
-    for needle in [
-        "slim.read(",
-        "slim.readMany(",
-        "slim.outlineMany(",
-        "slim.patch(",
-        "slim.patchMany(",
-    ] {
-        let mut idx = 0;
-        while let Some(pos) = snippet[idx..].find(needle) {
-            let after = &snippet[idx + pos + needle.len()..];
-            let cap = if matches!(needle, "slim.readMany(" | "slim.outlineMany(") {
-                after
-                    .find(')')
-                    .map_or(after.len().min(2048), |p| p.min(2048))
-            } else {
-                256
-            };
-            let window = &after[..after.floor_char_boundary(cap)];
-            collect_quoted_path_literals(window, out);
-            idx += pos + needle.len();
-        }
-    }
-}
-
 pub(crate) fn is_strictly_readonly_codemode_program(_code: &str) -> bool {
     false
 }
@@ -1069,15 +876,7 @@ pub(crate) fn is_allowlisted_readonly_shell(args_json: &str) -> bool {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(args_json) else {
         return false;
     };
-    is_allowlisted_readonly_shell_inner(&val, false)
-}
-
-#[allow(dead_code)]
-pub(super) fn is_allowlisted_readonly_git(args_json: &str) -> bool {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(args_json) else {
-        return false;
-    };
-    is_allowlisted_readonly_shell_inner(&val, true)
+    is_allowlisted_readonly_shell_inner(&val)
 }
 
 /// Strictly fail-closed classifier for already-prepared `shell` invocations.
@@ -1101,10 +900,10 @@ pub(crate) fn is_allowlisted_readonly_shell_prepared(
     if *stdin || *yield_ms != crate::tools::DEFAULT_SHELL_YIELD_MS {
         return false;
     }
-    is_allowlisted_readonly_shell_parts(command, args.as_deref(), false)
+    is_allowlisted_readonly_shell_parts(command, args.as_deref())
 }
 
-fn is_allowlisted_readonly_shell_inner(val: &Value, git_only: bool) -> bool {
+fn is_allowlisted_readonly_shell_inner(val: &Value) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
     };
@@ -1132,21 +931,19 @@ fn is_allowlisted_readonly_shell_inner(val: &Value, git_only: bool) -> bool {
     } else {
         None
     };
-    is_allowlisted_readonly_shell_parts_with_echo(command, args_vec.as_deref(), git_only, false)
+    is_allowlisted_readonly_shell_parts_with_echo(command, args_vec.as_deref(), false)
 }
 
 fn is_allowlisted_readonly_shell_parts(
     command: &str,
     explicit_args: Option<&[String]>,
-    git_only: bool,
 ) -> bool {
-    is_allowlisted_readonly_shell_parts_with_echo(command, explicit_args, git_only, false)
+    is_allowlisted_readonly_shell_parts_with_echo(command, explicit_args, false)
 }
 
 fn is_allowlisted_readonly_shell_parts_with_echo(
     command: &str,
     explicit_args: Option<&[String]>,
-    git_only: bool,
     allow_echo: bool,
 ) -> bool {
     let trimmed = command.trim();
@@ -1232,9 +1029,6 @@ fn is_allowlisted_readonly_shell_parts_with_echo(
         return true;
     }
 
-    if git_only {
-        return false;
-    }
     match program {
         "pwd" | "which" | "wc" | "ls" | "head" | "stat" | "cat" => true,
         "echo" => allow_echo,
@@ -1301,8 +1095,8 @@ mod tests {
 
     #[test]
     fn path_extractor_survives_multibyte_text_at_its_resume_offsets() {
-        // The scan resumes 7 bytes (24 for programs) before the end of what
-        // arrived: that offset must never land inside a character.
+        // The scan resumes 7 bytes before the end of what arrived: that offset
+        // must never land inside a character.
         let mut buf = StreamingCallBuffer::new("c1".into(), "mcp".into());
         buf.args.push_str(r#"{"value":"descriç123456"#);
         assert_eq!(extract_paths_from_buffer(&mut buf), Vec::<String>::new());
@@ -1311,48 +1105,6 @@ mod tests {
             extract_paths_from_buffer(&mut buf),
             vec!["src/a.rs".to_owned()]
         );
-
-        let mut program = StreamingCallBuffer::new("c2".into(), "codemode".into());
-        program
-            .args
-            .push_str(&format!(r#"{{"code":"// ç{}"#, "x".repeat(23)));
-        assert_eq!(
-            extract_paths_from_buffer(&mut program),
-            Vec::<String>::new()
-        );
-        // A 256-byte window after the call that ends inside a character.
-        program
-            .args
-            .push_str(&format!("slim.read('src/b.rs'){}ção", " ".repeat(244)));
-        assert_eq!(
-            extract_paths_from_buffer(&mut program),
-            vec!["src/b.rs".to_owned()]
-        );
-    }
-
-    #[test]
-    fn readonly_git_allowlist_accepts_safe_queries_and_rejects_injection() {
-        assert!(is_allowlisted_readonly_git(
-            r#"{"command":"git status -s"}"#
-        ));
-        assert!(is_allowlisted_readonly_git(
-            r#"{"command":"git","args":["log","-n","5","--oneline"]}"#
-        ));
-        assert!(is_allowlisted_readonly_git(
-            r#"{"command":"git branch --show-current"}"#
-        ));
-        assert!(!is_allowlisted_readonly_git(
-            r#"{"command":"git status; rm -rf /"}"#
-        ));
-        assert!(!is_allowlisted_readonly_git(
-            r#"{"command":"git branch new-feature"}"#
-        ));
-        assert!(!is_allowlisted_readonly_git(
-            r#"{"command":"git -c core.fsmonitor=evil status"}"#
-        ));
-        assert!(!is_allowlisted_readonly_git(
-            r#"{"command":"git status","background":true}"#
-        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1673,82 +1425,6 @@ mod tests {
         let (entries, _) = spec.finish(true);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].0, "toolu_read");
-    }
-
-    #[test]
-    fn codemode_prewarm_survives_nested_ranges_brackets_long_paths_and_triggers_index() {
-        let mut buf = StreamingCallBuffer::new("c_nested".into(), "codemode".into());
-        // Chunk 1: `ranges: [[1,50]]` has inner `]` brackets that must NOT close the list.
-        buf.args
-            .push_str(r#"{"code":"await slim.readMany([{path:\"src/first.rs\",ranges:[[1,50]]}"#);
-        let p1 = extract_paths_from_buffer(&mut buf);
-        assert!(p1.contains(&"src/first.rs".to_owned()), "{p1:?}");
-        assert!(buf.codemode_list_paren_depth > 0);
-
-        // Chunk 2: second element arrives after nested `]]` — must still be extracted!
-        buf.args
-            .push_str(r#", {path:\"src/second.rs\",ranges:[[10,20]]}]); "#);
-        let p2 = extract_paths_from_buffer(&mut buf);
-        assert!(p2.contains(&"src/second.rs".to_owned()), "{p2:?}");
-        assert_eq!(buf.codemode_list_paren_depth, 0);
-
-        // Chunk 3 + 4: long path (>60 chars) split across SSE chunks keeps `slim.read(` prefix.
-        let long_prefix =
-            "crates/slim-core/src/runtime/codemode/very_deep_nested_directory/sub_module";
-        assert!(long_prefix.len() > 64);
-        buf.args
-            .push_str(&format!(r#"await slim.read(\"{long_prefix}"#));
-        let _ = extract_paths_from_buffer(&mut buf);
-        buf.args
-            .push_str(r#"/target_file.rs\"); await slim.glob(\"src/**/*.rs\");"}"#);
-        let p4 = extract_paths_from_buffer(&mut buf);
-        let expected_long = format!("{long_prefix}/target_file.rs");
-        assert!(
-            p4.contains(&expected_long),
-            "expected long split path `{expected_long}` in {p4:?}"
-        );
-        assert!(buf.wants_index, "slim.glob( must trigger index prewarm");
-
-        let mut outline_buf = StreamingCallBuffer::new("c_out".into(), "codemode".into());
-        outline_buf
-            .args
-            .push_str(r#"{"code":"await slim.outlineMany([\"src/a.rs\"]);"}"#);
-        let _ = extract_paths_from_buffer(&mut outline_buf);
-        assert!(
-            outline_buf.wants_index,
-            "slim.outlineMany( must trigger index prewarm"
-        );
-    }
-
-    #[tokio::test]
-    async fn speculator_caches_prepared_invocations_and_allows_auto_mode_codemode() {
-        let root = TempRoot::new("spec-prepared-auto-cm");
-        std::fs::write(root.join("sample.txt"), "ok\n").unwrap();
-        let mut spec = StreamSpeculator::new(make_cfg(&root, crate::OperatingMode::Auto));
-        spec.on_event(&ProviderEvent::ToolCallComplete {
-            index: 0,
-            id: "r1".into(),
-            name: "read".into(),
-            arguments: r#"{"path":"sample.txt"}"#.into(),
-        });
-        spec.on_event(&ProviderEvent::ToolCallComplete {
-            index: 1,
-            id: "cm1".into(),
-            name: "codemode".into(),
-            arguments: r#"{"code":"return await slim.read({path:\"sample.txt\"});"}"#.into(),
-        });
-        let prepared = spec.take_prepared();
-        assert_eq!(prepared.len(), 1);
-        assert_eq!(prepared[0].0, "r1");
-        assert_eq!(prepared[0].1.name, "read");
-        let (entries, _) = spec.finish(true);
-        assert_eq!(
-            entries.len(),
-            2,
-            "both read and Auto-mode readonly codemode speculate"
-        );
-        assert_eq!(entries[0].0, "r1");
-        assert_eq!(entries[1].0, "cm1");
     }
 
     #[test]

@@ -155,6 +155,13 @@ impl ProviderAdapter for XaiAdapter {
         })
     }
 
+    fn fork_conversation_for_context(&self) -> Option<Self> {
+        Some(Self {
+            model: self.model,
+            wire: self.wire.fork_conversation_for_context()?,
+        })
+    }
+
     fn model(&self) -> &str {
         self.model.id
     }

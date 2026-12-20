@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use super::attempts::{AttemptLedger, AttemptLedgerError};
-use super::jsonl_repo::{parse, FileStamp, ParsedJsonl, ResidentSession};
+use super::jsonl_repo::{parse_bytes, FileStamp, ParsedJsonl, ResidentSession};
 use super::queue::{DurableQueue, DurableQueueError, QueueItem};
 use super::reducer::{restore_records, DurableState, EntryIndex, ReduceError};
 use super::repository::{DurableAppendValidator, DurableRepo};
@@ -188,8 +188,22 @@ pub fn preflight_session(path: impl AsRef<Path>) -> io::Result<SessionPreflight>
             },
         ));
     }
-    let mut first_line = Vec::new();
-    BufReader::new(&mut file).read_until(b'\n', &mut first_line)?;
+    let mut bytes = Vec::with_capacity(file_len as usize);
+    (&mut file)
+        .take(MAX_DURABLE_SESSION_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_DURABLE_SESSION_BYTES {
+        return Ok(invalid_report(
+            path,
+            PreflightStatus::Invalid {
+                message: "durable session file exceeds the 64 MiB limit".into(),
+            },
+        ));
+    }
+    let first_line = bytes
+        .split_inclusive(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or(&[]);
     if first_line.is_empty() {
         return Ok(invalid_report(
             path,
@@ -198,8 +212,7 @@ pub fn preflight_session(path: impl AsRef<Path>) -> io::Result<SessionPreflight>
             },
         ));
     }
-    file.seek(SeekFrom::Start(0))?;
-    let first_value: Value = match serde_json::from_slice(&first_line) {
+    let first_value: Value = match serde_json::from_slice(first_line) {
         Ok(value) => value,
         Err(error) => {
             return Ok(invalid_report(
@@ -284,7 +297,7 @@ pub fn preflight_session(path: impl AsRef<Path>) -> io::Result<SessionPreflight>
         ));
     }
 
-    let parsed = match parse(&mut file) {
+    let parsed = match parse_bytes(bytes) {
         Ok(parsed) => parsed,
         Err(error) => {
             return Ok(invalid_report(
@@ -829,5 +842,61 @@ mod tests {
             validate_resume_plan_from_preflight(&bad_attempt),
             Err(ResumePlanError::Attempts(_))
         ));
+    }
+
+    #[test]
+    fn preflight_session_single_read_handles_empty_v1_healthy_and_torn_tail() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-preflight-single-read-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create dir");
+
+        let empty = dir.join("empty.jsonl");
+        fs::write(&empty, b"").expect("write empty");
+        assert!(matches!(
+            preflight_session(&empty).expect("empty preflight").status,
+            PreflightStatus::Invalid { .. }
+        ));
+
+        let v1 = dir.join("v1.jsonl");
+        fs::write(
+            &v1,
+            r#"{"type":"session","schema_version":1,"id":"s1","timestamp":"0","cwd":"/tmp"}"#,
+        )
+        .expect("write v1");
+        let v1_report = preflight_session(&v1).expect("v1 preflight");
+        assert_eq!(v1_report.format, Some(SessionFormat::LegacyV1));
+        assert!(matches!(
+            v1_report.status,
+            PreflightStatus::UnsupportedSchema { schema_version: 1 }
+        ));
+
+        let healthy = dir.join("healthy.jsonl");
+        let header = DurableSessionHeader::new("s-healthy", "10", "/tmp", None, None);
+        let mut repo = super::super::jsonl_repo::JsonlRepo::create(&healthy, header)
+            .expect("create healthy");
+        repo.append(user_entry(0, "op-1", "entry-0"))
+            .expect("append entry");
+        drop(repo);
+        let healthy_report = preflight_session(&healthy).expect("healthy preflight");
+        assert_eq!(healthy_report.status, PreflightStatus::Healthy);
+        assert!(healthy_report.resident.is_some());
+        assert_eq!(healthy_report.records.len(), 1);
+
+        let torn = dir.join("torn.jsonl");
+        let mut raw = fs::read(&healthy).expect("read healthy");
+        raw.extend_from_slice(br#"{"type":"entry","seq":1"#);
+        fs::write(&torn, &raw).expect("write torn");
+        assert!(matches!(
+            preflight_session(&torn).expect("torn preflight").status,
+            PreflightStatus::TornTail { .. }
+        ));
+
+        fs::remove_dir_all(dir).expect("cleanup");
     }
 }

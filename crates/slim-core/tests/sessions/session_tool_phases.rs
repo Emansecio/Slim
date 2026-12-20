@@ -891,25 +891,6 @@ fn provider_attempt_effect_is_not_replayed_after_tool_intent() {
     provider_then_tool.push(intent);
 
     assert!(ToolPhaseLedger::from_records(&provider_then_tool).is_err());
-    assert!(
-        slim_core::session::planned_provider_effects(&provider_then_tool)
-            .expect("effect plan")
-            .is_empty()
-    );
-
-    let mut legacy_provider = provider_then_tool;
-    if let DurableRecord::Operation { operation, .. } = &mut legacy_provider[3] {
-        operation.kind = DurableOperationKind::ToolIntent {
-            tool_call_id: "legacy-call".into(),
-            tool_name: "read".into(),
-            replay_policy: ReplayPolicy::Safe,
-        };
-    }
-    assert!(
-        slim_core::session::planned_provider_effects(&legacy_provider)
-            .expect("legacy effect plan")
-            .is_empty()
-    );
 
     let mut provider_after_tool = records()[..3].to_vec();
     provider_after_tool.push(DurableRecord::Operation {

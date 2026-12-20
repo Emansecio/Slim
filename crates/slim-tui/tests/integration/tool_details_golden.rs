@@ -710,7 +710,7 @@ fn projected_patch_and_shell_rows_read_as_verb_target_and_outcome() {
         .find(|line| line.contains("✕ $"))
         .unwrap_or_else(|| panic!("failure row\n{collapsed}"));
     assert!(
-        failure.starts_with("▏   ✕ $ cargo test · exit 101"),
+        failure.starts_with("    ✕ $ cargo test · exit 101"),
         "the failure sits one step in from the header\n{collapsed}"
     );
 
@@ -823,8 +823,8 @@ fn expanded_patch_shows_its_applied_diff_before_the_receipt() {
         .collect::<Vec<_>>();
     let row_of = |needle: &str| {
         rows.iter()
-            // The details sit behind the same rail as a code block.
-            .position(|row| row.trim_end() == format!("▏ │ {needle}"))
+            // The details sit behind the same rail as a code block inside the centered 96-col stage.
+            .position(|row| row.trim() == format!("│ {needle}"))
             .unwrap_or_else(|| panic!("missing {needle:?}\n{}", rows.join("\n")))
     };
     let header = row_of("@@ src/lib.rs:2");
@@ -834,18 +834,23 @@ fn expanded_patch_shows_its_applied_diff_before_the_receipt() {
         (removed, added, row_of("+ more")),
         (header + 1, header + 2, header + 3)
     );
-    let color = |row: usize| buffer[(4, row as u16)].fg;
+    let marker_col = rows[header]
+        .find("@@")
+        .map(|idx| unicode_width::UnicodeWidthStr::width(&rows[header][..idx]) as u16)
+        .expect("diff header column");
+    let color = |row: usize| buffer[(marker_col, row as u16)].fg;
     assert_ne!(color(removed), color(added));
     assert_ne!(color(header), color(added));
     assert_ne!(color(header), color(removed));
     let background = |row: usize, x| buffer[(x, row as u16)].bg;
-    assert_ne!(background(removed, 4), background(added, 4));
-    assert_ne!(background(header, 4), background(added, 4));
+    let rail_col = marker_col - 2;
+    assert_ne!(background(removed, marker_col), background(added, marker_col));
+    assert_ne!(background(header, marker_col), background(added, marker_col));
     // The tint fills the code viewport; the rail keeps the block's surface,
     // not the row's own tint.
-    assert_eq!(background(added, 4), background(added, 90));
-    assert_ne!(background(added, 3), background(added, 4));
-    assert_eq!(background(added, 3), background(header, 4));
+    assert_eq!(background(added, marker_col), background(added, 90));
+    assert_ne!(background(added, rail_col), background(added, marker_col));
+    assert_eq!(background(added, rail_col), background(header, marker_col));
 }
 
 #[test]
@@ -915,7 +920,7 @@ fn an_open_call_frames_its_details_and_says_what_enter_does() {
     );
     assert_eq!(
         cell_colors(&state, "│ first line"),
-        (Color::Rgb(0x68, 0x66, 0x5A), Color::Rgb(0x14, 0x14, 0x14)),
+        (Color::Rgb(0x4C, 0x51, 0x5C), Color::Rgb(0x0A, 0x0B, 0x0E)),
         "the details rail keeps code_rail on the code surface"
     );
 

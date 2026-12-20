@@ -159,6 +159,7 @@ fn run_with_project_server(label: &str, trust_project: bool) -> String {
             model: "fixture-model".into(),
             api_key: "fixture-key".into(),
             account_id: None,
+            oauth: false,
             timeout: Duration::from_secs(10),
         },
         options,

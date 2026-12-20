@@ -14,6 +14,7 @@ pub(crate) struct MarkdownStyles {
     pub code: Style,
     pub code_block: Style,
     pub code_rail: Style,
+    pub show_code_rail: bool,
     /// The language tag above a fenced block: quiet, and still apart from
     /// the code where color is missing.
     pub code_label: Style,
@@ -41,8 +42,6 @@ enum Tone {
 /// Rail of quoted prose: dashed, so a quote never reads as code (solid `│`)
 /// where color or the raised background is not available.
 const QUOTE_RAIL: &str = "┆ ";
-/// Rail of code and diffs.
-const CODE_RAIL: &str = "│ ";
 /// Cells a language label may take on its row.
 const CODE_LABEL_CELLS: usize = 24;
 
@@ -184,6 +183,7 @@ struct Projection {
     /// The root paragraph just closed: its source offset and the line count
     /// it left, so a list that follows it with no blank line can tell.
     root_paragraph: Option<(usize, usize)>,
+    just_ended_heading: bool,
     width: usize,
     table: Option<TableBuilder>,
 }
@@ -212,6 +212,7 @@ impl Default for Projection {
             quote_has_text: false,
             paragraph_start: 0,
             root_paragraph: None,
+            just_ended_heading: false,
             width: 1,
             table: None,
         }
@@ -453,7 +454,10 @@ impl Projection {
             return;
         }
 
-        for row in body_rows {
+        for (row_index, row) in body_rows.enumerate() {
+            if row_index > 0 {
+                self.finish_line(true);
+            }
             for (index, label) in labels.iter().enumerate() {
                 let value = row.get(index).map(String::as_str).unwrap_or("");
                 self.push_table_field(label, value);
@@ -542,13 +546,20 @@ pub(crate) fn stable_prefix_len(source: &str) -> usize {
     for line in source.split_inclusive('\n') {
         let indented = line.starts_with([' ', '\t']);
         let leading_spaces = line.bytes().take_while(|byte| *byte == b' ').count();
-        let trimmed = line.trim_start_matches([' ', '\t']);
-        let run = trimmed
-            .bytes()
-            .next()
-            .filter(|byte| matches!(byte, b'`' | b'~'))
-            .map(|byte| (byte, trimmed.bytes().take_while(|b| *b == byte).count()))
-            .filter(|(_, length)| *length >= 3);
+        let fence_indent_ok = !line.starts_with('\t') && leading_spaces <= 3;
+        let trimmed = &line[leading_spaces..];
+        let run = if fence_indent_ok {
+            trimmed
+                .bytes()
+                .next()
+                .filter(|byte| matches!(byte, b'`' | b'~'))
+                .map(|byte| (byte, trimmed.bytes().take_while(|b| *b == byte).count()))
+                .filter(|(_, length)| *length >= 3)
+        } else {
+            None
+        };
+        let opening_run =
+            run.filter(|&(byte, count)| byte != b'`' || !trimmed[count..].contains('`'));
         let list_marker = if fence.is_none() {
             unordered_list_item_marker(line)
         } else {
@@ -556,10 +567,8 @@ pub(crate) fn stable_prefix_len(source: &str) -> usize {
         };
         let ordered_item = fence.is_none() && list_marker.is_none() && is_ordered_list_item(line);
         if fence.is_none() && previous_blank {
-            let opens_root_fence = run.is_some()
-                && !line.starts_with('\t')
-                && leading_spaces <= 3
-                && !(list_state != StableListState::None && indented);
+            let opens_root_fence =
+                opening_run.is_some() && !(list_state != StableListState::None && indented);
             let opens_block = opens_root_fence
                 || line
                     .chars()
@@ -568,13 +577,14 @@ pub(crate) fn stable_prefix_len(source: &str) -> usize {
                 || matches!(
                     (list_marker, list_state),
                     (Some(marker), StableListState::Unordered(open)) if marker == open
-                );
+                )
+                || (ordered_item && !indented && list_state == StableListState::Ordered);
             if opens_block {
                 stable = offset;
             }
         }
-        match (fence, run) {
-            (Some((open, length)), Some((byte, count)))
+        match (fence, run, opening_run) {
+            (Some((open, length)), Some((byte, count)), _)
                 if byte == open && count >= length && trimmed[count..].trim().is_empty() =>
             {
                 fence = None;
@@ -582,13 +592,13 @@ pub(crate) fn stable_prefix_len(source: &str) -> usize {
                     list_state = StableListState::None;
                 }
             }
-            (None, Some(opened)) => {
+            (None, _, Some(opened)) => {
                 fence = Some(opened);
                 if !indented {
                     list_state = StableListState::None;
                 }
             }
-            (None, None) => {
+            (None, _, None) => {
                 if let Some(marker) = list_marker {
                     list_state = StableListState::Unordered(marker);
                 } else if ordered_item && !indented {
@@ -755,6 +765,18 @@ pub(crate) fn needs_gap_between(prefix: &[LogicalLine], tail: &[LogicalLine]) ->
     if is_gap(last) || is_gap(first) {
         return false;
     }
+    // A heading stays attached to the block that immediately follows it.
+    let last_is_heading = last
+        .pieces
+        .iter()
+        .any(|piece| matches!(piece.tone, Tone::H1 | Tone::H2 | Tone::H3));
+    let first_is_heading = first
+        .pieces
+        .iter()
+        .any(|piece| matches!(piece.tone, Tone::H1 | Tone::H2 | Tone::H3));
+    if last_is_heading && !first_is_heading && first.kind != LineKind::Rule {
+        return false;
+    }
     let prefix_in_list = last.in_list;
     let tail_starts_unordered_item = first.in_list
         && first.indent == 0
@@ -900,11 +922,46 @@ pub(crate) fn prose_row_text(row: &str, width: usize, replaced: bool) -> String 
         .collect()
 }
 
+fn prose_line_count(line: &str, width: usize) -> usize {
+    let width = width.max(1);
+    let mut rows = 1usize;
+    let mut used = 0usize;
+    let mut space: Option<usize> = None;
+    for grapheme in line.graphemes(true) {
+        let (_, cells) = normalized_grapheme(grapheme, width);
+        let is_space = grapheme == " ";
+        if starts_new_row(used, cells, width) {
+            if is_space {
+                rows += 1;
+                used = 0;
+                space = None;
+                continue;
+            }
+            if let Some(before) = space.take().filter(|&before| before > 0) {
+                rows += 1;
+                used -= before + 1;
+                if starts_new_row(used, cells, width) {
+                    rows += 1;
+                    used = 0;
+                }
+            } else {
+                rows += 1;
+                used = 0;
+            }
+        }
+        if is_space {
+            space = Some(used);
+        }
+        used += cells;
+    }
+    rows
+}
+
 pub(crate) fn prose_row_count(source: &str, width: u16) -> usize {
     let width = width.max(1) as usize;
     sanitize_terminal_text_cow(source)
         .split('\n')
-        .map(|line| prose_line_ranges(line, width).0.len())
+        .map(|line| prose_line_count(line, width))
         .sum::<usize>()
         .max(1)
 }
@@ -973,14 +1030,17 @@ fn project(source: &str, width: usize) -> Vec<LogicalLine> {
     for (event, range) in Parser::new_ext(&safe, options).into_offset_iter() {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
+                projection.just_ended_heading = false;
                 projection.gap_before_block();
                 projection.block_tone = BlockTone::Heading(level);
             }
             Event::End(TagEnd::Heading(_)) => {
                 projection.finish_line(false);
                 projection.block_tone = BlockTone::Text;
+                projection.just_ended_heading = true;
             }
             Event::Start(Tag::Paragraph) if projection.quote_depth > 0 => {
+                projection.just_ended_heading = false;
                 // Paragraphs of one quote share its rail; a rail-only row
                 // separates them instead of a gap that would break the rail.
                 projection.finish_line(false);
@@ -993,7 +1053,11 @@ fn project(source: &str, width: usize) -> Vec<LogicalLine> {
                 }
             }
             Event::Start(Tag::Paragraph) => {
-                projection.gap_before_block();
+                if projection.just_ended_heading {
+                    projection.just_ended_heading = false;
+                } else {
+                    projection.gap_before_block();
+                }
                 projection.continue_item();
                 projection.paragraph_start = range.start;
             }
@@ -1007,7 +1071,9 @@ fn project(source: &str, width: usize) -> Vec<LogicalLine> {
                 }
             }
             Event::Start(Tag::BlockQuote(_)) => {
-                if projection.quote_depth == 0 {
+                if projection.just_ended_heading {
+                    projection.just_ended_heading = false;
+                } else if projection.quote_depth == 0 {
                     projection.gap_before_block();
                 }
                 projection.quote_depth += 1;
@@ -1025,7 +1091,11 @@ fn project(source: &str, width: usize) -> Vec<LogicalLine> {
                 // Inside a list item the code starts on a row of its own,
                 // apart from the item's text.
                 projection.finish_line(false);
-                projection.gap_before_block();
+                if projection.just_ended_heading {
+                    projection.just_ended_heading = false;
+                } else {
+                    projection.gap_before_block();
+                }
                 let diff = matches!(
                     kind,
                     CodeBlockKind::Fenced(ref label)
@@ -1053,7 +1123,10 @@ fn project(source: &str, width: usize) -> Vec<LogicalLine> {
                 projection.block_tone = BlockTone::Text;
             }
             Event::Start(Tag::List(start)) => {
-                if !projection.item_hangs.is_empty()
+                let attached_to_heading = projection.just_ended_heading;
+                projection.just_ended_heading = false;
+                if attached_to_heading
+                    || !projection.item_hangs.is_empty()
                     || (projection.at_root() && projection.list_follows_label(&safe, range.start))
                 {
                     projection.finish_line(false);
@@ -1071,7 +1144,11 @@ fn project(source: &str, width: usize) -> Vec<LogicalLine> {
                 projection.item_hangs.pop();
             }
             Event::Start(Tag::Table(_)) => {
-                projection.gap_before_block();
+                if projection.just_ended_heading {
+                    projection.just_ended_heading = false;
+                } else {
+                    projection.gap_before_block();
+                }
                 projection.table = Some(TableBuilder::default());
             }
             Event::End(TagEnd::Table) => projection.emit_table(),
@@ -1120,6 +1197,7 @@ fn project(source: &str, width: usize) -> Vec<LogicalLine> {
                 }
             }
             Event::Rule => {
+                projection.just_ended_heading = false;
                 projection.gap_before_block();
                 projection.lines.push(LogicalLine {
                     kind: LineKind::Rule,
@@ -1140,16 +1218,27 @@ fn project(source: &str, width: usize) -> Vec<LogicalLine> {
     projection.lines
 }
 
-fn wrapped_line_count(line: &LogicalLine, width: usize) -> usize {
-    if is_horizontal_rule(line) {
-        return 1;
-    }
-    let rail = line.kind.rail_width();
-    let width = if rail == 0 {
+fn effective_line_width(kind: LineKind, width: usize) -> usize {
+    let rail = kind.rail_width();
+    let content = if rail == 0 {
         width
     } else {
         width.saturating_sub(rail).max(1)
     };
+    if matches!(kind, LineKind::Text | LineKind::Quote) {
+        content
+            .min(usize::from(crate::render::PROSE_MAX_WIDTH))
+            .max(1)
+    } else {
+        content
+    }
+}
+
+fn wrapped_line_count(line: &LogicalLine, width: usize) -> usize {
+    if is_horizontal_rule(line) {
+        return 1;
+    }
+    let width = effective_line_width(line.kind, width);
     let widths = RowWidth::of(line, width);
     let count = if line.kind.is_code() {
         count_hard_wrapped(&line.pieces, widths)
@@ -1165,6 +1254,84 @@ fn wrapped_line_count(line: &LogicalLine, width: usize) -> usize {
         );
     }
     count
+}
+
+struct WrapToken<T> {
+    items: Vec<T>,
+    width: usize,
+    whitespace: bool,
+}
+
+enum WrapStep<'a, T> {
+    NewRow,
+    Token(&'a [T]),
+}
+
+fn tokenize_pieces<T>(
+    pieces: &[Piece],
+    width: usize,
+    mut push: impl FnMut(&mut Vec<T>, &str, usize, &Piece),
+) -> Vec<WrapToken<T>> {
+    let mut tokens: Vec<WrapToken<T>> = Vec::new();
+    for piece in pieces {
+        for grapheme in piece.text.graphemes(true) {
+            let (display, cells) = normalized_grapheme(grapheme, width);
+            let whitespace = display.chars().all(char::is_whitespace);
+            if tokens
+                .last()
+                .is_none_or(|token| token.whitespace != whitespace)
+            {
+                tokens.push(WrapToken {
+                    items: Vec::new(),
+                    width: 0,
+                    whitespace,
+                });
+            }
+            let token = tokens.last_mut().expect("token was inserted");
+            push(&mut token.items, display, cells, piece);
+            token.width = token.width.saturating_add(cells);
+        }
+    }
+    tokens
+}
+
+fn layout_prose_tokens<T>(
+    tokens: &[WrapToken<T>],
+    widths: RowWidth,
+    mut emit: impl FnMut(WrapStep<'_, T>, &mut usize, &mut usize),
+) {
+    let mut row_index = 0usize;
+    let mut used = 0usize;
+    let mut row_has_word = false;
+    let mut pending_space: Option<&WrapToken<T>> = None;
+
+    for token in tokens {
+        if token.whitespace {
+            if used == 0 && row_index == 0 && !row_has_word {
+                emit(WrapStep::Token(&token.items), &mut row_index, &mut used);
+            } else {
+                pending_space = Some(token);
+            }
+            continue;
+        }
+
+        let pending_width = pending_space.map_or(0, |space| space.width);
+        if row_has_word
+            && used
+                .saturating_add(pending_width)
+                .saturating_add(token.width)
+                > widths.at(row_index)
+        {
+            emit(WrapStep::NewRow, &mut row_index, &mut used);
+            pending_space = None;
+        }
+
+        if let Some(space) = pending_space.take() {
+            emit(WrapStep::Token(&space.items), &mut row_index, &mut used);
+        }
+        emit(WrapStep::Token(&token.items), &mut row_index, &mut used);
+        row_has_word = true;
+    }
 }
 
 fn count_hard_wrapped(pieces: &[Piece], widths: RowWidth) -> usize {
@@ -1184,88 +1351,139 @@ fn count_hard_wrapped(pieces: &[Piece], widths: RowWidth) -> usize {
     rows
 }
 
-struct MetricToken<'a> {
-    slices: Vec<(&'a str, usize)>,
-    width: usize,
-    whitespace: bool,
-}
-
 fn count_prose_lines(pieces: &[Piece], widths: RowWidth) -> usize {
-    // Tokens are measured at the narrowest row: a grapheme wider than any
-    // row is replaced the same way `wrap_tokens` replaces it.
-    let narrowest = widths.first.min(widths.rest);
-    let mut tokens: Vec<MetricToken> = Vec::new();
-    for piece in pieces {
-        for grapheme in piece.text.graphemes(true) {
-            let (display, cells) = normalized_grapheme(grapheme, narrowest);
-            let whitespace = display.chars().all(char::is_whitespace);
-            if tokens.last().is_none_or(|t| t.whitespace != whitespace) {
-                tokens.push(MetricToken {
-                    slices: Vec::new(),
-                    width: 0,
-                    whitespace,
-                });
+    #[derive(Clone, Copy)]
+    struct TokenSpan {
+        start_piece: usize,
+        start_byte: usize,
+        end_piece: usize,
+        end_byte: usize,
+        width: usize,
+        whitespace: bool,
+    }
+
+    let emit_span = |span: TokenSpan, rows: &mut usize, used: &mut usize, narrowest: usize| {
+        for piece_idx in span.start_piece..=span.end_piece {
+            let text = pieces[piece_idx].text.as_str();
+            let lo = if piece_idx == span.start_piece {
+                span.start_byte
+            } else {
+                0
+            };
+            let hi = if piece_idx == span.end_piece {
+                span.end_byte
+            } else {
+                text.len()
+            };
+            if lo >= hi {
+                continue;
             }
-            let token = tokens.last_mut().expect("token inserted");
-            token.slices.push((display, cells));
-            token.width = token.width.saturating_add(cells);
+            for grapheme in text[lo..hi].graphemes(true) {
+                let (_, cell_width) = normalized_grapheme(grapheme, narrowest);
+                if starts_new_row(*used, cell_width, widths.at(*rows - 1)) {
+                    *rows += 1;
+                    *used = 0;
+                }
+                *used = used.saturating_add(cell_width);
+            }
         }
-    }
+    };
 
-    if tokens.is_empty() {
-        return 1;
-    }
-
+    // Tokens are measured at the narrowest row: a grapheme wider than any
+    // row is replaced the same way `wrap_pieces` replaces it.
+    let narrowest = widths.first.min(widths.rest);
     let mut rows = 1usize;
     let mut used = 0usize;
     let mut row_has_word = false;
-    let mut pending_space: Option<&MetricToken> = None;
+    let mut pending_space: Option<TokenSpan> = None;
+    let mut current: Option<TokenSpan> = None;
+    let mut saw_any = false;
 
-    for token in &tokens {
+    let flush_token = |token: TokenSpan,
+                       rows: &mut usize,
+                       used: &mut usize,
+                       row_has_word: &mut bool,
+                       pending_space: &mut Option<TokenSpan>| {
         if token.whitespace {
-            if used == 0 && rows == 1 && !row_has_word {
-                for &(_, cells) in &token.slices {
-                    if starts_new_row(used, cells, widths.at(rows - 1)) {
-                        rows += 1;
-                        used = 0;
-                    }
-                    used = used.saturating_add(cells);
-                }
+            if *used == 0 && *rows == 1 && !*row_has_word {
+                emit_span(token, rows, used, narrowest);
             } else {
-                pending_space = Some(token);
+                *pending_space = Some(token);
             }
-            continue;
+            return;
         }
-
-        let pending_width = pending_space.map_or(0, |s| s.width);
-        if row_has_word
+        let pending_width = pending_space.map_or(0, |space| space.width);
+        if *row_has_word
             && used
                 .saturating_add(pending_width)
                 .saturating_add(token.width)
-                > widths.at(rows - 1)
+                > widths.at(*rows - 1)
         {
-            rows += 1;
-            used = 0;
-            pending_space = None;
+            *rows += 1;
+            *used = 0;
+            *pending_space = None;
         }
-
         if let Some(space) = pending_space.take() {
-            for &(_, cells) in &space.slices {
-                if starts_new_row(used, cells, widths.at(rows - 1)) {
-                    rows += 1;
-                    used = 0;
+            emit_span(space, rows, used, narrowest);
+        }
+        emit_span(token, rows, used, narrowest);
+        *row_has_word = true;
+    };
+
+    for (piece_idx, piece) in pieces.iter().enumerate() {
+        for (byte_offset, grapheme) in piece.text.grapheme_indices(true) {
+            saw_any = true;
+            let (display, cells) = normalized_grapheme(grapheme, narrowest);
+            let whitespace = display.chars().all(char::is_whitespace);
+            let end_byte = byte_offset + grapheme.len();
+            match current.as_mut() {
+                Some(token) if token.whitespace == whitespace => {
+                    token.end_piece = piece_idx;
+                    token.end_byte = end_byte;
+                    token.width = token.width.saturating_add(cells);
                 }
-                used = used.saturating_add(cells);
+                Some(_) => {
+                    let done = current.take().expect("current token");
+                    flush_token(
+                        done,
+                        &mut rows,
+                        &mut used,
+                        &mut row_has_word,
+                        &mut pending_space,
+                    );
+                    current = Some(TokenSpan {
+                        start_piece: piece_idx,
+                        start_byte: byte_offset,
+                        end_piece: piece_idx,
+                        end_byte,
+                        width: cells,
+                        whitespace,
+                    });
+                }
+                None => {
+                    current = Some(TokenSpan {
+                        start_piece: piece_idx,
+                        start_byte: byte_offset,
+                        end_piece: piece_idx,
+                        end_byte,
+                        width: cells,
+                        whitespace,
+                    });
+                }
             }
         }
-        for &(_, cells) in &token.slices {
-            if starts_new_row(used, cells, widths.at(rows - 1)) {
-                rows += 1;
-                used = 0;
-            }
-            used = used.saturating_add(cells);
-        }
-        row_has_word = true;
+    }
+    if !saw_any {
+        return 1;
+    }
+    if let Some(done) = current.take() {
+        flush_token(
+            done,
+            &mut rows,
+            &mut used,
+            &mut row_has_word,
+            &mut pending_space,
+        );
     }
     rows
 }
@@ -1281,12 +1499,7 @@ fn wrap(logical: &[LogicalLine], width: usize, styles: MarkdownStyles) -> Vec<Li
             continue;
         }
         let kind = line.kind;
-        let rail = kind.rail_width();
-        let content_width = if rail == 0 {
-            width
-        } else {
-            width.saturating_sub(rail).max(1)
-        };
+        let content_width = effective_line_width(kind, width);
         for (index, row) in wrap_pieces(line, content_width).into_iter().enumerate() {
             let mut spans = Vec::new();
             if kind == LineKind::Quote {
@@ -1310,55 +1523,32 @@ fn wrap(logical: &[LogicalLine], width: usize, styles: MarkdownStyles) -> Vec<Li
     lines
 }
 
-struct WrapToken {
-    pieces: Vec<Piece>,
-    width: usize,
-    whitespace: bool,
-}
-
 fn wrap_pieces(line: &LogicalLine, width: usize) -> Vec<Vec<Piece>> {
     let widths = RowWidth::of(line, width);
     if line.kind.is_code() {
         return hard_wrap_pieces(&line.pieces, widths);
     }
-    let tokens = wrap_tokens(&line.pieces, widths.first.min(widths.rest));
+    let tokens = tokenize_pieces(
+        &line.pieces,
+        widths.first.min(widths.rest),
+        |items, display, _, piece| push_piece(items, display, piece.tone, piece.modifiers),
+    );
     if tokens.is_empty() {
         return vec![Vec::new()];
     }
-
     let mut rows = Vec::new();
     let mut row = Vec::new();
-    let mut used = 0usize;
-    let mut row_has_word = false;
-    let mut pending_space: Option<WrapToken> = None;
-    for token in tokens {
-        if token.whitespace {
-            if used == 0 && rows.is_empty() {
-                append_hard_wrapped(&token.pieces, widths, &mut rows, &mut row, &mut used);
-            } else {
-                pending_space = Some(token);
-            }
-            continue;
-        }
-
-        let pending_width = pending_space.as_ref().map_or(0, |space| space.width);
-        if row_has_word
-            && used
-                .saturating_add(pending_width)
-                .saturating_add(token.width)
-                > widths.at(rows.len())
-        {
+    layout_prose_tokens(&tokens, widths, |step, row_index, used| match step {
+        WrapStep::NewRow => {
             rows.push(std::mem::take(&mut row));
-            used = 0;
-            pending_space = None;
+            *row_index = rows.len();
+            *used = 0;
         }
-
-        if let Some(space) = pending_space.take() {
-            append_hard_wrapped(&space.pieces, widths, &mut rows, &mut row, &mut used);
+        WrapStep::Token(items) => {
+            append_hard_wrapped(items, widths, &mut rows, &mut row, used);
+            *row_index = rows.len();
         }
-        append_hard_wrapped(&token.pieces, widths, &mut rows, &mut row, &mut used);
-        row_has_word = true;
-    }
+    });
     rows.push(row);
     rows
 }
@@ -1391,30 +1581,6 @@ fn append_hard_wrapped(
             *used = used.saturating_add(cells);
         }
     }
-}
-
-fn wrap_tokens(pieces: &[Piece], width: usize) -> Vec<WrapToken> {
-    let mut tokens: Vec<WrapToken> = Vec::new();
-    for piece in pieces {
-        for grapheme in piece.text.graphemes(true) {
-            let (display, cells) = normalized_grapheme(grapheme, width);
-            let whitespace = display.chars().all(char::is_whitespace);
-            if tokens
-                .last()
-                .is_none_or(|token| token.whitespace != whitespace)
-            {
-                tokens.push(WrapToken {
-                    pieces: Vec::new(),
-                    width: 0,
-                    whitespace,
-                });
-            }
-            let token = tokens.last_mut().expect("token was inserted");
-            push_piece(&mut token.pieces, display, piece.tone, piece.modifiers);
-            token.width = token.width.saturating_add(cells);
-        }
-    }
-    tokens
 }
 
 fn push_piece(pieces: &mut Vec<Piece>, text: &str, tone: Tone, modifiers: Modifier) {
@@ -1476,15 +1642,17 @@ fn style_for(tone: Tone, modifiers: Modifier, styles: MarkdownStyles) -> Style {
 }
 
 fn classify_diff_line(line: &LogicalLine) -> LineKind {
-    let first = line
-        .pieces
-        .iter()
-        .flat_map(|piece| piece.text.chars())
-        .next();
-    match first {
-        Some('+') => LineKind::DiffAdd,
-        Some('-') => LineKind::DiffRemove,
-        Some('@') => LineKind::DiffHeader,
+    let mut chars = line.pieces.iter().flat_map(|piece| piece.text.chars());
+    let c0 = chars.next();
+    let c1 = chars.next();
+    let c2 = chars.next();
+    let c3 = chars.next();
+    match (c0, c1, c2, c3) {
+        (Some('+'), Some('+'), Some('+'), Some(' '))
+        | (Some('-'), Some('-'), Some('-'), Some(' '))
+        | (Some('@'), _, _, _) => LineKind::DiffHeader,
+        (Some('+'), _, _, _) => LineKind::DiffAdd,
+        (Some('-'), _, _, _) => LineKind::DiffRemove,
         _ => LineKind::DiffContext,
     }
 }
@@ -1536,15 +1704,13 @@ fn decorate_code_row(
     if lead > 0 {
         decorated.push(Span::styled(" ".repeat(lead), styles.text));
     }
-    // The rail keeps its quiet tone: only the row's surface carries over, so
-    // the block's text color never paints it.
-    decorated.push(Span::styled(
-        CODE_RAIL,
-        styles.code_rail.patch(Style {
-            bg: background.bg,
-            ..Style::default()
-        }),
-    ));
+    if styles.show_code_rail {
+        decorated.push(Span::styled("│ ", styles.code_rail.patch(background)));
+    } else {
+        // Pure spaces on the code surface keep native copy/paste and tmux selection
+        // free of decorative rail glyphs while keeping the two-cell left gutter.
+        decorated.push(Span::styled("  ", background));
+    }
     decorated.extend(spans);
     decorated.push(Span::styled(
         " ".repeat(width.saturating_sub(lead + 2).saturating_sub(used)),
@@ -1848,6 +2014,7 @@ mod tests {
             code: Style::default(),
             code_block: Style::default(),
             code_rail: Style::default(),
+            show_code_rail: false,
             code_label: Style::default(),
             diff_add: Style::default(),
             diff_remove: Style::default(),
@@ -1920,9 +2087,9 @@ mod tests {
             .iter()
             .position(|line| line.contains("fn main() {"))
             .unwrap();
-        assert_eq!(lines[first].trim_end(), "│ fn main() {");
-        assert_eq!(lines[first + 1].trim_end(), "│     run();");
-        assert_eq!(lines[first + 2].trim_end(), "│ }");
+        assert_eq!(lines[first].trim_end(), "  fn main() {");
+        assert_eq!(lines[first + 1].trim_end(), "      run();");
+        assert_eq!(lines[first + 2].trim_end(), "  }");
         assert_eq!(markdown_row_count(source, 40), rendered.len());
     }
 
@@ -1965,9 +2132,13 @@ mod tests {
         let title = lines.iter().position(|line| line.contains("Title"));
         let body = lines.iter().position(|line| line.contains("Body"));
         assert_eq!(title, Some(0));
-        assert_eq!(body, Some(2));
-        assert!(lines[1].trim().is_empty());
-        assert_eq!(markdown_row_count("# Title\n\nBody paragraph.", 40), 3);
+        assert_eq!(body, Some(1));
+        assert_eq!(markdown_row_count("# Title\n\nBody paragraph.", 40), 2);
+        // Non-heading blocks keep their blank gap.
+        let paras = render_markdown("First.\n\nSecond.", 40, styles());
+        let plines = paras.iter().map(line_text).collect::<Vec<_>>();
+        assert!(plines[1].trim().is_empty());
+        assert_eq!(markdown_row_count("First.\n\nSecond.", 40), 3);
     }
 
     /// Rendered rows without trailing padding, after checking that the
@@ -1993,20 +2164,20 @@ mod tests {
                 "1. Rode:\n   ```bash\n   cargo test\n   ```\n2. Depois confira.",
                 40
             ),
-            ["1. Rode:", "   │ cargo test", "2. Depois confira."]
+            ["1. Rode:", "     cargo test", "2. Depois confira."]
         );
         // The code of an outer item hangs under that item, not under the
         // nested list that closed before it.
         assert_eq!(
             rendered_rows("- a\n  - b\n\n  ```\n  x\n  ```", 40),
-            ["• a", "  • b", "  │ x"]
+            ["• a", "  • b", "    x"]
         );
         // An item that opens with code keeps its marker on a row of its own.
-        assert_eq!(rendered_rows("- ```\n  x\n  ```", 40), ["•", "  │ x"]);
+        assert_eq!(rendered_rows("- ```\n  x\n  ```", 40), ["•", "    x"]);
         // A long code row wraps under the item, inside the width.
         assert_eq!(
             rendered_rows("- a\n  ```\n  0123456789\n  ```", 10),
-            ["• a", "  │ 012345", "  │ 6789"]
+            ["• a", "    012345", "    6789"]
         );
     }
 
@@ -2018,7 +2189,7 @@ mod tests {
         );
         assert_eq!(
             rendered_rows("```\nx\n\n```\ntexto", 12),
-            ["│ x", "│", "", "texto"]
+            ["  x", "", "", "texto"]
         );
     }
 
@@ -2047,12 +2218,28 @@ mod tests {
             rendered_rows("Antes de\ncomeçar:\n  - a", 40),
             ["Antes de começar:", "• a"]
         );
-        // Only a paragraph is a label: a heading keeps its gap.
-        assert_eq!(rendered_rows("## Seção\n- a", 40), ["Seção", "", "• a"]);
+        // A heading attaches directly to the list that immediately follows it.
+        assert_eq!(rendered_rows("## Seção\n- a", 40), ["Seção", "• a"]);
+        assert_eq!(rendered_rows("## Código\n```\nx\n```", 40), ["Código", "  x"]);
+        assert_eq!(rendered_rows("## Citação\n> nota", 40), ["Citação", "┆ nota"]);
+        assert_eq!(
+            rendered_rows("## Tabela\n| a | b |\n| - | - |\n| 1 | 2 |", 40),
+            ["Tabela", "a  b", "─  ─", "1  2"]
+        );
+        // Ansi16/None code blocks keep the solid rail fallback.
+        let mut rail_styles = styles();
+        rail_styles.show_code_rail = true;
+        assert_eq!(
+            render_markdown("```\nx\n```", 40, rail_styles)
+                .iter()
+                .map(|line| line_text(line).trim_end().to_owned())
+                .collect::<Vec<_>>(),
+            ["│ x"]
+        );
         // A paragraph that is not the block right before the list is not one.
         assert_eq!(
             rendered_rows("Texto\n\n```\nx\n```\n- a", 40),
-            ["Texto", "", "│ x", "", "• a"]
+            ["Texto", "", "  x", "", "• a"]
         );
     }
 
@@ -2219,5 +2406,125 @@ mod tests {
             );
         }
         assert_eq!(rows, vec!["a", "bb", "\u{17D8}"]);
+    }
+
+    #[test]
+    fn stable_prefix_obeys_commonmark_fence_indent_and_info_rules() {
+        use super::{append_projection, project_markdown, render_projected, stable_prefix_len};
+
+        let samples = [
+            // Four-space and tab-indented closers must not close an open fence.
+            "```rust\n    ```\n\nstill code\n",
+            "```rust\n\t```\n\nstill code\n",
+            "```rust\n   \t```\n\nstill code\n",
+            // Inline triple-backtick span must not open a fence.
+            "```inline```\n\nafter\n\ntail\n",
+            // Four-space and tab-indented lines must not open a fence.
+            "    ```rust\n\npara\n\nnext\n",
+            "\t```rust\n\npara\n\nnext\n",
+            // Three-space closing fence closes per CommonMark §4.5.
+            "```rust\ncode\n   ```\n\nafter\n",
+        ];
+
+        assert_eq!(stable_prefix_len(samples[0]), 0);
+        assert_eq!(stable_prefix_len(samples[1]), 0);
+        assert_eq!(stable_prefix_len(samples[2]), 0);
+        assert!(stable_prefix_len(samples[3]) > 0);
+        assert!(stable_prefix_len(samples[6]) > 0);
+
+        let width = 40;
+        for sample in samples {
+            for end in (0..=sample.len()).filter(|end| sample.is_char_boundary(*end)) {
+                let text = &sample[..end];
+                let split = stable_prefix_len(text);
+                let mut split_projection = project_markdown(&text[..split], width);
+                append_projection(
+                    &mut split_projection,
+                    project_markdown(&text[split..], width),
+                );
+                assert_eq!(
+                    render_projected(&split_projection, width, styles()),
+                    render_projected(&project_markdown(text, width), width, styles()),
+                    "sample={sample:?} prefix={end} split={split}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_list_stable_prefix_advances_across_blank_lines() {
+        let source = "1. one\n\n2. two\n\n3. three";
+        let split = super::stable_prefix_len(source);
+        assert!(
+            split > 0 && source[split..].starts_with("3. three"),
+            "unexpected split={split} tail={:?}",
+            &source[split..]
+        );
+        let prefix = super::project_markdown(&source[..split], 40);
+        let tail = super::project_markdown(&source[split..], 40);
+        let whole = super::project_markdown(source, 40);
+        let mut combined = prefix;
+        combined.extend(tail);
+        let texts = |lines: &[super::LogicalLine]| -> Vec<Vec<String>> {
+            lines
+                .iter()
+                .map(|line| line.pieces.iter().map(|piece| piece.text.clone()).collect())
+                .collect()
+        };
+        assert_eq!(texts(&combined), texts(&whole));
+    }
+
+    #[test]
+    fn prose_row_count_matches_ranges_and_count_prose_lines_matches_wrap() {
+        use super::{LineKind, LogicalLine, Modifier, Piece, Tone};
+        let samples = [
+            "",
+            "hello world",
+            "   leading   and   trailing   ",
+            "line one\nline two wraps carefully here\n",
+            "ação 日本語 👩‍💻 width\u{17D8}check",
+            "supercalifragilisticexpialidocious end",
+        ];
+        for sample in samples {
+            for width in [1u16, 2, 4, 8, 20, 80] {
+                let expected = super::sanitize_terminal_text_cow(sample)
+                    .split('\n')
+                    .map(|line| super::prose_line_ranges(line, width as usize).0.len())
+                    .sum::<usize>()
+                    .max(1);
+                assert_eq!(
+                    super::prose_row_count(sample, width),
+                    expected,
+                    "prose_row_count mismatch for width={width} sample={sample:?}"
+                );
+            }
+        }
+        let multi_piece = LogicalLine {
+            kind: LineKind::Text,
+            indent: 0,
+            hang: 0,
+            in_list: false,
+            pieces: vec![
+                Piece {
+                    text: "   lead ".into(),
+                    tone: Tone::Text,
+                    modifiers: Modifier::empty(),
+                },
+                Piece {
+                    text: "super".into(),
+                    tone: Tone::Text,
+                    modifiers: Modifier::BOLD,
+                },
+                Piece {
+                    text: "word 日本語 tail   ".into(),
+                    tone: Tone::Text,
+                    modifiers: Modifier::empty(),
+                },
+            ],
+        };
+        for width in [1usize, 3, 5, 8, 12, 40] {
+            // `wrapped_line_count` asserts exact parity with `wrap_pieces` in tests.
+            let _ = super::wrapped_line_count(&multi_piece, width);
+        }
     }
 }

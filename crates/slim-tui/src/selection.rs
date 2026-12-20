@@ -1,6 +1,6 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier};
 use unicode_width::UnicodeWidthStr;
 
 /// Inclusive screen cell. Mouse coordinates and ratatui cells share this space.
@@ -42,7 +42,7 @@ pub fn has_copyable_text(text: &str) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct TextSpan {
+pub(crate) struct TextSpan {
     y: u16,
     x0: u16,
     x1: u16,
@@ -59,22 +59,84 @@ pub(crate) struct PaintedSelection {
     pub valid: bool,
 }
 
+fn collect_span_cells(buffer: &Buffer, spans: &[TextSpan]) -> Vec<(u16, u16, String)> {
+    spans
+        .iter()
+        .flat_map(|span| {
+            (span.x0..=span.x1).map(move |x| (x, span.y, buffer[(x, span.y)].symbol().to_owned()))
+        })
+        .collect()
+}
+
+fn cells_match_buffer(buffer: &Buffer, spans: &[TextSpan], cells: &[(u16, u16, String)]) -> bool {
+    let mut index = 0usize;
+    for span in spans {
+        for x in span.x0..=span.x1 {
+            let Some((cx, cy, symbol)) = cells.get(index) else {
+                return false;
+            };
+            if *cx != x || *cy != span.y || symbol.as_str() != buffer[(x, span.y)].symbol() {
+                return false;
+            }
+            index += 1;
+        }
+    }
+    index == cells.len()
+}
+
+/// Validates and updates `slot` in place from a single `selected_spans` pass.
+/// Skips `extract_text_from_spans` and cell allocation when the painted cells
+/// have not changed. Returns `(valid, spans)` so highlighting reuses `spans`.
+pub(crate) fn sync_painted_selection(
+    buffer: &Buffer,
+    selection: ScreenSelection,
+    area: Rect,
+    slot: &mut Option<PaintedSelection>,
+    has_selection_text: bool,
+) -> (bool, Vec<TextSpan>) {
+    let spans = selected_spans(buffer, selection, area);
+    if let Some(previous) = slot.as_mut() {
+        if previous.selection == selection {
+            let matches = cells_match_buffer(buffer, &spans, &previous.cells);
+            let enforce = !previous.valid || has_selection_text;
+            let valid = if enforce {
+                previous.valid && matches
+            } else {
+                true
+            };
+            if !matches {
+                previous.cells = collect_span_cells(buffer, &spans);
+                previous.text = extract_text_from_spans(buffer, &spans);
+            }
+            previous.area = area;
+            previous.valid = valid;
+            return (valid, spans);
+        }
+    }
+    let cells = collect_span_cells(buffer, &spans);
+    let text = extract_text_from_spans(buffer, &spans);
+    *slot = Some(PaintedSelection {
+        selection,
+        area,
+        cells,
+        text,
+        valid: true,
+    });
+    (true, spans)
+}
+
+#[cfg(test)]
 pub(crate) fn capture_selection(
     buffer: &Buffer,
     selection: ScreenSelection,
     area: Rect,
 ) -> PaintedSelection {
-    let cells = selected_spans(buffer, selection, area)
-        .into_iter()
-        .flat_map(|span| {
-            (span.x0..=span.x1).map(move |x| (x, span.y, buffer[(x, span.y)].symbol().to_owned()))
-        })
-        .collect();
+    let spans = selected_spans(buffer, selection, area);
     PaintedSelection {
         selection,
         area,
-        cells,
-        text: extract_selected_text(buffer, selection, area),
+        cells: collect_span_cells(buffer, &spans),
+        text: extract_text_from_spans(buffer, &spans),
         valid: true,
     }
 }
@@ -243,9 +305,7 @@ fn append_span_text(buffer: &Buffer, span: TextSpan, output: &mut String) {
     output.truncate(trimmed_len);
 }
 
-/// Visible cell text in reading order, bounded to `area`.
-pub fn extract_selected_text(buffer: &Buffer, selection: ScreenSelection, area: Rect) -> String {
-    let spans = selected_spans(buffer, selection, area);
+fn extract_text_from_spans(buffer: &Buffer, spans: &[TextSpan]) -> String {
     let Some(first) = spans.first().copied() else {
         return String::new();
     };
@@ -264,6 +324,32 @@ pub fn extract_selected_text(buffer: &Buffer, selection: ScreenSelection, area: 
     output
 }
 
+/// Visible cell text in reading order, bounded to `area`.
+pub fn extract_selected_text(buffer: &Buffer, selection: ScreenSelection, area: Rect) -> String {
+    let spans = selected_spans(buffer, selection, area);
+    extract_text_from_spans(buffer, &spans)
+}
+
+/// Highlight precomputed textual spans without repeating selection projection.
+pub(crate) fn highlight_spans(buffer: &mut Buffer, spans: &[TextSpan], background: Color) {
+    let use_reversed = background == Color::Reset;
+    for &span in spans {
+        let mut x = span.x0;
+        loop {
+            let cell = &mut buffer[(x, span.y)];
+            if use_reversed {
+                cell.modifier.insert(Modifier::REVERSED);
+            } else {
+                cell.set_bg(background);
+            }
+            if x == span.x1 {
+                break;
+            }
+            x = x.saturating_add(1);
+        }
+    }
+}
+
 /// Highlight the same bounded textual spans returned by [`extract_selected_text`].
 pub fn highlight_selection(
     buffer: &mut Buffer,
@@ -271,16 +357,8 @@ pub fn highlight_selection(
     area: Rect,
     background: Color,
 ) {
-    for span in selected_spans(buffer, selection, area) {
-        let mut x = span.x0;
-        loop {
-            buffer[(x, span.y)].set_bg(background);
-            if x == span.x1 {
-                break;
-            }
-            x = x.saturating_add(1);
-        }
-    }
+    let spans = selected_spans(buffer, selection, area);
+    highlight_spans(buffer, &spans, background);
 }
 
 #[cfg(test)]
@@ -508,6 +586,67 @@ mod tests {
         assert_eq!(buffer[(5, 0)].bg, Color::Reset);
         for x in 0..12 {
             assert_eq!(buffer[(x, 1)].bg, Color::Reset);
+        }
+    }
+
+    #[test]
+    fn sync_painted_selection_reuses_valid_snapshot_and_highlights_same_cells() {
+        use super::{highlight_spans, sync_painted_selection};
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 2));
+        buffer.set_string(0, 0, "hello world", Style::default());
+        let selection = ScreenSelection {
+            anchor: ScreenPos::new(0, 0),
+            head: ScreenPos::new(4, 0),
+        };
+        let mut slot = None;
+        let (valid, spans) =
+            sync_painted_selection(&buffer, selection, whole_buffer(), &mut slot, false);
+        assert!(valid);
+        assert_eq!(slot.as_ref().unwrap().text, "hello");
+
+        let mut expected = buffer.clone();
+        highlight_selection(&mut expected, selection, whole_buffer(), Color::Blue);
+        highlight_spans(&mut buffer, &spans, Color::Blue);
+        assert_eq!(buffer, expected);
+
+        let (still_valid, _) =
+            sync_painted_selection(&buffer, selection, whole_buffer(), &mut slot, true);
+        assert!(still_valid);
+        assert_eq!(slot.as_ref().unwrap().text, "hello");
+
+        buffer.set_string(0, 0, "HELLO world", Style::default());
+        let (after_mutation, _) =
+            sync_painted_selection(&buffer, selection, whole_buffer(), &mut slot, true);
+        assert!(!after_mutation);
+        assert!(!slot.as_ref().unwrap().valid);
+    }
+
+    #[test]
+    fn highlight_spans_reverses_cells_when_background_is_reset() {
+        use super::{highlight_spans, TextSpan};
+        use ratatui::style::Modifier;
+
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 8, 1));
+        buffer.set_string(0, 0, "abcdef", Style::default());
+        let spans = [TextSpan {
+            y: 0,
+            x0: 1,
+            x1: 3,
+        }];
+        highlight_spans(&mut buffer, &spans, Color::Reset);
+        assert!(!buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
+        for x in 1..=3 {
+            assert!(buffer[(x, 0)].modifier.contains(Modifier::REVERSED));
+            assert_eq!(buffer[(x, 0)].bg, Color::Reset);
+        }
+        assert!(!buffer[(4, 0)].modifier.contains(Modifier::REVERSED));
+
+        let mut colored = Buffer::empty(Rect::new(0, 0, 8, 1));
+        colored.set_string(0, 0, "abcdef", Style::default());
+        highlight_spans(&mut colored, &spans, Color::Blue);
+        for x in 1..=3 {
+            assert_eq!(colored[(x, 0)].bg, Color::Blue);
+            assert!(!colored[(x, 0)].modifier.contains(Modifier::REVERSED));
         }
     }
 }

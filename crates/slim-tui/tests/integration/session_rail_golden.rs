@@ -15,7 +15,6 @@ use slim_tui::render::WrapCache;
 use slim_tui::runtime::render_frame;
 use slim_tui::theme::{Capabilities, ColorDepth};
 
-const TEXT: Color = Color::Rgb(0xE8, 0xE5, 0xDB);
 const MUTED: Color = Color::Rgb(0x99, 0x97, 0x8E);
 const SECONDARY: Color = Color::Rgb(0xBC, 0xB9, 0xAF);
 
@@ -126,12 +125,12 @@ fn the_home_reads_as_a_tilde_and_the_project_folder_is_the_one_in_text_tone() {
     // Who the session is talking to reads in the footer, beside the model:
     // the rail ends at the path.
     assert!(row.line().ends_with(r"~\Projects\Slim"), "{}", row.line());
-    // The brand a step above the quiet path, the folder in the text tone.
-    assert_eq!(row.fg("SLIM"), SECONDARY);
+    // Brand is muted, folder and title use secondary to keep the top rail calm.
+    assert_eq!(row.fg("SLIM"), MUTED);
     assert_eq!(row.fg("~"), MUTED);
     assert_eq!(row.fg("Projects"), MUTED);
     assert_eq!(row.fg(r"\Slim"), MUTED, "the separator stays quiet");
-    assert_eq!(row.fg("Slim"), TEXT);
+    assert_eq!(row.fg("Slim"), SECONDARY);
     // Lower-case spelling of the same home is the same directory.
     let lower = format!(r"{}\Projects\Slim", home.to_lowercase());
     assert!(rail(&state(&lower, None), 100, ColorDepth::TrueColor)
@@ -149,9 +148,9 @@ fn the_home_reads_as_a_tilde_and_the_project_folder_is_the_one_in_text_tone() {
         "{}",
         row.line()
     );
-    assert_eq!(row.fg("Corrigir"), TEXT);
+    assert_eq!(row.fg("Corrigir"), SECONDARY);
     assert_eq!(row.fg("Projects"), MUTED);
-    assert_eq!(row.fg("Slim"), TEXT);
+    assert_eq!(row.fg("Slim"), SECONDARY);
 }
 
 #[test]
@@ -164,7 +163,7 @@ fn a_path_outside_the_home_is_shown_as_it_is_with_the_same_emphasis() {
     );
     assert_eq!(row.fg("Work"), MUTED);
     assert_eq!(row.fg(r"\Slim"), MUTED);
-    assert_eq!(row.fg("Slim"), TEXT);
+    assert_eq!(row.fg("Slim"), SECONDARY);
 }
 
 #[test]
@@ -180,7 +179,7 @@ fn a_short_rail_drops_the_parent_and_keeps_the_folder() {
     assert!(row.line().contains(" · …\\"), "{}", row.text);
     assert!(row.line().ends_with("Slim"), "{}", row.text);
     assert!(unicode_width::UnicodeWidthStr::width(row.text.as_str()) <= 80);
-    assert_eq!(row.fg(r"Slim"), TEXT);
+    assert_eq!(row.fg(r"Slim"), SECONDARY);
     assert_eq!(row.fg("…"), MUTED);
 }
 

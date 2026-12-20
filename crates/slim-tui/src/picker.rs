@@ -3,7 +3,7 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-pub(crate) const PICKER_NOMINAL_CAPACITY: usize = 14;
+pub(crate) const PICKER_NOMINAL_CAPACITY: usize = 10;
 
 pub fn move_selection(selected: usize, total: usize, delta: isize) -> usize {
     if total == 0 {

@@ -120,6 +120,15 @@ impl<F: HostedChatFlavor> ProviderAdapter for HostedChatAdapter<F> {
         })
     }
 
+    fn fork_conversation_for_context(&self) -> Option<Self> {
+        Some(Self {
+            inner: self.inner.fork_conversation_for_context()?,
+            model_id: self.model_id.clone(),
+            accepts_images: self.accepts_images,
+            flavor: PhantomData,
+        })
+    }
+
     fn model(&self) -> &str {
         &self.model_id
     }
@@ -128,13 +137,7 @@ impl<F: HostedChatFlavor> ProviderAdapter for HostedChatAdapter<F> {
         self.accepts_images
     }
 
-    fn capabilities(&self) -> ProviderCapabilities {
-        self.inner.capabilities()
-    }
-
-    fn closing_tool_choice(&self) -> Option<Value> {
-        self.inner.closing_tool_choice()
-    }
+    super::wire::delegate_wire_adapter!(inner);
 
     fn compaction_low_effort(&self) -> Option<&'static str> {
         super::gateway_reasoning_levels(F::KIND, &self.model_id)
@@ -169,28 +172,8 @@ impl<F: HostedChatFlavor> ProviderAdapter for HostedChatAdapter<F> {
         Some(F::FAST_COMPACTION_MODEL)
     }
 
-    fn materialize_prompt_cache_intent(&self, body: &mut Value) {
-        self.inner.materialize_prompt_cache_intent(body);
-    }
-
-    fn response_cache_scope_id(&self) -> Option<u64> {
-        self.inner.response_cache_scope_id()
-    }
-
-    fn reasoning_scope_fingerprint(&self) -> u64 {
-        self.inner.reasoning_scope_fingerprint()
-    }
-
-    fn system_prompt_for_budget(&self) -> Option<&str> {
-        self.inner.system_prompt_for_budget()
-    }
-
     fn request_envelope_upper_bound_chars(&self) -> Option<u64> {
         self.inner.request_envelope_upper_bound_chars()
-    }
-
-    fn sensitive_values(&self) -> Vec<String> {
-        self.inner.sensitive_values()
     }
 
     fn build_request(&self, prompt: &str) -> super::HttpRequest {
@@ -227,13 +210,5 @@ impl<F: HostedChatFlavor> ProviderAdapter for HostedChatAdapter<F> {
         self.inner
             .prepare_compaction_request_checked(messages)
             .map(|prepared| self.routed(prepared))
-    }
-
-    fn parse_event(&self, value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
-        self.inner.parse_event(value)
-    }
-
-    fn parse_hot_event(&self, payload: &str) -> Option<Vec<ProviderEvent>> {
-        self.inner.parse_hot_event(payload)
     }
 }

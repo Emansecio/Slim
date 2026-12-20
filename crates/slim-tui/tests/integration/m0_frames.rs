@@ -51,7 +51,7 @@ fn fake_session_materializes_deterministic_frame_without_io() {
             "world",
             "activity: Respondendo",
             "composer: ",
-            "Read-only",
+            "",
             "desconectado · /login",
         ]
     );
@@ -122,10 +122,9 @@ fn signed_out_login_progress_and_success_are_projected_without_history_leaks() {
     let lines = ViewModel::derive(&state).lines;
     let footer = &lines[lines.len().saturating_sub(2)..];
     assert!(footer.iter().all(|line| !line.contains("desconectado")));
-    assert!(footer.first().is_some_and(|line| line.starts_with("Auto")));
     assert!(footer
-        .iter()
-        .any(|line| line.contains("GPT-5.6 Sol (high)")));
+        .first()
+        .is_some_and(|line| !line.starts_with("Auto") && line.contains("GPT-5.6 Sol (high)")));
     assert!(footer
         .last()
         .is_some_and(|line| line.contains("/ comandos")));

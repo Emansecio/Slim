@@ -83,6 +83,12 @@ pub(crate) fn normalized_cacheable_validation(
     normalize_validation(command, args).map(|v| v.key)
 }
 
+fn has_script_quoting_or_glob(command: &str) -> bool {
+    command
+        .bytes()
+        .any(|b| matches!(b, b'\'' | b'"' | b'\\' | b'*' | b'?' | b'[' | b']' | b'~'))
+}
+
 fn normalize_validation(command: &str, args: Option<&[String]>) -> Option<NormalizedValidation> {
     let (mode_tag, tokens): (&str, Vec<&str>) = match args {
         Some(list) => {
@@ -91,9 +97,16 @@ fn normalize_validation(command: &str, args: Option<&[String]>) -> Option<Normal
             for a in list {
                 v.push(a.as_str());
             }
-            ("args", v)
+            ("", v)
         }
-        None => ("script", split_command_tokens(command)?),
+        None => {
+            let tag = if has_script_quoting_or_glob(command) {
+                "script"
+            } else {
+                ""
+            };
+            (tag, split_command_tokens(command)?)
+        }
     };
     normalized_cacheable_validation_tokens(mode_tag, tokens)
 }
@@ -108,9 +121,16 @@ pub(crate) fn normalized_cacheable_validation_strs(
             let mut v = Vec::with_capacity(1 + list.len());
             v.push(command);
             v.extend_from_slice(list);
-            ("args", v)
+            ("", v)
         }
-        None => ("script", split_command_tokens(command)?),
+        None => {
+            let tag = if has_script_quoting_or_glob(command) {
+                "script"
+            } else {
+                ""
+            };
+            (tag, split_command_tokens(command)?)
+        }
     };
     normalized_cacheable_validation_tokens(mode_tag, tokens).map(|v| v.key)
 }
@@ -190,9 +210,14 @@ fn normalized_cacheable_validation_tokens(
     }
     let display = tokens.join(" ");
     let mut key = String::with_capacity(mode_tag.len() + display.len() + tokens.len() + 2);
-    key.push_str(mode_tag);
-    for tok in &tokens {
+    if !mode_tag.is_empty() {
+        key.push_str(mode_tag);
         key.push('\0');
+    }
+    for (i, tok) in tokens.iter().enumerate() {
+        if i > 0 {
+            key.push('\0');
+        }
         key.push_str(tok);
     }
     Some(NormalizedValidation { display, key })
@@ -547,6 +572,32 @@ mod tests {
         )
         .unwrap();
         assert_ne!(s1, a1);
+
+        // Equivalent unquoted argv must share the exact same key across script and args.
+        let eq_script = normalized_cacheable_validation("cargo test -p slim-core", None).unwrap();
+        let eq_args = normalized_cacheable_validation(
+            "cargo",
+            Some(&["test".into(), "-p".into(), "slim-core".into()]),
+        )
+        .unwrap();
+        assert_eq!(eq_script, eq_args);
+        assert_eq!(
+            normalized_cacheable_validation_strs(
+                "cargo",
+                Some(&["test", "-p", "slim-core"]),
+            )
+            .unwrap(),
+            eq_script
+        );
+
+        // Quoted script stays distinct from literal argv token.
+        let q_script = normalized_cacheable_validation("cargo test 'foo'", None).unwrap();
+        let q_args = normalized_cacheable_validation(
+            "cargo",
+            Some(&["test".into(), "'foo'".into()]),
+        )
+        .unwrap();
+        assert_ne!(q_script, q_args);
     }
 
     #[test]

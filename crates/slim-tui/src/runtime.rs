@@ -43,10 +43,10 @@ use crate::runtime_wait::{
 };
 use crate::theme::{
     detect_capabilities_fast, glyph, mix_rgb, resolve_os_reduced_motion, resolve_theme,
-    to_terminal_color, Capabilities, ColorDepth, MENU_FOCUS_FLASH_BG, MENU_SELECTION_BG,
+    to_terminal_color, Capabilities, ColorDepth, MENU_SELECTION_BG,
 };
 
-const MENU_FOCUS_FLASH_MS: u64 = 166;
+const MENU_FOCUS_FLASH_MS: u64 = 150;
 use crate::view_model::{
     activity_elapsed, activity_label, activity_phase_label, assistant_label, budget_label,
     budget_near_limit, completed_tool_phrase, display_cwd, format_context, is_trivial_cwd,
@@ -183,11 +183,9 @@ fn run_loop(
     let mut render_cache = WrapCache::default();
     let mut paste_decoder = PasteStreamDecoder::default();
     let mut coalescer = EventCoalescer::new(1024, Duration::from_millis(16));
-    let mut visible_stream_started = false;
+    let mut visible_stream = VisibleStreamState::default();
+    let mut pending_urgent_draw = false;
     let mut last_draw_at: Option<Instant> = None;
-    // A drag-resize delivers a size per pixel step; the transcript is measured
-    // and wrapped once, at the size that holds.
-    let mut resize_settles_at: Option<Duration> = None;
     let (clipboard_tx, clipboard_rx) = std::sync::mpsc::channel::<ClipboardOutcome>();
     let mut control_prefetched = Vec::new();
     let mut stream_prefetched = Vec::new();
@@ -196,6 +194,7 @@ fn run_loop(
     // call on Windows.
     let mut size = backend.terminal().size()?;
     loop {
+        let mut urgent_draw = pending_urgent_draw;
         let clock = runtime_clock(started.elapsed());
         let effects = queue.reduce(&mut state, Action::SyncClock(clock))?;
         run_effects(channels, &clipboard_tx, effects)?;
@@ -231,6 +230,7 @@ fn run_loop(
             let effects = queue.reduce(&mut state, action)?;
             run_effects(channels, &clipboard_tx, effects)?;
             dirty = true;
+            urgent_draw = true;
         }
 
         let (control_events, control_drain) = if control_closed {
@@ -257,12 +257,12 @@ fn run_loop(
         let data_barrier = control_requires_data_barrier(&control_events);
         let mut stream_events = Some(stream_events);
         if data_barrier {
-            reduce_stream_events(
+            urgent_draw |= reduce_stream_events(
                 &mut queue,
                 channels,
                 &mut state,
                 &mut coalescer,
-                &mut visible_stream_started,
+                &mut visible_stream,
                 &mut dirty,
                 &clipboard_tx,
                 stream_events.take().expect("stream batch"),
@@ -276,8 +276,11 @@ fn run_loop(
                 dirty = true;
             }
         }
+        if !control_events.is_empty() {
+            urgent_draw = true;
+        }
         for event in control_events {
-            update_visible_stream_state(&event, &mut visible_stream_started);
+            update_visible_stream_state(&event, &mut visible_stream);
             let effects = queue.reduce(&mut state, Action::UiEventReceived(event))?;
             run_effects(channels, &clipboard_tx, effects)?;
             dirty = true;
@@ -287,12 +290,12 @@ fn run_loop(
         if let Some(stream_events) = stream_events {
             let leading_edge_ready =
                 last_draw_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(16));
-            reduce_stream_events(
+            urgent_draw |= reduce_stream_events(
                 &mut queue,
                 channels,
                 &mut state,
                 &mut coalescer,
-                &mut visible_stream_started,
+                &mut visible_stream,
                 &mut dirty,
                 &clipboard_tx,
                 stream_events,
@@ -313,11 +316,10 @@ fn run_loop(
         if state.shutdown {
             return Ok(());
         }
-        if resize_settles_at.is_some_and(|at| started.elapsed() >= at) {
-            resize_settles_at = None;
-        }
         let mut frame_layout: Option<(crate::layout::LayoutRegions, bool)> = None;
-        if dirty && resize_settles_at.is_none() {
+        let resize_frame_budget_ready = last_draw_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(16));
+        if dirty && (urgent_draw || resize_frame_budget_ready) {
             if let Some(accessible) =
                 approval_content_accessible(&state, (size.width, size.height), &mut render_cache)
             {
@@ -329,16 +331,16 @@ fn run_loop(
             }
             // Extract from the painted frame. After Terminal::draw swaps
             // buffers, current_buffer_mut is the reset back buffer.
-            let (selection_text, regions, motion_visible) =
+            let (regions, motion_visible) =
                 draw_state(backend, &mut state, capabilities, &mut render_cache)?;
             last_draw_at = Some(Instant::now());
-            state.selection_text = selection_text;
             frame_layout = Some((regions, motion_visible));
             // Event-driven draws already paint the current animation/status
             // clock. Do not immediately request the same frame via a deadline.
             last_motion_frame = state.clock.frame;
             last_status_second = state.clock.elapsed_ms / 1_000;
             dirty = false;
+            pending_urgent_draw = false;
         }
         if control_closed && stream_closed {
             return Ok(());
@@ -372,9 +374,7 @@ fn run_loop(
             capabilities,
             &mut render_cache,
         );
-        let next_welcome_deadline_ms = welcome_motion(&state, capabilities, &regions)
-            .then(|| next_welcome_sweep_ms(runtime_clock(elapsed).elapsed_ms))
-            .flatten();
+        let next_welcome_deadline_ms: Option<u64> = None;
         let next_expiry_ms = [
             next_toast_deadline_ms,
             next_transition_deadline_ms,
@@ -394,7 +394,7 @@ fn run_loop(
         let deadline = [
             visual_deadline,
             coalescer.time_until_flush(),
-            resize_settles_at.map(|at| at.saturating_sub(elapsed)),
+            frame_budget_deadline(dirty, last_draw_at, Instant::now()),
         ]
         .into_iter()
         .flatten()
@@ -428,19 +428,62 @@ fn run_loop(
                 // which would otherwise strand input until the next OS signal.
                 let mut handled = 0usize;
                 let mut input_pending = false;
+                let mut pending_resize = false;
+                let mut pending_wheel = PendingWheel::default();
                 while let Some(event) = input.next()? {
                     input_pending = input.pending()?;
                     if let Event::Resize(width, height) = event {
                         size = ratatui::layout::Size { width, height };
-                        resize_settles_at = Some(started.elapsed() + RESIZE_SETTLE);
+                        pending_resize = true;
+                        handled += 1;
+                        if handled >= 64 || !input_pending {
+                            break;
+                        }
+                        continue;
+                    }
+                    if let Event::Mouse(mouse) = event {
+                        let step = match mouse.kind {
+                            crossterm::event::MouseEventKind::ScrollUp => Some(-1),
+                            crossterm::event::MouseEventKind::ScrollDown => Some(1),
+                            _ => None,
+                        };
+                        if let Some(step) = step {
+                            if let Some(flushed) = pending_wheel.push(mouse, step) {
+                                flush_pending_wheel(
+                                    flushed,
+                                    &mut queue,
+                                    channels,
+                                    &clipboard_tx,
+                                    &mut state,
+                                    (size.width, size.height),
+                                    &mut render_cache,
+                                    &mut dirty,
+                                )?;
+                            }
+                            handled += 1;
+                            if handled >= 64 || !input_pending {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    if !pending_wheel.is_empty() {
+                        flush_pending_wheel(
+                            pending_wheel.take(),
+                            &mut queue,
+                            channels,
+                            &clipboard_tx,
+                            &mut state,
+                            (size.width, size.height),
+                            &mut render_cache,
+                            &mut dirty,
+                        )?;
                     }
                     // Input is drained in batches. A drag and copy can arrive
                     // before the next normal draw, so materialize the latest
                     // bounded selection before the reducer consumes its text.
                     if dirty && state.selection.is_some() && is_selection_copy_event(&event) {
-                        let (selection_text, _, _) =
-                            draw_state(backend, &mut state, capabilities, &mut render_cache)?;
-                        state.selection_text = selection_text;
+                        draw_state(backend, &mut state, capabilities, &mut render_cache)?;
                         last_motion_frame = state.clock.frame;
                         last_status_second = state.clock.elapsed_ms / 1_000;
                         dirty = false;
@@ -463,12 +506,37 @@ fn run_loop(
                             let effects = queue.reduce(&mut state, action)?;
                             run_effects(channels, &clipboard_tx, effects)?;
                             dirty = true;
+                            pending_urgent_draw = true;
                         }
                     }
                     handled += 1;
                     if handled >= 64 || !input_pending {
                         break;
                     }
+                }
+                if pending_resize {
+                    if let Some(action) = terminal_action(
+                        Event::Resize(size.width, size.height),
+                        &state,
+                        (size.width, size.height),
+                        &mut render_cache,
+                    ) {
+                        let effects = queue.reduce(&mut state, action)?;
+                        run_effects(channels, &clipboard_tx, effects)?;
+                        dirty = true;
+                    }
+                }
+                if !pending_wheel.is_empty() {
+                    flush_pending_wheel(
+                        pending_wheel.take(),
+                        &mut queue,
+                        channels,
+                        &clipboard_tx,
+                        &mut state,
+                        (size.width, size.height),
+                        &mut render_cache,
+                        &mut dirty,
+                    )?;
                 }
                 // Queue exhausted: a held marker prefix was literal input and
                 // the burst heuristic resets for the next drain.
@@ -486,6 +554,7 @@ fn run_loop(
                             let effects = queue.reduce(&mut state, action)?;
                             run_effects(channels, &clipboard_tx, effects)?;
                             dirty = true;
+                            pending_urgent_draw = true;
                         }
                     }
                 }
@@ -533,7 +602,87 @@ fn implies_terminal_focus(decoded: &DecodedEvent) -> bool {
 
 /// How long after the last resize event the frame waits before measuring
 /// the transcript at the new size.
-const RESIZE_SETTLE: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PendingWheel {
+    column: u16,
+    row: u16,
+    modifiers: KeyModifiers,
+    delta: i32,
+}
+
+impl Default for PendingWheel {
+    fn default() -> Self {
+        Self {
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+            delta: 0,
+        }
+    }
+}
+
+impl PendingWheel {
+    fn push(&mut self, mouse: MouseEvent, step: i32) -> Option<Self> {
+        let flush = self.delta != 0
+            && (self.column != mouse.column
+                || self.row != mouse.row
+                || self.modifiers != mouse.modifiers
+                || self.delta.signum() != step.signum());
+        let previous = flush.then(|| self.take());
+        self.column = mouse.column;
+        self.row = mouse.row;
+        self.modifiers = mouse.modifiers;
+        self.delta = self.delta.saturating_add(step);
+        previous
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.delta == 0
+    }
+
+    fn events(self) -> impl Iterator<Item = Event> {
+        let kind = if self.delta < 0 {
+            MouseEventKind::ScrollUp
+        } else {
+            MouseEventKind::ScrollDown
+        };
+        let steps = self.delta.unsigned_abs().min(6) as usize;
+        (0..steps).map(move |_| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: self.column,
+                row: self.row,
+                modifiers: self.modifiers,
+            })
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_pending_wheel(
+    pending: PendingWheel,
+    queue: &mut crate::prompt_queue::PersistentQueue,
+    channels: &UiChannels,
+    clipboard_tx: &std::sync::mpsc::Sender<ClipboardOutcome>,
+    state: &mut AppState,
+    size: (u16, u16),
+    render_cache: &mut WrapCache,
+    dirty: &mut bool,
+) -> io::Result<()> {
+    for synthetic in pending.events() {
+        if let Some(action) = terminal_action(synthetic, state, size, render_cache) {
+            let effects = queue.reduce(state, action)?;
+            run_effects(channels, clipboard_tx, effects)?;
+            *dirty = true;
+        }
+    }
+    Ok(())
+}
 
 fn control_requires_data_barrier(events: &[crate::api::UiEvent]) -> bool {
     events.iter().any(|event| {
@@ -541,22 +690,51 @@ fn control_requires_data_barrier(events: &[crate::api::UiEvent]) -> bool {
             || matches!(
                 event,
                 crate::api::UiEvent::RunCancelled { .. }
-                    | crate::api::UiEvent::SessionSnapshot { .. }
+                    | crate::api::UiEvent::PromptPreparationCancelled { .. }
+                    | crate::api::UiEvent::PromptPreparationFailed { .. }
+                    | crate::api::UiEvent::PromptPreparationHandled { .. }
             )
     })
 }
 
-fn update_visible_stream_state(event: &crate::api::UiEvent, visible_stream_started: &mut bool) {
-    if matches!(
-        event,
+#[derive(Clone, Copy, Debug, Default)]
+struct VisibleStreamState {
+    thinking: bool,
+    assistant: bool,
+}
+
+fn frame_budget_deadline(
+    dirty: bool,
+    last_draw_at: Option<Instant>,
+    now: Instant,
+) -> Option<Duration> {
+    if !dirty {
+        return None;
+    }
+    let Some(at) = last_draw_at else {
+        return Some(Duration::ZERO);
+    };
+    Some(Duration::from_millis(16).saturating_sub(now.saturating_duration_since(at)))
+}
+
+fn update_visible_stream_state(
+    event: &crate::api::UiEvent,
+    visible_stream: &mut VisibleStreamState,
+) {
+    match event {
+        crate::api::UiEvent::ThinkingEnded => {
+            visible_stream.thinking = false;
+        }
         crate::api::UiEvent::RunStarted { .. }
-            | crate::api::UiEvent::AssistantEnded
-            | crate::api::UiEvent::RunCompleted { .. }
-            | crate::api::UiEvent::RunStopped { .. }
-            | crate::api::UiEvent::RunCancelled { .. }
-            | crate::api::UiEvent::RunFailed { .. }
-    ) {
-        *visible_stream_started = false;
+        | crate::api::UiEvent::PromptRunStarted { .. }
+        | crate::api::UiEvent::AssistantEnded
+        | crate::api::UiEvent::RunCompleted { .. }
+        | crate::api::UiEvent::RunStopped { .. }
+        | crate::api::UiEvent::RunCancelled { .. }
+        | crate::api::UiEvent::RunFailed { .. } => {
+            *visible_stream = VisibleStreamState::default();
+        }
+        _ => {}
     }
 }
 
@@ -582,31 +760,40 @@ fn reduce_stream_events(
     channels: &UiChannels,
     state: &mut AppState,
     coalescer: &mut EventCoalescer,
-    visible_stream_started: &mut bool,
+    visible_stream: &mut VisibleStreamState,
     dirty: &mut bool,
     clipboard_tx: &std::sync::mpsc::Sender<ClipboardOutcome>,
     events: Vec<crate::api::UiEvent>,
     force_flush: bool,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let mut flush_after = force_flush;
+    let mut urgent_visual = false;
     for event in events {
-        update_visible_stream_state(&event, visible_stream_started);
+        update_visible_stream_state(&event, visible_stream);
         if event_requires_immediate_flush(&event) {
             flush_after = true;
+            urgent_visual = true;
         }
-        let first_visible = !*visible_stream_started
-            && matches!(
-                &event,
-                crate::api::UiEvent::AssistantDelta { .. }
-                    | crate::api::UiEvent::ThinkingDelta { .. }
-            );
+        let first_visible = match &event {
+            crate::api::UiEvent::ThinkingDelta { .. } if !visible_stream.thinking => {
+                visible_stream.thinking = true;
+                true
+            }
+            crate::api::UiEvent::AssistantDelta { .. } if !visible_stream.assistant => {
+                visible_stream.assistant = true;
+                true
+            }
+            _ => false,
+        };
+        if first_visible {
+            urgent_visual = true;
+        }
         for ready in coalescer.push_data(event) {
             let effects = queue.reduce(state, Action::UiEventReceived(ready))?;
             run_effects(channels, clipboard_tx, effects)?;
             *dirty = true;
         }
         if first_visible {
-            *visible_stream_started = true;
             for ready in coalescer.flush() {
                 let effects = queue.reduce(state, Action::UiEventReceived(ready))?;
                 run_effects(channels, clipboard_tx, effects)?;
@@ -621,7 +808,7 @@ fn reduce_stream_events(
             *dirty = true;
         }
     }
-    Ok(())
+    Ok(urgent_visual)
 }
 
 /// Executes one action's effects. Clipboard IO is dispatched to a worker
@@ -665,13 +852,23 @@ fn send(commands: &std::sync::mpsc::Sender<UiCommand>, command: UiCommand) -> io
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "TUI runtime disconnected"))
 }
 
-/// Dialogs are boxes over the transcript, so they recede what is behind them.
-/// A picker owns the whole terminal and has nothing to dim.
-fn dimmed_modal_open(state: &AppState) -> bool {
-    state.login_overlay.is_some()
-        || state.mcp_overlay.is_some()
+fn any_sheet_open(state: &AppState) -> bool {
+    state.model_overlay.is_some()
+        || state.session_picker.is_some()
+        || state.effort_overlay.is_some()
+        || state.login_overlay.is_some()
         || state.jobs_overlay.is_some()
-        || state.job_exit_confirm.is_some()
+        || state.mcp_overlay.is_some()
+        || state.palette_query.is_some()
+        || state.slash_suggestions.is_some()
+        || state.mention_suggestions.is_some()
+}
+
+/// Only destructive exit/switch confirmations dim the transcript behind them.
+/// Pickers and non-destructive sheets (`/login`, `/jobs`, `/mcp`) keep the
+/// conversation visible above at full contrast, matching Pi.
+fn dimmed_modal_open(state: &AppState) -> bool {
+    state.job_exit_confirm.is_some()
 }
 
 /// A modal surface owns the screen: nothing behind it takes the mouse, the
@@ -706,7 +903,7 @@ fn activity_rows(state: &AppState, regions: &crate::layout::LayoutRegions) -> u1
 fn status_clock_visible(state: &AppState, activity_rows: u16) -> bool {
     (state.jobs_overlay.is_some() && state.running_jobs() > 0)
         || (state.working && state.todo_dock_open && !state.todo_items.is_empty())
-        || (!blocking_modal_open(state)
+        || (!dimmed_modal_open(state)
             && (activity_rows > 0 || state.working || state.retry.is_some()))
 }
 
@@ -779,19 +976,33 @@ pub fn terminal_action(
                         return Some(Action::ToggleBlock(anchor.block_id));
                     }
                 }
+                if key.modifiers == KeyModifiers::NONE
+                    && ((key.code == KeyCode::Up
+                        && state.composer.is_multiline()
+                        && !state.composer.cursor_on_first_line())
+                        || (key.code == KeyCode::Down
+                            && state.composer.is_multiline()
+                            && !state.composer.cursor_on_last_line()))
+                {
+                    return Some(Action::Key(key));
+                }
                 let intent = match key.code {
                     KeyCode::Up => Some(ScrollIntent::Up),
                     KeyCode::Down => Some(ScrollIntent::Down),
                     KeyCode::PageUp => Some(ScrollIntent::PageUp),
                     KeyCode::PageDown => Some(ScrollIntent::PageDown),
-                    // Home/End edit the cursor while typing at the live edge,
-                    // but navigate while pinned: a pinned view is an explicit
-                    // reading position, and the footer promises `End latest`.
-                    // The draft is preserved; only the viewport moves.
-                    KeyCode::Home if state.composer.is_empty() || state.scroll.is_pinned() => {
+                    // Home/End edit the cursor whenever a draft is present;
+                    // Ctrl+Home / Ctrl+End always jump the transcript.
+                    KeyCode::Home
+                        if state.composer.is_empty()
+                            || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
                         Some(ScrollIntent::Top)
                     }
-                    KeyCode::End if state.composer.is_empty() || state.scroll.is_pinned() => {
+                    KeyCode::End
+                        if state.composer.is_empty()
+                            || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
                         Some(ScrollIntent::LiveEdge)
                     }
                     _ => None,
@@ -960,6 +1171,7 @@ fn selection_area(state: &AppState, cache: &WrapCache) -> Option<ratatui::layout
         .map(|current| area.intersection(*current))
 }
 
+#[cfg(test)]
 fn extract_visible_selection(state: &AppState, cache: &WrapCache) -> String {
     cache
         .painted_selection
@@ -969,31 +1181,50 @@ fn extract_visible_selection(state: &AppState, cache: &WrapCache) -> String {
         .unwrap_or_default()
 }
 
-fn validate_painted_selection(
+fn sync_visible_selection_text(state: &mut AppState, cache: &WrapCache) {
+    let next = cache
+        .painted_selection
+        .as_ref()
+        .filter(|snapshot| snapshot.valid && Some(snapshot.selection) == state.selection)
+        .map_or("", |snapshot| snapshot.text.as_str());
+    if state.selection_text != next {
+        state.selection_text.clear();
+        state.selection_text.push_str(next);
+    }
+}
+
+fn validate_painted_selection_spans(
     frame: &mut ratatui::Frame,
     state: &AppState,
     cache: &mut WrapCache,
-) -> bool {
+) -> Option<Vec<crate::selection::TextSpan>> {
     let Some(selection) = state.selection else {
         cache.painted_selection = None;
-        return false;
+        return None;
     };
     let Some(area) = selection_area(state, cache) else {
         if let Some(snapshot) = &mut cache.painted_selection {
             snapshot.valid = false;
         }
-        return false;
+        return None;
     };
-    let mut current = crate::selection::capture_selection(frame.buffer_mut(), selection, area);
-    if let Some(previous) = &cache.painted_selection {
-        if previous.selection == selection && (!previous.valid || !state.selection_text.is_empty())
-        {
-            current.valid = previous.valid && previous.cells == current.cells;
-        }
-    }
-    let valid = current.valid;
-    cache.painted_selection = Some(current);
-    valid
+    let (valid, spans) = crate::selection::sync_painted_selection(
+        frame.buffer_mut(),
+        selection,
+        area,
+        &mut cache.painted_selection,
+        !state.selection_text.is_empty(),
+    );
+    valid.then_some(spans)
+}
+
+#[cfg(test)]
+fn validate_painted_selection(
+    frame: &mut ratatui::Frame,
+    state: &AppState,
+    cache: &mut WrapCache,
+) -> bool {
+    validate_painted_selection_spans(frame, state, cache).is_some()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1003,7 +1234,7 @@ struct WorkspaceRegions {
 }
 
 fn inspector_has_keyboard_focus(state: &AppState) -> bool {
-    state.inspector.active.is_some() && !mouse_navigation_captured(state)
+    state.inspector.active.is_some() && state.inspector.focused && !mouse_navigation_captured(state)
 }
 
 fn inspector_scroll_intent(key: crossterm::event::KeyEvent) -> Option<ScrollIntent> {
@@ -1297,219 +1528,8 @@ pub fn measure_scrollback(
     index.metrics(&state.scroll.mode, viewport)
 }
 
-/// A light that rises from a resting shade to a peak. Truecolor terminals get
-/// every shade in between, so the light slides; other depths step through
-/// four shades, the upper ones carried by weight where shades blur together.
-#[derive(Clone, Copy)]
-struct Ramp {
-    steps: [Style; 4],
-    /// Resting and peak RGB, only where any shade between them can be shown.
-    ends: Option<[Rgb; 2]>,
-}
 
-type Rgb = (u8, u8, u8);
-
-impl Ramp {
-    /// The style at `strength`, from 0.0 (resting) to 1.0 (peak).
-    fn at(&self, strength: f32) -> Style {
-        let strength = strength.clamp(0.0, 1.0);
-        match self.ends {
-            Some([from, peak]) => {
-                let (r, g, b) = mix_rgb(from, peak, strength);
-                Style::default().fg(Color::Rgb(r, g, b))
-            }
-            None => self.steps[(strength * 3.0).round() as usize],
-        }
-    }
-}
-
-pub(crate) struct Palette {
-    background: Style,
-    surface: Style,
-    surface_alt: Style,
-    composer_bg: Style,
-    user_prompt_bg: Style,
-    text: Style,
-    muted: Style,
-    secondary: Style,
-    user: Style,
-    assistant: Style,
-    assistant_bold: Style,
-    accent: Style,
-    accent_bold: Style,
-    /// Thought rows and the Plan mode (violet).
-    reasoning: Style,
-    /// The older of the two preview rows: one step back toward the surface.
-    reasoning_dim: Style,
-    /// The welcome wordmark, from a quiet gray up to a white touched by the
-    /// identity green where its sheen passes.
-    mark: Ramp,
-    /// The last output line of a running command, a step quieter than the
-    /// clock it follows.
-    tail: Style,
-    heading: Style,
-    h1: Style,
-    link: Style,
-    quote: Style,
-    tool: Style,
-    inline_code: Style,
-    code_block: Style,
-    code_rail: Style,
-    code_label: Style,
-    diff_add: Style,
-    diff_remove: Style,
-    diff_add_bg: Style,
-    diff_remove_bg: Style,
-    warning: Style,
-    error: Style,
-    success: Style,
-    border: Style,
-    border_focus: Style,
-    scrollbar_track: Style,
-    scrollbar_thumb: Style,
-    selection: Color,
-    menu_selected: Style,
-    /// Applied over everything behind a centered modal; keeps backgrounds.
-    backdrop: Style,
-    /// The backdrop while its modal is still arriving: lighter than the
-    /// resting one, settling toward it. Only used at depths with shades.
-    backdrop_entrance: [Style; BACKDROP_ENTRANCE_STEPS as usize],
-}
-
-impl Palette {
-    fn of(capabilities: Capabilities) -> Self {
-        let theme = resolve_theme(capabilities);
-        let color = |rgb: (u8, u8, u8)| {
-            if capabilities.color_depth == ColorDepth::None {
-                Color::Reset
-            } else {
-                to_terminal_color(capabilities.color_depth, rgb)
-            }
-        };
-        let base = Style::default();
-        let menu_selected_bg = if capabilities.color_depth == ColorDepth::Ansi16 {
-            // #2A2A2A and the modal #181818 both quantize to Black in the
-            // legacy 16-color palette; DarkGray preserves the focus contrast.
-            Color::DarkGray
-        } else {
-            color(MENU_SELECTION_BG)
-        };
-        // Four steps from `from` up to `peak`, for the welcome wordmark's
-        // sheen. Where shades cannot be told apart, weight carries the upper
-        // steps.
-        let truecolor = capabilities.color_depth == ColorDepth::TrueColor;
-        let scale = |from: (u8, u8, u8), peak: (u8, u8, u8)| Ramp {
-            steps: std::array::from_fn(|level| {
-                let style = base.fg(color(mix_rgb(from, peak, level as f32 / 3.0)));
-                if level >= 2
-                    && matches!(
-                        capabilities.color_depth,
-                        ColorDepth::Ansi16 | ColorDepth::None
-                    )
-                {
-                    style.add_modifier(Modifier::BOLD)
-                } else {
-                    style
-                }
-            }),
-            ends: truecolor.then_some([from, peak]),
-        };
-        let reasoning_dim_rgb = mix_rgb(theme.reasoning_accent, theme.background, 0.25);
-        Palette {
-            background: base.bg(color(theme.background)),
-            surface: base.bg(color(theme.surface)),
-            surface_alt: base.bg(color(theme.surface_alt)),
-            composer_bg: base.bg(color(theme.composer_bg)),
-            user_prompt_bg: base.bg(color(theme.user_prompt_bg)),
-            text: base.fg(color(theme.foreground)),
-            muted: base.fg(color(theme.muted)),
-            secondary: base.fg(color(theme.secondary_text)),
-            user: base.fg(color(theme.user_accent)),
-            assistant: base.fg(color(theme.assistant_accent)),
-            assistant_bold: base
-                .fg(color(theme.assistant_accent))
-                .add_modifier(Modifier::BOLD),
-            accent: base.fg(color(theme.accent)),
-            accent_bold: base.fg(color(theme.accent)).add_modifier(Modifier::BOLD),
-            reasoning: base.fg(color(theme.reasoning_accent)),
-            reasoning_dim: match capabilities.color_depth {
-                ColorDepth::TrueColor | ColorDepth::Ansi256 => base.fg(color(reasoning_dim_rgb)),
-                // Quantized depths cannot hold an in-between shade.
-                ColorDepth::Ansi16 | ColorDepth::None => base
-                    .fg(color(theme.reasoning_accent))
-                    .add_modifier(Modifier::DIM),
-            },
-            mark: scale(
-                mix_rgb(theme.muted, theme.foreground, 0.30),
-                mix_rgb(theme.foreground, theme.assistant_accent, 0.22),
-            ),
-            tail: match capabilities.color_depth {
-                ColorDepth::TrueColor | ColorDepth::Ansi256 => {
-                    base.fg(color(mix_rgb(theme.muted, theme.background, 0.30)))
-                }
-                // Quantized depths cannot hold an in-between shade.
-                ColorDepth::Ansi16 | ColorDepth::None => {
-                    base.fg(color(theme.muted)).add_modifier(Modifier::DIM)
-                }
-            },
-            heading: base
-                .fg(color(theme.heading_accent))
-                .add_modifier(Modifier::BOLD),
-            // H1 is set apart from H2 by underline rather than hue.
-            h1: base
-                .fg(color(theme.heading_accent))
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            link: base.fg(color(theme.link_accent)),
-            quote: base.fg(color(theme.secondary_text)),
-            tool: base.fg(color(theme.tool_accent)),
-            // Inline code reads at the full tone of the prose around it and is
-            // told apart by a chip a step above the code surface, which alone
-            // sits too close to the transcript. ANSI16/no-color have no such
-            // step (it collapses to Black), so there the tone carries it.
-            inline_code: if matches!(
-                capabilities.color_depth,
-                ColorDepth::Ansi16 | ColorDepth::None
-            ) {
-                base.fg(color(theme.tool_accent))
-            } else {
-                base.fg(color(theme.foreground)).bg(color(mix_rgb(
-                    theme.code_bg,
-                    theme.foreground,
-                    0.10,
-                )))
-            },
-            code_block: base.fg(color(theme.foreground)).bg(color(theme.code_bg)),
-            code_rail: base.fg(color(theme.code_rail)),
-            // Without color the tag is told from a line of code by weight.
-            code_label: if capabilities.color_depth == ColorDepth::None {
-                base.fg(color(theme.code_rail)).add_modifier(Modifier::DIM)
-            } else {
-                base.fg(color(theme.code_rail))
-            },
-            diff_add: base.fg(color(theme.diff_add)),
-            diff_remove: base.fg(color(theme.diff_remove)),
-            diff_add_bg: base.bg(color(theme.diff_add_bg)),
-            diff_remove_bg: base.bg(color(theme.diff_remove_bg)),
-            warning: base.fg(color(theme.warning)),
-            error: base.fg(color(theme.error)),
-            success: base.fg(color(theme.success)),
-            border: base.fg(color(theme.border)),
-            border_focus: base.fg(color(theme.border_focus)),
-            scrollbar_track: base.fg(color(theme.scrollbar_track)),
-            scrollbar_thumb: base.fg(color(theme.scrollbar_thumb)),
-            selection: color(theme.selection),
-            menu_selected: base.bg(menu_selected_bg),
-            backdrop: if capabilities.color_depth == ColorDepth::None {
-                base.add_modifier(Modifier::DIM)
-            } else {
-                base.fg(color(theme.backdrop))
-            },
-            backdrop_entrance: BACKDROP_ENTRANCE_LIFT
-                .map(|lift| base.fg(color(mix_rgb(theme.backdrop, theme.foreground, lift)))),
-        }
-    }
-}
-
+#[cfg(test)]
 fn menu_line(
     mut spans: Vec<Span<'static>>,
     selected: bool,
@@ -1535,12 +1555,11 @@ fn draw_state(
     state: &mut AppState,
     capabilities: Capabilities,
     cache: &mut WrapCache,
-) -> io::Result<(String, crate::layout::LayoutRegions, bool)> {
-    let mut selected = String::new();
+) -> io::Result<(crate::layout::LayoutRegions, bool)> {
     let mut rendered_layout = None;
     backend.draw_synchronized(|frame| {
         let layout = render_frame_regions(frame, state, capabilities, cache);
-        selected = extract_visible_selection(state, cache);
+        sync_visible_selection_text(state, cache);
         rendered_layout = Some(layout);
     })?;
     state.clear_dirty_from_block();
@@ -1552,8 +1571,7 @@ fn draw_state(
     {
         let _ = reduce(state, Action::ClearScreenSelection);
     }
-    let (regions, motion_visible) = rendered_layout.expect("frame rendered");
-    Ok((selected, regions, motion_visible))
+    Ok(rendered_layout.expect("frame rendered"))
 }
 
 pub fn render_frame(
@@ -1571,24 +1589,27 @@ pub(crate) fn render_frame_regions(
     capabilities: Capabilities,
     cache: &mut WrapCache,
 ) -> (crate::layout::LayoutRegions, bool) {
+    let sheet_open = any_sheet_open(state);
+    let sheet_opened_ms = cache.note_sheet_frame(sheet_open, state.clock.elapsed_ms);
     let modal_open = dimmed_modal_open(state);
     let modal_opened_ms = cache.note_modal_frame(modal_open, state.clock.elapsed_ms);
     cache.selection_regions = [None, None];
     cache.selection_scroll_anchor = None;
-    let mut palette = Palette::of(capabilities);
-    if matches!(
-        capabilities.color_depth,
-        ColorDepth::TrueColor | ColorDepth::Ansi256
-    ) && !capabilities.reduced_motion
-        && state
-            .menu_focus_at_ms
-            .is_some_and(|at| state.clock.elapsed_ms.saturating_sub(at) < MENU_FOCUS_FLASH_MS)
-        && (state.model_overlay.is_some() || state.palette_query.is_some())
-    {
-        palette.menu_selected = Style::default().bg(to_terminal_color(
-            capabilities.color_depth,
-            MENU_FOCUS_FLASH_BG,
-        ));
+    let mut palette = cache.palette(capabilities);
+    if sheet_open {
+        palette.focus_accent = focus_accent_style(
+            palette.accent_bold,
+            state.menu_focus_at_ms,
+            state.clock.elapsed_ms,
+            capabilities,
+        );
+        palette.sheet_top_rule = sheet_rule_style(
+            palette.sheet_top_rule,
+            palette.accent,
+            sheet_opened_ms,
+            state.clock.elapsed_ms,
+            capabilities,
+        );
     }
     let area = frame.area();
     frame.render_widget(
@@ -1621,14 +1642,17 @@ pub(crate) fn render_frame_regions(
         ..capabilities
     };
     let spinner_motion_enabled = !rail_motion_capabilities.reduced_motion;
-    let search_matches = state.search.as_ref().map_or_else(Arc::default, |search| {
-        cache.search_matches(
-            state.blocks(),
-            &search.query,
-            search.filter,
-            state.revisions.content,
-        )
-    });
+    let (search_matches, matched_ids) = state.search.as_ref().map_or_else(
+        || (Arc::default(), Arc::default()),
+        |search| {
+            cache.search_matches(
+                state.blocks(),
+                &search.query,
+                search.filter,
+                state.revisions.content,
+            )
+        },
+    );
     let painted_phase = render_scrollback(
         frame,
         workspace.transcript,
@@ -1639,6 +1663,8 @@ pub(crate) fn render_frame_regions(
         spinner_motion_enabled,
         !capabilities.reduced_motion,
         &search_matches,
+        &matched_ids,
+        session_visible,
     );
     if regions.todo.height > 0 {
         render_todo_dock(
@@ -1660,15 +1686,30 @@ pub(crate) fn render_frame_regions(
         composer_area,
         state,
         &palette,
+        capabilities,
         cache,
         cursor_target == Some(InputCursorTarget::Composer),
     );
     if let Some(suggestions) = &state.slash_suggestions {
         let matches = cache.slash_matches(state, &suggestions.query);
-        render_slash_popup(frame, composer_area, suggestions, &matches, &palette);
+        render_slash_popup(
+            frame,
+            composer_area,
+            suggestions,
+            &matches,
+            capabilities,
+            &palette,
+        );
     }
     if let Some(suggestions) = &state.mention_suggestions {
-        render_mention_popup(frame, composer_area, suggestions, state, &palette);
+        render_mention_popup(
+            frame,
+            composer_area,
+            suggestions,
+            state,
+            capabilities,
+            &palette,
+        );
     }
     render_interaction_overlay(frame, composer_area, state, &palette, capabilities);
     let activity = (activity_rows(state, &regions) > 0).then_some(FooterActivity {
@@ -1735,6 +1776,7 @@ pub(crate) fn render_frame_regions(
         let rows = cache.model_rows(overlay, &state.model_catalogs(), state.catalog_revision);
         render_model_overlay(
             frame,
+            band,
             overlay,
             &state.model,
             state.auth_provider,
@@ -1747,20 +1789,23 @@ pub(crate) fn render_frame_regions(
         );
     }
     if state.jobs_overlay.is_some() || state.job_exit_confirm.is_some() {
-        render_jobs_overlay(frame, state, &palette);
+        render_jobs_overlay(frame, band, state, &palette, capabilities);
     }
     if let Some(overlay) = &state.mcp_overlay {
         mcp_view::render(
             frame,
+            band,
             overlay,
             &state.mcp_servers,
             &palette,
+            capabilities,
             cursor_target == Some(InputCursorTarget::McpSignIn),
         );
     }
     if let Some(picker) = &state.session_picker {
         render_session_picker(
             frame,
+            band,
             picker,
             &palette,
             capabilities,
@@ -1770,6 +1815,7 @@ pub(crate) fn render_frame_regions(
     if let Some(overlay) = &state.effort_overlay {
         render_effort_overlay(
             frame,
+            band,
             overlay,
             state.effort,
             &crate::api::ModelAlias::parse(&state.model)
@@ -1781,14 +1827,17 @@ pub(crate) fn render_frame_regions(
     if let Some(overlay) = &state.login_overlay {
         render_login_overlay(
             frame,
+            band,
             overlay,
             &palette,
+            capabilities,
             cursor_target == Some(InputCursorTarget::LoginApiKey),
         );
     }
     if let Some(query) = &state.palette_query {
         render_palette(
             frame,
+            band,
             query,
             state.palette_selected,
             state.palette_viewport_start,
@@ -1798,17 +1847,8 @@ pub(crate) fn render_frame_regions(
             cursor_target == Some(InputCursorTarget::Palette),
         );
     }
-    if validate_painted_selection(frame, state, cache) {
-        let (selection, area) = state
-            .selection
-            .zip(selection_area(state, cache))
-            .expect("validated selection");
-        crate::selection::highlight_selection(
-            frame.buffer_mut(),
-            selection,
-            area,
-            palette.selection,
-        );
+    if let Some(spans) = validate_painted_selection_spans(frame, state, cache) {
+        crate::selection::highlight_spans(frame.buffer_mut(), &spans, palette.selection);
     }
 
     (regions, motion_visible)
@@ -1817,30 +1857,15 @@ pub(crate) fn render_frame_regions(
 /// Width available to draft text after the shared chrome inset, composer
 /// border and ASCII prompt. This is the same budget used by `render_composer`
 /// and keeps layout height/paint wrapping in lockstep across resize probes.
-fn composer_text_budget_for_viewport(viewport_width: u16, viewport_height: u16) -> u16 {
-    let chrome_width = if viewport_width > 2 {
-        viewport_width - 2
-    } else {
-        viewport_width
-    };
-    let boxed = viewport_height >= 8;
-    let content_width = if boxed {
-        chrome_width.saturating_sub(2)
-    } else {
-        chrome_width
-    };
-    content_width
+fn composer_text_budget_for_viewport(viewport_width: u16, _viewport_height: u16) -> u16 {
+    horizontal_inset(ratatui::layout::Rect::new(0, 0, viewport_width, 1))
+        .width
         .saturating_sub(UnicodeWidthStr::width(COMPOSER_PROMPT) as u16)
         .max(1)
 }
 
-fn composer_text_budget_for_area(area_width: u16, boxed: bool) -> usize {
-    let content_width = if boxed {
-        area_width.saturating_sub(2)
-    } else {
-        area_width
-    };
-    content_width
+fn composer_text_budget_for_area(area_width: u16, _boxed: bool) -> usize {
+    area_width
         .saturating_sub(UnicodeWidthStr::width(COMPOSER_PROMPT) as u16)
         .max(1) as usize
 }
@@ -1860,7 +1885,7 @@ fn plan_regions(
             .any(|item| item.status == TodoItemStatus::InProgress),
     );
     let show_session =
-        !state.blocks().is_empty() && !is_trivial_cwd(&state.cwd) && width >= 80 && height >= 12;
+        !state.blocks().is_empty() && !is_trivial_cwd(&state.cwd) && width >= 50 && height >= 12;
     let snapshot_width = composer_text_budget_for_viewport(width, height);
     let composer_lines = cache
         .composer_snapshot(&state.composer, snapshot_width)
@@ -1870,7 +1895,10 @@ fn plan_regions(
 }
 
 fn welcome_visible(state: &AppState) -> bool {
-    state.blocks().is_empty() && state.visible_notifications().next().is_none() && !state.working
+    state.blocks().is_empty()
+        && state.visible_notifications().next().is_none()
+        && !state.working
+        && !state.prompt_is_busy()
 }
 
 fn toast_row_count(state: &AppState, area_height: u16) -> u16 {
@@ -1967,16 +1995,25 @@ fn next_transition_visual_deadline_ms(
     {
         deadline = Some(deadline.map_or(next, |current| current.min(next)));
     }
+    if let Some(next) = cache
+        .sheet_opened_ms()
+        .filter(|_| backdrop_entrance_enabled(capabilities) && any_sheet_open(state))
+        .and_then(|opened| {
+            next_step_boundary_ms(opened, now_ms, SHEET_ENTRANCE_STEP_MS, SHEET_ENTRANCE_MS)
+        })
+    {
+        deadline = Some(deadline.map_or(next, |current| current.min(next)));
+    }
     if matches!(
         capabilities.color_depth,
         ColorDepth::TrueColor | ColorDepth::Ansi256
-    ) && (state.model_overlay.is_some() || state.palette_query.is_some())
+    ) && any_sheet_open(state)
     {
-        if let Some(at_ms) = state.menu_focus_at_ms {
-            let expires = at_ms.saturating_add(MENU_FOCUS_FLASH_MS);
-            if expires > now_ms {
-                deadline = Some(deadline.map_or(expires, |current: u64| current.min(expires)));
-            }
+        if let Some(next) = state
+            .menu_focus_at_ms
+            .and_then(|at_ms| next_step_boundary_ms(at_ms, now_ms, 50, MENU_FOCUS_FLASH_MS))
+        {
+            deadline = Some(deadline.map_or(next, |current: u64| current.min(next)));
         }
     }
     deadline
@@ -1990,7 +2027,7 @@ fn next_transition_visual_deadline_ms(
 fn motion_needed(state: &AppState, capabilities: Capabilities, cache: &mut WrapCache) -> bool {
     if capabilities.reduced_motion
         || welcome_visible(state)
-        || blocking_modal_open(state)
+        || dimmed_modal_open(state)
         || state.cancellation.is_some()
         || state.retry.is_some()
         || activity_stalled(state)
@@ -2032,9 +2069,6 @@ fn motion_on_screen(
     cache: &mut WrapCache,
     regions: &crate::layout::LayoutRegions,
 ) -> bool {
-    if welcome_motion(state, capabilities, regions) {
-        return welcome_sweep_progress(state.clock.elapsed_ms).is_some();
-    }
     if !motion_needed(state, capabilities, cache) {
         return false;
     }
@@ -2046,98 +2080,6 @@ fn motion_on_screen(
                     .is_some()))
 }
 
-fn render_session_rail(
-    frame: &mut ratatui::Frame,
-    area: ratatui::layout::Rect,
-    state: &AppState,
-    palette: &Palette,
-    capabilities: Capabilities,
-) {
-    if area.height == 0 {
-        return;
-    }
-    frame.render_widget(
-        ratatui::widgets::Block::default().style(palette.surface),
-        area,
-    );
-    let projection = session_rail_projection(state, area.width as usize, state.working);
-    let mut spans = session_rail_spans(
-        &projection.identity,
-        projection.title.clone(),
-        projection.folder.clone(),
-        palette,
-        capabilities,
-    );
-    // Where the session runs is all this row says; who it talks to (provider,
-    // model, effort) reads together in the footer.
-    if projection.gap > 0 {
-        spans.push(Span::raw(" ".repeat(projection.gap)));
-    }
-    if !projection.status.is_empty() {
-        spans.push(Span::styled(projection.status, palette.secondary));
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(palette.surface),
-        area,
-    );
-}
-
-/// The rail as spans: the brand (and a session title's lead-in) in the
-/// secondary tone, the title and the project folder in the text tone, and the
-/// rest (separators, the parent path) quiet. With `NO_COLOR` the tones
-/// collapse into one, so the project folder is told apart by weight alone.
-fn session_rail_spans(
-    identity: &str,
-    title: Option<std::ops::Range<usize>>,
-    folder: Option<std::ops::Range<usize>>,
-    palette: &Palette,
-    capabilities: Capabilities,
-) -> Vec<Span<'static>> {
-    let on_boundary = |range: &std::ops::Range<usize>| {
-        identity.is_char_boundary(range.start) && identity.is_char_boundary(range.end)
-    };
-    let title = title.filter(on_boundary);
-    let folder = folder.filter(on_boundary);
-    let folder_style = if capabilities.color_depth == ColorDepth::None {
-        palette.text.add_modifier(Modifier::BOLD)
-    } else {
-        palette.text
-    };
-    // Where the secondary lead ends: before the title, or after `SLIM`.
-    let lead_end = match &title {
-        Some(range) => range.start,
-        None if identity.starts_with("SLIM") => 4,
-        None => 0,
-    };
-    let mut cuts = vec![0, lead_end.min(identity.len()), identity.len()];
-    for range in title.iter().chain(folder.iter()) {
-        cuts.extend([range.start, range.end]);
-    }
-    cuts.sort_unstable();
-    cuts.dedup();
-    cuts.windows(2)
-        .filter(|pair| pair[0] < pair[1])
-        .map(|pair| {
-            let (start, end) = (pair[0], pair[1]);
-            let inside = |range: &Option<std::ops::Range<usize>>| {
-                range
-                    .as_ref()
-                    .is_some_and(|range| range.start <= start && end <= range.end)
-            };
-            let style = if inside(&title) {
-                palette.text
-            } else if inside(&folder) {
-                folder_style
-            } else if end <= lead_end {
-                palette.secondary
-            } else {
-                palette.muted
-            };
-            Span::styled(identity[start..end].to_owned(), style)
-        })
-        .collect()
-}
-
 /// Which live rows of the current phase the transcript painted this frame.
 /// The footer's activity row drops the phase label it would only repeat.
 #[derive(Clone, Copy, Debug, Default)]
@@ -2146,6 +2088,8 @@ struct PaintedPhase {
     thinking_header: bool,
     /// The row of a running tool call.
     live_tool: bool,
+    /// A streaming assistant reply already showing text on screen.
+    streaming_assistant: bool,
 }
 
 // The transcript painter keeps its independent layout, motion, notice, and
@@ -2161,6 +2105,8 @@ fn render_scrollback(
     spinner_motion_enabled: bool,
     notice_highlight_enabled: bool,
     search_matches: &[usize],
+    matched_ids: &std::collections::HashSet<crate::api::BlockId>,
+    session_visible: bool,
 ) -> PaintedPhase {
     if area.width == 0 || area.height == 0 {
         return PaintedPhase::default();
@@ -2189,16 +2135,24 @@ fn render_scrollback(
     // when reduced-motion or no-color leaves its glyph static.
     let mut streaming_header_visible = false;
     let mut live_tool_visible = false;
+    let mut streaming_assistant_visible = false;
     let selected = cache.selected_block(state);
-    let matched_ids: std::collections::HashSet<&crate::api::BlockId> = if search_matches.is_empty()
-    {
-        std::collections::HashSet::new()
-    } else {
-        search_matches
+    let has_active_settle_stamp = !capabilities.reduced_motion
+        && matches!(
+            capabilities.color_depth,
+            ColorDepth::TrueColor | ColorDepth::Ansi256
+        )
+        && cache
+            .transition_stamps_incremental(
+                state.blocks(),
+                content_rev,
+                state.dirty_from_block(),
+                state.dirty_base_content_rev(),
+                state.clock.elapsed_ms,
+                INFO_TOAST_HIGHLIGHT_MS,
+            )
             .iter()
-            .filter_map(|index| state.blocks().get(*index).map(|block| &block.id))
-            .collect()
-    };
+            .any(|&stamp| stamp.saturating_add(SHEET_ENTRANCE_MS) > state.clock.elapsed_ms);
     let selected_search_id = state.search.as_ref().and_then(|search| {
         search_matches
             .get(search.selected)
@@ -2210,22 +2164,11 @@ fn render_scrollback(
     } else {
         None
     };
-    // A short conversation grows upward from the composer, like the welcome.
-    // Full histories retain their anchored/page-fill scroll semantics.
-    let leading_space = if state.selection.is_some() && state.scroll.is_pinned() {
-        state
-            .selection_area
-            .filter(|selected| selected.x == area.x.saturating_add(2))
-            .map(|selected| {
-                selected
-                    .y
-                    .saturating_sub(area.y)
-                    .min(area.height.saturating_sub(1))
-            })
-            .unwrap_or(0)
-    } else {
-        viewport.saturating_sub(index.total_rows).saturating_sub(1) as u16
-    };
+    // Anchor short transcripts from the top with one breathing row below the
+    // session rail when vertical space permits.
+    let leading_space = u16::from(
+        session_visible && viewport >= 12 && start_row == 0 && index.total_rows < viewport,
+    );
     let text_area = ratatui::layout::Rect {
         x: area.x,
         y: area.y + leading_space,
@@ -2234,7 +2177,6 @@ fn render_scrollback(
     };
     let capacity = viewport.saturating_sub(u64::from(leading_space)) as usize;
     let buf = frame.buffer_mut();
-    buf.set_style(text_area, palette.text);
     // One call in flight: its row moves and the footer stays still. Several
     // keep their still marks and leave the moving one to the footer.
     let single_live = tool_activity_is_active(state) && single_live_tool(state);
@@ -2263,7 +2205,11 @@ fn render_scrollback(
                     || live_collapsed_group
                         .as_ref()
                         .is_some_and(|leader| leader == &block.id)));
-        let transition_gap = crate::block::transition_gap(state.blocks(), block_index);
+        let transition_gap = crate::block::transition_gap_with_header(
+            state.blocks(),
+            block_index,
+            response_header.is_some(),
+        );
         // Row of the block's own first line inside the entry: below whatever
         // leads it. For a Thinking block that is its header.
         let lead_rows = usize::from(block.turn_boundary_before())
@@ -2296,7 +2242,7 @@ fn render_scrollback(
                 && !streaming_header_visible
                 && !capabilities.reduced_motion
                 && thinking_header_candidate,
-            caret: CaretPhase::of(state, capabilities),
+            caret_stalled: caret_is_stalled(state),
             narration: members.len() == 1
                 && crate::block::is_narration(state.blocks(), block_index),
         };
@@ -2403,19 +2349,22 @@ fn render_scrollback(
                     head.push(Line::default());
                 }
                 let text_width = crate::render::assistant_text_width(content_width);
-                let styles = assistant_markdown_styles(palette);
-                let indent = Span::styled(
-                    " ".repeat(crate::render::ASSISTANT_PREFIX_COLS as usize),
-                    palette.surface,
-                );
-                let (prefix_arc, gap, mut tail) =
+                let styles = assistant_markdown_styles(palette, capabilities);
+                const _: () = assert!(crate::render::ASSISTANT_PREFIX_COLS == 4);
+                let indent = Span::styled("    ", palette.surface);
+                let (prefix_arc, gap, tail_arc) =
                     cache.streaming_body_parts(block, text, text_width, styles, indent.clone());
                 let reserved = Span::styled(" ", palette.assistant);
                 let mut prefix_len = prefix_arc.as_ref().map_or(0, |arc| arc.len());
                 let mut prefix_last_override: Option<Line<'static>> = None;
                 let mut gap_line = gap.then(|| Line::from(vec![indent.clone()]));
-                if let Some(last) = tail.last_mut() {
+                let mut tail_len = tail_arc.len();
+                let mut tail_last_override: Option<Line<'static>> = None;
+                if tail_len > 0 {
+                    let mut last = tail_arc[tail_len - 1].clone();
                     last.spans.push(reserved);
+                    tail_len -= 1;
+                    tail_last_override = Some(last);
                 } else if let Some(gap_row) = gap_line.as_mut() {
                     gap_row.spans.push(reserved);
                 } else if let Some(arc) = prefix_arc.as_ref().filter(|arc| !arc.is_empty()) {
@@ -2424,12 +2373,14 @@ fn render_scrollback(
                     prefix_len -= 1;
                     prefix_last_override = Some(last);
                 } else {
-                    tail.push(Line::from(vec![indent, reserved]));
+                    tail_last_override = Some(Line::from(vec![indent, reserved]));
                 }
                 let head_len = head.len();
                 let gap_len = usize::from(gap_line.is_some());
-                let override_len = usize::from(prefix_last_override.is_some());
-                let total_len = head_len + prefix_len + override_len + gap_len + tail.len();
+                let prefix_override_len = usize::from(prefix_last_override.is_some());
+                let tail_override_len = usize::from(tail_last_override.is_some());
+                let total_len =
+                    head_len + prefix_len + prefix_override_len + gap_len + tail_len + tail_override_len;
                 let skip = (skip_rows as usize).min(total_len);
                 skip_rows = 0;
                 let written = total_len
@@ -2457,19 +2408,25 @@ fn render_scrollback(
                         let rel = idx_in_block - head_len;
                         if rel < prefix_len {
                             &prefix_arc.as_ref().expect("prefix")[rel]
-                        } else if rel < prefix_len + override_len {
+                        } else if rel < prefix_len + prefix_override_len {
                             prefix_last_override.as_ref().expect("last prefix")
-                        } else if rel < prefix_len + override_len + gap_len {
+                        } else if rel < prefix_len + prefix_override_len + gap_len {
                             gap_line.as_ref().expect("gap")
+                        } else if rel < prefix_len + prefix_override_len + gap_len + tail_len {
+                            &tail_arc[rel - prefix_len - prefix_override_len - gap_len]
                         } else {
-                            &tail[rel - prefix_len - override_len - gap_len]
+                            tail_last_override.as_ref().expect("last tail")
                         }
                     };
                     paint_line(line, y);
                     y += 1;
                 }
-                let last_width = tail
-                    .last()
+                if written > 0 {
+                    streaming_assistant_visible = true;
+                }
+                let last_width = tail_last_override
+                    .as_ref()
+                    .or_else(|| tail_arc.last())
                     .or(gap_line.as_ref())
                     .or(prefix_last_override.as_ref())
                     .or_else(|| head.last())
@@ -2489,7 +2446,7 @@ fn render_scrollback(
                         frame: ctx.frame,
                         now_ms: ctx.now_ms,
                         animate_thinking: false,
-                        caret: ctx.caret,
+                        caret_stalled: ctx.caret_stalled,
                         narration: ctx.narration,
                     };
                     let mut built = if matches!(block.kind(), BlockKind::QueuedUser(_)) {
@@ -2561,11 +2518,13 @@ fn render_scrollback(
             && written > 0
             && skip + written == total_block_len
         {
-            let caret_style = match ctx.caret {
-                CaretPhase::On => Some(palette.assistant),
-                CaretPhase::Stalled => Some(palette.muted),
-                CaretPhase::Off | CaretPhase::Hidden => None,
-            };
+            let caret_style = streaming_caret_style(
+                palette.assistant,
+                palette.muted,
+                ctx.frame,
+                ctx.caret_stalled,
+                capabilities,
+            );
             if let Some(style) = caret_style {
                 let x = text_area
                     .x
@@ -2576,7 +2535,12 @@ fn render_scrollback(
             }
         }
         if text_area.width > 0 {
-            if let Some(tone) = rail_tone(block, palette) {
+            let awaiting_header_only =
+                block.awaiting_agent() && matches!(block.kind(), BlockKind::User(_)) && total_block_len > 0;
+            if let Some(raw_tone) =
+                rail_tone(block, palette).or_else(|| awaiting_header_only.then_some(palette.assistant))
+            {
+                let tone = raw_tone;
                 // The turn's edge: one cell of tone down the gutter of every row
                 // the block painted, over the surfaces already there (the prompt
                 // band, a diff, a code block). The breathing rows between blocks
@@ -2596,9 +2560,20 @@ fn render_scrollback(
                 let boundary_row = block
                     .turn_boundary_before()
                     .then_some(header_rows + usize::from(transition_gap));
+                let user_air_row = (matches!(
+                    block.kind(),
+                    BlockKind::User(_) | BlockKind::QueuedUser(_)
+                ) && !block.awaiting_agent()
+                    && total_block_len > 0)
+                    .then_some(total_block_len - 1);
                 for (offset, row) in (block_start_y..y).enumerate() {
                     let index = skip + offset;
-                    if index < lead_blank || Some(index) == gap_row || Some(index) == boundary_row {
+                    if (awaiting_header_only && index + 1 != total_block_len)
+                        || index < lead_blank
+                        || Some(index) == gap_row
+                        || Some(index) == boundary_row
+                        || Some(index) == user_air_row
+                    {
                         continue;
                     }
                     // A row under the keyboard cursor keeps its marker where the
@@ -2609,12 +2584,49 @@ fn render_scrollback(
                     let cell = &mut buf[(text_area.x, row)];
                     cell.set_char(rail);
                     let fg = if Some(index) == label_row {
-                        palette.assistant.fg
+                        if response_header.is_some_and(|header| header.failed) {
+                            palette.error.fg
+                        } else if response_header.is_some_and(|header| header.cancelled) {
+                            palette.warning.fg
+                        } else {
+                            palette.assistant.fg
+                        }
                     } else {
                         tone.fg
                     };
                     if let Some(fg) = fg {
                         cell.set_fg(fg);
+                    }
+                }
+            }
+        }
+        // Subtle 200ms settle flash on the `●` dot when an assistant answer finishes.
+        if has_active_settle_stamp {
+            if let Some(header) = response_header.filter(|h| !h.failed && !h.cancelled) {
+                let dot_index = usize::from(header.lead_blank);
+                if dot_index >= skip && dot_index < skip + written && text_area.width > 2 {
+                    let ended_ms = state.blocks()[block_index..]
+                        .iter()
+                        .take_while(|b| {
+                            !matches!(b.kind(), BlockKind::User(_) | BlockKind::QueuedUser(_))
+                        })
+                        .filter(|b| {
+                            matches!(b.kind(), BlockKind::Assistant(_))
+                                && b.lifecycle == BlockLifecycle::Complete
+                        })
+                        .filter_map(|b| b.ended_ms)
+                        .last();
+                    if let Some(ended_ms) = ended_ms {
+                        let settled_dot = answer_settle_style(
+                            palette.assistant_bold,
+                            Some(ended_ms),
+                            ctx.now_ms,
+                            capabilities,
+                        );
+                        if settled_dot != palette.assistant_bold {
+                            let row = block_start_y + (dot_index - skip) as u16;
+                            buf[(text_area.x + 2, row)].set_style(settled_dot);
+                        }
                     }
                 }
             }
@@ -2667,6 +2679,40 @@ fn render_scrollback(
                     spinner_glyph(state.clock.frame, capabilities)
                 };
                 buf[(glyph_x, glyph_y)].set_char(mark);
+                if !stalled {
+                    if let Some(fg) = pulse_style(palette.accent, ctx.frame, 0.40, capabilities).fg
+                    {
+                        buf[(glyph_x, glyph_y)].set_fg(fg);
+                    }
+                    // Shimmer the command/verb segment before the ` · ` elapsed separator.
+                    let label_x = glyph_x.saturating_add(2);
+                    let mut label_len = 0u16;
+                    let right = text_area.right();
+                    while label_x.saturating_add(label_len) < right {
+                        let cx = label_x.saturating_add(label_len);
+                        if buf[(cx, glyph_y)].symbol() == "·" {
+                            label_len = label_len.saturating_sub(1);
+                            break;
+                        }
+                        label_len += 1;
+                    }
+                    while label_len > 0
+                        && buf[(label_x + label_len - 1, glyph_y)].symbol() == " "
+                    {
+                        label_len -= 1;
+                    }
+                    if let Some(base_fg) = palette.text.fg {
+                        apply_buffer_shimmer(
+                            buf,
+                            label_x,
+                            glyph_y,
+                            label_len,
+                            base_fg,
+                            ctx.frame,
+                            capabilities,
+                        );
+                    }
+                }
             }
         }
         if header_written
@@ -2690,9 +2736,71 @@ fn render_scrollback(
                 block_start_y.saturating_add((thinking_header_index.saturating_sub(skip)) as u16);
             if glyph_x < text_area.right() && glyph_y < text_area.bottom() {
                 buf[(glyph_x, glyph_y)].set_char(spinner_glyph(ctx.frame, ctx.capabilities));
+                if let Some(fg) =
+                    pulse_style(palette.accent, ctx.frame, 0.40, ctx.capabilities).fg
+                {
+                    buf[(glyph_x, glyph_y)].set_fg(fg);
+                }
+                if let Some(base_fg) = palette.reasoning.fg {
+                    let label_len = THINKING_LABEL.chars().count() as u16;
+                    apply_buffer_shimmer(
+                        buf,
+                        glyph_x.saturating_add(2),
+                        glyph_y,
+                        label_len,
+                        base_fg,
+                        ctx.frame,
+                        ctx.capabilities,
+                    );
+                }
             }
         }
         rows += written;
+    }
+    // Optimistic prompt echo: render the user's message and pending `● Slim`
+    // header immediately while `prompt_preparation` runs, avoiding a frozen
+    // welcome screen or blank gap before the worker emits `UserMessageAdded`.
+    if state.scroll.is_live_edge() {
+        if let Some(prep) = state.current_prompt_preparation() {
+            let trimmed = prep.prompt.trim_start();
+            if !trimmed.is_empty() && !trimmed.starts_with('/') {
+                if !state.blocks().is_empty() && y < text_area.bottom() {
+                    y += 1;
+                }
+                let preview_ctx = BlockRender {
+                    palette,
+                    width: content_width,
+                    capabilities,
+                    selected: false,
+                    frame: state.clock.frame,
+                    now_ms: state.clock.elapsed_ms,
+                    animate_thinking: false,
+                    caret_stalled: false,
+                    narration: false,
+                };
+                let preview = user_message_lines(&prep.prompt, &preview_ctx, None, true);
+                let mut slim_row = None;
+                for (i, line) in preview.iter().enumerate() {
+                    if y >= text_area.bottom() {
+                        break;
+                    }
+                    buf.set_line(text_area.x, y, line, content_width);
+                    if i + 1 == preview.len() {
+                        slim_row = Some(y);
+                    }
+                    y += 1;
+                }
+                if let Some(row) = slim_row {
+                    if text_area.width > 0 {
+                        let cell = &mut buf[(text_area.x, row)];
+                        cell.set_char(glyph(capabilities, '\u{258f}', '|'));
+                        if let Some(fg) = palette.assistant.fg {
+                            cell.set_fg(fg);
+                        }
+                    }
+                }
+            }
+        }
     }
     // Only painted transcript rows, excluding its gutter, scrollbar and toasts.
     let selection_rect = ratatui::layout::Rect {
@@ -2779,6 +2887,7 @@ fn render_scrollback(
     PaintedPhase {
         thinking_header: streaming_header_visible,
         live_tool: live_tool_visible,
+        streaming_assistant: streaming_assistant_visible,
     }
 }
 
@@ -2803,119 +2912,6 @@ fn notification_toast_label(
     truncate_cells(&label, max_width)
 }
 
-fn render_todo_dock(
-    frame: &mut ratatui::Frame,
-    area: ratatui::layout::Rect,
-    state: &AppState,
-    palette: &Palette,
-    capabilities: Capabilities,
-) {
-    frame.render_widget(
-        ratatui::widgets::Block::default().style(palette.surface_alt),
-        area,
-    );
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
-    let width = area.width as usize;
-    let summary = crate::todo::summary(state);
-    if area.height == 1 {
-        frame.render_widget(
-            Paragraph::new(truncate_cells(
-                &crate::todo::compact_summary(state, width),
-                width,
-            ))
-            .style(palette.text),
-            area,
-        );
-        return;
-    }
-    let indices = crate::todo::ordered_indices(state);
-    let capacity = area.height.saturating_sub(2).max(1) as usize;
-    let selected = indices
-        .iter()
-        .position(|index| *index == state.todo_selected)
-        .unwrap_or(0);
-    let window = visible_window(
-        indices.len(),
-        if state.todo_focused { selected } else { 0 },
-        capacity,
-        0,
-    );
-    let start = window.start;
-    let end = window.end;
-    let mut rows = vec![Line::from(Span::styled(
-        truncate_cells(&summary, width),
-        if state.todo_focused {
-            palette.text
-        } else {
-            palette.secondary
-        },
-    ))];
-    for index in &indices[start..end] {
-        let item = &state.todo_items[*index];
-        let selected = state.todo_focused && *index == state.todo_selected;
-        let (marker, fallback, style) = match item.status {
-            TodoItemStatus::InProgress => ('◌', '~', palette.warning),
-            TodoItemStatus::Blocked => ('✕', 'x', palette.error),
-            TodoItemStatus::Pending => ('○', 'o', palette.text),
-            TodoItemStatus::Completed => ('✓', '+', palette.muted),
-            TodoItemStatus::Cancelled => ('·', '-', palette.muted),
-        };
-        let offset = if selected { state.todo_title_offset } else { 0 };
-        let label = truncate_cells(
-            &crate::todo::visible_title(&crate::todo::item_text(item), offset),
-            width.saturating_sub(3),
-        );
-        let row = Line::from(vec![
-            Span::styled(if selected { "> " } else { "  " }, palette.text),
-            Span::styled(glyph(capabilities, marker, fallback).to_string(), style),
-            Span::styled(
-                label,
-                if selected {
-                    style.add_modifier(Modifier::BOLD)
-                } else {
-                    style
-                },
-            ),
-        ]);
-        rows.push(if selected {
-            row.style(palette.menu_selected)
-        } else {
-            row
-        });
-    }
-    if rows.len() < area.height as usize {
-        let hidden = indices.len().saturating_sub(end - start);
-        let mut hint = if state.todo_focused {
-            format!(
-                "{}/{} · ↑↓ tarefas · ←→ título · Tab voltar · Esc recolher",
-                selected + 1,
-                indices.len()
-            )
-        } else {
-            "Alt+T navegar · Ctrl+T recolher".into()
-        };
-        if hidden > 0 {
-            hint = format!("+{hidden} fora da vista · {hint}");
-        }
-        if let Some(updated) = state.todo_updated_ms {
-            // Relative age is visible only while running, when the status clock ticks.
-            if state.working {
-                hint.push_str(&format!(
-                    " · atualizado há {}s",
-                    state.clock.elapsed_ms.saturating_sub(updated) / 1000
-                ));
-            }
-        }
-        rows.push(Line::from(Span::styled(
-            truncate_cells(&hint, width),
-            palette.secondary,
-        )));
-    }
-    frame.render_widget(Paragraph::new(rows).style(palette.surface_alt), area);
-}
-
 /// Inputs of the footer's activity row, decided where the transcript painted.
 #[derive(Clone, Copy, Debug)]
 struct FooterActivity {
@@ -2936,6 +2932,7 @@ fn activity_spans(
     width: u16,
     palette: &Palette,
     activity: FooterActivity,
+    show_budgets: bool,
 ) -> Vec<Span<'static>> {
     let FooterActivity {
         capabilities,
@@ -2951,6 +2948,7 @@ fn activity_spans(
     // restatement of its row; several are summarized only by the label.
     let phase_in_transcript = match state.activity.as_ref().map(|activity| &activity.phase) {
         Some(ActivityPhase::Thinking) => painted.thinking_header,
+        Some(ActivityPhase::Responding) => painted.streaming_assistant && !activity_stalled(state),
         _ => painted.live_tool && tool_activity_is_active(state) && single_live_tool(state),
     };
     let run_total = state
@@ -3004,21 +3002,39 @@ fn activity_spans(
     } else {
         spinner_glyph(state.clock.frame, capabilities)
     };
+    let shimmer_active = motion_allowed
+        && !capabilities.reduced_motion
+        && !activity_stalled(state)
+        && cancellation.is_none()
+        && retry.is_none();
+    let indicator_style = if shimmer_active {
+        pulse_style(semantic_style, state.clock.frame, 0.38, capabilities)
+    } else {
+        semantic_style
+    };
     let mut spans = if let Some(total) = run_total {
         // The row of the phase is on screen and carries the one moving
         // indicator; here a still mark and the run's clock are enough.
         vec![
             Span::styled(
                 format!("{} ", glyph(capabilities, '\u{25cb}', '~')),
-                palette.muted,
+                palette.secondary,
             ),
-            Span::styled(format!("{RUN_LABEL} · {total}s"), palette.muted),
+            Span::styled(format!("{RUN_LABEL} · {total}s"), palette.secondary),
         ]
     } else {
-        let mut spans = vec![
-            Span::styled(format!("{indicator} "), semantic_style),
-            Span::styled(activity_label(state), semantic_style),
-        ];
+        let mut spans = vec![Span::styled(format!("{indicator} "), indicator_style)];
+        let phase_text = activity_label(state);
+        if shimmer_active {
+            spans.extend(shimmer_spans(
+                &phase_text,
+                semantic_style,
+                state.clock.frame,
+                capabilities,
+            ));
+        } else {
+            spans.push(Span::styled(phase_text, semantic_style));
+        }
         if elapsed > 0 {
             spans.push(Span::styled(format!(" · {elapsed}s"), palette.muted));
         }
@@ -3038,7 +3054,7 @@ fn activity_spans(
             }
         }
     }
-    if width >= 72 {
+    if show_budgets {
         for (name, used, limit) in [
             ("turnos", state.turns_used, state.max_turns),
             ("leituras", state.tools_used_read, state.max_read_tool_calls),
@@ -3096,7 +3112,8 @@ fn last_useful_update_age_ms(state: &AppState) -> Option<u64> {
     let latest = [state.last_provider_content_ms, state.last_tool_progress_ms]
         .into_iter()
         .flatten()
-        .max()?;
+        .max()
+        .or(state.run_started_ms)?;
     Some(state.clock.elapsed_ms.saturating_sub(latest))
 }
 
@@ -3126,268 +3143,6 @@ fn tool_activity_is_active(state: &AppState) -> bool {
                 | ActivityPhase::RunningTool(_)
         )
     )
-}
-
-/// The welcome wordmark, drawn in half blocks: three rows, one width.
-const WELCOME_MARK: [&str; 3] = [
-    "\u{2584}\u{2580}\u{2580}\u{2580}  \u{2588}     \u{2588}  \u{2588}\u{2584} \u{2584}\u{2588}",
-    " \u{2580}\u{2580}\u{2584}  \u{2588}     \u{2588}  \u{2588} \u{2580} \u{2588}",
-    "\u{2580}\u{2580}\u{2580}   \u{2580}\u{2580}\u{2580}\u{2580}  \u{2580}  \u{2580}   \u{2580}",
-];
-const WELCOME_MARK_CELLS: u16 = 20;
-/// Resting light of each mark row: lit from above, settling toward the base.
-const WELCOME_MARK_REST: [f32; 3] = [0.34, 0.17, 0.0];
-/// A slanted sheen crosses the mark once, after a short pause at launch;
-/// afterwards the screen stays still and the loop sleeps.
-const WELCOME_SWEEP_DELAY_MS: u64 = 400;
-const WELCOME_SWEEP_MS: u64 = 1_800;
-/// Half width of the sheen, in cells, and how far it leans per row.
-const WELCOME_SHEEN_HALF: f32 = 3.5;
-const WELCOME_SHEEN_LEAN: f32 = 1.5;
-/// One tip per launch: a key or command, then what it does.
-const WELCOME_TIPS: [(&str, &str); 6] = [
-    ("Esc", "cancela o turno em andamento"),
-    ("\u{2191}", "recupera o prompt anterior"),
-    ("!&", "roda um comando em segundo plano"),
-    ("/resume", "retoma uma sessão anterior"),
-    ("/model", "troca o modelo"),
-    ("/jobs", "controla os processos em execução"),
-];
-
-/// What the welcome card has room for, besides name, state and action.
-#[derive(Clone, Copy)]
-struct WelcomeSections {
-    spaced: bool,
-    cwd: bool,
-    mark: bool,
-    tip: bool,
-}
-
-fn welcome_sections(state: &AppState, area: ratatui::layout::Rect) -> WelcomeSections {
-    let spaced = area.height >= 8;
-    // Name, state and action, plus one row of air on each side.
-    let mut used = if spaced { 4 } else { 3 } + 2;
-    let mut fits = |rows: u16| {
-        let fit = used + rows <= area.height;
-        if fit {
-            used += rows;
-        }
-        fit
-    };
-    let cwd = spaced && !is_trivial_cwd(&state.cwd) && fits(2);
-    let mark =
-        spaced && area.width >= WELCOME_MARK_CELLS + 4 && fits(WELCOME_MARK.len() as u16 + 1);
-    let tip = spaced && fits(2);
-    WelcomeSections {
-        spaced,
-        cwd,
-        mark,
-        tip,
-    }
-}
-
-/// How far the current sheen has crossed the mark, from 0.0 to 1.0; `None`
-/// between passes.
-fn welcome_sweep_progress(elapsed_ms: u64) -> Option<f32> {
-    let since = elapsed_ms.checked_sub(WELCOME_SWEEP_DELAY_MS)?;
-    (since < WELCOME_SWEEP_MS).then(|| since as f32 / WELCOME_SWEEP_MS as f32)
-}
-
-/// When the sheen starts, if it has not yet: it passes once after launch and
-/// the welcome is still afterwards, so an idle screen schedules nothing.
-fn next_welcome_sweep_ms(elapsed_ms: u64) -> Option<u64> {
-    (elapsed_ms < WELCOME_SWEEP_DELAY_MS).then_some(WELCOME_SWEEP_DELAY_MS)
-}
-
-/// Whether the welcome mark is on screen and allowed to move.
-fn welcome_motion(
-    state: &AppState,
-    capabilities: Capabilities,
-    regions: &crate::layout::LayoutRegions,
-) -> bool {
-    !capabilities.reduced_motion
-        && state.terminal_focused
-        && capabilities.color_depth != ColorDepth::None
-        && welcome_visible(state)
-        && !blocking_modal_open(state)
-        && welcome_sections(state, to_ratatui(regions.scrollback)).mark
-}
-
-/// Light of mark cell `column` on `row`: its resting shade, raised where the
-/// sheen passes. The sheen starts off the left edge and leaves on the right.
-fn welcome_mark_strength(row: usize, column: usize, progress: Option<f32>) -> f32 {
-    let rest = WELCOME_MARK_REST[row];
-    let Some(progress) = progress else {
-        return rest;
-    };
-    let lean = WELCOME_SHEEN_LEAN * (WELCOME_MARK.len() - 1) as f32;
-    let travel = f32::from(WELCOME_MARK_CELLS) + 2.0 * WELCOME_SHEEN_HALF + lean;
-    let center = progress * travel - WELCOME_SHEEN_HALF;
-    let distance = (column as f32 + WELCOME_SHEEN_LEAN * row as f32 - center).abs();
-    let reach = (1.0 - distance / WELCOME_SHEEN_HALF).max(0.0);
-    rest.max(reach * reach * (3.0 - 2.0 * reach))
-}
-
-fn welcome_mark_lines(palette: &Palette, progress: Option<f32>) -> Vec<Line<'static>> {
-    WELCOME_MARK
-        .iter()
-        .enumerate()
-        .map(|(row, text)| {
-            let mut spans: Vec<Span<'static>> = Vec::new();
-            let mut run = String::new();
-            let mut run_style = Style::default();
-            for (column, character) in text.chars().enumerate() {
-                let style = if character == ' ' {
-                    run_style
-                } else {
-                    palette
-                        .mark
-                        .at(welcome_mark_strength(row, column, progress))
-                };
-                if !run.is_empty() && style != run_style {
-                    spans.push(Span::styled(std::mem::take(&mut run), run_style));
-                }
-                run_style = style;
-                run.push(character);
-            }
-            if !run.is_empty() {
-                spans.push(Span::styled(run, run_style));
-            }
-            Line::from(spans)
-        })
-        .collect()
-}
-
-fn render_welcome(
-    frame: &mut ratatui::Frame,
-    area: ratatui::layout::Rect,
-    state: &AppState,
-    palette: &Palette,
-    capabilities: Capabilities,
-) {
-    let (status, hint, connected) = if state.authenticated {
-        (
-            format!(
-                "Conectado · {}",
-                state
-                    .auth_provider
-                    .map(LoginProvider::label)
-                    .unwrap_or("provider")
-            ),
-            "Descreva uma tarefa para começar",
-            true,
-        )
-    } else {
-        ("Não conectado".into(), "Use /login para conectar", false)
-    };
-    let dot = if connected { '\u{25cf}' } else { '\u{25cb}' };
-    let dot_style = if connected {
-        palette.success
-    } else {
-        palette.muted
-    };
-    let title_style = palette
-        .text
-        .patch(Style::default().add_modifier(Modifier::BOLD));
-    let inset = if area.width > 4 { 2 } else { 1 };
-    let content_area = if area.width > inset * 2 {
-        ratatui::layout::Rect {
-            x: area.x + inset,
-            width: area.width - (inset * 2),
-            ..area
-        }
-    } else {
-        area
-    };
-    let block_width = content_area.width as usize;
-    let lines = if area.height <= 5 {
-        vec![
-            Line::from(Span::styled("SLIM", title_style)),
-            Line::from(vec![
-                Span::styled(format!("{dot}  "), dot_style),
-                Span::styled(
-                    if connected {
-                        "Conectado"
-                    } else {
-                        "Não conectado"
-                    },
-                    palette.muted,
-                ),
-            ]),
-        ]
-    } else {
-        let sections = welcome_sections(state, area);
-        let mut lines = Vec::new();
-        if sections.mark {
-            let progress = if capabilities.reduced_motion {
-                None
-            } else {
-                welcome_sweep_progress(state.clock.elapsed_ms)
-            };
-            lines.extend(welcome_mark_lines(palette, progress));
-            lines.push(Line::default());
-        }
-        lines.push(Line::from(vec![
-            Span::styled("SLIM", title_style),
-            Span::styled(concat!("  v", env!("CARGO_PKG_VERSION")), palette.muted),
-        ]));
-        if sections.spaced {
-            lines.push(Line::default());
-        }
-        lines.push(Line::from(vec![
-            Span::styled(format!("{dot}  "), dot_style),
-            Span::styled(
-                truncate_display_width(&status, block_width.saturating_sub(3)),
-                palette.muted,
-            ),
-        ]));
-        lines.push(Line::from(Span::styled(
-            hint,
-            if connected {
-                palette.secondary
-            } else {
-                palette.accent
-            },
-        )));
-        // Workspace path stays on the welcome card; shortcuts live in the footer.
-        if sections.cwd {
-            lines.push(Line::default());
-            lines.push(Line::from(Span::styled(
-                truncate_display_width(&display_cwd(&state.cwd), block_width),
-                palette.muted,
-            )));
-        }
-        if sections.tip {
-            let (key, what) = WELCOME_TIPS[std::process::id() as usize % WELCOME_TIPS.len()];
-            let tip = format!("Dica  {key} {what}");
-            lines.push(Line::default());
-            lines.push(if UnicodeWidthStr::width(tip.as_str()) <= block_width {
-                Line::from(vec![
-                    Span::styled("Dica  ", palette.tail),
-                    Span::styled(key, palette.secondary),
-                    Span::styled(format!(" {what}"), palette.muted),
-                ])
-            } else {
-                Line::from(Span::styled(
-                    truncate_display_width(&tip, block_width),
-                    palette.muted,
-                ))
-            });
-        }
-        lines
-    };
-    let welcome_height = (lines.len() as u16).min(content_area.height);
-    // Optically centered: a little more air below than above.
-    let top = content_area.height.saturating_sub(welcome_height) * 2 / 5;
-    let welcome_area = ratatui::layout::Rect {
-        y: content_area.y + top,
-        height: welcome_height,
-        ..content_area
-    };
-    frame.render_widget(
-        Paragraph::new(lines).alignment(Alignment::Center),
-        welcome_area,
-    );
 }
 
 pub(crate) fn last_collapsed_tool_group_leader(blocks: &[Block]) -> Option<BlockId> {
@@ -3545,10 +3300,9 @@ fn grouped_tool_lines(
     ];
     if !leader.group_expanded
         && show_enter_hint
-        && marker_width + header_width + 1 + hint_width <= content_width
+        && marker_width + header_width + 3 + hint_width <= content_width
     {
-        let gap = content_width.saturating_sub(marker_width + header_width + hint_width);
-        header_spans.push(Span::raw(" ".repeat(gap)));
+        header_spans.push(Span::raw("   "));
         header_spans.push(Span::styled(hint.to_owned(), ctx.palette.muted));
     }
     let mut lines = vec![Line::from(header_spans)];
@@ -3792,14 +3546,19 @@ fn grouped_thinking_lines(
             let BlockKind::Thinking(text) = member.kind() else {
                 continue;
             };
-            lines.extend(cache.wrapped_body(
-                member,
-                BodyKind::Thinking,
-                ctx.width,
-                member.lifecycle != BlockLifecycle::Streaming,
-                || thinking_body_lines(text, ctx.width, ctx.palette),
-                cached_lines_bytes,
-            ));
+            lines.extend(
+                cache
+                    .wrapped_body(
+                        member,
+                        BodyKind::Thinking,
+                        ctx.width,
+                        member.lifecycle != BlockLifecycle::Streaming,
+                        || thinking_body_lines(text, ctx.width, ctx.palette),
+                        cached_lines_bytes,
+                    )
+                    .iter()
+                    .cloned(),
+            );
         }
     }
     lines
@@ -3888,10 +3647,9 @@ fn grouped_failed_tool_lines(
     ];
     if !leader.group_expanded
         && show_enter_hint
-        && marker_width + header_width + 1 + hint_width <= content_width
+        && marker_width + header_width + 3 + hint_width <= content_width
     {
-        let gap = content_width.saturating_sub(marker_width + header_width + hint_width);
-        header_spans.push(Span::raw(" ".repeat(gap)));
+        header_spans.push(Span::raw("   "));
         header_spans.push(Span::styled(hint.to_owned(), ctx.palette.muted));
     }
     let mut lines = vec![Line::from(header_spans)];
@@ -4271,38 +4029,47 @@ fn tool_member_lines(
                 ])
             }));
         } else {
-            lines.extend(cache.wrapped_body(
-                block,
-                BodyKind::ToolOutput,
-                width,
-                !streaming,
-                || {
-                    // The typed projection preserves the text measured by
-                    // layout and keeps tool output independent of diff markers.
-                    let diff_rows = state.diff_rows();
-                    state
-                        .expanded_body()
-                        .split('\n')
-                        .enumerate()
-                        .flat_map(|(index, source)| {
-                            // The details sit on the same surface as a code
-                            // block: a rail on the left and the block's
-                            // background behind every row.
-                            let style = style_for_kind(diff_rows.get(index).map(|(kind, _)| *kind));
-                            render_plain(source, body_width)
-                                .into_iter()
-                                .map(move |row| {
-                                    Line::from(vec![
-                                        Span::raw("  "),
-                                        Span::styled(TOOL_BODY_RAIL, rail),
-                                        Span::styled(pad_cells(&row, body_width as usize), style),
-                                    ])
+            lines.extend(
+                cache
+                    .wrapped_body(
+                        block,
+                        BodyKind::ToolOutput,
+                        width,
+                        !streaming,
+                        || {
+                            // The typed projection preserves the text measured by
+                            // layout and keeps tool output independent of diff markers.
+                            let diff_rows = state.diff_rows();
+                            state
+                                .expanded_body()
+                                .split('\n')
+                                .enumerate()
+                                .flat_map(|(index, source)| {
+                                    // The details sit on the same surface as a code
+                                    // block: a rail on the left and the block's
+                                    // background behind every row.
+                                    let style =
+                                        style_for_kind(diff_rows.get(index).map(|(kind, _)| *kind));
+                                    render_plain(source, body_width)
+                                        .into_iter()
+                                        .map(move |row| {
+                                            Line::from(vec![
+                                                Span::raw("  "),
+                                                Span::styled(TOOL_BODY_RAIL, rail),
+                                                Span::styled(
+                                                    pad_cells(&row, body_width as usize),
+                                                    style,
+                                                ),
+                                            ])
+                                        })
                                 })
-                        })
-                        .collect()
-                },
-                cached_lines_bytes,
-            ));
+                                .collect()
+                        },
+                        cached_lines_bytes,
+                    )
+                    .iter()
+                    .cloned(),
+            );
         }
     }
     if block.fold == FoldState::Expanded {
@@ -4594,9 +4361,9 @@ fn duration_label(value: u64) -> String {
 /// starts lifted toward white and steps back to its resting color over
 /// [`INFO_TOAST_HIGHLIGHT_MS`], one step per motion frame. The lift of each
 /// step is the share of the way to white.
-const SETTLE_STEPS: u64 = 3;
+const SETTLE_STEPS: u64 = 5;
 const SETTLE_STEP_MS: u64 = INFO_TOAST_HIGHLIGHT_MS / SETTLE_STEPS;
-const SETTLE_LIFT: [f32; SETTLE_STEPS as usize] = [0.55, 0.30, 0.12];
+const SETTLE_LIFT: [f32; SETTLE_STEPS as usize] = [0.55, 0.44, 0.30, 0.16, 0.06];
 
 /// Settle step for something that happened `elapsed_ms` ago: `0` is the
 /// brightest, `None` once the style is back at rest.
@@ -4681,7 +4448,7 @@ fn settled(style: Style, phase: Option<u8>, depth: ColorDepth) -> Style {
 
 /// Steps the tool settle is quantized to: the lines of a row are memoized per
 /// level, so a motion frame inside the window only re-lays that one row.
-const TOOL_SETTLE_LEVELS: u8 = 8;
+const TOOL_SETTLE_LEVELS: u8 = 5;
 /// Share of the way to white the glyph starts from.
 const TOOL_SETTLE_LIFT: f32 = 0.55;
 
@@ -4744,29 +4511,20 @@ fn rail_tone(block: &Block, palette: &Palette) -> Option<Style> {
         BlockLifecycle::Pending | BlockLifecycle::Streaming
     );
     match block.kind() {
-        BlockKind::User(_) | BlockKind::QueuedUser(_) => Some(palette.user),
         BlockKind::Assistant(_) if live => Some(palette.assistant),
         BlockKind::Thinking(_) if live => Some(palette.reasoning),
         BlockKind::Tool(_) if live => Some(palette.accent),
-        BlockKind::Assistant(_)
-        | BlockKind::Thinking(_)
-        | BlockKind::Tool(_)
-        | BlockKind::Work(_)
-        | BlockKind::Receipt(_)
-        | BlockKind::Error(_) => Some(palette.border),
+        BlockKind::Error(_) => Some(palette.error),
         _ => None,
     }
 }
 
-/// Marker of the prompt's header. The raised band tells the prompt from the
-/// answer wherever shades show; at 16 colors and under `NO_COLOR` the band
-/// collapses into the background, so the shape does it: the prompt takes the
-/// composer's own ASCII `>` (what you typed), while the agent keeps its dot
-/// (`*` without color).
+/// Marker of the prompt's header: echoes the composer prompt (`❯`), falling
+/// back to ASCII `>` under `NO_COLOR`.
 fn user_marker(capabilities: Capabilities) -> char {
     match capabilities.color_depth {
-        ColorDepth::TrueColor | ColorDepth::Ansi256 => '●',
-        ColorDepth::Ansi16 | ColorDepth::None => '>',
+        ColorDepth::None => '>',
+        ColorDepth::TrueColor | ColorDepth::Ansi256 | ColorDepth::Ansi16 => '❯',
     }
 }
 
@@ -4776,24 +4534,11 @@ fn user_message_lines(
     settle: Option<u8>,
     awaiting_agent: bool,
 ) -> Vec<Line<'static>> {
-    let surface = ctx.palette.user_prompt_bg;
     let marker_style = if settle.is_some() {
-        settled(ctx.palette.user, settle, ctx.capabilities.color_depth)
+        settled(ctx.palette.accent_bold, settle, ctx.capabilities.color_depth)
     } else {
-        ctx.palette.user.add_modifier(Modifier::DIM)
+        ctx.palette.accent_bold
     };
-    // Pad every band row to the content width: `set_line` paints only the
-    // spans it is given, and the band reads as one surface only when filled.
-    let band = |mut spans: Vec<Span<'static>>| {
-        let used: usize = spans.iter().map(Span::width).sum();
-        let fill = usize::from(ctx.width).saturating_sub(used);
-        if fill > 0 {
-            spans.push(Span::styled(" ".repeat(fill), surface));
-        }
-        Line::from(spans)
-    };
-    // The band and the marker say whose words these are; the first row of the
-    // prompt sits beside the marker, with no label row of its own.
     let indent = " ".repeat(crate::render::USER_PROMPT_PREFIX_COLS as usize);
     let mut rows = render_prose(text, user_prompt_text_width(ctx.width));
     if rows.is_empty() {
@@ -4803,23 +4548,22 @@ fn user_message_lines(
         .into_iter()
         .enumerate()
         .map(|(index, row)| {
-            let text = Span::styled(row, ctx.palette.text.patch(surface));
+            let text = Span::styled(row, ctx.palette.user_text);
             if index == 0 {
-                band(vec![
-                    Span::styled("  ", surface),
+                Line::from(vec![
+                    Span::raw("  "),
                     Span::styled(
                         format!("{} ", user_marker(ctx.capabilities)),
-                        marker_style.patch(surface),
+                        marker_style,
                     ),
                     text,
                 ])
             } else {
-                band(vec![Span::styled(indent.clone(), surface), text])
+                Line::from(vec![Span::raw(indent.clone()), text])
             }
         })
         .collect();
-    // One row of air closes the prompt outside the band: the gray ends where
-    // the words end, and the blank row keeps the next turn off the text.
+    // One row of air keeps the next turn off the user prompt.
     lines.push(Line::default());
     if awaiting_agent {
         // The agent has not produced anything yet. Its header is already
@@ -4895,46 +4639,22 @@ struct BlockRender<'a> {
     frame: u64,
     now_ms: u64,
     animate_thinking: bool,
-    caret: CaretPhase,
+    caret_stalled: bool,
     /// The block is prose written between calls, not the turn's answer.
     narration: bool,
 }
 
-/// Streaming caret cadence: on for six motion frames (498 ms), then off.
-const CARET_BLINK_FRAMES: u64 = 6;
+/// Streaming caret cadence: on for ten motion frames (500 ms at 20 fps), then off.
+const CARET_BLINK_FRAMES: u64 = 10;
 /// Provider silence after which the caret stops blinking and dims, a few
 /// seconds before the ActivityRail says it in words.
 const CARET_STALL_MS: u64 = 2_000;
 
-/// What the streaming caret of the message being written looks like this
-/// frame. It occupies the cell reserved at the end of the message in every
-/// phase, so blinking never moves text.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CaretPhase {
-    /// Reduced motion: no caret at all.
-    Hidden,
-    On,
-    Off,
-    /// No content for [`CARET_STALL_MS`]: steady and dim instead of blinking.
-    Stalled,
-}
-
-impl CaretPhase {
-    fn of(state: &AppState, capabilities: Capabilities) -> Self {
-        if capabilities.reduced_motion {
-            return Self::Hidden;
-        }
-        let silent_ms = state
-            .last_provider_content_ms
-            .map(|at| state.clock.elapsed_ms.saturating_sub(at));
-        if silent_ms.is_some_and(|silent| silent >= CARET_STALL_MS) {
-            Self::Stalled
-        } else if (state.clock.frame / CARET_BLINK_FRAMES).is_multiple_of(2) {
-            Self::On
-        } else {
-            Self::Off
-        }
-    }
+fn caret_is_stalled(state: &AppState) -> bool {
+    state
+        .last_provider_content_ms
+        .map(|at| state.clock.elapsed_ms.saturating_sub(at))
+        .is_some_and(|silent| silent >= CARET_STALL_MS)
 }
 
 /// `● Slim ─────` opens the agent's side of a turn, in the same gutter as the
@@ -4979,21 +4699,11 @@ fn response_header_lines(
         lines.push(Line::default());
     }
     let label = assistant_label(lifecycle);
-    let mut spans = vec![
+    let spans = vec![
         Span::raw("  "),
         Span::styled(format!("{marker} "), marker_style),
         Span::styled(label, label_style),
     ];
-    // The rule runs from the label to the edge, so every turn opens as a
-    // section without a row spent on the line alone.
-    let used = 4 + UnicodeWidthStr::width(label) + 1;
-    if let Some(rule) = usize::from(ctx.width)
-        .checked_sub(used)
-        .filter(|rule| *rule > 0)
-    {
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled("─".repeat(rule), ctx.palette.border));
-    }
     lines.push(Line::from(spans));
     lines
 }
@@ -5213,14 +4923,19 @@ fn block_lines(block: &Block, ctx: &BlockRender<'_>, cache: &mut WrapCache) -> V
                 if let Some(ScratchRawBody::Thinking(rows)) = pre_wrapped.as_deref() {
                     lines.extend(thinking_body_lines_from_rows(rows, ctx.palette));
                 } else {
-                    lines.extend(cache.wrapped_body(
-                        block,
-                        BodyKind::Thinking,
-                        ctx.width,
-                        !streaming,
-                        || thinking_body_lines(text, ctx.width, ctx.palette),
-                        cached_lines_bytes,
-                    ));
+                    lines.extend(
+                        cache
+                            .wrapped_body(
+                                block,
+                                BodyKind::Thinking,
+                                ctx.width,
+                                !streaming,
+                                || thinking_body_lines(text, ctx.width, ctx.palette),
+                                cached_lines_bytes,
+                            )
+                            .iter()
+                            .cloned(),
+                    );
                 }
             }
             lines
@@ -5255,7 +4970,7 @@ fn block_lines(block: &Block, ctx: &BlockRender<'_>, cache: &mut WrapCache) -> V
                 };
                 Line::from(vec![
                     Span::styled(prefix, ctx.palette.error),
-                    Span::styled(row, ctx.palette.secondary),
+                    Span::styled(row, ctx.palette.text),
                 ])
             })
             .collect(),
@@ -5351,9 +5066,9 @@ fn work_lines(
         }
     }
     if let Some(hint) = hint {
-        if used + 2 + hint.len() <= width {
-            spans.push(Span::raw(" ".repeat(width - used - hint.len())));
-            spans.push(Span::styled(hint, palette.secondary));
+        if used + 3 + hint.len() <= width {
+            spans.push(Span::raw("   "));
+            spans.push(Span::styled(hint, palette.muted));
         }
     }
     let mut lines = vec![Line::from(spans)];
@@ -5471,17 +5186,20 @@ fn note_lines(
         .collect()
 }
 
-fn assistant_markdown_styles(palette: &Palette) -> MarkdownStyles {
+fn assistant_markdown_styles(palette: &Palette, capabilities: Capabilities) -> MarkdownStyles {
     MarkdownStyles {
         text: palette.text,
         h1: palette.h1,
         h2: palette.heading,
-        // A sub-heading is never dimmer than the prose under it.
-        h3: palette.heading,
+        h3: palette.secondary.add_modifier(Modifier::BOLD),
         link: palette.link,
         code: palette.inline_code,
         code_block: palette.code_block,
         code_rail: palette.code_rail,
+        show_code_rail: matches!(
+            capabilities.color_depth,
+            ColorDepth::Ansi16 | ColorDepth::None
+        ),
         code_label: palette.code_label,
         diff_add: palette.diff_add,
         diff_remove: palette.diff_remove,
@@ -5499,11 +5217,9 @@ fn assistant_body(
     block: &Block,
 ) -> Vec<Line<'static>> {
     let text_width = crate::render::assistant_text_width(ctx.width);
-    let styles = assistant_markdown_styles(ctx.palette);
-    let indent = Span::styled(
-        " ".repeat(crate::render::ASSISTANT_PREFIX_COLS as usize),
-        ctx.palette.surface,
-    );
+    let styles = assistant_markdown_styles(ctx.palette, ctx.capabilities);
+    const _: () = assert!(crate::render::ASSISTANT_PREFIX_COLS == 4);
+    let indent = Span::styled("    ", ctx.palette.surface);
     // One markdown parse per block generation feeds both the height probe and
     // this render: a stable body wraps once into the LRU, indent included;
     // the body being written keeps its prefix wrapped and wraps its tail.
@@ -5514,11 +5230,11 @@ fn assistant_body(
         if gap {
             lines.push(Line::from(vec![indent.clone()]));
         }
-        lines.extend(tail);
+        lines.extend(tail.iter().cloned());
         lines
     } else {
         let projection = cache.markdown_projection(block, text, text_width);
-        cache.wrapped_body(
+        let wrapped = cache.wrapped_body(
             block,
             BodyKind::Assistant,
             ctx.width,
@@ -5535,7 +5251,8 @@ fn assistant_body(
                     .collect()
             },
             cached_lines_bytes,
-        )
+        );
+        wrapped.as_ref().clone()
     };
     // Prose between calls is the agent talking on its way to the answer: it
     // reads one step down, and only the answer keeps the full tone.
@@ -5575,19 +5292,6 @@ fn safe_block_lines(
     })
 }
 
-fn render_divider(frame: &mut ratatui::Frame, area: ratatui::layout::Rect, style: Style) {
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            "─".repeat(area.width as usize),
-            style,
-        ))),
-        area,
-    );
-}
-
 fn question_composer_hint(state: &AppState) -> Option<&'static str> {
     let interaction = state.pending_interaction()?;
     if interaction.response_pending {
@@ -5619,7 +5323,7 @@ fn composer_is_focused(state: &AppState) -> bool {
         && state.session_picker.is_none()
         && state.palette_query.is_none()
         && state.search.is_none()
-        && state.inspector.active.is_none()
+        && !(state.inspector.active.is_some() && state.inspector.focused)
         && !interaction_blocks_composer(state)
 }
 
@@ -5644,9 +5348,12 @@ fn input_cursor_target(state: &AppState) -> Option<InputCursorTarget> {
         return Some(InputCursorTarget::Palette);
     }
     if let Some(login) = &state.login_overlay {
-        return matches!(&login.stage, LoginStage::ApiKey(_))
-            .then_some(InputCursorTarget::LoginApiKey)
-            .filter(|_| !login.in_progress);
+        return matches!(
+            &login.stage,
+            LoginStage::ApiKey(_) | LoginStage::ManualCode(_)
+        )
+        .then_some(InputCursorTarget::LoginApiKey)
+        .filter(|_| !login.in_progress);
     }
     if state
         .mcp_overlay
@@ -5998,8 +5705,13 @@ fn compact_question_lines(
             .map_or("Outro...", |option| option.label.as_str());
         let selected_here = !interaction.custom_question_answer && index == selected;
         let marker = question_option_marker(selected_here);
+        let numbered = if index < options.len() && index < 9 {
+            format!("{}. {label}", index + 1)
+        } else {
+            label.to_owned()
+        };
         let label = truncate_cells(
-            &sanitize_terminal_text(label),
+            &sanitize_terminal_text(&numbered),
             inner_width.saturating_sub(UnicodeWidthStr::width(marker)),
         );
         lines.push(overlay_option_row(
@@ -6052,6 +5764,7 @@ fn render_interaction_overlay(
         state
             .blocks()
             .iter()
+            .rev()
             .filter(|block| {
                 block.lifecycle == BlockLifecycle::Pending
                     && matches!(block.kind(), BlockKind::InteractionRequest(_))
@@ -6115,650 +5828,28 @@ fn render_interaction_overlay(
     );
     frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(lines).block(
-            // Same silhouette as the `/` and `@` dropdowns: the list rests on
-            // the composer's top border, whose label carries the key hint.
-            RatatuiBlock::default()
-                .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
-                .border_type(BorderType::Rounded)
-                .border_style(border_style)
-                .style(palette.surface_alt),
-        ),
+        RatatuiBlock::default().style(palette.background),
         area,
     );
-}
-
-fn composer_label(state: &AppState, area_width: u16, total_lines: usize) -> String {
-    let lines = (total_lines > 1).then(|| format!("{total_lines} linhas"));
-    let question = question_composer_hint(state).map(str::to_owned);
-    let queue = if state.queue_paused {
-        let pending = state.queued_prompts.len();
-        Some(format!(
-            "fila pausada · {pending} pendente{} · /queue resume",
-            if pending == 1 { "" } else { "s" }
-        ))
-    } else if state.working {
-        let pending = state.queued_prompts.len();
-        if state.queue_paused {
-            Some(format!(
-                "fila pausada · {pending} pendente{}",
-                if pending == 1 { "" } else { "s" }
-            ))
-        } else if !state.composer.is_empty() {
-            Some("Enter enfileira".to_owned())
+    let mut sheet = Vec::with_capacity(lines.len().saturating_add(1));
+    sheet.push(Line::from(Span::styled(
+        "─".repeat(usize::from(width)),
+        border_style,
+    )));
+    let rail = glyph(capabilities, '▏', '|').to_string();
+    let content_budget = usize::from(width).saturating_sub(1);
+    for line in lines {
+        let mut spans = Vec::with_capacity(line.spans.len() + 1);
+        spans.push(Span::styled(rail.clone(), border_style));
+        spans.extend(line.spans);
+        let used: usize = spans.iter().map(Span::width).sum();
+        if used > content_budget + 1 {
+            sheet.push(Line::from(truncate_spans(spans, content_budget + 1)));
         } else {
-            None
-        }
-    } else {
-        None
-    };
-    let images = (!state.attachment_labels.is_empty()).then(|| {
-        format!(
-            "{} imagem{}",
-            state.attachment_labels.len(),
-            if state.attachment_labels.len() == 1 {
-                ""
-            } else {
-                "s"
-            }
-        )
-    });
-    let metadata = [question, queue, images, lines]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
-    if metadata.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " {} ",
-            truncate_cells(&metadata, area_width.saturating_sub(4) as usize)
-        )
-    }
-}
-
-fn render_composer(
-    frame: &mut ratatui::Frame,
-    area: ratatui::layout::Rect,
-    state: &AppState,
-    palette: &Palette,
-    cache: &mut WrapCache,
-    cursor_focused: bool,
-) {
-    if area.height == 0 {
-        return;
-    }
-    let focused = cursor_focused;
-    let glyph_style = if focused {
-        palette.accent
-    } else {
-        palette.muted
-    };
-    let prompt = COMPOSER_PROMPT;
-    let prompt_width = UnicodeWidthStr::width(prompt);
-    let boxed = area.height >= 3;
-    // Keyed by composer revision + width: unchanged drafts skip the O(draft)
-    // snapshot rebuild every frame.
-    let snapshot_width = composer_text_budget_for_area(area.width, boxed);
-    let snapshot = cache.composer_snapshot(&state.composer, snapshot_width as u16);
-    let content_area = if boxed {
-        let label = composer_label(state, area.width, snapshot.total_lines);
-        // The frame stays neutral: the prompt glyph and the cursor say where
-        // typing goes, and blue is left to overlays that take the focus.
-        let block = RatatuiBlock::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(palette.border)
-            .title_bottom(Line::from(Span::styled(label, palette.muted)))
-            .title_alignment(Alignment::Left);
-        let inner = block.inner(area);
-        frame.render_widget(block.style(palette.composer_bg), area);
-        inner
-    } else {
-        frame.render_widget(RatatuiBlock::default().style(palette.composer_bg), area);
-        area
-    };
-    if content_area.width == 0 || content_area.height == 0 {
-        return;
-    }
-    let text_budget = composer_text_budget_for_area(content_area.width, false);
-    let attachment_rows = attachment_rows(&state.attachment_labels);
-    let total_rows = attachment_rows + snapshot.total_lines;
-    let cursor_row = attachment_rows + snapshot.cursor_line;
-    let visible_rows = content_area.height as usize;
-    let max_start = total_rows.saturating_sub(visible_rows);
-    let start = cursor_row
-        .saturating_sub(visible_rows.saturating_sub(1))
-        .min(max_start);
-    let end = start.saturating_add(visible_rows).min(total_rows);
-    let mut cursor_x = prompt_width;
-    let placeholder = composer_placeholder(state, focused);
-    let mut rendered = Vec::with_capacity(end.saturating_sub(start));
-    for row_index in start..end {
-        if row_index < attachment_rows {
-            let label = if row_index + 1 == attachment_rows
-                && state.attachment_labels.len() > attachment_rows
-            {
-                format!(
-                    "imagem · +{} mais",
-                    state.attachment_labels.len() - row_index
-                )
-            } else {
-                format!("imagem · {}", state.attachment_labels[row_index])
-            };
-            rendered.push(Line::from(vec![
-                Span::styled("  ", palette.composer_bg),
-                Span::styled(
-                    truncate_cells(&sanitize_terminal_text(&label), text_budget),
-                    palette.secondary,
-                ),
-            ]));
-            continue;
-        }
-        let line_index = row_index - attachment_rows;
-        let line = sanitize_terminal_text(&snapshot.lines[line_index]);
-        let is_cursor_line = line_index == snapshot.cursor_line;
-        let (hint, visible, local_cursor) = if is_cursor_line {
-            composer_cursor_window(&line, snapshot.cursor_cell, text_budget)
-        } else {
-            ("", take_head_cells(&line, text_budget), 0)
-        };
-        if is_cursor_line {
-            cursor_x = prompt_width + UnicodeWidthStr::width(hint) + local_cursor;
-        }
-        if let Some(placeholder) = placeholder.filter(|_| is_cursor_line && line.is_empty()) {
-            rendered.push(Line::from(vec![
-                Span::styled(prompt, glyph_style),
-                Span::styled(truncate_cells(placeholder, text_budget), palette.muted),
-            ]));
-            continue;
-        }
-        rendered.push(Line::from(vec![
-            Span::styled(
-                if is_cursor_line { prompt } else { "  " },
-                if is_cursor_line {
-                    glyph_style
-                } else {
-                    palette.muted
-                },
-            ),
-            Span::styled(hint.to_owned(), palette.muted),
-            Span::styled(visible, palette.text.patch(palette.composer_bg)),
-        ]));
-    }
-    frame.render_widget(
-        Paragraph::new(rendered).style(palette.composer_bg),
-        content_area,
-    );
-    if focused {
-        let cursor_y = cursor_row.saturating_sub(start) as u16;
-        frame.set_cursor_position((
-            content_area.x + (cursor_x as u16).min(content_area.width.saturating_sub(1)),
-            content_area.y + cursor_y.min(content_area.height.saturating_sub(1)),
-        ));
-    }
-}
-
-/// Muted hint on an empty, focused composer once the conversation started.
-/// The welcome keeps its own contextual hint, and pending questions or
-/// attachments already describe what Enter does.
-fn composer_placeholder(state: &AppState, focused: bool) -> Option<&'static str> {
-    if !focused
-        || !state.composer.is_empty()
-        || !state.attachment_labels.is_empty()
-        || state.blocks().is_empty()
-        || question_composer_hint(state).is_some()
-    {
-        return None;
-    }
-    // Key hints live in the footer only; the placeholder names the action.
-    Some(if state.working {
-        "Próxima mensagem (vai para a fila)…"
-    } else {
-        "Próxima tarefa…"
-    })
-}
-
-fn attachment_rows(labels: &[String]) -> usize {
-    labels.len().min(2)
-}
-
-fn composer_cursor_window(
-    text: &str,
-    cursor_cell: usize,
-    budget: usize,
-) -> (&'static str, String, usize) {
-    let width = UnicodeWidthStr::width(text);
-    if width <= budget {
-        return ("", text.to_owned(), cursor_cell.min(width));
-    }
-    if cursor_cell < budget {
-        return ("", take_head_cells(text, budget), cursor_cell);
-    }
-    let hint_width = UnicodeWidthStr::width(COMPOSER_OVERFLOW_HINT);
-    let reserve_cursor = usize::from(cursor_cell >= width);
-    let visible_budget = budget.saturating_sub(hint_width + reserve_cursor);
-    let start_cell = cursor_cell.saturating_sub(visible_budget);
-    (
-        COMPOSER_OVERFLOW_HINT,
-        take_cell_window(text, start_cell, visible_budget),
-        cursor_cell.saturating_sub(start_cell),
-    )
-}
-
-fn take_head_cells(text: &str, budget: usize) -> String {
-    take_cell_window(text, 0, budget)
-}
-
-fn take_cell_window(text: &str, start_cell: usize, budget: usize) -> String {
-    let mut position = 0usize;
-    let mut used = 0usize;
-    let mut visible = String::new();
-    for grapheme in text.graphemes(true) {
-        let width = UnicodeWidthStr::width(grapheme);
-        if position + width <= start_cell {
-            position += width;
-            continue;
-        }
-        if used + width > budget {
-            break;
-        }
-        visible.push_str(grapheme);
-        used += width;
-        position += width;
-    }
-    visible
-}
-
-fn render_operational_bar(
-    frame: &mut ratatui::Frame,
-    area: ratatui::layout::Rect,
-    state: &AppState,
-    palette: &Palette,
-    capabilities: Capabilities,
-    activity: Option<FooterActivity>,
-    cache: &mut WrapCache,
-) {
-    let activity_visible = activity.is_some();
-    let lines = cache.footer_lines(state, area.width, area.height, activity_visible);
-    let buf = frame.buffer_mut();
-    buf.set_style(area, palette.surface);
-    let last = lines.len().saturating_sub(1);
-    for (index, text) in lines.iter().enumerate() {
-        let line = match activity {
-            // The last row is where the run reads: its phase, then the
-            // controls that fit beside it. Controls win over the phase.
-            Some(activity) if index == last => {
-                activity_footer_line(state, area, palette, capabilities, activity, cache)
-            }
-            _ => footer_line(
-                index,
-                area.height,
-                text,
-                state,
-                activity_visible,
-                capabilities,
-                palette,
-            ),
-        };
-        buf.set_line(area.x, area.y + index as u16, &line, area.width);
-    }
-}
-
-fn activity_footer_line(
-    state: &AppState,
-    area: ratatui::layout::Rect,
-    palette: &Palette,
-    capabilities: Capabilities,
-    activity: FooterActivity,
-    cache: &mut WrapCache,
-) -> Line<'static> {
-    const SEPARATOR: &str = " · ";
-    let width = usize::from(area.width);
-    let mut spans = activity_spans(state, area.width, palette, activity);
-    let phase_width: usize = spans.iter().map(Span::width).sum();
-    let separator_width = UnicodeWidthStr::width(SEPARATOR);
-    let room = width.saturating_sub(phase_width + separator_width);
-    let fitted = |cache: &mut WrapCache, room: usize| {
-        cache
-            .footer_lines(
-                state,
-                room.min(usize::from(u16::MAX)) as u16,
-                area.height,
-                true,
-            )
-            .last()
-            .cloned()
-            .unwrap_or_default()
-    };
-    let mut controls = if room > 0 {
-        fitted(cache, room)
-    } else {
-        String::new()
-    };
-    if controls.is_empty() {
-        // Not even the shortest control fits beside the phase: keep the
-        // control and cut the phase.
-        // Leave the indicator and a few cells of the phase.
-        controls = fitted(cache, width.saturating_sub(separator_width + 4));
-        let control_width = UnicodeWidthStr::width(controls.as_str());
-        spans = truncate_spans(spans, width.saturating_sub(control_width + separator_width));
-    }
-    if !controls.is_empty() {
-        spans.push(Span::styled(SEPARATOR, palette.muted));
-        spans.extend(footer_line(1, 2, &controls, state, true, capabilities, palette).spans);
-    }
-    Line::from(spans)
-}
-
-/// Style footer values independently from their shortcut descriptions.  The
-/// projection already owns width fitting; keeping the separator as its own
-/// muted span avoids changing the measured text while making the active mode,
-/// metadata, phase, or unread count easy to scan.
-fn footer_line(
-    index: usize,
-    rows: u16,
-    text: &str,
-    state: &AppState,
-    activity_visible: bool,
-    capabilities: Capabilities,
-    palette: &Palette,
-) -> Line<'static> {
-    let segments = text.split(" · ").collect::<Vec<_>>();
-    let segment_count = segments.len();
-    let mut spans = Vec::with_capacity(segments.len().saturating_mul(2));
-    for (segment_index, segment) in segments.into_iter().enumerate() {
-        let unread_value = state.scroll.is_pinned()
-            && state.scroll.unseen > 0
-            && (segment.contains(" new") || segment.contains('↑'));
-        let active = if rows == 1 {
-            // A one-row footer has no dedicated metadata row. Keep the first
-            // value prominent, except when it is a shortcut-only projection.
-            if state.working {
-                (!activity_visible && segment_index == 0) || unread_value
-            } else if state.scroll.is_pinned() {
-                unread_value
-            } else {
-                segment_index == 0
-            }
-        } else if rows == 2 {
-            if index == 0 {
-                // The common two-row projection combines mode and metadata.
-                true
-            } else {
-                (!activity_visible && state.working && segment_index == 0)
-                    || (!state.authenticated && segment_index == 0)
-                    || unread_value
-            }
-        } else if index == 0 {
-            segment_index == 0
-        } else if index == 1 {
-            // Three-row callers retain the explicit metadata row.
-            true
-        } else {
-            (!activity_visible && state.working && segment_index == 0)
-                || (!state.authenticated && segment_index == 0)
-                || unread_value
-        };
-        spans.push(Span::styled(
-            segment.to_owned(),
-            footer_segment_style(segment, active, unread_value, state, capabilities, palette),
-        ));
-        if segment_index + 1 < segment_count {
-            spans.push(Span::styled(" · ", palette.muted));
+            sheet.push(Line::from(spans));
         }
     }
-    Line::from(spans)
-}
-
-fn footer_segment_style(
-    segment: &str,
-    active: bool,
-    unread_value: bool,
-    state: &AppState,
-    capabilities: Capabilities,
-    palette: &Palette,
-) -> Style {
-    let lower = segment.to_ascii_lowercase();
-    // The operating mode names itself by hue: Auto stays neutral, Read-only
-    // takes the navigation blue, Plan the reasoning violet and Code the amber
-    // of full access exercised through programs. A fresh change still gets the short weight emphasis.
-    if segment == mode_name(state.mode) {
-        let _ = (active, capabilities, palette);
-    }
-    if lower.starts_with("execução ") {
-        if let Some(execution) = &state.last_execution {
-            let outcome_style = match execution.outcome {
-                crate::app::RunOutcomeKind::Completed => palette.secondary,
-                crate::app::RunOutcomeKind::Interrupted => palette.warning,
-                crate::app::RunOutcomeKind::Failed => palette.error,
-            };
-            return settled(
-                outcome_style,
-                settle_phase(
-                    Some(execution.ended_ms),
-                    state.clock.elapsed_ms,
-                    capabilities,
-                ),
-                capabilities.color_depth,
-            );
-        }
-    }
-    if lower.contains("erro")
-        || lower.contains("failed")
-        || lower.contains("falha")
-        || lower.contains("falhou")
-    {
-        return palette.error;
-    }
-    if lower.contains("retry")
-        || lower.contains("tentativa")
-        || lower.contains("warning")
-        || lower.contains("limite")
-    {
-        return palette.warning;
-    }
-    if unread_value {
-        return palette.warning;
-    }
-    if let phase @ Some(_) = confirmed_setting_phase(segment, state, capabilities) {
-        return settled(palette.secondary, phase, capabilities.color_depth);
-    }
-    // Key hints are intentionally quiet even when the footer has only one
-    // row.  The mode/model/effort values remain readable in the secondary
-    // tone, while context and counts stay neutral.
-    if footer_segment_is_shortcut(&lower) {
-        return palette.muted;
-    }
-    if lower.contains("ctx") || lower.contains("context") {
-        return palette.muted;
-    }
-    if active {
-        palette.secondary.add_modifier(Modifier::BOLD)
-    } else {
-        palette.secondary
-    }
-}
-
-/// Settle step of the footer segment that just confirmed a setting change.
-fn confirmed_setting_phase(
-    segment: &str,
-    state: &AppState,
-    capabilities: Capabilities,
-) -> Option<u8> {
-    let (setting, at_ms) = state.confirmed_setting.as_ref()?;
-    let phase = settle_phase(Some(*at_ms), state.clock.elapsed_ms, capabilities)?;
-    let segment = segment.to_ascii_lowercase();
-    let matches = match setting {
-        crate::app::ConfirmedSetting::Model => {
-            let model = crate::api::ModelAlias::parse(&state.model).map_or_else(
-                || state.model.to_ascii_lowercase(),
-                |alias| alias.label().to_ascii_lowercase(),
-            );
-            segment.contains(&model)
-        }
-        crate::app::ConfirmedSetting::Effort => {
-            segment.contains(&format!("({})", state.effort.id().to_ascii_lowercase()))
-        }
-        crate::app::ConfirmedSetting::Mode => segment == mode_name(state.mode).to_ascii_lowercase(),
-    };
-    matches.then_some(phase)
-}
-
-fn footer_segment_is_shortcut(lower: &str) -> bool {
-    [
-        "ctrl+", "shift+", "esc", "enter", "space", "pageup", "pagedown", "home", "end", "↑", "↓",
-        "←", "→", "f1", "tab",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
-/// Places a caret inside a painted rectangle while keeping tiny terminal
-/// sizes inside the frame.  `offset_x`/`offset_y` are measured in display
-/// cells from the rectangle's origin.
-fn set_cursor_in_rect(
-    frame: &mut ratatui::Frame,
-    rect: ratatui::layout::Rect,
-    offset_x: usize,
-    offset_y: usize,
-) {
-    let rect = rect.intersection(frame.area());
-    if rect.width == 0 || rect.height == 0 {
-        return;
-    }
-    let x = rect
-        .x
-        .saturating_add(u16::try_from(offset_x).unwrap_or(u16::MAX))
-        .min(rect.right().saturating_sub(1));
-    let y = rect
-        .y
-        .saturating_add(u16::try_from(offset_y).unwrap_or(u16::MAX))
-        .min(rect.bottom().saturating_sub(1));
-    frame.set_cursor_position((x, y));
-}
-
-fn render_search_bar(
-    frame: &mut ratatui::Frame,
-    scrollback: ratatui::layout::Rect,
-    state: &AppState,
-    palette: &Palette,
-    matches: &[usize],
-    cursor_focused: bool,
-) {
-    let Some(search) = &state.search else {
-        return;
-    };
-    if scrollback.width < 8 || scrollback.height == 0 {
-        return;
-    }
-    let position = if matches.is_empty() {
-        "0/0".to_owned()
-    } else {
-        format!(
-            "{}/{}",
-            search.selected.min(matches.len() - 1) + 1,
-            matches.len()
-        )
-    };
-    let safe_query = crate::markdown::sanitize_terminal_text_cow(&search.query);
-    let max_width = scrollback.width.saturating_sub(2).max(6);
-    let prefix = " Buscar: ";
-    let scope = format!(" [{}] ", search.filter.label());
-    let suffixes = [
-        format!("{scope} {position} · Enter próxima · Tab filtro · Esc "),
-        format!("{scope}{position} · Enter · Esc "),
-        format!(" {position} "),
-        format!(" {position}"),
-    ];
-    let prefix_width = UnicodeWidthStr::width(prefix);
-    let query_width = UnicodeWidthStr::width(safe_query.as_ref());
-    let full_width = prefix_width
-        .saturating_add(query_width)
-        .saturating_add(UnicodeWidthStr::width(suffixes[0].as_str()))
-        .saturating_add(1) as u16;
-    let width = full_width.min(max_width).max(6);
-    let available = width.saturating_sub(1) as usize;
-    let suffix = suffixes
-        .iter()
-        .find(|suffix| {
-            prefix_width
-                .saturating_add(query_width)
-                .saturating_add(UnicodeWidthStr::width(suffix.as_str()))
-                <= available
-        })
-        .or_else(|| {
-            suffixes.iter().rev().find(|suffix| {
-                prefix_width.saturating_add(UnicodeWidthStr::width(suffix.as_str())) <= available
-            })
-        })
-        .map(String::as_str)
-        .unwrap_or("");
-    let query_budget = available
-        .saturating_sub(prefix_width)
-        .saturating_sub(UnicodeWidthStr::width(suffix));
-    let query = if safe_query.is_empty() {
-        crate::view_model::truncate_display_width("Digite para buscar", query_budget)
-    } else {
-        truncate_search_query(safe_query.as_ref(), query_budget)
-    };
-    let query_cursor_width = if safe_query.is_empty() {
-        0
-    } else {
-        UnicodeWidthStr::width(query.as_str())
-    };
-    let area = ratatui::layout::Rect {
-        x: scrollback.x + 1,
-        y: scrollback.y,
-        width,
-        height: 1,
-    };
-    frame.render_widget(Clear, area);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(prefix, palette.secondary),
-            Span::styled(
-                query,
-                if safe_query.is_empty() {
-                    palette.muted
-                } else {
-                    palette.text
-                },
-            ),
-            Span::styled(suffix, palette.muted),
-        ]))
-        .style(palette.surface_alt),
-        area,
-    );
-    if cursor_focused {
-        set_cursor_in_rect(
-            frame,
-            area,
-            prefix_width.saturating_add(query_cursor_width),
-            0,
-        );
-    }
-}
-
-fn truncate_search_query(query: &str, max_width: usize) -> String {
-    if UnicodeWidthStr::width(query) <= max_width {
-        return query.to_owned();
-    }
-    if max_width <= 1 {
-        return "…".into();
-    }
-    let mut tail = String::new();
-    let mut used = 0usize;
-    for grapheme in query.graphemes(true).rev() {
-        let width = UnicodeWidthStr::width(grapheme);
-        if used.saturating_add(width) > max_width.saturating_sub(1) {
-            break;
-        }
-        tail.insert_str(0, grapheme);
-        used = used.saturating_add(width);
-    }
-    format!("…{tail}")
+    frame.render_widget(Paragraph::new(sheet).style(palette.background), area);
 }
 
 fn render_inspector_overlay(
@@ -7434,7 +6525,6 @@ fn format_provider_timings(state: &AppState) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Provider group names of the model picker, by group index.
 fn model_group_title(index: usize) -> &'static str {
     match index {
@@ -7444,7 +6534,10 @@ fn model_group_title(index: usize) -> &'static str {
         3 => "Command Code",
         4 => "OpenCode Zen",
         5 => "Open Design",
-        _ => "Devin",
+        6 => "Devin",
+        7 => "Antigravity CLI",
+        8 => "Qoder CLI",
+        _ => "Google Vertex AI",
     }
 }
 
@@ -7457,53 +6550,13 @@ fn model_group_of(provider: LoginProvider) -> usize {
         LoginProvider::OpenCodeZen => 4,
         LoginProvider::OpenDesign => 5,
         LoginProvider::Devin => 6,
-        LoginProvider::AntigravityCli | LoginProvider::QoderCli => 0,
+        LoginProvider::AntigravityCli => 7,
+        LoginProvider::QoderCli => 8,
+        LoginProvider::GoogleVertex => 9,
     }
 }
 
-/// Cells the effort field keeps when no model in the list offers a level:
-/// four rungs plus the arrows that adjust the focused one.
-const EFFORT_FIELD_MIN_CELLS: usize = 8;
-
-/// The effort field of a picker row: `← ▰▰▰▱ →` where the cursor is, the
-/// resting meter elsewhere, blanks for a model that offers no levels. The
-/// field is as wide as the deepest ladder in the list, so the level column
-/// never moves between rows.
-fn effort_field(
-    levels: &[crate::api::ReasoningEffort],
-    current: Option<crate::api::ReasoningEffort>,
-    focused: bool,
-    capabilities: Capabilities,
-    cells: usize,
-) -> String {
-    let Some(current) = current.filter(|_| !levels.is_empty()) else {
-        return " ".repeat(cells);
-    };
-    let position = levels
-        .iter()
-        .position(|level| *level == current)
-        .unwrap_or(0);
-    let filled = glyph(capabilities, '\u{25b0}', '#');
-    let empty = glyph(capabilities, '\u{25b1}', '-');
-    let meter: String = (0..levels.len())
-        .map(|index| if index <= position { filled } else { empty })
-        .collect();
-    let core = if focused {
-        format!("← {meter} →")
-    } else {
-        format!("  {meter}  ")
-    };
-    let pad = cells.saturating_sub(UnicodeWidthStr::width(core.as_str()));
-    let lead = pad / 2;
-    format!(
-        "{}{core}{}",
-        " ".repeat(lead),
-        " ".repeat(pad.saturating_sub(lead))
-    )
-}
-
-/// Key glyphs of a picker's hint bar: the compact form where the font can
-/// show it, the spelled key where it cannot.
+/// Key glyphs of a picker's hint bar: spelled consistently at all color depths.
 struct HintKeys {
     up_down: &'static str,
     left_right: &'static str,
@@ -7513,1490 +6566,20 @@ struct HintKeys {
 }
 
 /// The hint bar's keys at this terminal's depth.
-fn hint_keys(capabilities: Capabilities) -> HintKeys {
-    if capabilities.color_depth == ColorDepth::None {
-        HintKeys {
-            up_down: "↑↓",
-            left_right: "←→",
-            enter: "Enter",
-            tab: "Tab",
-            esc: "Esc",
-        }
-    } else {
-        HintKeys {
-            up_down: "↑↓",
-            left_right: "←→",
-            enter: "↵",
-            tab: "⇥",
-            esc: "esc",
-        }
+fn hint_keys(_capabilities: Capabilities) -> HintKeys {
+    HintKeys {
+        up_down: "↑↓",
+        left_right: "←→",
+        enter: "Enter",
+        tab: "Tab",
+        esc: "Esc",
     }
-}
-
-/// Rows of a full-bleed picker panel. The panel reads as one surface with
-/// rules instead of a box: a header naming the command, an optional filter
-/// row, the list, an optional detail block for the focused item, and the hint
-/// bar. The list always keeps at least one row; the detail block yields first,
-/// then the filter.
-struct PickerRegions {
-    header: ratatui::layout::Rect,
-    filter: Option<ratatui::layout::Rect>,
-    list: ratatui::layout::Rect,
-    detail: Option<ratatui::layout::Rect>,
-}
-
-fn picker_regions(area: ratatui::layout::Rect, with_filter: bool, detail: u16) -> PickerRegions {
-    // Header, its rule, the closing rule and the hint bar are always spent,
-    // and the list keeps one row of its own; the filter brings a row and its
-    // rule, the detail block brings a rule and its rows.
-    const ALWAYS: u16 = 5;
-    let mut detail = detail;
-    let mut filter = with_filter;
-    let over = |filter: bool, detail: u16| {
-        ALWAYS + if filter { 2 } else { 0 } + if detail > 0 { detail + 1 } else { 0 } > area.height
-    };
-    while detail > 0 && over(filter, detail) {
-        detail -= 1;
-    }
-    if over(filter, detail) {
-        filter = false;
-    }
-    let row = |y: u16, height: u16| ratatui::layout::Rect {
-        x: area.x,
-        y,
-        width: area.width,
-        height,
-    };
-    let header = row(area.y, 1);
-    let mut y = area.y.saturating_add(2);
-    let filter = filter.then(|| {
-        let rect = row(y, 1);
-        y = y.saturating_add(2);
-        rect
-    });
-    let hints_y = area.bottom().saturating_sub(1);
-    let mut list_end = hints_y.saturating_sub(1);
-    let detail = (detail > 0).then(|| {
-        list_end = list_end.saturating_sub(detail + 1);
-        row(list_end.saturating_add(1), detail)
-    });
-    PickerRegions {
-        header,
-        filter,
-        list: row(y, list_end.saturating_sub(y)),
-        detail,
-    }
-}
-
-/// First row of a picker: the command it belongs to, then the position in the
-/// list, so the panel says what it is before it says what is in it.
-fn picker_header(command: &str, right: &str, width: usize, palette: &Palette) -> Line<'static> {
-    let used = 2 + UnicodeWidthStr::width(command) + UnicodeWidthStr::width(right);
-    Line::from(vec![
-        Span::styled("› ", palette.accent),
-        Span::styled(
-            command.to_owned(),
-            palette.text.add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" ".repeat(width.saturating_sub(used).max(1)), palette.text),
-        Span::styled(right.to_owned(), palette.muted),
-    ])
-}
-
-/// The filter row of a picker: `/` and the draft, with the caret cell the
-/// cursor rides on. Empty, it invites typing.
-fn picker_filter(
-    filter: &str,
-    placeholder: &str,
-    width: usize,
-    palette: &Palette,
-) -> (Line<'static>, usize) {
-    let safe = sanitize_terminal_text(filter);
-    let budget = width.saturating_sub(4);
-    let (value, style) = if safe.is_empty() {
-        (
-            crate::view_model::truncate_display_width(placeholder, budget),
-            palette.muted,
-        )
-    } else {
-        (
-            crate::view_model::truncate_display_width(&safe, budget),
-            palette.text,
-        )
-    };
-    let (spans, caret) = if safe.is_empty() {
-        (
-            vec![
-                Span::styled("/ ", palette.muted),
-                Span::styled("▏", palette.accent),
-                Span::styled(value, style),
-            ],
-            2,
-        )
-    } else {
-        let caret = 2 + UnicodeWidthStr::width(value.as_str());
-        (
-            vec![
-                Span::styled("/ ", palette.muted),
-                Span::styled(value, style),
-                Span::styled("▏", palette.accent),
-            ],
-            caret,
-        )
-    };
-    (Line::from(spans), caret)
-}
-
-/// A hairline across the panel, in the tone the transcript uses for its own
-/// opening rule.
-fn picker_rule(width: usize, palette: &Palette) -> Line<'static> {
-    Line::from(Span::styled("─".repeat(width), palette.border))
-}
-
-/// The panel's last row: the keys that act on it, quiet, in the order the
-/// picker offers them.
-fn picker_hints(hints: &[&str], width: usize, palette: &Palette) -> Line<'static> {
-    let hint = hints
-        .iter()
-        .copied()
-        .find(|hint| UnicodeWidthStr::width(*hint) <= width)
-        .unwrap_or("esc fechar");
-    Line::from(Span::styled(hint.to_owned(), palette.muted))
-}
-
-/// Cells the level column takes in a picker row: the longest label (`xHigh`)
-/// plus its space, so rows without levels keep the column.
-const LEVEL_CELLS: usize = 6;
-
-/// One row of a picker's detail block: what the focused item is on the left,
-/// the numbers that describe it on the right.
-fn detail_row(
-    left: Vec<Span<'static>>,
-    right: String,
-    width: usize,
-    palette: &Palette,
-) -> Line<'static> {
-    let used: usize = left.iter().map(Span::width).sum();
-    let right_width = UnicodeWidthStr::width(right.as_str());
-    let gap = width.saturating_sub(used + right_width).max(1);
-    let mut spans = left;
-    spans.push(Span::styled(" ".repeat(gap), palette.text));
-    spans.push(Span::styled(right, palette.muted));
-    Line::from(spans)
-}
-
-/// Marker of a picker row: the accent chevron where the cursor is, a quiet dot
-/// everywhere else. One cell and its space, so labels share a column.
-fn picker_marker(selected: bool, palette: &Palette) -> Span<'static> {
-    if selected {
-        Span::styled("› ", palette.accent.add_modifier(Modifier::BOLD))
-    } else {
-        Span::styled("· ", palette.muted)
-    }
-}
-
-/// Label of a picker row: the navigation blue carries the focus, the text tone
-/// carries the rest.
-fn picker_label(text: String, selected: bool, palette: &Palette) -> Span<'static> {
-    if selected {
-        Span::styled(text, palette.accent.add_modifier(Modifier::BOLD))
-    } else {
-        Span::styled(text, palette.text)
-    }
-}
-
-/// Position of the focused row among the choices, headings excluded. Without a
-/// choice under the cursor the panel only says how many there are.
-fn picker_position(choices: usize, focused: Option<usize>, noun: &str, plural: &str) -> String {
-    let plural = if choices == 1 { noun } else { plural };
-    match focused {
-        Some(index) => format!("{}/{choices} {plural}", index.saturating_add(1)),
-        None => format!("{choices} {plural}"),
-    }
-}
-
-/// `/model`: provider groups as section headings with their model count,
-/// models one step in under them, the effort meter of the focused model, and
-/// the facts of that model under the list. The panel owns the terminal, the
-/// way a picker does in the Devin CLI.
-#[allow(clippy::too_many_arguments)]
-fn render_model_overlay(
-    frame: &mut ratatui::Frame,
-    overlay: &ModelOverlay,
-    active_model: &str,
-    active_provider: Option<LoginProvider>,
-    active_effort: crate::api::ReasoningEffort,
-    catalogs: &ModelCatalogs<'_>,
-    rows: &[ModelRow],
-    palette: &Palette,
-    capabilities: Capabilities,
-    cursor_focused: bool,
-) {
-    // A picker owns the terminal: the transcript behind it is settled and the
-    // list is what the eye reads. Only a resize changes its geometry.
-    let area = frame.area();
-    let width = usize::from(area.width);
-    let keys = hint_keys(capabilities);
-    let group_size = |group: usize| catalogs.group_size(group);
-    let detail_rows = match area.height {
-        14.. => 2,
-        10..=13 => 1,
-        _ => 0,
-    };
-    let regions = picker_regions(area, true, detail_rows);
-    let capacity = usize::from(regions.list.height).max(1);
-    let window = visible_window(
-        rows.len(),
-        overlay.selected,
-        capacity,
-        overlay.viewport_start,
-    );
-    let choices = rows
-        .iter()
-        .filter(|row| !matches!(row, ModelRow::Header(_)))
-        .count();
-    let focused = rows.get(overlay.selected);
-    let focused_choice = rows
-        .get(..overlay.selected.min(rows.len().saturating_sub(1)))
-        .map_or(0, |before| {
-            before
-                .iter()
-                .filter(|row| !matches!(row, ModelRow::Header(_)))
-                .count()
-        });
-    let position = picker_position(
-        choices,
-        focused
-            .filter(|row| !matches!(row, ModelRow::Header(_)))
-            .map(|_| focused_choice),
-        "modelo",
-        "modelos",
-    );
-    // The effort field is as wide as the deepest ladder any row shows, so the
-    // level column is one axis for the whole list.
-    let field_cells = EFFORT_FIELD_MIN_CELLS.max(
-        catalogs
-            .groups()
-            .into_iter()
-            .flatten()
-            .map(|model| model.reasoning_levels.len())
-            .max()
-            .unwrap_or(0)
-            .max(4)
-            + 4,
-    );
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(picker_header("/model", &position, width, palette));
-    lines.push(picker_rule(width, palette));
-    let mut filter_caret = 0;
-    if regions.filter.is_some() {
-        let (line, caret) = picker_filter(
-            &overlay.filter,
-            "filtrar por nome ou provedor",
-            width,
-            palette,
-        );
-        lines.push(line);
-        lines.push(picker_rule(width, palette));
-        filter_caret = caret;
-    }
-    let list_start = lines.len();
-    if rows.is_empty() {
-        lines.push(Line::from(Span::styled(
-            " Nenhum modelo corresponde ao filtro",
-            palette.muted,
-        )));
-    }
-    for index in window {
-        let row = &rows[index];
-        let selected = index == overlay.selected;
-        let spans = if let ModelRow::Header(group) = row {
-            // `▾ OpenAI Codex ───── 4`: a heading, not a choice.
-            let fold = if overlay.collapsed[*group] {
-                glyph(capabilities, '\u{25b8}', '>')
-            } else {
-                glyph(capabilities, '\u{25be}', 'v')
-            };
-            let title = model_group_title(*group);
-            let count = group_size(*group).to_string();
-            // The fold caret stands in the gutter the choices mark, so the
-            // heading sits one step out from the models under it.
-            let used = 2 + UnicodeWidthStr::width(title) + 2 + count.len();
-            let rule = width.saturating_sub(used).max(1);
-            let heading = if selected {
-                palette.text.add_modifier(Modifier::BOLD)
-            } else {
-                palette.secondary
-            };
-            let caret = if selected {
-                palette.accent.add_modifier(Modifier::BOLD)
-            } else {
-                palette.muted
-            };
-            vec![
-                Span::styled(format!("{fold} "), caret),
-                Span::styled(title.to_owned(), heading),
-                Span::styled(format!(" {}", "─".repeat(rule)), palette.border),
-                Span::styled(format!(" {count}"), palette.muted),
-            ]
-        } else {
-            let choice = row.choice(catalogs);
-            let active = choice.as_ref().is_some_and(|choice| {
-                choice.id == active_model
-                    && active_provider.is_none_or(|provider| choice.target.provider() == provider)
-            });
-            let name = choice
-                .as_ref()
-                .map_or_else(String::new, |choice| sanitize_terminal_text(&choice.name));
-            // The effort column is the meter of the level in use where the
-            // cursor rests or on the model in use; elsewhere it stays blank,
-            // so the column never moves and the eye scans one axis.
-            let current = choice
-                .as_ref()
-                .filter(|_| selected || active)
-                .map(|choice| overlay.pending_effort(choice, active_effort));
-            let levels = choice
-                .as_ref()
-                .map(|choice| choice.levels.as_slice())
-                .unwrap_or(&[]);
-            let meter = effort_field(levels, current, selected, capabilities, field_cells);
-            let level = current.map_or_else(String::new, |effort| effort.label().to_owned());
-            // The right column says the one thing worth reading on this row:
-            // the model in use, or the speed the focused alias toggles.
-            let speed = selected
-                && choice.as_ref().is_some_and(|choice| {
-                    matches!(choice.target, crate::app::EffortTarget::Codex(_))
-                });
-            let speed_label = if overlay.pending_fast {
-                "Rápida"
-            } else {
-                "Normal"
-            };
-            let right = match (active, speed) {
-                (true, true) => format!("● em uso · {} velocidade {speed_label}", keys.tab),
-                (true, false) => "● em uso".to_owned(),
-                (false, true) => format!("{} velocidade {speed_label}", keys.tab),
-                (false, false) => String::new(),
-            };
-            let right_width = UnicodeWidthStr::width(right.as_str());
-            // Under a heading, models sit one step in; a filtered list has no
-            // headings left to nest under.
-            let indent = if overlay.filter.is_empty() { "  " } else { "" };
-            // A name column that grew with the terminal would push the effort
-            // far from what it describes; it stops at a name's length and the
-            // gap takes the rest.
-            let name_budget = width
-                .saturating_sub(4 + indent.len() + field_cells + LEVEL_CELLS + right_width + 2)
-                .clamp(6, 32);
-            let name = pad_cells(&truncate_cells(&name, name_budget), name_budget);
-            let used = 2 + indent.len() + name_budget + 1 + field_cells + 1 + LEVEL_CELLS;
-            let gap = width.saturating_sub(used + right_width).max(1);
-            let meter_style = if selected {
-                palette.accent
-            } else if active {
-                palette.secondary
-            } else {
-                palette.muted
-            };
-            let level_style = if selected {
-                palette.text.add_modifier(Modifier::BOLD)
-            } else if active {
-                palette.secondary
-            } else {
-                palette.muted
-            };
-            let mut spans = vec![
-                picker_marker(selected, palette),
-                Span::raw(indent),
-                picker_label(name, selected, palette),
-                Span::styled(" ".to_owned(), palette.text),
-                Span::styled(meter, meter_style),
-                Span::styled(" ".to_owned(), palette.text),
-                Span::styled(format!("{level:<LEVEL_CELLS$}"), level_style),
-            ];
-            if !right.is_empty() {
-                spans.push(Span::styled(" ".repeat(gap), palette.text));
-                spans.push(Span::styled(right, palette.muted));
-            }
-            spans
-        };
-        lines.push(menu_line(spans, selected, width, palette));
-    }
-    while lines.len() < list_start + capacity {
-        lines.push(Line::default());
-    }
-    if let Some(detail) = regions.detail {
-        lines.push(picker_rule(width, palette));
-        let focused_row = rows.get(overlay.selected);
-        let focused = focused_row.and_then(|row| row.choice(catalogs));
-        let (title, facts): (Vec<Span>, String) = if overlay.selection_lost {
-            (
-                vec![Span::styled(
-                    " Catálogo mudou · escolha um modelo novamente",
-                    palette.warning,
-                )],
-                String::new(),
-            )
-        } else if let Some(choice) = &focused {
-            let mut facts = Vec::new();
-            if let Some(context) = choice.context_window_tokens {
-                facts.push(format!(
-                    "contexto {}",
-                    crate::view_model::format_token_count(context)
-                ));
-            }
-            if let Some(output) = choice.max_output_tokens {
-                facts.push(format!(
-                    "saída {}",
-                    crate::view_model::format_token_count(output)
-                ));
-            }
-            if choice.accepts_images == Some(true) {
-                facts.push("imagens".to_owned());
-            }
-            facts.push("só nesta sessão".to_owned());
-            (
-                vec![
-                    Span::styled(
-                        format!(
-                            " {} · {}",
-                            model_group_title(model_group_of(choice.target.provider())),
-                            sanitize_terminal_text(&choice.name)
-                        ),
-                        palette.text,
-                    ),
-                    Span::styled(
-                        format!("  {}", sanitize_terminal_text(&choice.id)),
-                        palette.muted,
-                    ),
-                ],
-                facts.join(" · "),
-            )
-        } else if let Some(ModelRow::Header(group)) = focused_row {
-            let count = group_size(*group);
-            (
-                vec![Span::styled(
-                    format!(
-                        " {} · {count} {}",
-                        model_group_title(*group),
-                        if count == 1 { "modelo" } else { "modelos" }
-                    ),
-                    palette.text,
-                )],
-                if overlay.collapsed[*group] {
-                    "Enter expande o grupo".to_owned()
-                } else {
-                    "Enter recolhe o grupo".to_owned()
-                },
-            )
-        } else {
-            (Vec::new(), String::new())
-        };
-        lines.push(detail_row(title, facts, width, palette));
-        if detail.height > 1 {
-            let levels = focused
-                .as_ref()
-                .filter(|choice| !choice.levels.is_empty())
-                .map(|choice| {
-                    format!(
-                        " esforço {}",
-                        choice
-                            .levels
-                            .iter()
-                            .map(|level| level.id())
-                            .collect::<Vec<_>>()
-                            .join(" · ")
-                    )
-                })
-                .unwrap_or_default();
-            let speed = focused
-                .as_ref()
-                .filter(|choice| matches!(choice.target, crate::app::EffortTarget::Codex(_)))
-                .map(|_| {
-                    format!(
-                        "velocidade {} ({} alterna)",
-                        if overlay.pending_fast {
-                            "Rápida"
-                        } else {
-                            "Normal"
-                        },
-                        keys.tab
-                    )
-                })
-                .unwrap_or_default();
-            lines.push(detail_row(
-                vec![Span::styled(levels, palette.muted)],
-                speed,
-                width,
-                palette,
-            ));
-        }
-    }
-    let speed_hint = rows
-        .get(overlay.selected)
-        .is_some_and(|row| matches!(row, ModelRow::Codex(_)));
-    let effort_hint = rows
-        .get(overlay.selected)
-        .and_then(|row| row.choice(catalogs))
-        .is_some_and(|choice| !choice.levels.is_empty());
-    let hints: Vec<String> = if !effort_hint {
-        vec![
-            format!(
-                "{} navegar · {} aplicar · {} fechar",
-                keys.up_down, keys.enter, keys.esc
-            ),
-            format!("{} aplicar · {} fechar", keys.enter, keys.esc),
-        ]
-    } else if speed_hint {
-        vec![
-            format!(
-                "{} navegar · {} esforço · {} velocidade · {} aplicar · {} fechar",
-                keys.up_down, keys.left_right, keys.tab, keys.enter, keys.esc
-            ),
-            format!(
-                "{} esforço · {} velocidade · {} aplicar · {} fechar",
-                keys.left_right, keys.tab, keys.enter, keys.esc
-            ),
-            format!(
-                "{} esforço · {} velocidade · {} aplicar",
-                keys.left_right, keys.tab, keys.enter
-            ),
-            format!("{} aplicar · {} fechar", keys.enter, keys.esc),
-        ]
-    } else {
-        vec![
-            format!(
-                "{} navegar · {} esforço · {} aplicar · {} fechar",
-                keys.up_down, keys.left_right, keys.enter, keys.esc
-            ),
-            format!(
-                "{} esforço · {} aplicar · {} fechar",
-                keys.left_right, keys.enter, keys.esc
-            ),
-            format!("{} aplicar · {} fechar", keys.enter, keys.esc),
-        ]
-    };
-    let hints: Vec<&str> = hints.iter().map(String::as_str).collect();
-    lines.push(picker_rule(width, palette));
-    lines.push(picker_hints(&hints, width, palette));
-    frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).style(palette.surface_alt), area);
-    if cursor_focused {
-        if let Some(filter) = regions.filter {
-            set_cursor_in_rect(frame, filter, filter_caret, 0);
-        }
-    }
-}
-
-/// `/resume` and `/rewind` lists: filter line, one row per session or turn,
-/// a detail line for the focused row and a `n/total` header (§15.8). Same
-/// panel anatomy as `/model`, so every picker is learned once.
-fn render_session_picker(
-    frame: &mut ratatui::Frame,
-    picker: &crate::session_picker::SessionPicker,
-    palette: &Palette,
-    capabilities: Capabilities,
-    cursor_focused: bool,
-) {
-    use crate::session_picker::{compact_size, relative_age, PickerKind, PickerRow};
-    let area = frame.area();
-    let width = usize::from(area.width);
-    let keys = hint_keys(capabilities);
-    let rewind = picker.kind == PickerKind::Rewind;
-    let regions = picker_regions(area, true, 1);
-    let rows = picker.rows();
-    let (shown, total) = picker.counts();
-    let capacity = usize::from(regions.list.height).max(1);
-    let window =
-        crate::picker::visible_window(rows.len(), picker.selected, capacity, picker.viewport_start);
-    let position = if shown == 0 {
-        "0/0".to_owned()
-    } else if shown == total {
-        format!("{}/{shown}", picker.selected.saturating_add(1))
-    } else {
-        format!("{}/{shown} de {total}", picker.selected.saturating_add(1))
-    };
-    let mut lines: Vec<Line> = vec![
-        picker_header(
-            if rewind { "/rewind" } else { "/resume" },
-            &position,
-            width,
-            palette,
-        ),
-        picker_rule(width, palette),
-    ];
-    let mut filter_caret = 0;
-    if regions.filter.is_some() {
-        let (line, caret) =
-            picker_filter(&picker.filter, "filtrar por nome ou prompt", width, palette);
-        lines.push(line);
-        lines.push(picker_rule(width, palette));
-        filter_caret = caret;
-    }
-    let list_start = lines.len();
-    let placeholder = if picker.loading {
-        Some((" Carregando…".to_owned(), palette.muted))
-    } else if let Some(error) = &picker.error {
-        Some((format!(" {}", sanitize_terminal_text(error)), palette.error))
-    } else if rows.is_empty() {
-        let text = match (picker.kind, total) {
-            (_, 0) if rewind => " Nenhum turno concluído para voltar",
-            (_, 0) => " Nenhuma sessão anterior neste diretório",
-            _ => " Nada corresponde ao filtro",
-        };
-        Some((text.to_owned(), palette.muted))
-    } else {
-        None
-    };
-    if let Some((text, style)) = placeholder {
-        lines.push(Line::from(Span::styled(
-            truncate_cells(&text, width),
-            style,
-        )));
-    } else {
-        for position in window {
-            let selected = position == picker.selected;
-            let (label, meta, meta_style) = match rows[position] {
-                PickerRow::Session(session) => {
-                    let mut label = match (&session.title, session.first_prompt.is_empty()) {
-                        (Some(title), false) => {
-                            format!("{title} · {}", session.first_prompt)
-                        }
-                        (Some(title), true) => title.clone(),
-                        (None, false) => session.first_prompt.clone(),
-                        (None, true) => session.id.clone(),
-                    };
-                    label = sanitize_terminal_text(&label);
-                    let mut meta = Vec::new();
-                    if session.current {
-                        meta.push("atual".to_owned());
-                    } else if session.in_use {
-                        meta.push("em uso".to_owned());
-                    }
-                    let age = relative_age(picker.now_ms, session.updated_ms);
-                    if !age.is_empty() {
-                        meta.push(age);
-                    }
-                    meta.push(compact_size(session.bytes));
-                    let meta_style = if session.in_use && !session.current {
-                        palette.warning
-                    } else {
-                        palette.muted
-                    };
-                    (label, meta.join(" · "), meta_style)
-                }
-                PickerRow::Turn(turn) => {
-                    let removed = picker.turns.len().saturating_sub(turn.index);
-                    let suffix = if removed == 1 { "" } else { "s" };
-                    let meta = if turn.has_checkpoint {
-                        format!("volta {removed} turno{suffix} · [arquivos]")
-                    } else {
-                        format!("volta {removed} turno{suffix}")
-                    };
-                    (
-                        format!(
-                            "#{} {}",
-                            turn.index + 1,
-                            sanitize_terminal_text(&turn.prompt)
-                        ),
-                        meta,
-                        palette.muted,
-                    )
-                }
-            };
-            let meta_width = UnicodeWidthStr::width(meta.as_str());
-            let label = truncate_cells(&label, width.saturating_sub(meta_width + 6).max(4));
-            let used = 2 + UnicodeWidthStr::width(label.as_str());
-            let gap = width.saturating_sub(used + meta_width).max(1);
-            lines.push(menu_line(
-                vec![
-                    picker_marker(selected, palette),
-                    picker_label(label, selected, palette),
-                    Span::styled(" ".repeat(gap), palette.text),
-                    Span::styled(
-                        meta,
-                        if selected {
-                            palette.secondary
-                        } else {
-                            meta_style
-                        },
-                    ),
-                ],
-                selected,
-                width,
-                palette,
-            ));
-        }
-    }
-    while lines.len() < list_start + capacity {
-        lines.push(Line::default());
-    }
-    if regions.detail.is_some() {
-        let detail = match picker.selected_row() {
-            Some(PickerRow::Session(session)) => format!(" {}", session.id),
-            Some(PickerRow::Turn(turn)) if turn.has_checkpoint => {
-                " Enter restaura conversa + arquivos · Shift+Enter só conversa".to_owned()
-            }
-            Some(PickerRow::Turn(_)) => {
-                " Só a conversa volta; arquivos alterados ficam como estão".to_owned()
-            }
-            None if rewind => {
-                " Só a conversa volta; arquivos alterados ficam como estão".to_owned()
-            }
-            None => String::new(),
-        };
-        lines.push(picker_rule(width, palette));
-        lines.push(detail_row(
-            vec![Span::styled(detail, palette.secondary)],
-            String::new(),
-            width,
-            palette,
-        ));
-    }
-    lines.push(picker_rule(width, palette));
-    let has_selected_checkpoint = matches!(
-        picker.selected_row(),
-        Some(PickerRow::Turn(turn)) if turn.has_checkpoint
-    );
-    let action = if rewind { "voltar" } else { "retomar" };
-    let hints = if has_selected_checkpoint {
-        [
-            format!(
-                "{} navegar · {} {action} · Shift+{} só conversa · {} fechar",
-                keys.up_down, keys.enter, keys.enter, keys.esc
-            ),
-            format!(
-                "{} {action} · Shift+{} só conversa · {} fechar",
-                keys.enter, keys.enter, keys.esc
-            ),
-        ]
-    } else {
-        [
-            format!(
-                "{} navegar · {} {action} · {} fechar",
-                keys.up_down, keys.enter, keys.esc
-            ),
-            format!("{} {action} · {} fechar", keys.enter, keys.esc),
-        ]
-    };
-    let hints: Vec<&str> = hints.iter().map(String::as_str).collect();
-    lines.push(picker_hints(&hints, width, palette));
-    frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).style(palette.surface_alt), area);
-    if cursor_focused {
-        if let Some(filter) = regions.filter {
-            set_cursor_in_rect(frame, filter, filter_caret, 0);
-        }
-    }
-}
-
-fn render_jobs_overlay(frame: &mut ratatui::Frame, state: &AppState, palette: &Palette) {
-    let screen = frame.area();
-    let width = screen.width.saturating_sub(2).clamp(1, 96);
-    let max_height = screen.height.saturating_sub(2).max(1);
-    let budget = width.saturating_sub(4).max(1) as usize;
-    let footer = if width < 60 {
-        "Enter saída · i/x · c ID · Esc"
-    } else {
-        "Enter saída · i interromper · x cancelar · c copiar ID · Esc voltar"
-    };
-    let footer_rows = wrap_words(footer, budget);
-    let capacity = (max_height as usize)
-        .saturating_sub(2)
-        .saturating_sub(footer_rows.len() + 1)
-        .max(1);
-    let mut lines = Vec::<Line>::new();
-    // The list and the confirmation take the rows they need; only a job's
-    // output keeps the full height, since it scrolls.
-    let mut fill = false;
-    if state.job_exit_confirm.is_some() {
-        let running = state.running_jobs();
-        let consequence = if running == 1 {
-            "1 job será encerrado".to_owned()
-        } else {
-            format!("{running} jobs serão encerrados")
-        };
-        lines.extend(
-            wrap_words(
-                &format!("{consequence}. Enter prossegue · Esc mantém a sessão"),
-                budget,
-            )
-            .into_iter()
-            .map(|s| Line::from(Span::styled(s, palette.warning))),
-        );
-    } else if let Some(overlay) = &state.jobs_overlay {
-        if overlay.detail {
-            fill = true;
-            if let Some(job) = state.jobs.get(overlay.selected) {
-                lines.push(Line::from(Span::styled(
-                    format!("{} · {}", job.id, job_outcome_label(job)),
-                    palette.secondary,
-                )));
-            }
-            let rows = render_plain(&sanitize_terminal_text(&overlay.output), budget as u16);
-            let start = overlay.scroll.start(rows.len(), capacity.saturating_sub(1));
-            lines.extend(
-                rows.into_iter()
-                    .skip(start)
-                    .take(capacity.saturating_sub(1))
-                    .map(Line::from),
-            );
-            if overlay.output.is_empty() {
-                lines.push(Line::from("Sem saída ainda"));
-            }
-        } else if state.jobs.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "Nenhum job nesta sessão",
-                palette.muted,
-            )));
-        } else {
-            let start = overlay.selected.saturating_sub(capacity.saturating_sub(1));
-            for (index, job) in state.jobs.iter().enumerate().skip(start).take(capacity) {
-                let text = format!(
-                    "{} {} · {} · {} · {}s · {}",
-                    if index == overlay.selected { ">" } else { " " },
-                    job.id,
-                    job_outcome_label(job),
-                    if job.origin == "user" {
-                        "usuário"
-                    } else {
-                        "modelo"
-                    },
-                    job.elapsed_ms / 1000,
-                    sanitize_terminal_text(&job.command)
-                );
-                lines.push(Line::from(Span::styled(
-                    truncate_display_width(&text, budget),
-                    if index == overlay.selected {
-                        palette.secondary
-                    } else {
-                        palette.muted
-                    },
-                )));
-            }
-        }
-        lines.push(Line::default());
-        lines.extend(
-            footer_rows
-                .into_iter()
-                .map(|s| Line::from(Span::styled(s, palette.muted))),
-        );
-    }
-    let height = if fill {
-        max_height
-    } else {
-        (lines.len() as u16).saturating_add(2).min(max_height)
-    };
-    let area = centered(screen, width, height);
-    clear_overlay(frame, area, palette);
-    frame.render_widget(
-        Paragraph::new(lines).block(modal_block(" Jobs da sessão ", palette)),
-        area,
-    );
-}
-
-/// State of a job as one phrase; the exit code joins it only when it says
-/// something the state does not (a clean exit is already `concluído`).
-fn job_outcome_label(job: &slim_core::runtime::ShellJobInfo) -> String {
-    let label = job_state_label(&job.state);
-    match job.exit_code {
-        Some(code) if code != 0 => format!("{label} · exit {code}"),
-        _ => label.to_owned(),
-    }
-}
-
-fn job_state_label(state: &str) -> &str {
-    match state {
-        "running" => "rodando",
-        "interrupting" => "interrompendo",
-        "cancelling" => "cancelando",
-        "completed" => "concluído",
-        "failed" => "falhou",
-        "cancelled" => "cancelado",
-        "interrupted" => "interrompido",
-        "lost" => "perdido",
-        other => other,
-    }
-}
-
-fn render_effort_overlay(
-    frame: &mut ratatui::Frame,
-    overlay: &EffortOverlay,
-    active: crate::api::ReasoningEffort,
-    active_model: &str,
-    palette: &Palette,
-    capabilities: Capabilities,
-) {
-    let area = frame.area();
-    let width = usize::from(area.width);
-    let keys = hint_keys(capabilities);
-    let levels = overlay.levels();
-    let speed = overlay.speed_toggle();
-    let regions = picker_regions(area, false, 1);
-    let filled = glyph(capabilities, '\u{25b0}', '#');
-    let empty = glyph(capabilities, '\u{25b1}', '-');
-    let mut lines: Vec<Line> = vec![
-        picker_header("/effort", active_model, width, palette),
-        picker_rule(width, palette),
-    ];
-    for (index, effort) in levels.iter().enumerate() {
-        let selected = index == overlay.selected;
-        let in_use = *effort == active;
-        // The ladder marks where this level sits; the row in use says so.
-        let meter: String = levels
-            .iter()
-            .enumerate()
-            .map(|(step, _)| if step <= index { filled } else { empty })
-            .collect();
-        let right = if in_use { "● em uso" } else { "" };
-        let mut spans = vec![
-            picker_marker(selected, palette),
-            picker_label(
-                pad_cells(effort.label(), LEVEL_CELLS + 2),
-                selected,
-                palette,
-            ),
-            Span::styled(
-                meter,
-                if selected {
-                    palette.accent
-                } else {
-                    palette.muted
-                },
-            ),
-            Span::styled("   ".to_owned(), palette.text),
-            Span::styled(effort.description().to_owned(), palette.muted),
-        ];
-        if !right.is_empty() {
-            let used: usize = spans.iter().map(Span::width).sum();
-            let gap = width
-                .saturating_sub(used + UnicodeWidthStr::width(right))
-                .max(1);
-            spans.push(Span::styled(" ".repeat(gap), palette.text));
-            spans.push(Span::styled("● ".to_owned(), palette.success));
-            spans.push(Span::styled("em uso".to_owned(), palette.muted));
-        }
-        lines.push(menu_line(spans, selected, width, palette));
-    }
-    while lines.len() < 2 + usize::from(regions.list.height) {
-        lines.push(Line::default());
-    }
-    if regions.detail.is_some() {
-        let right = if speed {
-            format!(
-                "velocidade {} ({} alterna)",
-                if overlay.fast { "Rápida" } else { "Normal" },
-                keys.tab
-            )
-        } else {
-            String::new()
-        };
-        lines.push(picker_rule(width, palette));
-        lines.push(detail_row(
-            vec![Span::styled(
-                " esforço e velocidade valem só nesta sessão".to_owned(),
-                palette.muted,
-            )],
-            right,
-            width,
-            palette,
-        ));
-    }
-    lines.push(picker_rule(width, palette));
-    let hints = [
-        format!(
-            "{} navegar · {} ajustar · {} velocidade · {} aplicar · {} fechar",
-            keys.up_down, keys.left_right, keys.tab, keys.enter, keys.esc
-        ),
-        format!(
-            "{} navegar · {} ajustar · {} aplicar · {} fechar",
-            keys.up_down, keys.left_right, keys.enter, keys.esc
-        ),
-        format!(
-            "{} ajustar · {} aplicar · {} fechar",
-            keys.left_right, keys.enter, keys.esc
-        ),
-        format!("{} aplicar · {} fechar", keys.enter, keys.esc),
-    ];
-    let hints: Vec<&str> = hints.iter().map(String::as_str).collect();
-    lines.push(picker_hints(&hints, width, palette));
-    frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).style(palette.surface_alt), area);
-}
-
-fn masked_api_key(key: &crate::api::SensitiveText, budget: usize) -> String {
-    let length = key.char_len();
-    if length == 0 || budget == 0 {
-        return String::new();
-    }
-    let mask_length = length.max(4);
-    let visible = mask_length.min(budget);
-    if visible == mask_length {
-        return "•".repeat(visible);
-    }
-    if visible == 1 {
-        return "•".into();
-    }
-    format!("…{}", "•".repeat(visible - 1))
-}
-
-fn render_login_overlay(
-    frame: &mut ratatui::Frame,
-    overlay: &LoginOverlay,
-    palette: &Palette,
-    cursor_focused: bool,
-) {
-    if let LoginStage::ApiKey(key) = &overlay.stage {
-        let title = match overlay.provider() {
-            LoginProvider::OpenCodeGo => " OpenCode Go API key ",
-            LoginProvider::OpenCodeZen => " OpenCode Zen API key ",
-            LoginProvider::ClinePass => " ClinePass API key ",
-            LoginProvider::CommandCode => " Command Code API key ",
-            LoginProvider::Anthropic => " Anthropic API key ",
-            LoginProvider::OpenAiCodex => " OpenAI Codex API key ",
-            LoginProvider::Xai => " xAI API key ",
-            LoginProvider::OpenDesign => " Open Design API key ",
-            LoginProvider::Devin => " Devin API key ",
-            LoginProvider::AntigravityCli => " Antigravity CLI code ",
-            LoginProvider::QoderCli => " Qoder CLI token ",
-        };
-        let area = centered(frame.area(), 58, 8);
-        let inner = ratatui::layout::Rect {
-            x: area.x.saturating_add(1),
-            y: area.y.saturating_add(1),
-            width: area.width.saturating_sub(2),
-            height: area.height.saturating_sub(2),
-        };
-        let mask_budget = usize::from(inner.width).saturating_sub(2);
-        let mask = masked_api_key(key, mask_budget);
-        let field = if mask.is_empty() {
-            "Cole sua API key…".to_owned()
-        } else {
-            mask.clone()
-        };
-        let status = if overlay.in_progress {
-            "Salvando…".to_owned()
-        } else {
-            overlay
-                .progress
-                .as_ref()
-                .map(|progress| sanitize_terminal_text(progress))
-                .unwrap_or_default()
-        };
-        let status = truncate_cells(&status, usize::from(inner.width));
-        let field = truncate_cells(&field, mask_budget);
-        let mut lines = vec![
-            Line::default(),
-            Line::from(vec![
-                Span::styled(" ", palette.muted),
-                Span::styled(
-                    field.clone(),
-                    if mask.is_empty() {
-                        palette.muted
-                    } else {
-                        palette.text
-                    },
-                ),
-            ]),
-            Line::default(),
-        ];
-        if !status.is_empty() {
-            lines.push(Line::from(Span::styled(
-                status,
-                if overlay.in_progress {
-                    palette.warning
-                } else {
-                    palette.error
-                },
-            )));
-        }
-        lines.push(Line::from(Span::styled(
-            if overlay.in_progress {
-                " Esc cancelar · Ctrl+C cancelar"
-            } else {
-                " Enter salvar · Esc voltar"
-            },
-            palette.muted,
-        )));
-        frame.render_widget(Clear, area);
-        frame.render_widget(
-            Paragraph::new(lines).block(modal_block(title, palette)),
-            area,
-        );
-        if cursor_focused && !overlay.in_progress {
-            set_cursor_in_rect(
-                frame,
-                inner,
-                1usize.saturating_add(if mask.is_empty() {
-                    0
-                } else {
-                    UnicodeWidthStr::width(field.as_str())
-                }),
-                1,
-            );
-        }
-        return;
-    }
-    let providers = [
-        LoginProvider::Anthropic,
-        LoginProvider::OpenAiCodex,
-        LoginProvider::OpenCodeGo,
-        LoginProvider::ClinePass,
-        LoginProvider::CommandCode,
-        LoginProvider::Xai,
-        LoginProvider::OpenCodeZen,
-        LoginProvider::OpenDesign,
-        LoginProvider::Devin,
-    ];
-    let frame_area = frame.area();
-    let status = if let Some(code) = &overlay.user_code {
-        Some(format!(" Code: {}", sanitize_terminal_text(code.expose())))
-    } else if let Some(progress) = &overlay.progress {
-        Some(format!(" {}", sanitize_terminal_text(progress)))
-    } else {
-        overlay
-            .auth_url
-            .as_ref()
-            .map(|url| format!(" Open: {}", sanitize_terminal_text(url.expose())))
-    };
-    let hint = if overlay.in_progress || status.is_some() {
-        " Esc cancelar · Ctrl+C cancelar"
-    } else {
-        " Enter conectar · Esc fechar"
-    };
-    // Keep one compact row per provider and reserve the final row for the
-    // essential action hint.  The selected provider is windowed into the
-    // available rows, so End remains visible even on a short terminal.
-    let status_rows = usize::from(status.is_some());
-    let requested_inner = providers.len().saturating_add(status_rows + 1);
-    let height = u16::try_from(requested_inner.saturating_add(2))
-        .unwrap_or(u16::MAX)
-        .clamp(8, frame_area.height.saturating_sub(2).max(8));
-    let area = centered(frame_area, 58, height);
-    let inner_rows = usize::from(area.height.saturating_sub(2));
-    let provider_capacity = inner_rows.saturating_sub(status_rows + 1).max(1);
-    let selected = overlay.selected.min(providers.len().saturating_sub(1));
-    let window = visible_window(providers.len(), selected, provider_capacity, 0);
-    let mut lines: Vec<Line> = providers[window.clone()]
-        .iter()
-        .enumerate()
-        .map(|(offset, provider)| {
-            let index = window.start + offset;
-            let selected_here = index == selected;
-            let marker = if selected_here { "> " } else { "  " };
-            let style = focus_text(selected_here, palette);
-            menu_line(
-                vec![Span::styled(format!("{marker}{}", provider.label()), style)],
-                selected_here,
-                usize::from(area.width.saturating_sub(2)),
-                palette,
-            )
-        })
-        .collect();
-    if let Some(status) = status {
-        lines.push(Line::from(Span::styled(
-            truncate_cells(&status, area.width.saturating_sub(4) as usize),
-            palette.muted,
-        )));
-    }
-    lines.push(Line::from(Span::styled(hint, palette.muted)));
-    frame.render_widget(Clear, area);
-    frame.render_widget(
-        Paragraph::new(lines).block(modal_block(" Conectar provedor ", palette)),
-        area,
-    );
-}
-
-/// Key hint pinned to the bottom of the slash popup (§17.2): the same
-/// vocabulary the model overlay and search bar already use.
-const SLASH_POPUP_HINT: &str = "Tab completar · Enter executar · Esc";
-
-fn render_slash_popup(
-    frame: &mut ratatui::Frame,
-    composer_area: ratatui::layout::Rect,
-    suggestions: &SlashSuggestions,
-    matches: &[String],
-    palette: &Palette,
-) {
-    if matches.is_empty() || composer_area.y < 3 || composer_area.width < 4 {
-        return;
-    }
-    // The list rests on the composer's top border at the composer's width,
-    // so it reads as a dropdown of the input. One row holds the key hint.
-    let capacity =
-        usize::from(composer_area.y.saturating_sub(2).max(1)).min(PICKER_NOMINAL_CAPACITY);
-    let inner_width = usize::from(composer_area.width.saturating_sub(2));
-    let commands = matches.iter().map(String::as_str).collect::<Vec<_>>();
-    let rows = grouped_command_lines(
-        &commands,
-        Some(suggestions.selected),
-        inner_width.saturating_sub(2),
-        palette,
-    );
-    let selected_row = rows
-        .iter()
-        .position(|row| row.command_index == Some(suggestions.selected))
-        .unwrap_or(0);
-    let visible = visible_window(rows.len(), selected_row, capacity, 0);
-    render_dropdown(
-        frame,
-        composer_area,
-        rows[visible].iter().map(|row| row.line.clone()).collect(),
-        SLASH_POPUP_HINT,
-        inner_width,
-        palette,
-    );
-}
-
-/// Clears `area` for an overlay, along with the sliver an overlay that nearly
-/// spans the screen would leave beside it: a cell or two of the transcript's
-/// rail or scrollbar against a border reads as a broken frame.
-fn clear_overlay(frame: &mut ratatui::Frame, area: ratatui::layout::Rect, palette: &Palette) {
-    const SLIVER: u16 = 2;
-    let screen = frame.area();
-    let left = if area.x.saturating_sub(screen.x) <= SLIVER {
-        screen.x
-    } else {
-        area.x
-    };
-    let right = if screen.right().saturating_sub(area.right()) <= SLIVER {
-        screen.right()
-    } else {
-        area.right()
-    };
-    let cleared = ratatui::layout::Rect {
-        x: left,
-        y: area.y,
-        width: right.saturating_sub(left),
-        height: area.height,
-    };
-    frame.render_widget(Clear, cleared);
-    frame.render_widget(RatatuiBlock::default().style(palette.surface), cleared);
-}
-
-/// Draws `rows` plus a key-hint row as a dropdown resting on the composer's
-/// top border (shared by the `/` and `@` popups).
-fn render_dropdown(
-    frame: &mut ratatui::Frame,
-    composer_area: ratatui::layout::Rect,
-    mut rows: Vec<Line<'static>>,
-    hint: &str,
-    inner_width: usize,
-    palette: &Palette,
-) {
-    // The hint aligns with the row labels, past the selection marker.
-    rows.push(Line::from(Span::styled(
-        format!("  {}", truncate_cells(hint, inner_width.saturating_sub(2))),
-        palette.muted,
-    )));
-    let height = (rows.len() as u16 + 1).min(composer_area.y);
-    let area = ratatui::layout::Rect {
-        x: composer_area.x,
-        y: composer_area.y - height,
-        width: composer_area.width,
-        height,
-    };
-    clear_overlay(frame, area, palette);
-    frame.render_widget(
-        Paragraph::new(rows).block(
-            RatatuiBlock::default()
-                .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
-                .border_type(BorderType::Rounded)
-                .border_style(palette.border_focus)
-                .style(palette.surface_alt),
-        ),
-        area,
-    );
-}
-
-const MENTION_POPUP_HINT: &str = "Tab/Enter completar · Esc";
-
-fn render_mention_popup(
-    frame: &mut ratatui::Frame,
-    composer_area: ratatui::layout::Rect,
-    suggestions: &crate::app::MentionSuggestions,
-    state: &AppState,
-    palette: &Palette,
-) {
-    if composer_area.y < 3 || composer_area.width < 4 {
-        return;
-    }
-    let capacity =
-        usize::from(composer_area.y.saturating_sub(2).max(1)).min(PICKER_NOMINAL_CAPACITY);
-    let inner_width = usize::from(composer_area.width.saturating_sub(2));
-    let mut rows: Vec<Line<'static>> = Vec::new();
-    if suggestions.matches.is_empty() {
-        let text = if state.workspace_files_loaded {
-            "Nenhum arquivo"
-        } else {
-            "Buscando arquivos…"
-        };
-        rows.push(Line::from(Span::styled(format!("  {text}"), palette.muted)));
-    } else {
-        let visible = visible_window(suggestions.matches.len(), suggestions.selected, capacity, 0);
-        for position in visible {
-            let Some(path) = state.workspace_files.get(suggestions.matches[position]) else {
-                continue;
-            };
-            let selected = position == suggestions.selected;
-            let (directory, name) = crate::mention::split_path(path);
-            let marker = if selected { "> " } else { "  " };
-            // The file name is the label; the directory yields first when the
-            // row is too narrow, so the name is never the part that is cut.
-            let budget = inner_width.saturating_sub(2);
-            let name_cells = UnicodeWidthStr::width(name);
-            let directory_budget = budget.saturating_sub(name_cells + 2);
-            let directory = if directory_budget > 3 && !directory.is_empty() {
-                truncate_cells(directory.trim_end_matches('/'), directory_budget)
-            } else {
-                String::new()
-            };
-            let name_style = focus_text(selected, palette);
-            let mut spans = vec![
-                Span::styled(marker.to_owned(), name_style),
-                Span::styled(truncate_cells(name, budget), name_style),
-            ];
-            if !directory.is_empty() {
-                spans.push(Span::styled(format!("  {directory}"), palette.muted));
-            }
-            rows.push(menu_line(spans, selected, inner_width, palette));
-        }
-    }
-    render_dropdown(
-        frame,
-        composer_area,
-        rows,
-        MENTION_POPUP_HINT,
-        inner_width,
-        palette,
-    );
-}
-
-/// `/` or `Ctrl+P`: the command palette as a picker panel. The typed text is
-/// the filter, so it rides in the header instead of spending a row of its own.
-#[allow(clippy::too_many_arguments)]
-fn render_palette(
-    frame: &mut ratatui::Frame,
-    query: &str,
-    selected: usize,
-    viewport_start: usize,
-    palette: &Palette,
-    capabilities: Capabilities,
-    cache: &mut WrapCache,
-    cursor_focused: bool,
-) {
-    let matches = cache.palette_matches(query);
-    let area = frame.area();
-    let width = usize::from(area.width);
-    let keys = hint_keys(capabilities);
-    let regions = picker_regions(area, false, 0);
-    let rows = grouped_command_lines(&matches, Some(selected), width, palette);
-    // The viewport is measured in rendered rows, not command indices: group
-    // headings consume the same vertical space as a command, so they
-    // participate in keeping the focus visible.
-    let capacity = usize::from(regions.list.height).max(1);
-    let selected_row = rows
-        .iter()
-        .position(|row| row.command_index == Some(selected));
-    let preferred_row = rows
-        .iter()
-        .position(|row| row.command_index == Some(viewport_start))
-        .unwrap_or(0);
-    let start = ensure_visible_start(
-        preferred_row,
-        selected_row.unwrap_or(preferred_row),
-        rows.len(),
-        capacity,
-    );
-    let end = start.saturating_add(capacity).min(rows.len());
-    let (header, caret) = palette_header(query, selected, matches.len(), width, palette);
-    let mut lines: Vec<Line> = vec![header, picker_rule(width, palette)];
-    let list_start = lines.len();
-    if rows.is_empty() {
-        lines.push(Line::from(Span::styled(
-            " Nenhum comando encontrado",
-            palette.muted,
-        )));
-    } else {
-        lines.extend(rows[start..end].iter().map(|row| row.line.clone()));
-    }
-    while lines.len() < list_start + capacity {
-        lines.push(Line::default());
-    }
-    lines.push(picker_rule(width, palette));
-    let hints = [
-        format!(
-            "{} navegar · {} executar · {} fechar",
-            keys.up_down, keys.enter, keys.esc
-        ),
-        format!("{} executar · {} fechar", keys.enter, keys.esc),
-    ];
-    let hints: Vec<&str> = hints.iter().map(String::as_str).collect();
-    lines.push(picker_hints(&hints, width, palette));
-    frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).style(palette.surface_alt), area);
-    if cursor_focused {
-        set_cursor_in_rect(frame, regions.header, caret, 0);
-    }
-}
-
-/// First row of the palette: the draft as it is typed, and how far the list
-/// has moved. Empty, it invites typing where the cursor rests.
-fn palette_header(
-    query: &str,
-    selected: usize,
-    matches: usize,
-    width: usize,
-    palette: &Palette,
-) -> (Line<'static>, usize) {
-    let safe = sanitize_terminal_text(query);
-    let (value, style) = if safe.is_empty() {
-        (
-            crate::view_model::truncate_display_width("digite um comando", width.saturating_sub(6)),
-            palette.muted,
-        )
-    } else {
-        (
-            crate::view_model::truncate_display_width(&safe, width.saturating_sub(6)),
-            palette.text,
-        )
-    };
-    let empty = safe.is_empty();
-    let caret = if empty {
-        3
-    } else {
-        3 + UnicodeWidthStr::width(value.as_str())
-    };
-    let position = if matches == 0 {
-        "0/0".to_owned()
-    } else {
-        format!("{}/{}", selected.saturating_add(1), matches)
-    };
-    let used = caret
-        + UnicodeWidthStr::width(value.as_str())
-        + UnicodeWidthStr::width(position.as_str())
-        + 2;
-    let mut spans = vec![Span::styled("› /", palette.accent)];
-    if empty {
-        spans.push(Span::styled("▏", palette.accent));
-    }
-    spans.push(Span::styled(value, style));
-    if !empty {
-        spans.push(Span::styled("▏", palette.accent));
-    }
-    spans.push(Span::styled(
-        " ".repeat(width.saturating_sub(used).max(1)),
-        palette.text,
-    ));
-    spans.push(Span::styled(position, palette.muted));
-    (Line::from(spans), caret)
 }
 
 const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-/// Motion frames each spinner glyph stays for: one, so the glyph turns at the
-/// clock's own pace (twelve steps a second, a turn in 0.83 s) instead of one
-/// step every other frame. Two frames per glyph read as a stuck spinner.
-const SPINNER_FRAME_HOLD: usize = 1;
+/// Motion frames each spinner glyph stays for: two ticks at 50 ms = 100 ms/step
+/// (10 steps a second, smooth braille turn).
+const SPINNER_FRAME_HOLD: usize = 2;
 /// What the footer calls a run whose phase the transcript is already showing.
 const RUN_LABEL: &str = "Trabalhando";
 /// Same spinner for terminals told not to use color (`NO_COLOR`): ASCII, so it
@@ -9032,129 +6615,6 @@ fn slow_spinner_glyph(elapsed_ms: u64, capabilities: Capabilities) -> char {
     }
 }
 
-/// Shortcut a command already has outside the palette, if any.
-fn palette_command_hint(command: &str) -> &'static str {
-    match command {
-        "/model" => "Ctrl+L",
-        "/mode" => "Shift+Tab",
-        _ => "",
-    }
-}
-
-/// Cells a command name takes before its description: wide enough for the
-/// longest command, narrow enough to leave the description a reading measure.
-const PALETTE_HEAD_CELLS: usize = 24;
-/// Cells a description needs before it is worth showing; below that the name
-/// keeps the whole width instead of trailing a stub.
-const PALETTE_DESCRIPTION_CELLS: usize = 12;
-
-/// One command, one row, focused or not: the description keeps its column, so
-/// moving the focus never shifts the rows under it.
-fn palette_command_line(
-    command: &str,
-    selected_here: bool,
-    width: usize,
-    palette: &Palette,
-) -> Line<'static> {
-    let detail = crate::reducer::palette_description(command);
-    let head_width = PALETTE_HEAD_CELLS.min(width);
-    let hint = palette_command_hint(command);
-    let hint_width = UnicodeWidthStr::width(hint);
-    let mut spans = vec![
-        picker_marker(selected_here, palette),
-        picker_label(
-            pad_cells(&truncate_cells(command, head_width), head_width),
-            selected_here,
-            palette,
-        ),
-    ];
-    if !detail.is_empty() {
-        let room = width.saturating_sub(2 + head_width + hint_width + 2);
-        if room >= PALETTE_DESCRIPTION_CELLS {
-            spans.push(Span::styled(truncate_cells(detail, room), palette.muted));
-        }
-    }
-    if !hint.is_empty() {
-        let used: usize = spans.iter().map(Span::width).sum();
-        let gap = width.saturating_sub(used + hint_width).max(1);
-        spans.push(Span::styled(" ".repeat(gap), palette.text));
-        spans.push(Span::styled(hint.to_owned(), palette.link));
-    }
-    menu_line(spans, selected_here, width, palette)
-}
-
-struct PaletteRow {
-    command_index: Option<usize>,
-    line: Line<'static>,
-}
-
-fn grouped_command_lines(
-    commands: &[&str],
-    selected: Option<usize>,
-    width: usize,
-    palette: &Palette,
-) -> Vec<PaletteRow> {
-    let mut lines = Vec::new();
-    for (group, members) in crate::reducer::COMMAND_GROUPS {
-        let visible: Vec<(usize, &str)> = commands
-            .iter()
-            .enumerate()
-            .filter_map(|(index, command)| members.contains(command).then_some((index, *command)))
-            .collect();
-        if visible.is_empty() {
-            continue;
-        }
-        let name = match *group {
-            "help" => "ajuda",
-            "conversation" => "conversa",
-            "runtime" => "execução",
-            "account" => "conta e integrações",
-            "inspect" => "detalhes",
-            other => other,
-        };
-        lines.push(palette_heading(name, width, palette));
-        for (index, command) in visible {
-            lines.push(PaletteRow {
-                command_index: Some(index),
-                line: palette_command_line(command, selected == Some(index), width, palette),
-            });
-        }
-    }
-    let ungrouped = commands
-        .iter()
-        .enumerate()
-        .map(|(index, command)| (index, *command))
-        .filter(|(_, command)| {
-            !crate::reducer::COMMAND_GROUPS
-                .iter()
-                .any(|(_, members)| members.contains(command))
-        })
-        .collect::<Vec<_>>();
-    if !ungrouped.is_empty() {
-        lines.push(palette_heading("habilidades", width, palette));
-        for (index, command) in ungrouped {
-            lines.push(PaletteRow {
-                command_index: Some(index),
-                line: palette_command_line(command, selected == Some(index), width, palette),
-            });
-        }
-    }
-    lines
-}
-
-/// Group heading: a rule to the right edge of the command rows sets it apart
-/// from its commands. Its name starts under the command names, past the marker.
-fn palette_heading(name: &str, width: usize, palette: &Palette) -> PaletteRow {
-    let rule = width.saturating_sub(UnicodeWidthStr::width(name) + 3);
-    PaletteRow {
-        command_index: None,
-        line: Line::from(vec![
-            Span::styled(format!("  {name}"), palette.secondary),
-            Span::styled(format!(" {}", "─".repeat(rule)), palette.border),
-        ]),
-    }
-}
-
 /// Recedes everything already painted so a centered modal reads as the only
 /// active surface. Foregrounds fade and lose weight; backgrounds (user band,
 /// code, diff) keep their shape.
@@ -9164,6 +6624,9 @@ fn dim_backdrop(frame: &mut ratatui::Frame, backdrop: Style) {
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             let cell = &mut buffer[(x, y)];
+            if cell.symbol() == " " {
+                continue;
+            }
             if let Some(fg) = backdrop.fg {
                 cell.set_fg(fg);
             }
@@ -9171,27 +6634,6 @@ fn dim_backdrop(frame: &mut ratatui::Frame, backdrop: Style) {
             cell.modifier.insert(backdrop.add_modifier);
         }
     }
-}
-
-/// Text of a row in a centered modal: the focused row is bold in the normal
-/// text color (marker and `menu_line` fill carry the rest); blue stays on
-/// focus borders, links and shortcut hints.
-fn focus_text(selected: bool, palette: &Palette) -> Style {
-    if selected {
-        palette.text.add_modifier(Modifier::BOLD)
-    } else {
-        palette.text
-    }
-}
-
-fn modal_block<'a>(title: &'a str, palette: &'a Palette) -> RatatuiBlock<'a> {
-    RatatuiBlock::default()
-        .title(title)
-        .title_style(palette.heading)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(palette.border)
-        .style(palette.surface_alt)
 }
 
 fn centered(
@@ -9248,15 +6690,31 @@ fn chrome_area(area: ratatui::layout::Rect, band: ratatui::layout::Rect) -> rata
 }
 
 fn horizontal_inset(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
-    if area.width <= 2 {
-        return area;
-    }
-    ratatui::layout::Rect {
-        x: area.x + 1,
-        width: area.width - 2,
-        ..area
+    if area.width >= 60 {
+        ratatui::layout::Rect {
+            x: area.x + 2,
+            width: area.width - 4,
+            ..area
+        }
+    } else if area.width > 2 {
+        ratatui::layout::Rect {
+            x: area.x + 1,
+            width: area.width - 2,
+            ..area
+        }
+    } else {
+        area
     }
 }
+
+mod chrome;
+mod motion;
+mod overlays;
+mod palette;
+use chrome::*;
+use motion::*;
+use overlays::*;
+pub(crate) use palette::Palette;
 
 mod mcp_view;
 
@@ -9308,6 +6766,18 @@ mod s3_tests {
             model_group_title(model_group_of(LoginProvider::Devin)),
             "Devin"
         );
+        assert_eq!(
+            model_group_title(model_group_of(LoginProvider::AntigravityCli)),
+            "Antigravity CLI"
+        );
+        assert_eq!(
+            model_group_title(model_group_of(LoginProvider::QoderCli)),
+            "Qoder CLI"
+        );
+        assert_eq!(
+            model_group_title(model_group_of(LoginProvider::GoogleVertex)),
+            "Google Vertex AI"
+        );
     }
 
     #[test]
@@ -9337,5 +6807,203 @@ mod s3_tests {
         let (_index, content_width, scrollbar) = scrollback_index(&state, 80, 20, &mut cache);
         assert!(!scrollbar);
         assert_eq!(content_width, 80);
+    }
+
+    #[test]
+    fn wrap_cache_palette_memoizes_and_refreshes_on_capability_change() {
+        let mut cache = WrapCache::default();
+        let truecolor = test_caps();
+        let none_caps = Capabilities {
+            color_depth: ColorDepth::None,
+            ..truecolor
+        };
+        let p1 = cache.palette(truecolor);
+        let p2 = cache.palette(truecolor);
+        assert_eq!(p1.text, p2.text);
+        assert_ne!(p1.text.fg, Some(ratatui::style::Color::Reset));
+        let p3 = cache.palette(none_caps);
+        assert_eq!(p3.text.fg, Some(ratatui::style::Color::Reset));
+        let p4 = cache.palette(truecolor);
+        assert_eq!(p4.text, p1.text);
+    }
+
+    #[test]
+    fn prompt_preparation_events_require_data_barrier_for_activity_order() {
+        use crate::api::{PromptAdmission, PromptGeneration, PromptId, PromptOrigin};
+        let admission = PromptAdmission {
+            id: PromptId(3),
+            generation: PromptGeneration(1),
+            origin: PromptOrigin::Direct,
+        };
+        for event in [
+            UiEvent::PromptPreparationCancelled { admission },
+            UiEvent::PromptPreparationFailed {
+                admission,
+                message: "failed".into(),
+            },
+            UiEvent::PromptPreparationHandled {
+                admission,
+                restore_draft: None,
+            },
+        ] {
+            assert!(
+                control_requires_data_barrier(&[event]),
+                "prompt preparation terminal must wait for queued ActivityChanged"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_wheel_preserves_coordinates_modifiers_and_flushes_on_change() {
+        let mut wheel = PendingWheel::default();
+        let down_a = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 72,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(wheel.push(down_a, 1).is_none());
+        assert!(wheel.push(down_a, 1).is_none());
+        // Coordinate change flushes the first batch with original coords.
+        let down_b = MouseEvent {
+            column: 10,
+            ..down_a
+        };
+        let flushed = wheel.push(down_b, 1).expect("flush on coord change");
+        let events: Vec<_> = flushed.events().collect();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| matches!(
+            event,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 72,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            })
+        )));
+        // Direction change flushes immediately.
+        let up_b = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            ..down_b
+        };
+        let flushed_dir = wheel.push(up_b, -1).expect("flush on direction change");
+        assert!(matches!(
+            flushed_dir.events().next(),
+            Some(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            }))
+        ));
+        // Modifier change flushes immediately.
+        let up_shift = MouseEvent {
+            modifiers: KeyModifiers::SHIFT,
+            ..up_b
+        };
+        let flushed_mod = wheel.push(up_shift, -1).expect("flush on modifier change");
+        assert!(matches!(
+            flushed_mod.events().next(),
+            Some(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            }))
+        ));
+        let last: Vec<_> = wheel.take().events().collect();
+        assert!(matches!(
+            last.as_slice(),
+            [Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 6,
+                modifiers: KeyModifiers::SHIFT,
+            })]
+        ));
+    }
+
+    #[test]
+    fn coalesced_wheel_hits_inspector_and_approval_overlay_at_pointer_coords() {
+        // Inspector panel scroll.
+        let mut state = AppState::new();
+        state.inspector.active = Some(crate::inspector::InspectorKind::Activity);
+        let size = (120, 30);
+        let mut cache = WrapCache::default();
+        let inspector_area =
+            inspector_panel_area_for_size(&state, size, &mut cache).expect("inspector area");
+        let mut wheel = PendingWheel::default();
+        let over_inspector = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: inspector_area.x + 1,
+            row: inspector_area.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        wheel.push(over_inspector, 1);
+        let action = terminal_action(
+            wheel.take().events().next().unwrap(),
+            &state,
+            size,
+            &mut cache,
+        );
+        assert!(
+            matches!(action, Some(Action::InspectorScroll { .. })),
+            "expected inspector scroll, got {action:?}"
+        );
+        let origin_action = terminal_action(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &state,
+            size,
+            &mut cache,
+        );
+        assert!(
+            matches!(origin_action, Some(Action::WheelScroll { .. })),
+            "expected origin scroll to hit transcript, got {origin_action:?}"
+        );
+
+        // Approval overlay scroll.
+        let mut approval_state = AppState::new();
+        approval_state.apply_event(UiEvent::ApprovalRequired {
+            request_id: crate::api::InteractionRequestId("req-1".into()),
+            summary: "line\n".repeat(40),
+            persisted: false,
+        });
+        let (approval_area, _, _) =
+            approval_overlay_metrics(&approval_state, (80, 24), &mut cache)
+                .expect("approval overlay area");
+        let over_approval = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: approval_area.x + 1,
+            row: approval_area.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        wheel.push(over_approval, 1);
+        let approval_action = terminal_action(
+            wheel.take().events().next().unwrap(),
+            &approval_state,
+            (80, 24),
+            &mut cache,
+        );
+        assert!(
+            matches!(approval_action, Some(Action::ScrollApproval { .. })),
+            "expected approval scroll, got {approval_action:?}"
+        );
+        let approval_origin = terminal_action(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &approval_state,
+            (80, 24),
+            &mut cache,
+        );
+        assert!(approval_origin.is_none());
     }
 }

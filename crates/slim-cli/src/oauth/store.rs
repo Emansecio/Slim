@@ -198,9 +198,9 @@ impl OAuthStore {
     }
 
     pub fn api_key(&self, provider: &str) -> Result<Option<String>, OAuthError> {
-        validate_api_key_provider(provider)?;
+        let canonical = validate_api_key_provider(provider)?;
         self.read_document()?
-            .pointer(&format!("/providers/{provider}/api_key"))
+            .pointer(&format!("/providers/{canonical}/api_key"))
             .map(|v| {
                 v.as_str()
                     .filter(|k| !k.trim().is_empty())
@@ -211,15 +211,15 @@ impl OAuthStore {
     }
 
     pub fn save_api_key(&self, provider: &str, key: &str) -> Result<(), OAuthError> {
-        validate_api_key_provider(provider)?;
+        let canonical = validate_api_key_provider(provider)?;
         if key.trim().is_empty() {
             return Err(OAuthError::Store("API key cannot be empty".into()));
         }
         let _store_guard = self.lock_exclusive()?;
         self.mutate_locked(|document| {
-            crate::auth::canonicalize_provider_entry(document, provider);
-            document["active_provider"] = Value::String(provider.into());
-            let entry = ensure_provider_object(document, provider)?;
+            crate::auth::canonicalize_provider_entry(document, canonical);
+            document["active_provider"] = Value::String(canonical.into());
+            let entry = ensure_provider_object(document, canonical)?;
             entry.insert("api_key".into(), Value::String(key.into()));
             entry.insert("preferred_method".into(), Value::String("api_key".into()));
             Ok(())
@@ -227,13 +227,13 @@ impl OAuthStore {
     }
 
     pub fn activate_api_key(&self, provider: &str) -> Result<Option<String>, OAuthError> {
-        validate_api_key_provider(provider)?;
+        let canonical = validate_api_key_provider(provider)?;
         let _store_guard = self.lock_exclusive()?;
         let _guard = store_mutex()?;
         let mut document = self.read_document()?;
-        crate::auth::canonicalize_provider_entry(&mut document, provider);
+        crate::auth::canonicalize_provider_entry(&mut document, canonical);
         let Some(key) = document
-            .pointer(&format!("/providers/{provider}/api_key"))
+            .pointer(&format!("/providers/{canonical}/api_key"))
             .map(|v| {
                 v.as_str()
                     .filter(|k| !k.trim().is_empty())
@@ -244,19 +244,19 @@ impl OAuthStore {
         else {
             return Ok(None);
         };
-        document["active_provider"] = Value::String(provider.into());
-        ensure_provider_object(&mut document, provider)?
+        document["active_provider"] = Value::String(canonical.into());
+        ensure_provider_object(&mut document, canonical)?
             .insert("preferred_method".into(), Value::String("api_key".into()));
         self.write_document(&document)?;
         Ok(Some(key))
     }
 
     pub fn remove_api_key(&self, provider: &str) -> Result<(), OAuthError> {
-        validate_api_key_provider(provider)?;
+        let canonical = validate_api_key_provider(provider)?;
         let _store_guard = self.lock_exclusive()?;
         self.mutate_locked(|document| {
-            crate::auth::canonicalize_provider_entry(document, provider);
-            remove_provider_field(document, provider, "api_key");
+            crate::auth::canonicalize_provider_entry(document, canonical);
+            remove_provider_field(document, canonical, "api_key");
             Ok(())
         })
     }
@@ -426,7 +426,7 @@ impl OAuthStore {
             Err(_) => return Err(OAuthError::Store("auth file read failed".into())),
         }
         let bytes = secure_auth_file(&self.path).map_err(|e| OAuthError::Store(e.to_string()))?;
-        let document: Value = serde_json::from_slice(&bytes)
+        let mut document: Value = serde_json::from_slice(&bytes)
             .map_err(|_| OAuthError::Store("auth file contains malformed JSON".into()))?;
         if document.get("version").and_then(Value::as_u64) != Some(1)
             || !document.get("providers").is_some_and(Value::is_object)
@@ -435,6 +435,7 @@ impl OAuthStore {
         }
         crate::auth::validate_auth_document_value(&document)
             .map_err(|_| OAuthError::Store("auth file schema is invalid".into()))?;
+        normalize_document_keys(&mut document);
         Ok(document)
     }
 
@@ -479,31 +480,170 @@ fn preferred_method(
         .map_err(|_| OAuthError::Store("provider preferred auth method is invalid".into()))
 }
 
-fn validate_api_key_provider(provider: &str) -> Result<(), OAuthError> {
-    if matches!(
-        provider,
-        "anthropic"
-            | "opencode-go"
-            | "opencode-zen"
-            | "clinepass"
-            | "command-code"
-            | "xai"
-            | "open-design"
-            | "devin"
-            | "qoder-cli"
-    ) {
-        Ok(())
-    } else {
-        Err(OAuthError::Store("unsupported API-key provider".into()))
+fn normalize_document_keys(document: &mut Value) {
+    let needs_active_norm = document
+        .get("active_provider")
+        .and_then(Value::as_str)
+        .is_some_and(|active| {
+            crate::provider_registry::find_by_alias(active).is_some_and(|desc| desc.key != active)
+        });
+    let mut non_canonical: Vec<&'static str> = Vec::new();
+    if let Some(providers) = document.get("providers").and_then(Value::as_object) {
+        for key in providers.keys() {
+            if let Some(desc) = crate::provider_registry::find_by_alias(key) {
+                if desc.key != key.as_str() && !non_canonical.contains(&desc.key) {
+                    non_canonical.push(desc.key);
+                }
+            }
+        }
+    }
+    if needs_active_norm {
+        if let Some(canonical) = document
+            .get("active_provider")
+            .and_then(Value::as_str)
+            .and_then(crate::provider_registry::find_by_alias)
+            .map(|desc| desc.key)
+        {
+            document["active_provider"] = Value::String(canonical.into());
+        }
+    }
+    for canonical in non_canonical {
+        crate::auth::canonicalize_provider_entry(document, canonical);
     }
 }
 
-pub(super) fn parse_provider(value: &str) -> Option<OAuthProvider> {
-    match value {
-        "anthropic" => Some(OAuthProvider::Anthropic),
-        "openai-codex" => Some(OAuthProvider::OpenAiCodex),
-        "xai" => Some(OAuthProvider::Xai),
-        "antigravity-cli" | "antigravity" => Some(OAuthProvider::AntigravityCli),
-        _ => None,
+pub(crate) fn validate_api_key_provider(provider: &str) -> Result<&'static str, OAuthError> {
+    crate::provider_registry::find_by_alias(provider)
+        .filter(|desc| desc.api_key_store_supported)
+        .map(|desc| desc.key)
+        .ok_or_else(|| OAuthError::Store("unsupported API-key provider".into()))
+}
+
+pub(crate) fn parse_provider(value: &str) -> Option<OAuthProvider> {
+    crate::provider_registry::find_by_alias(value).and_then(|desc| desc.oauth_provider)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static TEST_DIR_NONCE: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempStoreDir {
+        dir: PathBuf,
+        auth_path: PathBuf,
+    }
+
+    impl TempStoreDir {
+        fn new(label: &str) -> Self {
+            let nonce = TEST_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "slim-store-test-{label}-{}-{nonce}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp store dir");
+            let auth_path = dir.join("auth.json");
+            Self { dir, auth_path }
+        }
+    }
+
+    impl Drop for TempStoreDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn api_key_methods_canonicalize_alias_clinepass() {
+        let temp = TempStoreDir::new("clinepass-alias");
+        let store = OAuthStore::at(&temp.auth_path);
+
+        assert_eq!(validate_api_key_provider("clinepass"), Ok("cline-pass"));
+        assert_eq!(validate_api_key_provider("cline_pass"), Ok("cline-pass"));
+        store
+            .save_api_key("clinepass", "cp-secret")
+            .expect("save api key via alias");
+
+        let raw: Value =
+            serde_json::from_slice(&fs::read(&temp.auth_path).expect("read raw auth.json"))
+                .expect("parse raw auth.json");
+        assert_eq!(raw["active_provider"], "cline-pass");
+        let providers = raw["providers"].as_object().expect("providers object");
+        assert!(providers.contains_key("cline-pass"));
+        assert!(!providers.contains_key("clinepass"));
+        assert_eq!(providers["cline-pass"]["api_key"], "cp-secret");
+
+        assert_eq!(store.api_key("clinepass"), Ok(Some("cp-secret".into())));
+        assert_eq!(store.api_key("cline-pass"), Ok(Some("cp-secret".into())));
+        assert_eq!(
+            store.activate_api_key("clinepass"),
+            Ok(Some("cp-secret".into()))
+        );
+
+        let raw_after_activate: Value =
+            serde_json::from_slice(&fs::read(&temp.auth_path).expect("read raw auth.json"))
+                .expect("parse raw auth.json");
+        assert_eq!(raw_after_activate["active_provider"], "cline-pass");
+        assert!(!raw_after_activate["providers"]
+            .as_object()
+            .expect("providers object")
+            .contains_key("clinepass"));
+
+        store
+            .remove_api_key("clinepass")
+            .expect("remove api key via alias");
+        assert_eq!(store.api_key("cline-pass"), Ok(None));
+        assert_eq!(store.active_provider_key(), Ok(None));
+    }
+
+    #[test]
+    fn read_document_normalizes_legacy_antigravity_and_aliases() {
+        let temp = TempStoreDir::new("legacy-normalize");
+        let store = OAuthStore::at(&temp.auth_path);
+        let legacy = json!({
+            "version": 1,
+            "active_provider": "antigravity",
+            "providers": {
+                "antigravity": {
+                    "oauth": {
+                        "access": "agy-access",
+                        "refresh": "agy-refresh",
+                        "expires": 9_999_999_999_999u64
+                    }
+                },
+                "cline_pass": {
+                    "api_key": "legacy-cp-key"
+                }
+            }
+        });
+        fs::write(
+            &temp.auth_path,
+            serde_json::to_vec_pretty(&legacy).expect("serialize legacy auth"),
+        )
+        .expect("write legacy auth");
+
+        assert_eq!(store.active_provider_key(), Ok(Some("antigravity-cli".into())));
+        let agy = store
+            .credential(OAuthProvider::AntigravityCli)
+            .expect("read antigravity credential")
+            .expect("credential present");
+        assert_eq!(agy.access, "agy-access");
+        assert_eq!(store.api_key("clinepass"), Ok(Some("legacy-cp-key".into())));
+
+        store
+            .save_api_key("cline_pass", "updated-cp-key")
+            .expect("save updated key via alias");
+        let raw: Value =
+            serde_json::from_slice(&fs::read(&temp.auth_path).expect("read raw auth.json"))
+                .expect("parse raw auth.json");
+        let providers = raw["providers"].as_object().expect("providers object");
+        assert_eq!(providers.len(), 2);
+        assert!(providers.contains_key("antigravity-cli"));
+        assert!(providers.contains_key("cline-pass"));
+        assert!(!providers.contains_key("antigravity"));
+        assert!(!providers.contains_key("cline_pass"));
+        assert_eq!(raw["active_provider"], "cline-pass");
     }
 }

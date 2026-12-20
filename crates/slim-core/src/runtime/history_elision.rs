@@ -237,198 +237,7 @@ fn is_error_like_tool_output(output: &str) -> bool {
 }
 
 fn is_exact_superseding_tool(name: &str) -> bool {
-    matches!(name, "read" | "list" | "search" | "code_intel")
-}
-
-#[derive(Clone, Debug, Default)]
-struct CodeModeIoSummary {
-    read_paths: Vec<String>,
-    mutated_paths: Vec<String>,
-    has_opaque_effect: bool,
-}
-
-fn is_codemode_failure_output(content: &str) -> bool {
-    content.starts_with("codemode failed after ")
-        || content.starts_with("batch_code failed after ")
-}
-
-fn extract_codemode_io(arguments: &str) -> Option<CodeModeIoSummary> {
-    let parsed: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    let code = parsed.get("code")?.as_str()?;
-    let mut summary = CodeModeIoSummary::default();
-    if code.contains("slim.shell")
-        || code.contains("tools.call")
-        || code.contains("slim.subagent")
-        || code.contains("store(")
-    {
-        summary.has_opaque_effect = true;
-    }
-
-    fn push_unique_path(dst: &mut Vec<String>, raw: &str) {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.len() > 512 || trimmed.contains('\n') {
-            return;
-        }
-        let key = crate::tools::path_identity(Path::new(trimmed));
-        if !key.is_empty() && !dst.iter().any(|existing| existing == &key) {
-            dst.push(key);
-        }
-    }
-
-    fn extract_quoted_at(s: &str, start: usize) -> Option<(&str, usize)> {
-        let bytes = s.as_bytes();
-        let mut i = start;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let quote = *bytes.get(i)?;
-        if !matches!(quote, b'"' | b'\'') {
-            return None;
-        }
-        let content_start = i + 1;
-        let mut j = content_start;
-        while j < bytes.len() {
-            if bytes[j] == b'\\' {
-                j = (j + 2).min(bytes.len());
-                continue;
-            }
-            if bytes[j] == quote {
-                return Some((&s[content_start..j], j + 1));
-            }
-            j += 1;
-        }
-        None
-    }
-
-    fn scan_balanced_call(s: &str, open_paren: usize) -> &str {
-        let bytes = s.as_bytes();
-        let mut depth = 0usize;
-        let mut i = open_paren;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'"' | b'\'' | b'`' => {
-                    let q = bytes[i];
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == b'\\' {
-                            i = (i + 2).min(bytes.len());
-                            continue;
-                        }
-                        if bytes[i] == q {
-                            i += 1;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-                b'(' => depth += 1,
-                b')' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return &s[open_paren..=i];
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        &s[open_paren..]
-    }
-
-    fn collect_path_props(segment: &str, dst: &mut Vec<String>) {
-        let mut offset = 0usize;
-        while let Some(pos) = segment[offset..].find("path") {
-            let abs = offset + pos;
-            let before_ok = abs == 0
-                || !segment.as_bytes()[abs - 1].is_ascii_alphanumeric()
-                    && segment.as_bytes()[abs - 1] != b'_';
-            let after = abs + 4;
-            offset = after;
-            if !before_ok {
-                continue;
-            }
-            let rest = &segment[after..];
-            let trimmed = rest.trim_start();
-            let after_quote = trimmed.strip_prefix('"').or_else(|| trimmed.strip_prefix('\'')).unwrap_or(trimmed);
-            if let Some(after_colon) = after_quote.trim_start().strip_prefix(':') {
-                if let Some((path, _)) = extract_quoted_at(after_colon, 0) {
-                    push_unique_path(dst, path);
-                }
-            }
-        }
-    }
-
-    fn collect_array_strings(segment: &str, dst: &mut Vec<String>) {
-        let Some(open) = segment.find('[') else {
-            return;
-        };
-        let bytes = segment.as_bytes();
-        let mut depth = 0usize;
-        let mut i = open;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'[' => {
-                    depth += 1;
-                    i += 1;
-                }
-                b']' => {
-                    depth = depth.saturating_sub(1);
-                    i += 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                b'"' | b'\'' if depth == 1 => {
-                    if let Some((val, next)) = extract_quoted_at(segment, i) {
-                        if val.contains('/') || val.contains('.') {
-                            push_unique_path(dst, val);
-                        }
-                        i = next;
-                    } else {
-                        i += 1;
-                    }
-                }
-                _ => i += 1,
-            }
-        }
-    }
-
-    for (needle, is_mut, is_array) in [
-        ("slim.read(", false, false),
-        ("slim.readMany(", false, true),
-        ("slim.write(", true, false),
-        ("slim.patch(", true, false),
-        ("slim.patchMany(", true, false),
-    ] {
-        let mut pos = 0usize;
-        while let Some(found) = code[pos..].find(needle) {
-            let paren = pos + found + needle.len() - 1;
-            let seg = scan_balanced_call(code, paren);
-            let dst = if is_mut {
-                &mut summary.mutated_paths
-            } else {
-                &mut summary.read_paths
-            };
-            let before = dst.len();
-            collect_path_props(seg, dst);
-            if is_array {
-                collect_array_strings(seg, dst);
-            }
-            // A dynamic read call (e.g. `slim.read({ path: p })`) yields no
-            // literal path; treat the whole cell as opaque so mutating another
-            // literal file never elides dynamic-path output.
-            if !is_mut && dst.len() == before {
-                return None;
-            }
-            pos = paren + 1;
-        }
-    }
-    if summary.read_paths.is_empty() && summary.mutated_paths.is_empty() {
-        None
-    } else {
-        Some(summary)
-    }
+    matches!(name, "read" | "list" | "search")
 }
 
 /// The rewrites [`elide_superseded_tool_outputs`] makes, in history order.
@@ -436,14 +245,14 @@ fn plan_elisions(messages: &[ProviderMessage]) -> Vec<PlannedElision> {
     // Call ids are only unique within one assistant turn (providers recycle
     // short ids), so a tool message resolves against the assistant before it.
     let mut call_paths = vec![None::<(String, String)>; messages.len()];
+    let mut extra_patch_paths = std::collections::HashMap::<usize, Vec<String>>::new();
     let mut exact_calls = vec![None::<(&str, &str)>; messages.len()];
-    let mut codemode_io = vec![None::<CodeModeIoSummary>; messages.len()];
     // Per id, the calls of the turn in order: a provider that repeats an id
     // inside one turn answers them in the same order.
     type TurnCallEntry<'a> = (
         Option<(String, String)>,
         Option<(&'a str, &'a str)>,
-        Option<CodeModeIoSummary>,
+        Option<Vec<String>>,
     );
     let mut turn_calls = std::collections::HashMap::<
         &str,
@@ -454,30 +263,27 @@ fn plan_elisions(messages: &[ProviderMessage]) -> Vec<PlannedElision> {
             "assistant" => {
                 turn_calls.clear();
                 for call in &message.tool_calls {
-                    // A shell call is keyed by its exact arguments; the NUL
-                    // keeps that key apart from every path identity.
+                    // A shell call is keyed by its canonical argv when free of
+                    // shell metacharacters/quoting; the NUL keeps that key apart
+                    // from every path identity.
                     let key = if call.name == "shell" {
-                        Some((format!("\0{}", call.arguments), String::new()))
-                    } else if matches!(call.name.as_str(), "codemode" | "batch_code") {
-                        None
+                        Some((canonical_shell_key(&call.arguments), String::new()))
                     } else {
                         tool_call_path(&call.arguments)
                     };
+                    let extra = (call.name == "patch" && call.arguments.contains("\"files\""))
+                        .then(|| patch_extra_path_keys(&call.arguments))
+                        .filter(|v| !v.is_empty());
                     let exact = is_exact_superseding_tool(&call.name)
                         .then_some((call.name.as_str(), call.arguments.as_str()));
-                    let cm = if matches!(call.name.as_str(), "codemode" | "batch_code") {
-                        extract_codemode_io(&call.arguments)
-                    } else {
-                        None
-                    };
                     turn_calls
                         .entry(call.id.as_str())
                         .or_default()
-                        .push_back((key, exact, cm));
+                        .push_back((key, exact, extra));
                 }
             }
             "tool" => {
-                if let Some((path_key, exact_key, cm_io)) = message
+                if let Some((path_key, exact_key, extra)) = message
                     .tool_call_id
                     .as_deref()
                     .and_then(|call_id| turn_calls.get_mut(call_id))
@@ -491,7 +297,9 @@ fn plan_elisions(messages: &[ProviderMessage]) -> Vec<PlannedElision> {
                 {
                     call_paths[index] = path_key;
                     exact_calls[index] = exact_key;
-                    codemode_io[index] = cm_io;
+                    if let Some(extra) = extra {
+                        extra_patch_paths.insert(index, extra);
+                    }
                 }
             }
             _ => {}
@@ -508,30 +316,8 @@ fn plan_elisions(messages: &[ProviderMessage]) -> Vec<PlannedElision> {
     let mut list_pointer = std::collections::HashMap::<String, usize>::new();
     let mut latest_exact = std::collections::HashMap::<(&str, &str), usize>::new();
     let mut exact_pointer = std::collections::HashMap::<(&str, &str), usize>::new();
-    let mut latest_codemode_success: Option<usize> = None;
     for (index, message) in messages.iter().enumerate() {
         if message.role != "tool" || !message.content_blocks.is_empty() {
-            continue;
-        }
-        if matches!(message.name.as_deref(), Some("codemode" | "batch_code")) {
-            let is_fail = is_codemode_failure_output(&message.content);
-            if !is_fail
-                && !message.content.is_empty()
-                && !message.content.starts_with(SUPERSEDED_OUTPUT_PREFIX)
-                && !message.content.starts_with(PRUNED_OLD_OUTPUT_PREFIX)
-            {
-                latest_codemode_success = Some(index);
-                if let Some(io) = &codemode_io[index] {
-                    for p in &io.mutated_paths {
-                        latest_mutation.insert(p.clone(), index);
-                    }
-                    if io.mutated_paths.is_empty() && !io.has_opaque_effect {
-                        for p in &io.read_paths {
-                            latest_full_read.insert(p.clone(), index);
-                        }
-                    }
-                }
-            }
             continue;
         }
         if let Some((name, args)) = exact_calls[index] {
@@ -556,8 +342,13 @@ fn plan_elisions(messages: &[ProviderMessage]) -> Vec<PlannedElision> {
                 latest_write.insert(key.clone(), index);
                 latest_mutation.insert(key.clone(), index);
             }
-            Some("patch") if message.content.starts_with("patched ") => {
+            Some("patch") if super::mode::is_patch_success_output(&message.content) => {
                 latest_mutation.insert(key.clone(), index);
+                if let Some(extras) = extra_patch_paths.get(&index) {
+                    for extra in extras {
+                        latest_mutation.insert(extra.clone(), index);
+                    }
+                }
             }
             Some("read") => {
                 if message.content.starts_with(DUPLICATE_POINTER_PREFIX)
@@ -605,7 +396,6 @@ fn plan_elisions(messages: &[ProviderMessage]) -> Vec<PlannedElision> {
         && latest_shell.is_empty()
         && latest_list.is_empty()
         && latest_exact.is_empty()
-        && latest_codemode_success.is_none()
     {
         return Vec::new();
     }
@@ -620,52 +410,6 @@ fn plan_elisions(messages: &[ProviderMessage]) -> Vec<PlannedElision> {
             continue;
         }
         let name = message.name.as_deref().unwrap_or("");
-        if matches!(name, "codemode" | "batch_code") {
-            let pointer = if is_codemode_failure_output(&message.content)
-                && message.content.len() > 160
-                && latest_codemode_success.is_some_and(|later| later > index)
-            {
-                let err_line: String = message
-                    .content
-                    .lines()
-                    .nth(1)
-                    .unwrap_or("failed")
-                    .chars()
-                    .take(80)
-                    .collect();
-                Some(format!(
-                    "[superseded {name} failure elided; {err_line}]"
-                ))
-            } else if !is_codemode_failure_output(&message.content)
-                && message.content.len() > 384
-            {
-                codemode_io[index]
-                    .as_ref()
-                    .filter(|io| {
-                        !io.read_paths.is_empty()
-                            && io.mutated_paths.is_empty()
-                            && !io.has_opaque_effect
-                            && io.read_paths.iter().all(|p| {
-                                latest_mutation.get(p).is_some_and(|&later| later > index)
-                                    || latest_full_read.get(p).is_some_and(|&later| later > index)
-                            })
-                    })
-                    .map(|io| {
-                        format!(
-                            "[superseded {name} output elided; {} inspected file(s) updated or re-read later]",
-                            io.read_paths.len()
-                        )
-                    })
-            } else {
-                None
-            };
-            if let Some(pointer) = pointer {
-                if pointer.len() < message.content.len() {
-                    plan.push(PlannedElision { index, pointer });
-                }
-            }
-            continue;
-        }
         let pointer = match (name, &call_paths[index]) {
             ("read", Some((key, raw)))
                 if latest_write.get(key).is_some_and(|&later| later > index) =>
@@ -685,7 +429,7 @@ fn plan_elisions(messages: &[ProviderMessage]) -> Vec<PlannedElision> {
                 )
             }
             ("patch", Some((key, raw)))
-                if message.content.starts_with("patched ")
+                if super::mode::is_patch_success_output(&message.content)
                     && message.content.len() > 256
                     && latest_write.get(key).is_some_and(|&later| later > index) =>
             {
@@ -784,6 +528,68 @@ fn shell_status(output: &str) -> Option<&str> {
         .lines()
         .next()
         .filter(|line| line.starts_with("exit "))
+}
+
+fn patch_extra_path_keys(arguments: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return Vec::new();
+    };
+    let Some(files) = value.get("files").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    files
+        .iter()
+        .filter_map(|item| item.get("path").and_then(serde_json::Value::as_str))
+        .map(|raw| crate::tools::path_identity(Path::new(raw)))
+        .filter(|key| !key.is_empty())
+        .collect()
+}
+
+fn canonical_shell_key(arguments: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return format!("\0{arguments}");
+    };
+    let Some(command) = value.get("command").and_then(serde_json::Value::as_str) else {
+        return format!("\0{arguments}");
+    };
+    if let Some(args) = value.get("args") {
+        let Some(items) = args.as_array() else {
+            return format!("\0{arguments}");
+        };
+        let mut key = String::with_capacity(1 + command.len() + items.len() * 8);
+        key.push('\0');
+        key.push_str(command);
+        for item in items {
+            let Some(s) = item.as_str() else {
+                return format!("\0{arguments}");
+            };
+            key.push('\0');
+            key.push_str(s);
+        }
+        return key;
+    }
+    let has_meta_or_quote = command.bytes().any(|b| {
+        matches!(
+            b,
+            b';' | b'|' | b'&' | b'>' | b'<' | b'`' | b'$' | b'\n' | b'\r' | b'\'' | b'"'
+                | b'\\' | b'*' | b'?' | b'[' | b']' | b'~'
+        )
+    });
+    if has_meta_or_quote {
+        return format!("\0{arguments}");
+    }
+    let mut tokens = command.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return format!("\0{arguments}");
+    };
+    let mut key = String::with_capacity(1 + command.len());
+    key.push('\0');
+    key.push_str(first);
+    for tok in tokens {
+        key.push('\0');
+        key.push_str(tok);
+    }
+    key
 }
 
 pub(super) fn truncate_result(output: &str, max_bytes: usize) -> String {
@@ -1020,29 +826,8 @@ pub(super) fn write_output_is_recovery(output: &str) -> bool {
 
 const MICRO_PRUNE_MIN_BYTES: usize = 512;
 const MICRO_PRUNE_COMPACT_MIN_BYTES: usize = 256;
-const MICRO_PRUNE_CODEMODE_ARG_MIN_BYTES: usize = 220;
 const PRUNED_OLD_OUTPUT_PREFIX: &str = "[pruned old ";
 const SUPERSEDED_OUTPUT_PREFIX: &str = "[superseded ";
-
-fn pruned_codemode_arg_stub(tool_name: &str, original_bytes: usize) -> String {
-    format!(
-        r#"{{"code":"// [pruned prior {tool_name} cell ({original_bytes}B); see tool result]"}}"#
-    )
-}
-
-fn assistant_prunable_codemode_arg_bytes(message: &ProviderMessage) -> u64 {
-    let mut saved = 0u64;
-    for call in &message.tool_calls {
-        if matches!(call.name.as_str(), "codemode" | "batch_code")
-            && call.arguments.len() > MICRO_PRUNE_CODEMODE_ARG_MIN_BYTES
-            && !call.arguments.contains("[pruned prior ")
-        {
-            let stub_len = pruned_codemode_arg_stub(&call.name, call.arguments.len()).len();
-            saved = saved.saturating_add(call.arguments.len().saturating_sub(stub_len) as u64);
-        }
-    }
-    saved
-}
 
 fn is_full_read_call(arguments: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
@@ -1071,13 +856,13 @@ fn is_micro_prunable_read_tool(message: &ProviderMessage) -> bool {
     };
     if matches!(
         name,
-        "search" | "list" | "ls" | "subagent" | "history_recall" | "codemode" | "batch_code"
+        "search" | "list" | "ls" | "subagent" | "history_recall"
     ) {
         return message.content.len() > MICRO_PRUNE_COMPACT_MIN_BYTES;
     }
     if name == "patch" {
         return message.content.len() > MICRO_PRUNE_MIN_BYTES
-            && message.content.starts_with("patched ");
+            && super::mode::is_patch_success_output(&message.content);
     }
     message.content.len() > MICRO_PRUNE_MIN_BYTES
         && (matches!(
@@ -1086,7 +871,6 @@ fn is_micro_prunable_read_tool(message: &ProviderMessage) -> bool {
                 | "grep"
                 | "glob"
                 | "find"
-                | "code_intel"
                 | "artifact_read"
                 | "mcp"
                 | "shell_job"
@@ -1094,40 +878,104 @@ fn is_micro_prunable_read_tool(message: &ProviderMessage) -> bool {
             || (name == "shell" && shell_completed_status(&message.content).is_some()))
 }
 
-fn codemode_micro_digest(content: &str) -> String {
-    let trimmed = content.trim();
-    if trimmed.starts_with('{') {
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            let parts: Vec<String> = map
-                .iter()
-                .take(6)
-                .map(|(k, v)| match v {
-                    serde_json::Value::Null => format!("{k}:null"),
-                    serde_json::Value::Bool(b) => format!("{k}:{b}"),
-                    serde_json::Value::Number(n) => format!("{k}:{n}"),
-                    serde_json::Value::Array(a) => format!("{k}[{}]", a.len()),
-                    serde_json::Value::Object(o) => format!("{k}{{{}}}", o.len()),
-                    serde_json::Value::String(s) => format!("{k}:{}B", s.len()),
-                })
-                .collect();
-            if !parts.is_empty() {
-                return format!("keys={}", parts.join(","));
+pub(super) fn summarize_discovery_output(tool_name: &str, content: &str) -> String {
+    if tool_name == "search" {
+        let mut files = 0usize;
+        let mut hits = 0usize;
+        let mut files_only_entries = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("[showing ")
+                || trimmed.starts_with("[search ")
+                || (trimmed.starts_with("[pattern ") && trimmed.ends_with(']'))
+                || trimmed.starts_with("[Snapshot")
+                || trimmed.starts_with("[context ")
+                || trimmed.starts_with("[+")
+                || trimmed.starts_with("@@")
+            {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                files += 1;
+            } else {
+                let after_tag = if trimmed.starts_with("[pattern ") {
+                    trimmed
+                        .split_once("] ")
+                        .map(|(_, rest)| rest)
+                        .unwrap_or(trimmed)
+                } else {
+                    trimmed
+                };
+                if after_tag.starts_with(": ")
+                    || after_tag
+                        .split_once(": ")
+                        .is_some_and(|(p, _)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    hits += 1;
+                } else if files == 0 && trimmed.contains(" hit") && trimmed.ends_with(')') {
+                    files_only_entries += 1;
+                }
             }
         }
+        if files > 0 {
+            return format!("{files} files, {hits} hits");
+        }
+        if files_only_entries > 0 {
+            return format!("{files_only_entries} files");
+        }
+        return format!("{} lines", content.lines().count());
     }
-    let first_line: String = trimmed
+    let entries = content
         .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .trim()
-        .chars()
-        .take(64)
-        .collect();
-    if first_line.is_empty() {
-        String::new()
-    } else {
-        format!("head={first_line}")
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with("[showing ")
+        })
+        .count();
+    format!("{entries} entries")
+}
+
+/// Collapses old `list`/`search` tool results strictly before the last
+/// assistant message into compact count-preserving stubs. Call ONLY on a
+/// compaction clone so live prompt cache prefixes stay untouched.
+pub(super) fn elide_explored_discovery_outputs(messages: &mut [ProviderMessage]) -> ElisionStats {
+    let Some(last_assistant) = messages.iter().rposition(|m| m.role == "assistant") else {
+        return ElisionStats::default();
+    };
+    let mut stats = ElisionStats::default();
+    for message in messages.iter_mut().take(last_assistant) {
+        if message.role != "tool" || !message.content_blocks.is_empty() {
+            continue;
+        }
+        let Some(name) = message.name.as_deref() else {
+            continue;
+        };
+        if !matches!(name, "list" | "search")
+            || message.content.len() <= MICRO_PRUNE_COMPACT_MIN_BYTES
+            || message.content.starts_with(DUPLICATE_POINTER_PREFIX)
+            || message.content.starts_with(SUPERSEDED_OUTPUT_PREFIX)
+            || message.content.starts_with(PRUNED_OLD_OUTPUT_PREFIX)
+            || message.content.starts_with("[elided ")
+            || is_error_like_tool_output(&message.content)
+        {
+            continue;
+        }
+        let original_bytes = message.content.len();
+        let summary = summarize_discovery_output(name, &message.content);
+        let stub = format!("[elided {name} output ({original_bytes}B; {summary})]");
+        if stub.len() < original_bytes {
+            stats.elided = stats.elided.saturating_add(1);
+            stats.original_bytes = stats
+                .original_bytes
+                .saturating_add(u64::try_from(original_bytes).unwrap_or(u64::MAX));
+            stats.emitted_bytes = stats
+                .emitted_bytes
+                .saturating_add(u64::try_from(stub.len()).unwrap_or(u64::MAX));
+            message.content = stub;
+        }
     }
+    stats
 }
 
 fn pruned_old_output_note(tool_name: &str, content: &str, has_history_recall: bool) -> String {
@@ -1137,6 +985,12 @@ fn pruned_old_output_note(tool_name: &str, content: &str, has_history_recall: bo
     } else {
         "re-run if needed"
     };
+    if matches!(tool_name, "search" | "list") {
+        let summary = summarize_discovery_output(tool_name, content);
+        return format!(
+            "{PRUNED_OLD_OUTPUT_PREFIX}{tool_name} output ({original_bytes}B; {summary}); {recall_hint}]"
+        );
+    }
     if tool_name == "shell" {
         if let Some(status) = shell_completed_status(content) {
             return format!(
@@ -1144,7 +998,7 @@ fn pruned_old_output_note(tool_name: &str, content: &str, has_history_recall: bo
             );
         }
     }
-    if tool_name == "patch" && content.starts_with("patched ") {
+    if tool_name == "patch" && super::mode::is_patch_success_output(content) {
         let receipt = content.lines().next().unwrap_or("patched");
         return format!(
             "{receipt}\n{PRUNED_OLD_OUTPUT_PREFIX}patch output ({original_bytes}B); {recall_hint}]"
@@ -1154,21 +1008,6 @@ fn pruned_old_output_note(tool_name: &str, content: &str, has_history_recall: bo
         return format!(
             "{PRUNED_OLD_OUTPUT_PREFIX}subagent output ({original_bytes}B; synthesized in assistant response); {recall_hint}]"
         );
-    }
-    if matches!(tool_name, "codemode" | "batch_code") {
-        let digest = codemode_micro_digest(content);
-        let hint = if has_history_recall {
-            "use history_recall"
-        } else {
-            "re-run if needed"
-        };
-        return if digest.is_empty() {
-            format!("{PRUNED_OLD_OUTPUT_PREFIX}{tool_name} output ({original_bytes}B); {hint}]")
-        } else {
-            format!(
-                "{PRUNED_OLD_OUTPUT_PREFIX}{tool_name} output ({original_bytes}B; {digest}); {hint}]"
-            )
-        };
     }
     if has_history_recall {
         format!(
@@ -1239,8 +1078,7 @@ pub(super) fn estimate_micro_prune_plan(
     for (idx, message) in messages.iter().enumerate().take(limit) {
         let mut saved = 0u64;
         if message.role == "assistant" && Some(idx) != last_assistant {
-            saved = (message_reasoning_bytes(message) as u64)
-                .saturating_add(assistant_prunable_codemode_arg_bytes(message));
+            saved = message_reasoning_bytes(message) as u64;
         } else if message.role == "tool" {
             let img_count = message
                 .content_blocks
@@ -1294,8 +1132,7 @@ pub(super) fn select_optimal_micro_prune_plan(
     for (idx, message) in messages.iter().enumerate().take(limit) {
         let mut saved = 0u64;
         if message.role == "assistant" && Some(idx) != last_assistant {
-            saved = (message_reasoning_bytes(message) as u64)
-                .saturating_add(assistant_prunable_codemode_arg_bytes(message));
+            saved = message_reasoning_bytes(message) as u64;
         } else if message.role == "tool" {
             let img_count = message
                 .content_blocks
@@ -1363,6 +1200,67 @@ pub(super) fn micro_prune_range(
     micro_prune_range_with_recall(messages, start_index, cut_index, true)
 }
 
+const DIFF_READ_POINTER_PREFIX: &str = "[diff vs earlier read";
+const DELTA_READ_POINTER_PREFIX: &str = "[delta since previous read";
+
+fn is_read_diff_or_delta_pointer(message: &ProviderMessage) -> bool {
+    message.role == "tool"
+        && message.name.as_deref() == Some("read")
+        && (message.content.starts_with(DIFF_READ_POINTER_PREFIX)
+            || message.content.starts_with(DELTA_READ_POINTER_PREFIX))
+}
+
+fn diff_read_pointer_path(content: &str) -> Option<String> {
+    let rest = content.strip_prefix("[diff vs earlier read of ")?;
+    let raw = rest.split_once("; ")?.0;
+    let key = crate::tools::path_identity(Path::new(raw));
+    (!key.is_empty()).then_some(key)
+}
+
+fn resolve_read_call_paths(messages: &[ProviderMessage]) -> Vec<Option<String>> {
+    let mut read_paths = vec![None::<String>; messages.len()];
+    let mut turn_calls =
+        std::collections::HashMap::<&str, std::collections::VecDeque<Option<String>>>::new();
+    for (index, message) in messages.iter().enumerate() {
+        match message.role.as_str() {
+            "assistant" => {
+                turn_calls.clear();
+                for call in &message.tool_calls {
+                    let key = if call.name == "read" {
+                        tool_call_path(&call.arguments).map(|(k, _)| k)
+                    } else {
+                        None
+                    };
+                    turn_calls
+                        .entry(call.id.as_str())
+                        .or_default()
+                        .push_back(key);
+                }
+            }
+            "tool" => {
+                if let Some(key) = message
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|call_id| turn_calls.get_mut(call_id))
+                    .and_then(|calls| {
+                        if calls.len() > 1 {
+                            calls.pop_front()
+                        } else {
+                            calls.front().cloned()
+                        }
+                    })
+                {
+                    if message.name.as_deref() == Some("read") {
+                        read_paths[index] = key;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    read_paths
+}
+
 pub(super) fn micro_prune_range_with_recall(
     messages: &mut [ProviderMessage],
     start_index: usize,
@@ -1373,7 +1271,29 @@ pub(super) fn micro_prune_range_with_recall(
     let limit = cut_index.min(messages.len());
     let start = start_index.min(limit);
     let last_assistant = messages.iter().rposition(|message| message.role == "assistant");
-    for idx in start..limit {
+    let has_read_diff_or_delta = messages[start..].iter().any(is_read_diff_or_delta_pointer);
+    let mut read_paths = Vec::new();
+    let mut referenced_read_paths = std::collections::HashSet::<String>::new();
+    let mut has_unscoped_read_ref = false;
+    if has_read_diff_or_delta {
+        read_paths = resolve_read_call_paths(messages);
+        for (idx, message) in messages.iter().enumerate().skip(limit) {
+            if is_read_diff_or_delta_pointer(message) {
+                match read_paths[idx]
+                    .clone()
+                    .or_else(|| diff_read_pointer_path(&message.content))
+                {
+                    Some(key) => {
+                        referenced_read_paths.insert(key);
+                    }
+                    None => {
+                        has_unscoped_read_ref = true;
+                    }
+                }
+            }
+        }
+    }
+    for idx in (start..limit).rev() {
         let message = &mut messages[idx];
         if message.role == "assistant" && Some(idx) != last_assistant {
             let bytes = message_reasoning_bytes(message);
@@ -1383,34 +1303,6 @@ pub(super) fn micro_prune_range_with_recall(
                 stats.elided += 1;
                 stats.original_bytes += bytes as u64;
             }
-            let call_count = message.tool_calls.len();
-            for call_idx in 0..call_count {
-                let is_prunable = {
-                    let call = &message.tool_calls[call_idx];
-                    matches!(call.name.as_str(), "codemode" | "batch_code")
-                        && call.arguments.len() > MICRO_PRUNE_CODEMODE_ARG_MIN_BYTES
-                        && !call.arguments.contains("[pruned prior ")
-                };
-                if is_prunable {
-                    let orig = message.tool_calls[call_idx].arguments.len();
-                    let stub = pruned_codemode_arg_stub(&message.tool_calls[call_idx].name, orig);
-                    if stub.len() < orig {
-                        let recorded = message
-                            .recorded_tool_arguments
-                            .get_or_insert_with(|| vec![None; call_count]);
-                        if recorded.len() < call_count {
-                            recorded.resize(call_count, None);
-                        }
-                        if recorded[call_idx].is_none() {
-                            recorded[call_idx] = Some(message.tool_calls[call_idx].arguments.clone());
-                        }
-                        stats.elided += 1;
-                        stats.original_bytes = stats.original_bytes.saturating_add(orig as u64);
-                        stats.emitted_bytes = stats.emitted_bytes.saturating_add(stub.len() as u64);
-                        message.tool_calls[call_idx].arguments = stub;
-                    }
-                }
-            }
             continue;
         }
         if let Some((original_bytes, emitted_bytes)) = elide_tool_message_images(message) {
@@ -1419,22 +1311,106 @@ pub(super) fn micro_prune_range_with_recall(
             stats.emitted_bytes = stats.emitted_bytes.saturating_add(emitted_bytes);
             continue;
         }
-        if !is_micro_prunable_read_tool(message) {
+        let is_read_diff_delta = has_read_diff_or_delta && is_read_diff_or_delta_pointer(message);
+        if has_read_diff_or_delta
+            && !is_read_diff_delta
+            && message.role == "tool"
+            && message.name.as_deref() == Some("read")
+            && (has_unscoped_read_ref
+                || read_paths[idx]
+                    .as_deref()
+                    .is_some_and(|key| referenced_read_paths.contains(key)))
+        {
             continue;
         }
-        let name = message.name.as_deref().unwrap_or("tool").to_owned();
-        let original_len = message.content.len();
-        let note = pruned_old_output_note(&name, &message.content, has_history_recall);
-        if note.len() >= original_len {
+        let mut pruned = false;
+        if is_micro_prunable_read_tool(message) {
+            let name = message.name.as_deref().unwrap_or("tool").to_owned();
+            let original_len = message.content.len();
+            let note = pruned_old_output_note(&name, &message.content, has_history_recall);
+            if note.len() < original_len {
+                stats.elided += 1;
+                stats.original_bytes += original_len as u64;
+                stats.emitted_bytes += note.len() as u64;
+                message
+                    .recorded_content
+                    .get_or_insert_with(|| std::sync::Arc::from(message.content.as_str()));
+                message.content = note;
+                pruned = true;
+            }
+        }
+        if is_read_diff_delta && !pruned {
+            match read_paths[idx]
+                .as_deref()
+                .map(str::to_owned)
+                .or_else(|| diff_read_pointer_path(&message.content))
+            {
+                Some(key) => {
+                    referenced_read_paths.insert(key);
+                }
+                None => {
+                    has_unscoped_read_ref = true;
+                }
+            }
+        }
+    }
+    if stats.elided > 0 && limit < messages.len() {
+        let (pruned_prefix, tail) = messages.split_at_mut(limit);
+        crate::context::rewrite_stale_duplicate_pointers_after(pruned_prefix, tail);
+    }
+    stats
+}
+
+const STALE_TOOL_KEEP_RECENT: usize = 4;
+const STALE_TOOL_TRIM_THRESHOLD: usize = 3_072;
+
+/// Compaction-clone-only pruning for older, non-superseded tool outputs larger
+/// than 3 KiB. Keeps the most recent 4 tool results verbatim and trims older
+/// ones with line-aligned 1/3 head + 2/3 tail bounds. Never called on live
+/// conversation history, so prompt caches remain intact.
+pub(super) fn trim_stale_tool_outputs_for_compaction(
+    messages: &mut [ProviderMessage],
+) -> ElisionStats {
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, msg)| {
+            (msg.role == "tool" && msg.content_blocks.is_empty()).then_some(idx)
+        })
+        .collect();
+    if tool_indices.len() <= STALE_TOOL_KEEP_RECENT {
+        return ElisionStats::default();
+    }
+    let cutoff = tool_indices.len() - STALE_TOOL_KEEP_RECENT;
+    let mut stats = ElisionStats::default();
+    for &idx in &tool_indices[..cutoff] {
+        let msg = &mut messages[idx];
+        if msg.content.len() <= STALE_TOOL_TRIM_THRESHOLD
+            || msg.content.starts_with(DUPLICATE_POINTER_PREFIX)
+            || msg.content.starts_with(SUPERSEDED_OUTPUT_PREFIX)
+            || msg.content.starts_with("[elided ")
+            || msg.content.starts_with("[compaction trimmed")
+        {
+            continue;
+        }
+        let (head_end, tail_start, _) =
+            crate::tools::line_aligned_head_tail_bounds(&msg.content, STALE_TOOL_TRIM_THRESHOLD);
+        if head_end >= tail_start {
+            continue;
+        }
+        let omitted_bytes = tail_start - head_end;
+        let replacement = format!(
+            "{}\n... [compaction trimmed {omitted_bytes}B from older tool output] ...\n{}",
+            &msg.content[..head_end],
+            &msg.content[tail_start..]
+        );
+        if replacement.len() >= msg.content.len() {
             continue;
         }
         stats.elided += 1;
-        stats.original_bytes += original_len as u64;
-        stats.emitted_bytes += note.len() as u64;
-        message
-            .recorded_content
-            .get_or_insert_with(|| std::sync::Arc::from(message.content.as_str()));
-        message.content = note;
+        stats.original_bytes += msg.content.len() as u64;
+        stats.emitted_bytes += replacement.len() as u64;
+        msg.content = replacement;
     }
     stats
 }
@@ -1872,90 +1848,6 @@ mod tests {
     }
 
     #[test]
-    fn codemode_superseded_failures_and_reads_elide_and_micro_prune_keeps_semantic_digest() {
-        let mut messages = vec![
-            ProviderMessage::user("fix"),
-            ProviderMessage::assistant(
-                "",
-                vec![ProviderToolCall {
-                    id: "cm1".into(),
-                    name: "codemode".into(),
-                    arguments: serde_json::json!({
-                        "code": "return await slim.read({ path: \"src/a.rs\" });"
-                    })
-                    .to_string(),
-                }],
-            ),
-            ProviderMessage::tool("codemode", "cm1", "pub fn old_impl() {}\n".repeat(30)),
-            ProviderMessage::assistant(
-                "",
-                vec![ProviderToolCall {
-                    id: "cm2".into(),
-                    name: "codemode".into(),
-                    arguments: serde_json::json!({
-                        "code": "await slim.patch({ path: \"src/a.rs\", edits: [{ expected: \"missing\", replacement: \"new\" }] });"
-                    })
-                    .to_string(),
-                }],
-            ),
-            ProviderMessage::tool(
-                "codemode",
-                "cm2",
-                format!(
-                    "codemode failed after 1 tool call(s); stored values and prior tool effects remain, do not replay the cell automatically.\nError: patch expected text not found in src/a.rs\n{}",
-                    "stack frame detail\n".repeat(20)
-                ),
-            ),
-            ProviderMessage::assistant(
-                "",
-                vec![ProviderToolCall {
-                    id: "cm3".into(),
-                    name: "codemode".into(),
-                    arguments: serde_json::json!({
-                        "code": "return await slim.patch({ path: \"src/a.rs\", edits: [{ expected: \"old\", replacement: \"new\" }] });"
-                    })
-                    .to_string(),
-                }],
-            ),
-            ProviderMessage::tool("codemode", "cm3", "\"patched src/a.rs\""),
-        ];
-
-        let stats = elide_superseded_tool_outputs(&mut messages);
-        assert_eq!(stats.elided, 2, "both stale read and superseded failure should elide");
-        assert!(
-            messages[2].content.starts_with("[superseded codemode output elided"),
-            "{}",
-            messages[2].content
-        );
-        assert!(
-            messages[4].content.starts_with("[superseded codemode failure elided"),
-            "{}",
-            messages[4].content
-        );
-
-        let mut prune_msgs = vec![
-            ProviderMessage::user("scan"),
-            ProviderMessage::tool(
-                "codemode",
-                "p1",
-                serde_json::json!({
-                    "fileCount": 64,
-                    "matches": (0..20).map(|i| format!("hit-{i}-padding-text-to-exceed-640-bytes")).collect::<Vec<_>>(),
-                })
-                .to_string(),
-            ),
-            ProviderMessage::assistant("done", Vec::new()),
-        ];
-        let pstats = micro_prune_before_cut(&mut prune_msgs, 2);
-        assert_eq!(pstats.elided, 1);
-        assert!(
-            prune_msgs[1].content.contains("keys=fileCount:64,matches[20]"),
-            "{}",
-            prune_msgs[1].content
-        );
-    }
-
-    #[test]
     fn suffix_optimal_micro_prune_skips_early_small_turn_to_preserve_warm_prefix() {
         let msgs = vec![
             ProviderMessage::user("start"),
@@ -1980,47 +1872,224 @@ mod tests {
     }
 
     #[test]
-    fn lote3_micro_prune_preserves_recorded_codemode_args_and_dynamic_codemode_stays_opaque() {
-        // R10: micro-pruning large codemode arguments preserves recorded_tool_arguments so
-        // canonical_prefix_fingerprint and file_ops remain identical to durable JSONL replay.
-        let big_code = format!(
-            "await slim.write({{ path: 'src/kept.rs', content: '{}' }});",
-            "x".repeat(MICRO_PRUNE_CODEMODE_ARG_MIN_BYTES + 200)
-        );
-        let orig_args = serde_json::json!({ "code": big_code }).to_string();
+    fn micro_prune_without_recall_omits_history_recall_hint() {
         let mut msgs = vec![
             ProviderMessage::user("start"),
+            ProviderMessage::tool("read", "r1", "x".repeat(2_000)),
+            ProviderMessage::assistant("final", Vec::new()),
+        ];
+        let stats = micro_prune_range_with_recall(&mut msgs, 0, 2, false);
+        assert_eq!(stats.elided, 1);
+        assert!(msgs[1].content.starts_with(PRUNED_OLD_OUTPUT_PREFIX));
+        assert!(!msgs[1].content.contains("history_recall"), "{}", msgs[1].content);
+    }
+
+    #[test]
+    fn multi_file_patch_supersedes_extra_file_recovery_and_shell_key_unifies_script_and_args() {
+        let mut msgs = vec![
+            ProviderMessage::user("fix"),
             ProviderMessage::assistant(
                 "",
                 vec![ProviderToolCall {
-                    id: "cm1".into(),
-                    name: "codemode".into(),
-                    arguments: orig_args.clone(),
+                    id: "pf1".into(),
+                    name: "patch".into(),
+                    arguments: serde_json::json!({"path":"b.rs","edits":[]}).to_string(),
                 }],
             ),
-            ProviderMessage::tool("codemode", "cm1", "x".repeat(5_000)),
-            ProviderMessage::assistant("final", Vec::new()),
+            ProviderMessage::tool(
+                "patch",
+                "pf1",
+                format!("error: mismatch\nCurrent file is below:\n{}", "x".repeat(400)),
+            ),
+            ProviderMessage::assistant(
+                "",
+                vec![ProviderToolCall {
+                    id: "pm1".into(),
+                    name: "patch".into(),
+                    arguments: serde_json::json!({
+                        "path": "a.rs",
+                        "edits": [],
+                        "files": [{"path": "b.rs", "edits": []}]
+                    })
+                    .to_string(),
+                }],
+            ),
+            ProviderMessage::tool(
+                "patch",
+                "pm1",
+                format!("atomic multi-file patch (2 files):\n{}", "patched ok\n".repeat(60)),
+            ),
+            ProviderMessage::assistant(
+                "",
+                vec![ProviderToolCall {
+                    id: "s1".into(),
+                    name: "shell".into(),
+                    arguments: r#"{"command":"cargo test -p slim-core"}"#.into(),
+                }],
+            ),
+            ProviderMessage::tool("shell", "s1", format!("exit 0\n{}", "ok\n".repeat(120))),
+            ProviderMessage::assistant(
+                "",
+                vec![ProviderToolCall {
+                    id: "s2".into(),
+                    name: "shell".into(),
+                    arguments: r#"{"command":"cargo","args":["test","-p","slim-core"]}"#.into(),
+                }],
+            ),
+            ProviderMessage::tool("shell", "s2", "exit 0\ndone"),
         ];
-        let fp_before = crate::context::canonical_prefix_fingerprint(&msgs[..3]);
-        let stats = micro_prune_range_with_recall(&mut msgs, 0, 3, false);
-        assert!(stats.elided >= 2);
-        assert!(msgs[1].tool_calls[0].arguments.contains("[pruned prior "));
-        assert_eq!(msgs[1].recorded_tool_call_arguments(0), orig_args);
-        assert_eq!(
-            crate::context::canonical_prefix_fingerprint(&msgs[..3]),
-            fp_before,
-            "micro-pruned codemode args must not break canonical_prefix_fingerprint"
-        );
-        // R13: without history_recall archive (e.g. subagent), note must not advertise history_recall.
-        assert!(!msgs[2].content.contains("history_recall"), "{}", msgs[2].content);
-        let mut ops = crate::context::FileOperations::new();
-        ops.extract_from_history(&msgs[..3]);
-        let lists = crate::context::compute_file_lists(&ops);
-        assert_eq!(lists.modified_files, vec!["src/kept.rs"]);
+        let stats = elide_superseded_tool_outputs(&mut msgs);
+        assert_eq!(stats.elided, 2, "{stats:?}");
+        assert!(msgs[2].content.starts_with(SUPERSEDED_OUTPUT_PREFIX));
+        assert!(msgs[6].content.starts_with(SUPERSEDED_OUTPUT_PREFIX));
+        assert!(is_micro_prunable_read_tool(&msgs[4]));
+    }
 
-        // R13: CodeMode cell with both literal read and dynamic-variable read stays opaque.
-        let dyn_code = "await slim.read({ path: 'src/a.rs' }); await slim.read({ path: dynPath });";
-        let dyn_args = serde_json::json!({ "code": dyn_code }).to_string();
-        assert!(extract_codemode_io(&dyn_args).is_none());
+    #[test]
+    fn elide_explored_discovery_outputs_collapses_old_search_and_list_with_counts() {
+        let big_search = format!(
+            "[src/a.rs]\n@@1\n  ctx\n: hit one\n: hit two\n\n[src/b.rs]\n10: hit three\n{}",
+            "  extra padding line\n".repeat(20)
+        );
+        let big_list = (0..30).map(|i| format!("src/mod_{i:02}.rs\n")).collect::<String>();
+        let mut msgs = vec![
+            ProviderMessage::user("find"),
+            ProviderMessage::assistant(
+                "",
+                vec![
+                    ProviderToolCall {
+                        id: "c1".into(),
+                        name: "search".into(),
+                        arguments: r#"{"query":"hit"}"#.into(),
+                    },
+                    ProviderToolCall {
+                        id: "c2".into(),
+                        name: "list".into(),
+                        arguments: r#"{"path":"src"}"#.into(),
+                    },
+                ],
+            ),
+            ProviderMessage::tool("search", "c1", big_search),
+            ProviderMessage::tool("list", "c2", big_list),
+            ProviderMessage::assistant("found them", vec![]),
+        ];
+        let stats = elide_explored_discovery_outputs(&mut msgs);
+        assert_eq!(stats.elided, 2, "{stats:?}");
+        assert!(msgs[2].content.starts_with("[elided search output (") && msgs[2].content.contains("2 files, 3 hits"), "{}", msgs[2].content);
+        assert!(msgs[3].content.starts_with("[elided list output (") && msgs[3].content.contains("30 entries"), "{}", msgs[3].content);
+        assert!(pruned_old_output_note("list", "a\nb\nc\n", true).contains("3 entries"));
+        let multi = "[pattern 1: alpha]\n[src/x.rs]\n@@1\n[pattern 1] : alpha one\n[pattern 2] 10: beta two\n";
+        assert_eq!(summarize_discovery_output("search", multi), "1 files, 2 hits");
+    }
+
+    #[test]
+    fn trim_stale_tool_outputs_preserves_recent_and_small_and_trims_old_large() {
+        let large_body = (0..120)
+            .map(|i| format!("line-{i:03}: payload content for testing compaction trimming\n"))
+            .collect::<String>();
+        assert!(large_body.len() > 3_072);
+        let mut msgs = vec![
+            ProviderMessage::user("go"),
+            ProviderMessage::tool("shell", "t0", large_body.clone()),
+            ProviderMessage::tool("shell", "t1", "small output"),
+            ProviderMessage::tool("shell", "t2", large_body.clone()),
+            ProviderMessage::tool("shell", "t3", large_body.clone()),
+            ProviderMessage::tool("shell", "t4", large_body.clone()),
+            ProviderMessage::tool("shell", "t5", large_body.clone()),
+        ];
+        let stats = trim_stale_tool_outputs_for_compaction(&mut msgs);
+        assert_eq!(stats.elided, 1, "{stats:?}");
+        assert!(msgs[1].content.starts_with("line-000:"));
+        assert!(msgs[1].content.contains("[compaction trimmed "));
+        assert!(msgs[1].content.contains("line-119:"));
+        assert_eq!(msgs[2].content, "small output");
+        // Last 4 tool outputs (t2..=t5) remain verbatim.
+        for idx in 3..=6 {
+            assert_eq!(msgs[idx].content, large_body);
+        }
+    }
+
+    #[test]
+    fn canonical_prefix_fingerprint_is_stable_across_elide_tool_message_images() {
+        use crate::provider::ProviderContentBlock;
+        let blocks = vec![
+            ProviderContentBlock::Text("caption".into()),
+            ProviderContentBlock::image("image/png", "IMG_BASE64"),
+        ];
+        let mut msgs = vec![
+            ProviderMessage::user("look"),
+            ProviderMessage::tool("read", "img1", "shot").with_content_blocks(blocks),
+        ];
+        let before = crate::context::canonical_prefix_fingerprint(&msgs);
+        assert!(elide_tool_message_images(&mut msgs[1]).is_some());
+        let after = crate::context::canonical_prefix_fingerprint(&msgs);
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn micro_prune_protects_reads_referenced_by_diff_or_delta_and_rewrites_stale_duplicates() {
+        let big_a = "A".repeat(2_000);
+        let big_b = "B".repeat(2_000);
+        let big_c = "C".repeat(2_000);
+        let mut msgs = vec![ProviderMessage::user("check")];
+        msgs.extend(exchange("ra1", "read", "a.rs", big_a.clone()));
+        msgs.extend(exchange("rb1", "read", "b.rs", big_b.clone()));
+        msgs.extend(exchange("rc1", "read", "c.rs", big_c.clone()));
+        msgs.extend(exchange(
+            "ra2",
+            "read",
+            "a.rs",
+            "[diff vs earlier read of a.rs; raw:true for full]\n@@ -1 +1 @@\n-old\n+new".into(),
+        ));
+        msgs.extend(exchange(
+            "rc2",
+            "read",
+            "c.rs",
+            "[delta since previous read; 1 hunk(s); raw:true for full]\n+added".into(),
+        ));
+        let stats = micro_prune_range_with_recall(&mut msgs, 0, 7, true);
+        assert_eq!(stats.elided, 1);
+        assert_eq!(msgs[2].content, big_a);
+        assert!(msgs[4].content.starts_with(PRUNED_OLD_OUTPUT_PREFIX));
+        assert_eq!(msgs[6].content, big_c);
+
+        // Without a tool call to scope a delta pointer, earlier reads stay intact.
+        let mut unscoped = vec![
+            ProviderMessage::user("start"),
+            ProviderMessage::tool("read", "r1", big_a.clone()),
+            ProviderMessage::user("later"),
+            ProviderMessage::tool(
+                "read",
+                "r2",
+                "[delta since previous read; 1 hunk(s); raw:true for full]\n+x",
+            ),
+        ];
+        assert_eq!(
+            micro_prune_range_with_recall(&mut unscoped, 0, 2, true).elided,
+            0
+        );
+        assert_eq!(unscoped[1].content, big_a);
+
+        // Pruning the only full output before the cut rewrites stale duplicate pointers after it.
+        let dup_pointer = duplicate_pointer("grep");
+        let mut dup_msgs = vec![
+            ProviderMessage::user("start"),
+            ProviderMessage::tool("grep", "g1", "match line\n".repeat(120)),
+            ProviderMessage::user("later"),
+            ProviderMessage::tool("grep", "g2", dup_pointer.clone()),
+        ];
+        let dup_stats = micro_prune_range_with_recall(&mut dup_msgs, 0, 2, true);
+        assert_eq!(dup_stats.elided, 1);
+        assert!(dup_msgs[1].content.starts_with(PRUNED_OLD_OUTPUT_PREFIX));
+        assert!(dup_msgs[3].content.starts_with(DUPLICATE_POINTER_PREFIX));
+        assert!(
+            dup_msgs[3].content.contains("compacted away"),
+            "{}",
+            dup_msgs[3].content
+        );
+        assert_eq!(
+            dup_msgs[3].recorded_content.as_deref(),
+            Some(dup_pointer.as_str())
+        );
     }
 }

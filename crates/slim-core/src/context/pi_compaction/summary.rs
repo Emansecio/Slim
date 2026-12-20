@@ -368,6 +368,19 @@ pub const DUPLICATE_POINTER_PREFIX: &str = "[duplicate ";
 /// obsolete.
 const SUPERSEDED_POINTER_PREFIX: &str = "[superseded ";
 
+/// Prefix of the stub that replaces a pruned older tool output.
+const PRUNED_OLD_POINTER_PREFIX: &str = "[pruned old ";
+
+/// Prefix of the stub that replaces an elided discovery output.
+const ELIDED_POINTER_PREFIX: &str = "[elided ";
+
+fn is_full_tool_output(content: &str) -> bool {
+    !content.starts_with(DUPLICATE_POINTER_PREFIX)
+        && !content.starts_with(SUPERSEDED_POINTER_PREFIX)
+        && !content.starts_with(PRUNED_OLD_POINTER_PREFIX)
+        && !content.starts_with(ELIDED_POINTER_PREFIX)
+}
+
 /// Rewrites the duplicate-result pointers in `kept` that no longer point at
 /// anything.
 ///
@@ -394,10 +407,7 @@ pub fn rewrite_stale_duplicate_pointers_after(
 ) {
     let mut with_full_output = std::collections::HashSet::<String>::new();
     for message in seen {
-        if message.role == "tool"
-            && !message.content.starts_with(DUPLICATE_POINTER_PREFIX)
-            && !message.content.starts_with(SUPERSEDED_POINTER_PREFIX)
-        {
+        if message.role == "tool" && is_full_tool_output(&message.content) {
             if let Some(name) = &message.name {
                 with_full_output.insert(name.clone());
             }
@@ -421,7 +431,7 @@ pub fn rewrite_stale_duplicate_pointers_after(
                     .get_or_insert_with(|| std::sync::Arc::from(message.content.as_str()));
                 message.content = note;
             }
-        } else if !message.content.starts_with(SUPERSEDED_POINTER_PREFIX) {
+        } else if is_full_tool_output(&message.content) {
             with_full_output.insert(name);
         }
     }
@@ -1183,5 +1193,56 @@ mod tests {
         );
         assert!(repaired.contains("crates/b/src/mod.rs"), "{repaired}");
         assert_eq!(repaired.matches("- Modified files:").count(), 1, "{repaired}");
+    }
+
+    #[test]
+    fn pruned_and_elided_outputs_do_not_satisfy_duplicate_pointers() {
+        let read_dup = "[duplicate read result omitted; identical output already in context]";
+        let search_dup = "[duplicate search result omitted; identical output already in context]";
+        let seen = vec![
+            ProviderMessage::tool(
+                "read",
+                "r1",
+                "[pruned old read output (2000B); re-read if needed]",
+            ),
+            ProviderMessage::tool(
+                "search",
+                "s1",
+                "[elided search output (900B; 2 files, 3 hits)]",
+            ),
+        ];
+        let mut tail = vec![
+            ProviderMessage::tool("read", "r2", read_dup),
+            ProviderMessage::tool("search", "s2", search_dup),
+        ];
+        rewrite_stale_duplicate_pointers_after(&seen, &mut tail);
+        assert!(tail[0].content.contains("compacted away"), "{}", tail[0].content);
+        assert!(tail[1].content.contains("compacted away"), "{}", tail[1].content);
+
+        let mut inline = vec![
+            ProviderMessage::tool(
+                "read",
+                "r1",
+                "[pruned old read output (2000B); re-read if needed]",
+            ),
+            ProviderMessage::tool(
+                "search",
+                "s1",
+                "[elided search output (900B; 2 files, 3 hits)]",
+            ),
+            ProviderMessage::tool("read", "r2", read_dup),
+            ProviderMessage::tool("search", "s2", search_dup),
+        ];
+        rewrite_stale_duplicate_pointers(&mut inline);
+        assert!(
+            inline[2].content.contains("compacted away"),
+            "{}",
+            inline[2].content
+        );
+        assert!(
+            inline[3].content.contains("compacted away"),
+            "{}",
+            inline[3].content
+        );
     }
 }

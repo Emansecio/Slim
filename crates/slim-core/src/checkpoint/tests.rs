@@ -745,3 +745,18 @@ fn git_shadow_prune_respects_max_age_undo_priority_and_suppresses_hooks() {
     std::env::remove_var("SLIM_HOME");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn is_unsafe_file_backup_root_rejects_root_and_home_and_allows_project() {
+    assert!(is_unsafe_file_backup_root(Path::new("/")));
+    #[cfg(unix)]
+    {
+        assert!(is_unsafe_file_backup_root(Path::new("/Users")));
+        assert!(is_unsafe_file_backup_root(Path::new("/home")));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let canonical_home = std::fs::canonicalize(&home).unwrap_or_else(|_| PathBuf::from(home));
+        assert!(is_unsafe_file_backup_root(&canonical_home));
+        assert!(!is_unsafe_file_backup_root(&canonical_home.join("some-slim-project-subdir")));
+    }
+}

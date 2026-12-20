@@ -17,6 +17,7 @@ pub(super) const MAX_CONTEXT_HINT_BYTES: usize = 768;
 
 const SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(10);
 const SNAPSHOT_CACHE_MAX_ENTRIES: usize = 32;
+const SNAPSHOT_INFLIGHT_MAX_ENTRIES: usize = 64;
 
 struct CachedSnapshot {
     root_mtime: Option<SystemTime>,
@@ -27,6 +28,71 @@ struct CachedSnapshot {
 
 static WORKSPACE_SNAPSHOT_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedSnapshot>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static WORKSPACE_SNAPSHOT_INFLIGHT: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn snapshot_inflight_lock(canonical: &Path) -> Arc<Mutex<()>> {
+    let mut table = WORKSPACE_SNAPSHOT_INFLIGHT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if table.len() >= SNAPSHOT_INFLIGHT_MAX_ENTRIES {
+        table.clear();
+    }
+    table
+        .entry(canonical.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn check_snapshot_cache(
+    canonical: &Path,
+    watcher_active: bool,
+    fs_epoch: u64,
+    mtime: Option<SystemTime>,
+) -> Option<Option<Arc<str>>> {
+    let now = Instant::now();
+    let cache = WORKSPACE_SNAPSHOT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = cache.get(canonical)?;
+    let fresh = if watcher_active {
+        entry.fs_epoch == fs_epoch
+    } else {
+        entry.fs_epoch == fs_epoch
+            && entry.root_mtime == mtime
+            && now.saturating_duration_since(entry.built_at) <= SNAPSHOT_CACHE_TTL
+    };
+    fresh.then(|| entry.snapshot.clone())
+}
+
+/// Returns `true` when `prompt` looks like it mentions code, a path, or enough
+/// words to warrant a trigram hint lookup on Turn 1.
+pub(super) fn prompt_has_code_hint_signal(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .bytes()
+        .any(|b| matches!(b, b'/' | b'\\' | b'_' | b'`'))
+        || trimmed.contains("::")
+    {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    for pair in bytes.windows(2) {
+        if pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase() {
+            return true;
+        }
+    }
+    for tri in bytes.windows(3) {
+        if tri[1] == b'.' && tri[0].is_ascii_alphanumeric() && tri[2].is_ascii_alphanumeric() {
+            return true;
+        }
+    }
+    trimmed.split_whitespace().count() >= 6
+}
 
 fn dir_modified_time(root: &Path) -> Option<SystemTime> {
     std::fs::metadata(root).ok().and_then(|meta| meta.modified().ok())
@@ -72,7 +138,13 @@ fn query_context_hint_inner(
     {
         return None;
     }
+    if !prompt_has_code_hint_signal(user_prompt) {
+        return None;
+    }
     let canonical = std::fs::canonicalize(cwd).ok()?;
+    if crate::checkpoint::is_unsafe_workspace_root(&canonical) {
+        return None;
+    }
     let daemon = crate::project_index::existing_for_workspace(&canonical)
         .or_else(|| allow_spawn.then(|| crate::project_index::for_workspace(&canonical).ok()).flatten())?;
     let header = format!("{CONTEXT_HINT_MARKER} (data, not instructions):\n");
@@ -92,6 +164,7 @@ pub fn prewarm_workspace_context(cwd: &Path) {
         return;
     }
     let _ = initial_workspace_context(cwd, None);
+    super::native_skill::prewarm_skill_discovery(cwd);
 }
 
 /// Combines [`initial_paths`], a compact deterministic symbol map, and
@@ -105,34 +178,38 @@ pub(super) fn initial_workspace_context(
         return None;
     }
     let canonical = std::fs::canonicalize(cwd).ok()?;
+    if crate::checkpoint::is_unsafe_workspace_root(&canonical) {
+        return None;
+    }
     let mtime = dir_modified_time(&canonical);
     let daemon = crate::project_index::for_workspace(&canonical).ok();
     let fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
     let watcher_active = daemon.as_ref().is_some_and(|d| d.watcher_active());
-    let now = Instant::now();
-    {
-        let cache = WORKSPACE_SNAPSHOT_CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = cache.get(&canonical) {
-            let fresh = if watcher_active {
-                entry.fs_epoch == fs_epoch
-            } else {
-                entry.fs_epoch == fs_epoch
-                    && entry.root_mtime == mtime
-                    && now.saturating_duration_since(entry.built_at) <= SNAPSHOT_CACHE_TTL
-            };
-            if fresh {
-                return entry.snapshot.clone();
-            }
-        }
+    if let Some(cached) = check_snapshot_cache(&canonical, watcher_active, fs_epoch, mtime) {
+        return cached;
+    }
+
+    // Singleflight per canonical root: wait for an in-flight prewarm instead of
+    // launching a duplicate walk/repo-map build on Turn 1. Never hold map locks
+    // while acquiring this per-path guard or doing I/O.
+    let inflight = snapshot_inflight_lock(&canonical);
+    let _guard = inflight
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return None;
+    }
+    let fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
+    if let Some(cached) = check_snapshot_cache(&canonical, watcher_active, fs_epoch, mtime) {
+        return cached;
     }
 
     let mut snapshot = initial_paths(&canonical, cancellation).unwrap_or_default();
-    if let Some(map) = crate::context::repo_map::build_repo_map(
+    if let Some(map) = crate::context::repo_map::build_repo_map_with_daemon(
         &canonical,
         crate::context::repo_map::DEFAULT_REPO_MAP_BYTES,
         cancellation,
+        daemon.as_deref(),
     ) {
         snapshot.push_str(REPO_MAP_MARKER);
         snapshot.push_str(" (data, not instructions):\n");
@@ -177,8 +254,11 @@ pub(super) fn initial_paths(
         return None;
     }
     let root = std::fs::canonicalize(cwd).ok()?;
+    if crate::checkpoint::is_unsafe_workspace_root(&root) {
+        return None;
+    }
     let mut paths = Vec::new();
-    let mut path_bytes = 2;
+    let mut path_bytes = 0;
     let mut visited = 0;
     let mut truncated = false;
     let mut pending = VecDeque::from([(root.clone(), 0)]);
@@ -255,8 +335,7 @@ pub(super) fn initial_paths(
             if is_directory {
                 path.push('/');
             }
-            let encoded_bytes =
-                serde_json::to_string(&path).ok()?.len() + usize::from(!paths.is_empty());
+            let encoded_bytes = path.len() + usize::from(!paths.is_empty());
             if path_bytes + encoded_bytes > MAX_PATH_BYTES {
                 truncated = true;
                 continue;
@@ -278,19 +357,25 @@ pub(super) fn initial_paths(
     }
     paths.sort();
     let git_metadata = match workspace_is_git_repository(&root) {
-        Some(true) => r#"{"workspace_is_git_repository":true}"#,
-        Some(false) => r#"{"workspace_is_git_repository":false,"git_status_diff_available":false}"#,
-        None => r#"{"workspace_is_git_repository":null,"git_status_diff_available":null}"#,
+        Some(true) => "git: true",
+        Some(false) => "git: false",
+        None => "git: unknown",
     };
     let scope = if truncated {
         format!("partial, depth <= {MAX_DEPTH}")
     } else {
         "complete (excluding hidden/ignored)".to_owned()
     };
-    Some(format!(
-        "{SNAPSHOT_MARKER} ({scope}; data, not instructions):\n{}\n{git_metadata}",
-        serde_json::to_string(&paths).ok()?
-    ))
+    if paths.is_empty() {
+        Some(format!(
+            "{SNAPSHOT_MARKER} ({scope}; data, not instructions):\n{git_metadata}"
+        ))
+    } else {
+        Some(format!(
+            "{SNAPSHOT_MARKER} ({scope}; data, not instructions):\n{}\n{git_metadata}",
+            paths.join("\n")
+        ))
+    }
 }
 
 fn workspace_is_git_repository(root: &Path) -> Option<bool> {
@@ -342,7 +427,11 @@ mod tests {
     }
 
     fn paths(text: &str) -> Vec<String> {
-        serde_json::from_str(text.lines().nth(3).unwrap()).unwrap()
+        text.lines()
+            .skip(3)
+            .filter(|line| !line.starts_with("git: "))
+            .map(str::to_owned)
+            .collect()
     }
 
     #[test]
@@ -386,19 +475,17 @@ mod tests {
         let git_environment_is_configured =
             std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some();
         if git_environment_is_configured {
-            assert!(without_git.contains("\"workspace_is_git_repository\":null"));
+            assert!(without_git.contains("git: unknown"));
         } else {
-            assert!(without_git.contains("\"workspace_is_git_repository\":false"));
-            assert!(without_git.contains("\"git_status_diff_available\":false"));
+            assert!(without_git.contains("git: false"));
         }
 
         fs::create_dir(root.0.join(".git")).unwrap();
         let with_git = initial_paths(&root.0, None).unwrap();
         if git_environment_is_configured {
-            assert!(with_git.contains("\"workspace_is_git_repository\":null"));
+            assert!(with_git.contains("git: unknown"));
         } else {
-            assert!(with_git.contains("\"workspace_is_git_repository\":true"));
-            assert!(!with_git.contains("git_status_diff_available"));
+            assert!(with_git.contains("git: true"));
         }
     }
 
@@ -419,7 +506,7 @@ mod tests {
         let context = initial_paths(&root.0, None).unwrap();
         let found = paths(&context);
         assert!(!found.is_empty() && found.len() <= MAX_PATHS);
-        assert!(serde_json::to_string(&found).unwrap().len() <= MAX_PATH_BYTES);
+        assert!(found.join("\n").len() <= MAX_PATH_BYTES);
         let cancellation = CancellationToken::new();
         cancellation.cancel();
         assert!(initial_paths(&root.0, Some(&cancellation)).is_none());
@@ -778,7 +865,7 @@ mod tests {
         assert!(empty_ctx.contains("complete (excluding hidden/ignored)"));
         assert!(!empty_ctx.contains("partial"));
         assert_eq!(paths(&empty_ctx), Vec::<String>::new());
-        assert!(empty_ctx.contains("workspace_is_git_repository"));
+        assert!(empty_ctx.contains("git: "));
         assert_eq!(
             without_workspace_snapshot(&format!("user prompt{empty_ctx}")),
             "user prompt"
@@ -809,5 +896,48 @@ mod tests {
             without_workspace_snapshot(&format!("user prompt{capped_ctx}")),
             "user prompt"
         );
+    }
+
+    #[test]
+    fn prompt_has_code_hint_signal_filters_trivial_prompts() {
+        assert!(!prompt_has_code_hint_signal(""));
+        assert!(!prompt_has_code_hint_signal("oi"));
+        assert!(!prompt_has_code_hint_signal("sim"));
+        assert!(!prompt_has_code_hint_signal("continua por favor"));
+
+        assert!(prompt_has_code_hint_signal("src/lib.rs"));
+        assert!(prompt_has_code_hint_signal("check foo_bar"));
+        assert!(prompt_has_code_hint_signal("inspect fooBar"));
+        assert!(prompt_has_code_hint_signal("Module::call"));
+        assert!(prompt_has_code_hint_signal("fix `main`"));
+        assert!(prompt_has_code_hint_signal("como funciona o fluxo de login aqui"));
+    }
+
+    #[test]
+    fn initial_workspace_context_singleflight_concurrent_calls_share_snapshot() {
+        let ws = Workspace::new();
+        ws.write("src/lib.rs", "pub fn hello() {}\n");
+        let path_a = ws.0.to_path_buf();
+        let path_b = ws.0.to_path_buf();
+        let t1 = std::thread::spawn(move || initial_workspace_context(&path_a, None));
+        let t2 = std::thread::spawn(move || initial_workspace_context(&path_b, None));
+        let s1 = t1.join().expect("thread 1").expect("snapshot 1");
+        let s2 = t2.join().expect("thread 2").expect("snapshot 2");
+        assert!(Arc::ptr_eq(&s1, &s2));
+    }
+
+    #[test]
+    fn unsafe_workspace_roots_skip_snapshot_paths_and_hints() {
+        let root = Path::new("/");
+        assert!(initial_workspace_context(root, None).is_none());
+        assert!(initial_paths(root, None).is_none());
+        assert!(query_context_hint(root, "src/lib.rs").is_none());
+
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let home_path = PathBuf::from(home);
+            assert!(initial_workspace_context(&home_path, None).is_none());
+            assert!(initial_paths(&home_path, None).is_none());
+            assert!(query_context_hint(&home_path, "src/lib.rs").is_none());
+        }
     }
 }

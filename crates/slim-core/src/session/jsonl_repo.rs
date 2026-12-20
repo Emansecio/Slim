@@ -606,6 +606,15 @@ pub(crate) fn parse(file: &mut File) -> io::Result<ParsedJsonl> {
             "durable session file exceeds the 64 MiB limit",
         ));
     }
+    parse_bytes(bytes)
+}
+
+pub(crate) fn parse_bytes(bytes: Vec<u8>) -> io::Result<ParsedJsonl> {
+    if bytes.len() as u64 > MAX_DURABLE_SESSION_BYTES {
+        return Err(invalid_data(
+            "durable session file exceeds the 64 MiB limit",
+        ));
+    }
     let mut offset = 0usize;
     let mut header = None;
     let mut records = Vec::new();

@@ -517,7 +517,7 @@ fn normalize_output_matches_the_reference_on_line_ending_edge_cases() {
         "  Finished`test` profile in 1.1s\ntrailing\n\n",
         "ação 日本語  \n\n  fim \u{a0}\n",
     ];
-    for tool in ["read", "code_intel", "shell"] {
+    for tool in ["read", "shell"] {
         for validation in [false, true] {
             for input in inputs {
                 let _ = tool;
@@ -1073,13 +1073,6 @@ fn canonical_defaults_share_a_prepared_fingerprint() {
     assert_eq!(left.call_fingerprint, right.call_fingerprint);
     let (distinct, _) = rig.governor.observe_before_identified(&explicit, "b", "3");
     assert_ne!(left.call_fingerprint, distinct.call_fingerprint);
-
-    let optional_code_intel_path = rig.prep(
-        "code_intel",
-        r#"{"action":"symbol","path":"","query":"same"}"#,
-    );
-    assert!(optional_code_intel_path.error.is_none());
-    assert!(optional_code_intel_path.target_paths.is_empty());
 }
 
 /// Prepara um patch de `old` para `new` em `scene.js`.
@@ -1175,5 +1168,34 @@ fn refused_retunes_still_count_as_tuning_turns() {
     assert_eq!(
         fs::read_to_string(rig.root.join("scene.js")).unwrap(),
         "glow(0.10);\n"
+    );
+}
+
+#[test]
+fn observed_dependency_saturation_evicts_fifo_and_suppresses_new_evidence_resets() {
+    let mut rig = Rig::new("observed-saturation");
+    let count = super::MAX_OBSERVED_DEPENDENCIES + 4;
+    for i in 0..count {
+        let name = format!("f{i}.txt");
+        rig.put(&name, format!("body-{i}\n"));
+        let args = format!(r#"{{"path":"{name}","max_lines":1}}"#);
+        let prepared = rig.prep("read", &args);
+        let (outcome, _) = rig.run(&prepared, &format!("read-{i}"));
+        assert!(outcome.result.success);
+    }
+    assert_eq!(
+        rig.governor.ledger.observed.len(),
+        super::MAX_OBSERVED_DEPENDENCIES
+    );
+    assert!(rig.governor.ledger.observed_saturated);
+
+    // Re-reading an evicted file must NOT emit `NewEvidence` (which would
+    // trigger endless `renew_after_progress()` recovery-budget resets).
+    let prepared = rig.prep("read", r#"{"path":"f0.txt","max_lines":1}"#);
+    let (outcome, observed) = rig.run(&prepared, "reread-evicted");
+    assert!(outcome.result.success);
+    assert!(
+        !has_progress(&observed, NewEvidence),
+        "evicted miss on saturated ledger must not claim NewEvidence: {observed:?}"
     );
 }

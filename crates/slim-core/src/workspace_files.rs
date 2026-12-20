@@ -527,6 +527,29 @@ const MENTION_DISTILL_BYTES: usize = 16 * 1024;
 const MENTION_PREVIEW_HEAD_LINES: usize = 60;
 const MENTION_PREVIEW_TAIL_LINES: usize = 40;
 
+fn truncate_mention_to_max_bytes(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    const NOTE: &str = "\n...[truncated]";
+    if max_bytes > NOTE.len() {
+        let mut end = max_bytes - NOTE.len();
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str(NOTE);
+    } else {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    debug_assert!(text.len() <= max_bytes);
+    text
+}
+
 /// Loads a resolved [`MentionSpec`], slicing only the requested line range or
 /// extracted symbol when a selector is present. Large whole-file mentions
 /// (`> 300` lines or `> 16 KiB` without a selector) are deterministically
@@ -565,11 +588,14 @@ pub fn load_mention_spec(
                 .map(|(i, l)| format!("{}: {l}\n", i + 1))
                 .collect();
             let outline = crate::tools::outline::format_outline(&syms, line_count);
-            let text = format!(
-                "[distilled @mention: {} has {line_count} lines ({} bytes); showing top {MENTION_PREVIEW_HEAD_LINES} lines + structural outline — use read(symbols:[...]) or @{}::<symbol> for full bodies]\n\n{head}\n{outline}",
-                full.path,
-                full.text.len(),
-                full.path
+            let text = truncate_mention_to_max_bytes(
+                format!(
+                    "[distilled @mention: {} has {line_count} lines ({} bytes); showing top {MENTION_PREVIEW_HEAD_LINES} lines + structural outline — use read(symbols:[...]) or @{}::<symbol> for full bodies]\n\n{head}\n{outline}",
+                    full.path,
+                    full.text.len(),
+                    full.path
+                ),
+                max_bytes,
             );
             return Ok(MentionFile {
                 path: full.path,
@@ -579,9 +605,12 @@ pub fn load_mention_spec(
             });
         }
         if let Some(distilled) = crate::runtime::distill::distill_json_for_model(&full.text) {
-            let text = format!(
-                "[distilled @mention {}: {} -> {} bytes]\n{}",
-                distilled.kind, distilled.original_bytes, distilled.distilled_bytes, distilled.text
+            let text = truncate_mention_to_max_bytes(
+                format!(
+                    "[distilled @mention {}: {} -> {} bytes]\n{}",
+                    distilled.kind, distilled.original_bytes, distilled.distilled_bytes, distilled.text
+                ),
+                max_bytes,
             );
             return Ok(MentionFile {
                 path: full.path,
@@ -607,6 +636,7 @@ pub fn load_mention_spec(
             for (offset, line) in lines[tail_start..].iter().enumerate() {
                 text.push_str(&format!("{}: {line}\n", tail_start + offset + 1));
             }
+            let text = truncate_mention_to_max_bytes(text, max_bytes);
             return Ok(MentionFile {
                 path: full.path,
                 bytes: text.len(),
@@ -815,6 +845,39 @@ mod tests {
         invalidate_workspace_index(&canonical);
         let refreshed = list_workspace_files(&canonical, 16, None).unwrap();
         assert_eq!(refreshed.files, vec!["first.txt", "second.txt"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn distilled_mention_respects_max_bytes_and_utf8_boundaries() {
+        let root =
+            std::env::temp_dir().join(format!("slim-mention-distill-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 350 short lines (< 400 bytes raw) trigger head+tail distillation which
+        // would otherwise expand beyond max_bytes = 400.
+        fs::write(root.join("many.txt"), "\n".repeat(350)).unwrap();
+        let spec = MentionSpec {
+            raw: "@many.txt".to_owned(),
+            path: "many.txt".to_owned(),
+            selector: None,
+        };
+        let loaded = load_mention_spec(&root, &spec, 400).expect("distilled mention");
+        assert!(loaded.truncated);
+        assert_eq!(loaded.bytes, loaded.text.len());
+        assert!(loaded.text.len() <= 400, "len={} > 400", loaded.text.len());
+        assert!(loaded.text.ends_with("...[truncated]"));
+
+        // Multi-byte UTF-8 truncation always lands on a valid char boundary.
+        let utf8 = "é".repeat(50);
+        let cut = truncate_mention_to_max_bytes(utf8.clone(), 20);
+        assert!(cut.len() <= 20);
+        assert!(cut.ends_with("...[truncated]"));
+        let tiny = truncate_mention_to_max_bytes(utf8, 5);
+        assert!(tiny.len() <= 5);
+        assert_eq!(tiny, "éé");
+
         let _ = fs::remove_dir_all(root);
     }
 

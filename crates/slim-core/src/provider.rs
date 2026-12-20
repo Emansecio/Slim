@@ -13,7 +13,9 @@ use sha2::{Digest, Sha256};
 use crate::context::{AdaptiveTokenEstimator, SUMMARIZATION_SYSTEM_PROMPT};
 use crate::events::ReasoningClassification;
 
+mod acp;
 mod antigravity;
+mod base64;
 mod catalog_fetch;
 mod clinepass;
 mod codex;
@@ -29,23 +31,26 @@ mod opencode_zen;
 #[cfg(test)]
 mod performance;
 mod qoder;
+mod vertex;
 mod wire;
 mod xai;
+pub(crate) use base64::encode_standard_base64;
+use base64::{normalize_base64, validate_base64};
+#[cfg(test)]
+use base64::{is_canonical_base64, round_trip_base64};
 pub use antigravity::{
-    agy_authorization_code, agy_credential_env, agy_credential_key, agy_credential_version,
-    agy_gemini_dir, agy_model_value, agy_platform_key, agy_root_dir, antigravity_model,
+    agy_authorization_code, agy_credential_env, agy_gemini_dir, antigravity_model,
     antigravity_models, export_agy_credentials, is_antigravity_model_id,
-    parse_agy_stored_credentials, parse_antigravity_tool_definitions, prewarm_antigravity_host,
-    prewarm_antigravity_host_with_tools, probe_antigravity_models, quota_notice_error,
-    refresh_agy_credentials, resolve_agy_binary, stage_agy_credentials, AgyAuthUrlParser,
+    parse_antigravity_tool_definitions, prewarm_antigravity_host_with_tools,
+    probe_antigravity_models, refresh_agy_credentials, resolve_agy_binary, AgyAuthUrlParser,
     AgyCredential, AntigravityCatalogEntry, AntigravityCliAdapter, AntigravityModel,
-    McpToolDefinition, AGY_OAUTH_CLIENT_ID, ANTIGRAVITY_DEFAULT_BASE_URL,
-    ANTIGRAVITY_DEFAULT_MODEL,
+    McpToolDefinition, ANTIGRAVITY_DEFAULT_BASE_URL, ANTIGRAVITY_DEFAULT_MODEL,
 };
+pub use antigravity::host::shutdown_antigravity_cli_pool;
 pub use clinepass::{
     clinepass_model, clinepass_models, fetch_clinepass_catalog, is_clinepass_model_id,
     parse_clinepass_catalog, ClinePassAdapter, ClinePassCatalogEntry, ClinePassModel,
-    CLINEPASS_BASE_URL, CLINEPASS_DEFAULT_MODEL, CLINEPASS_MODELS_URL,
+    CLINEPASS_BASE_URL, CLINEPASS_DEFAULT_MODEL,
 };
 pub use codex::{
     codex_model, codex_models, codex_models_url, parse_codex_catalog, parse_codex_catalog_entries,
@@ -59,10 +64,9 @@ pub use command_code::{
     CommandCodeModel, COMMANDCODE_BASE_URL, COMMANDCODE_DEFAULT_MODEL, COMMANDCODE_MODELS_URL,
 };
 pub use devin::{
-    devin_model, devin_models, encode_devin_models_json, fetch_devin_model_configs,
-    is_devin_model_id, is_fusion_devin_model_id, parse_devin_models_json, prewarm_devin_auth,
-    DevinAdapter, DevinCatalogEntry, DevinModel, DEVIN_CHAT_MESSAGE_PATH, DEVIN_DEFAULT_BASE_URL,
-    DEVIN_DEFAULT_MODEL,
+    devin_model, devin_models, fetch_devin_model_configs, is_devin_model_id,
+    is_fusion_devin_model_id, prewarm_devin_auth, DevinAdapter, DevinCatalogEntry, DevinModel,
+    DEVIN_DEFAULT_BASE_URL, DEVIN_DEFAULT_MODEL,
 };
 pub use open_design::{
     fetch_open_design_catalog, is_open_design_model_id, open_design_model, open_design_models,
@@ -80,12 +84,15 @@ pub use opencode_zen::{
     OPENCODE_ZEN_MODELS_URL, OPENCODE_ZEN_PUBLIC_KEY,
 };
 pub use qoder::{
-    cached_qoder_cli_status, invalidate_qoder_cli_status_cache, is_qoder_model_id,
-    prewarm_qoder_host, prewarm_qoder_host_with_tools, probe_qoder_cli_status_cached,
-    probe_qoder_cli_status_sync, probe_qoder_models, qoder_model, qoder_models,
-    resolve_qoder_cli_binary, run_qoder_cli_login, shutdown_qoder_cli_pool, QoderCatalogEntry,
-    QoderCliAdapter, QoderCliStatus, QoderModel, QODER_DEFAULT_BASE_URL, QODER_DEFAULT_MODEL,
+    is_qoder_model_id, prewarm_qoder_host_with_tools, probe_qoder_cli_status_cached,
+    probe_qoder_models, qoder_model, qoder_models, QoderCatalogEntry, QoderCliAdapter,
+    QoderCliStatus, QoderModel, QODER_DEFAULT_BASE_URL, QODER_DEFAULT_MODEL,
     QODER_LOCAL_CLI_SENTINEL,
+};
+pub use qoder::host::{shutdown_qoder_cli_pool, shutdown_qoder_cli_pool_async};
+pub use vertex::{
+    has_vertex_adc_config, is_vertex_model_id, vertex_model, vertex_models, GoogleVertexAdapter,
+    VertexModel, VERTEX_ADC_MARKER, VERTEX_DEFAULT_BASE_URL, VERTEX_DEFAULT_MODEL,
 };
 pub use xai::{
     is_xai_model_id, xai_model, xai_models, XaiAdapter, XaiModel, XAI_BASE_URL, XAI_DEFAULT_MODEL,
@@ -156,21 +163,6 @@ pub fn claude_reasoning_levels(model: &str) -> &'static [&'static str] {
     }
 }
 
-/// The effort a Claude model uses when the request omits
-/// `output_config.effort`. Documented per generation: Claude Opus 5.5 and
-/// Claude Haiku 5.5 default to medium, most other models to high. `None` when
-/// the model exposes no effort knob.
-pub fn claude_default_effort(model: &str) -> Option<&'static str> {
-    let (family, major, minor) = claude_generation(model)?;
-    if claude_reasoning_levels(model).is_empty() {
-        return None;
-    }
-    match (family, major, minor) {
-        ("opus" | "haiku", 5, 5) => Some("medium"),
-        _ => Some("high"),
-    }
-}
-
 fn claude_summarized_adaptive_thinking(model: &str) -> bool {
     matches!(
         claude_generation(model),
@@ -204,6 +196,7 @@ pub fn gateway_reasoning_levels(kind: ProviderKind, model: &str) -> &'static [&'
     let slug = model.rsplit('/').next().unwrap_or(model);
     match kind {
         ProviderKind::Xai => xai_model(model).map_or(&[], |m| m.reasoning_levels),
+        ProviderKind::GoogleVertex => vertex_model(model).map_or(&[], |m| m.reasoning_levels),
         ProviderKind::ClinePass | ProviderKind::CommandCode | ProviderKind::OpenDesign => {
             match slug {
                 "deepseek-v4.1-flash" => &["low", "high", "max"],
@@ -400,13 +393,19 @@ impl UsageBreakdown {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProviderErrorMetadata {
     pub status: Option<u16>,
     pub code: Option<String>,
     pub error_type: Option<String>,
     pub detail_code: Option<String>,
     pub retry_after: Option<Duration>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub request_id: Option<String>,
+    pub param: Option<String>,
+    pub elapsed_ms: Option<u64>,
+    pub error_source: Option<String>,
 }
 
 impl ProviderErrorMetadata {
@@ -477,6 +476,165 @@ pub(crate) fn is_transient_http_status(status: u16) -> bool {
 /// Identity of a stream that closed without a terminal event; the runtime
 /// recognizes it by this text.
 pub(crate) const STREAM_ENDED_EARLY_MESSAGE: &str = "provider stream ended before completion";
+/// Mirrors `runtime::NO_STOP_REASON_MESSAGE` for diagnostic classification.
+const NO_STOP_REASON_MESSAGE_TEXT: &str = "provider stream ended without a stop reason";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderErrorKind {
+    Auth,
+    Permission,
+    QuotaExhausted,
+    RateLimit,
+    Overloaded,
+    ContextOverflow,
+    OutputLimitRejected,
+    BadRequest,
+    ModelNotFound,
+    Timeout,
+    Network,
+    StreamTruncated,
+    EmptyResponse,
+    MalformedToolCall,
+    ProtocolInvalid,
+    SensitiveMaterialBlocked,
+    Cancelled,
+    Internal,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderErrorDiagnostic {
+    pub kind: ProviderErrorKind,
+    pub retryable: bool,
+    pub user_hint: Option<&'static str>,
+    pub status: Option<u16>,
+    pub code: Option<String>,
+    pub request_id: Option<String>,
+    pub retry_after: Option<Duration>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+}
+
+const QUOTA_EXHAUSTED_CODES: &[&str] = &[
+    "insufficient_quota",
+    "quota_exceeded",
+    "quota_exhausted",
+    "billing_hard_limit_reached",
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "credit_balance_exhausted",
+    "enforced_spend_limit_reached",
+];
+
+fn message_indicates_quota_exhausted(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "insufficient_quota",
+        "quota exceeded",
+        "quota exhausted",
+        "exceeded your current quota",
+        "credit balance",
+        "spend limit",
+        "billing hard limit",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn classify_error_code(code: &str) -> Option<ProviderErrorKind> {
+    let lower = code.trim().to_ascii_lowercase();
+    if QUOTA_EXHAUSTED_CODES.contains(&lower.as_str()) {
+        return Some(ProviderErrorKind::QuotaExhausted);
+    }
+    match lower.as_str() {
+        "authentication_error"
+        | "unauthorized"
+        | "unauthorized_error"
+        | "invalid_api_key"
+        | "invalid_token"
+        | "expired_token"
+        | "unauthenticated" => Some(ProviderErrorKind::Auth),
+        "forbidden" | "permission_denied" => Some(ProviderErrorKind::Permission),
+        "rate_limit_error" | "rate_limit_exceeded" | "too_many_requests" | "slow_down" => {
+            Some(ProviderErrorKind::RateLimit)
+        }
+        "overloaded_error"
+        | "overloaded"
+        | "server_is_overloaded"
+        | "service_unavailable_error" => Some(ProviderErrorKind::Overloaded),
+        "context_length_exceeded"
+        | "context_window_exceeded"
+        | "model_context_window_exceeded"
+        | "prompt_too_long"
+        | "request_too_large" => Some(ProviderErrorKind::ContextOverflow),
+        "max_tokens_exceeded" | "output_limit_exceeded" => {
+            Some(ProviderErrorKind::OutputLimitRejected)
+        }
+        "invalid_model" | "model_not_found" => Some(ProviderErrorKind::ModelNotFound),
+        "invalid_request" | "invalid_request_error" | "bad_request" | "invalid_argument"
+        | "invalid_parameter" => Some(ProviderErrorKind::BadRequest),
+        "request_timeout" | "deadline_exceeded" => Some(ProviderErrorKind::Timeout),
+        "upstream_stream_interrupted" => Some(ProviderErrorKind::StreamTruncated),
+        "content_filter" => Some(ProviderErrorKind::SensitiveMaterialBlocked),
+        "server_error" | "api_error" | "internal" => Some(ProviderErrorKind::Overloaded),
+        _ => None,
+    }
+}
+
+fn classify_http_status(status: u16) -> ProviderErrorKind {
+    match status {
+        401 => ProviderErrorKind::Auth,
+        402 => ProviderErrorKind::QuotaExhausted,
+        403 => ProviderErrorKind::Permission,
+        404 => ProviderErrorKind::ModelNotFound,
+        408 | 504 => ProviderErrorKind::Timeout,
+        429 => ProviderErrorKind::RateLimit,
+        503 | 529 => ProviderErrorKind::Overloaded,
+        502 => ProviderErrorKind::Network,
+        500 => ProviderErrorKind::Overloaded,
+        400 | 422 => ProviderErrorKind::BadRequest,
+        _ => ProviderErrorKind::Unknown,
+    }
+}
+
+fn user_hint_for_kind(kind: ProviderErrorKind) -> Option<&'static str> {
+    match kind {
+        ProviderErrorKind::Auth => {
+            Some("Check or refresh your API key or sign in again for this provider.")
+        }
+        ProviderErrorKind::Permission => {
+            Some("Verify that your account or key has access to this model and endpoint.")
+        }
+        ProviderErrorKind::QuotaExhausted => {
+            Some("Quota or spend limit reached. Add credits or switch provider/model.")
+        }
+        ProviderErrorKind::RateLimit => Some("Rate limit reached. Wait briefly before retrying."),
+        ProviderErrorKind::Overloaded => {
+            Some("Provider is temporarily overloaded. Retry shortly or switch model.")
+        }
+        ProviderErrorKind::ContextOverflow => {
+            Some("Request exceeded the model context window. Compact history or shorten input.")
+        }
+        ProviderErrorKind::OutputLimitRejected => {
+            Some("Requested max output tokens was rejected by the model or gateway.")
+        }
+        ProviderErrorKind::ModelNotFound => {
+            Some("Model was not found or is unavailable on this endpoint.")
+        }
+        ProviderErrorKind::Timeout => Some("Request timed out waiting for the provider."),
+        ProviderErrorKind::Network => {
+            Some("Network error communicating with the provider. Check connectivity.")
+        }
+        ProviderErrorKind::StreamTruncated => {
+            Some("Provider stream ended early before completion.")
+        }
+        ProviderErrorKind::EmptyResponse => Some("Provider returned an empty response."),
+        ProviderErrorKind::SensitiveMaterialBlocked => {
+            Some("Request or response was blocked by safety/content filtering or sensitive-material protection.")
+        }
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProviderError {
@@ -615,6 +773,233 @@ impl ProviderError {
         }
     }
 
+    /// Constructs a terminal quota-exhausted error preserving status metadata.
+    pub fn quota_exhausted(status: Option<u16>, message: impl Into<String>) -> Self {
+        Self::Api {
+            metadata: Box::new(ProviderErrorMetadata {
+                status,
+                code: Some("quota_exceeded".to_owned()),
+                ..Default::default()
+            }),
+            message: message.into(),
+        }
+    }
+
+    /// Returns whether this error represents exhausted quota or spend cap.
+    pub fn is_quota_exhausted(&self) -> bool {
+        match self {
+            Self::Api { metadata, message } => {
+                let code_hit = [
+                    metadata.detail_code.as_deref(),
+                    metadata.code.as_deref(),
+                    metadata.error_type.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|code| {
+                    QUOTA_EXHAUSTED_CODES.contains(&code.trim().to_ascii_lowercase().as_str())
+                });
+                code_hit
+                    || metadata.status == Some(402)
+                    || message_indicates_quota_exhausted(message)
+            }
+            Self::Http {
+                status, message, ..
+            } => *status == 402 || message_indicates_quota_exhausted(message),
+            Self::Remote { message } => message_indicates_quota_exhausted(message),
+            _ => false,
+        }
+    }
+
+    /// Attaches provider and model context when metadata supports it and fields are unset.
+    pub fn with_context(mut self, provider: &str, model: &str) -> Self {
+        if let Self::Api { metadata, .. } = &mut self {
+            if metadata.provider.is_none() && !provider.is_empty() {
+                metadata.provider = Some(provider.to_owned());
+            }
+            if metadata.model.is_none() && !model.is_empty() {
+                metadata.model = Some(model.to_owned());
+            }
+        }
+        self
+    }
+
+    /// Returns whether this error is safe to classify as recoverable for retry.
+    pub fn is_recoverable_for_retry(&self) -> bool {
+        if self.is_quota_exhausted() {
+            return false;
+        }
+        match self {
+            Self::Cancelled | Self::MalformedToolCall => false,
+            Self::Transport { .. } | Self::TransientRemote { .. } => true,
+            Self::Http { status, .. } => is_transient_http_status(*status),
+            Self::Api { metadata, .. } => metadata.is_transient(),
+            Self::InvalidResponse { message } | Self::Remote { message } => {
+                message == STREAM_ENDED_EARLY_MESSAGE || message == NO_STOP_REASON_MESSAGE_TEXT
+            }
+        }
+    }
+
+    /// Produces a structured, redaction-safe diagnostic summary of this error.
+    pub fn diagnostic(&self) -> ProviderErrorDiagnostic {
+        let retryable = self.is_recoverable_for_retry();
+        let (kind, status, code, request_id, retry_after, provider, model) = match self {
+            Self::Cancelled => (
+                ProviderErrorKind::Cancelled,
+                None,
+                Some("cancelled".to_owned()),
+                None,
+                None,
+                None,
+                None,
+            ),
+            Self::MalformedToolCall => (
+                ProviderErrorKind::MalformedToolCall,
+                None,
+                Some("malformed_tool_call".to_owned()),
+                None,
+                None,
+                None,
+                None,
+            ),
+            Self::Transport { message, .. } => {
+                let lower = message.to_ascii_lowercase();
+                let kind = if lower.contains("timeout") || lower.contains("timed out") {
+                    ProviderErrorKind::Timeout
+                } else {
+                    ProviderErrorKind::Network
+                };
+                (
+                    kind,
+                    None,
+                    Some("transport".to_owned()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            Self::Http {
+                status,
+                retry_after,
+                message,
+            } => {
+                let kind = if self.is_quota_exhausted() {
+                    ProviderErrorKind::QuotaExhausted
+                } else {
+                    classify_http_status(*status)
+                };
+                let _ = message;
+                (
+                    kind,
+                    Some(*status),
+                    Some(format!("http_{status}")),
+                    None,
+                    *retry_after,
+                    None,
+                    None,
+                )
+            }
+            Self::Api { metadata, message } => {
+                let kind = if self.is_quota_exhausted() {
+                    ProviderErrorKind::QuotaExhausted
+                } else {
+                    metadata
+                        .detail_code
+                        .as_deref()
+                        .and_then(classify_error_code)
+                        .or_else(|| metadata.code.as_deref().and_then(classify_error_code))
+                        .or_else(|| metadata.error_type.as_deref().and_then(classify_error_code))
+                        .or_else(|| metadata.status.map(classify_http_status))
+                        .unwrap_or_else(|| {
+                            let lower = message.to_ascii_lowercase();
+                            if lower.contains(STREAM_ENDED_EARLY_MESSAGE)
+                                || lower.contains(NO_STOP_REASON_MESSAGE_TEXT)
+                            {
+                                ProviderErrorKind::StreamTruncated
+                            } else {
+                                ProviderErrorKind::Unknown
+                            }
+                        })
+                };
+                (
+                    kind,
+                    metadata.status,
+                    metadata
+                        .classification_code()
+                        .map(str::to_owned),
+                    metadata.request_id.clone(),
+                    metadata.retry_after,
+                    metadata.provider.clone(),
+                    metadata.model.clone(),
+                )
+            }
+            Self::TransientRemote { message } => {
+                let lower = message.to_ascii_lowercase();
+                let kind = if lower.contains("timeout") || lower.contains("timed out") {
+                    ProviderErrorKind::Timeout
+                } else if lower.contains("overload") {
+                    ProviderErrorKind::Overloaded
+                } else {
+                    ProviderErrorKind::StreamTruncated
+                };
+                (
+                    kind,
+                    None,
+                    Some("transient_remote".to_owned()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            Self::InvalidResponse { message } | Self::Remote { message } => {
+                let lower = message.to_ascii_lowercase();
+                let kind = if self.is_quota_exhausted() {
+                    ProviderErrorKind::QuotaExhausted
+                } else if lower.contains("sensitive material") {
+                    ProviderErrorKind::SensitiveMaterialBlocked
+                } else if message == STREAM_ENDED_EARLY_MESSAGE
+                    || message == NO_STOP_REASON_MESSAGE_TEXT
+                {
+                    ProviderErrorKind::StreamTruncated
+                } else if lower.contains("empty response") {
+                    ProviderErrorKind::EmptyResponse
+                } else if matches!(self, Self::InvalidResponse { .. })
+                    && (lower.contains("lock poisoned")
+                        || lower.contains("sequence overflow")
+                        || lower.contains("event sequence exhausted")
+                        || lower.contains("system clock precedes")
+                        || lower.contains("durable resume:")
+                        || lower.contains("compaction is disabled"))
+                {
+                    ProviderErrorKind::Internal
+                } else if matches!(self, Self::InvalidResponse { .. }) {
+                    ProviderErrorKind::ProtocolInvalid
+                } else {
+                    ProviderErrorKind::Unknown
+                };
+                let code = if matches!(self, Self::InvalidResponse { .. }) {
+                    "invalid_response"
+                } else {
+                    "remote"
+                };
+                (kind, None, Some(code.to_owned()), None, None, None, None)
+            }
+        };
+        ProviderErrorDiagnostic {
+            kind,
+            retryable,
+            user_hint: user_hint_for_kind(kind),
+            status,
+            code,
+            request_id,
+            retry_after,
+            provider,
+            model,
+        }
+    }
+
     /// Whether the provider explicitly classified this failure as transient.
     /// Callers must still check delivery, tool effects, cancellation and budgets
     /// before deciding whether a request can actually be repeated.
@@ -673,6 +1058,43 @@ impl ProviderError {
     }
 }
 
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport { message, .. } => write!(f, "transport error: {message}"),
+            Self::MalformedToolCall => write!(f, "malformed tool call from provider"),
+            Self::Cancelled => write!(f, "provider request cancelled"),
+            Self::Remote { message } => write!(f, "{message}"),
+            Self::TransientRemote { message } => write!(f, "{message}"),
+            Self::Http {
+                status, message, ..
+            } => {
+                if message.is_empty() {
+                    write!(f, "http {status}")
+                } else {
+                    write!(f, "{message}")
+                }
+            }
+            Self::Api { metadata, message } => {
+                if let Some(status) = metadata.status {
+                    if let Some(code) = metadata.classification_code() {
+                        write!(f, "api error ({status}, {code}): {message}")
+                    } else {
+                        write!(f, "api error ({status}): {message}")
+                    }
+                } else if let Some(code) = metadata.classification_code() {
+                    write!(f, "api error ({code}): {message}")
+                } else {
+                    write!(f, "{message}")
+                }
+            }
+            Self::InvalidResponse { message } => write!(f, "invalid provider response: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
 /// Explicit terminal provider identities: never retried, and part of the
 /// telemetry allowlist ([`normalized_provider_code`]).
 const PERMANENT_CODES: &[&str] = &[
@@ -691,6 +1113,12 @@ const PERMANENT_CODES: &[&str] = &[
     "invalid_parameter",
     "invalid_model",
     "model_not_found",
+    "context_length_exceeded",
+    "context_window_exceeded",
+    "model_context_window_exceeded",
+    "prompt_too_long",
+    "request_too_large",
+    "content_filter",
     "insufficient_quota",
     "quota_exceeded",
     "organization_spend_limit_exceeded",
@@ -713,6 +1141,7 @@ const OTHER_SAFE_CODES: &[&str] = &[
     "rate_limit_exceeded",
     "too_many_requests",
     "slow_down",
+    "upstream_stream_interrupted",
     "request_timeout",
     "transport",
     "cancelled",
@@ -794,6 +1223,7 @@ pub enum ProviderKind {
     Devin,
     AntigravityCli,
     QoderCli,
+    GoogleVertex,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -813,6 +1243,8 @@ pub struct ProviderMessage {
     pub content_blocks: Vec<ProviderContentBlock>,
     pub responses_reasoning: Vec<ResponsesReasoning>,
     pub chat_reasoning: Option<ChatReasoning>,
+    /// Marks a tool result message as an error (emits `is_error: true` on Anthropic wire).
+    pub is_error: bool,
     /// The content the durable journal recorded, kept when the live `content`
     /// was later replaced by an elision pointer. The compaction fingerprint
     /// reads the recorded form, so live and journal histories agree.
@@ -1094,6 +1526,7 @@ impl ProviderMessage {
             content_blocks: Vec::new(),
             responses_reasoning: Vec::new(),
             chat_reasoning: None,
+            is_error: false,
             recorded_content: None,
             recorded_content_blocks: None,
             recorded_tool_arguments: None,
@@ -1110,6 +1543,7 @@ impl ProviderMessage {
             content_blocks: Vec::new(),
             responses_reasoning: Vec::new(),
             chat_reasoning: None,
+            is_error: false,
             recorded_content: None,
             recorded_content_blocks: None,
             recorded_tool_arguments: None,
@@ -1130,10 +1564,16 @@ impl ProviderMessage {
             content_blocks: Vec::new(),
             responses_reasoning: Vec::new(),
             chat_reasoning: None,
+            is_error: false,
             recorded_content: None,
             recorded_content_blocks: None,
             recorded_tool_arguments: None,
         }
+    }
+
+    pub fn with_error(mut self, is_error: bool) -> Self {
+        self.is_error = is_error;
+        self
     }
 
     pub fn with_content_blocks(mut self, blocks: Vec<ProviderContentBlock>) -> Self {
@@ -2743,12 +3183,27 @@ pub(crate) fn override_request_model<A: ProviderAdapter + ?Sized>(
     {
         return request;
     }
+    let vertex_wire = adapter.wire_kind() == ProviderKind::GoogleVertex;
+    let vertex_url = if vertex_wire {
+        let Some(rewritten) = vertex::rewrite_vertex_model_url(&request.url, target_model) else {
+            return request;
+        };
+        Some(rewritten)
+    } else {
+        None
+    };
     let strip_thinking = adapter.wire_kind() == ProviderKind::Anthropic
         && claude_reasoning_levels(target_model).is_empty();
     let strip_speed =
         adapter.wire_kind() == ProviderKind::Anthropic && !claude_supports_fast_mode(target_model);
     let edit = |body: &mut Value| {
-        body["model"] = Value::String(target_model.to_owned());
+        let mut changed = false;
+        if vertex_wire {
+            changed |= vertex::rewrite_vertex_thinking_config(body, target_model);
+        } else {
+            body["model"] = Value::String(target_model.to_owned());
+            changed = true;
+        }
         if strip_thinking {
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("output_config");
@@ -2761,19 +3216,28 @@ pub(crate) fn override_request_model<A: ProviderAdapter + ?Sized>(
             }
         }
         if let Some(obj) = body.as_object_mut() {
-            obj.remove("prompt_cache_key");
+            if obj.remove("prompt_cache_key").is_some() {
+                changed = true;
+            }
         }
-        true
+        changed
     };
-    let Ok(Some(mut rebuilt)) = request.edited_body(adapter, &edit) else {
-        return request;
-    };
-    strip_ephemeral_session_headers(&mut rebuilt.headers);
     let had_cache_key = request.response_cache_key.is_some();
+    let mut rebuilt = match request.edited_body(adapter, &edit) {
+        Ok(Some(mut rebuilt)) => {
+            rebuilt.estimated_tokens = request.estimated_tokens;
+            rebuilt.turn_routing = request.turn_routing;
+            rebuilt
+        }
+        Ok(None) if vertex_url.is_some() => request,
+        _ => return request,
+    };
+    if let Some(url) = vertex_url {
+        rebuilt.url = url;
+    }
+    strip_ephemeral_session_headers(&mut rebuilt.headers);
     let mut rebuilt =
         rebuilt.with_routing_identity(adapter.kind(), adapter.wire_kind(), target_model);
-    rebuilt.estimated_tokens = request.estimated_tokens;
-    rebuilt.turn_routing = request.turn_routing;
     if had_cache_key {
         rebuilt.set_response_cache_key(adapter.cache_key_for_prepared(&rebuilt));
     }
@@ -2810,6 +3274,11 @@ pub trait ProviderAdapter {
     /// [`ProviderAdapter::parse_connect_frame`].
     fn stream_wire(&self) -> StreamWire {
         StreamWire::Sse
+    }
+    /// Whether this adapter requires calling [`Self::connect_preflight`] before
+    /// sending each stream request (Connect JWT exchange or Vertex ADC token refresh).
+    fn needs_preflight(&self) -> bool {
+        self.stream_wire() == StreamWire::Connect
     }
     /// Unary pre-request a Connect wire needs before the chat stream: Devin
     /// exchanges the stored credential for a per-request user JWT (and, for
@@ -2862,6 +3331,19 @@ pub trait ProviderAdapter {
         Self: Sized,
     {
         None
+    }
+    /// A copy of this adapter for a `fork_context` subagent that inherits the
+    /// parent's prompt-cache routing key (for Turn 1 KV-cache hits) while
+    /// keeping per-run turn state isolated.
+    fn fork_conversation_for_context(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        self.fork_conversation()
+    }
+    /// Whether prompt-cache entries remain valid across reasoning-effort changes.
+    fn supports_effort_independent_cache(&self) -> bool {
+        false
     }
     /// Notifies the adapter when the HTTP response failed with a non-2xx status
     /// so adapters with cached short-lived auth tokens can evict them.
@@ -3118,6 +3600,10 @@ fn body_output_token_limit(body: &Value) -> Option<u64> {
     OUTPUT_LIMIT_KEYS
         .iter()
         .find_map(|key| body.get(key).and_then(Value::as_u64))
+        .or_else(|| {
+            body.pointer("/generationConfig/maxOutputTokens")
+                .and_then(Value::as_u64)
+        })
 }
 
 /// Rewrites each numeric output-limit field `next` maps to a new value, never
@@ -3130,6 +3616,16 @@ fn rewrite_output_limits(body: &mut Value, next: impl Fn(u64) -> Option<u64>) ->
                 *value = Value::from(replacement);
                 changed = true;
             }
+        }
+    }
+    if let Some(value) = body
+        .get_mut("generationConfig")
+        .and_then(Value::as_object_mut)
+        .and_then(|cfg| cfg.get_mut("maxOutputTokens"))
+    {
+        if let Some(replacement) = value.as_u64().and_then(&next) {
+            *value = Value::from(replacement);
+            changed = true;
         }
     }
     changed
@@ -3443,7 +3939,16 @@ fn mark_shared_prefix_anchor(body: &mut Value, root_marker: Value, mid_marker: V
         if milestone == 0 || milestone >= tail_idx {
             return;
         }
-        (milestone, mid_marker)
+        // If the exact milestone contains only thinking or empty blocks, walk
+        // backward within the same 16-message bucket to find a cacheable block.
+        let floor = milestone.saturating_sub(15).max(1);
+        let Some(found) = (floor..=milestone)
+            .rev()
+            .find(|&idx| messages.get(idx).is_some_and(message_has_cacheable_block))
+        else {
+            return;
+        };
+        (found, mid_marker)
     } else if anthropic_slice_reaches(&messages[..1], 4 * 1024) {
         (0, root_marker)
     } else {
@@ -3481,6 +3986,21 @@ fn mark_shared_prefix_anchor(body: &mut Value, root_marker: Value, mid_marker: V
     }
 }
 
+fn message_has_cacheable_block(message: &Value) -> bool {
+    match message.get("content") {
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(blocks)) => blocks.iter().any(|block| {
+            !is_thinking_block(block)
+                && !(block.get("type").and_then(Value::as_str) == Some("text")
+                    && block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(str::is_empty))
+        }),
+        _ => false,
+    }
+}
+
 fn anthropic_slice_reaches(messages: &[Value], threshold: usize) -> bool {
     struct BoundedByteCount {
         count: usize,
@@ -3509,20 +4029,6 @@ fn anthropic_slice_reaches(messages: &[Value], threshold: usize) -> bool {
         }
     }
     counter.count >= threshold
-}
-
-#[allow(dead_code)]
-fn anthropic_prefix_before_last_assistant_reaches(body: &Value, threshold: usize) -> bool {
-    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
-        return false;
-    };
-    let Some(last_assistant) = messages
-        .iter()
-        .rposition(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
-    else {
-        return false;
-    };
-    anthropic_slice_reaches(&messages[..last_assistant], threshold)
 }
 
 fn apply_compaction_effort_and_thinking(
@@ -3627,6 +4133,13 @@ fn replace_compaction_authority(
         messages.insert(
             0,
             json!({"role": "system", "content": SUMMARIZATION_SYSTEM_PROMPT}),
+        );
+        return Ok(());
+    }
+    if object.contains_key("contents") {
+        object.insert(
+            "systemInstruction".into(),
+            json!({ "parts": [{ "text": SUMMARIZATION_SYSTEM_PROMPT }] }),
         );
         return Ok(());
     }
@@ -4535,6 +5048,15 @@ pub(super) fn scope_prompt_cache_key_bounded(base_key: &str, scope: &str) -> Str
     format!("slim-pc-v1-{:032x}", u128::from_be_bytes(prefix))
 }
 
+pub(super) fn scope_prompt_cache_key_field(body: &mut Value, scope: Option<&str>) {
+    let Some(scope) = scope else {
+        return;
+    };
+    if let Some(key) = body.get("prompt_cache_key").and_then(Value::as_str) {
+        body["prompt_cache_key"] = Value::String(scope_prompt_cache_key_bounded(key, scope));
+    }
+}
+
 fn provider_native_prompt_cache_key_for_prefixes(
     wire_kind: ProviderKind,
     model: &str,
@@ -4939,6 +5461,16 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         }
         fork
     }
+
+    /// A client for a `fork_context` subagent that inherits the parent's
+    /// prompt-cache routing key while keeping per-run turn state isolated.
+    pub fn fork_conversation_for_context(&self) -> Self {
+        let mut fork = self.clone();
+        if let Some(adapter) = self.adapter.fork_conversation_for_context() {
+            fork.adapter = Arc::new(adapter);
+        }
+        fork
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5046,12 +5578,6 @@ impl RequestCompressionPolicy {
             providers: Vec::new(),
             skip_loopback: false,
         }
-    }
-
-    pub fn from_env() -> Self {
-        std::env::var("SLIM_REQUEST_COMPRESSION")
-            .map(|value| Self::parse(&value))
-            .unwrap_or_default()
     }
 
     /// Reads `SLIM_REQUEST_COMPRESSION` when set; otherwise enables auto-negotiated
@@ -5329,6 +5855,12 @@ async fn compress_request_body_async(
     compress_request_body(body, codec, connect)
 }
 
+fn mentions_brotli_token(lower: &str) -> bool {
+    lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|token| token == "br" || token == "brotli")
+}
+
 fn looks_like_compression_rejection(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     [
@@ -5336,28 +5868,68 @@ fn looks_like_compression_rejection(body: &str) -> bool {
         "encoding",
         "gzip",
         "zstd",
+        "deflate",
         "compress",
         "decompress",
-        "invalid json",
-        "parse the json",
-        "parse json",
-        "json body",
-        "json parse",
-        "malformed json",
-        "unexpected character",
-        "unexpected token",
-        "invalid utf-8",
-        "utf-8",
-        "utf8",
-        "bad request",
-        "cannot read",
-        "failed to parse",
-        "decode",
-        "corrupt",
-        "unexpected eof",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+        || mentions_brotli_token(&lower)
+}
+
+fn extract_request_id(
+    headers: &reqwest::header::HeaderMap,
+    sensitive_values: &[String],
+) -> Option<String> {
+    const REQUEST_ID_HEADERS: &[&str] = &[
+        "x-request-id",
+        "request-id",
+        "anthropic-request-id",
+        "cf-ray",
+        "x-amzn-requestid",
+    ];
+    for name in REQUEST_ID_HEADERS {
+        if let Some(value) = headers
+            .get(*name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let redacted =
+                crate::redaction::redact_credentials(&redact_values(value, sensitive_values));
+            return Some(redacted.chars().take(128).collect());
+        }
+    }
+    None
+}
+
+fn extract_error_source_chain(
+    error: &(dyn std::error::Error + 'static),
+    sensitive_values: &[String],
+) -> Option<String> {
+    let root_msg = error.to_string();
+    let mut parts = Vec::new();
+    let mut source = error.source();
+    let mut depth = 0usize;
+    while let Some(err) = source {
+        if depth >= 4 {
+            break;
+        }
+        depth += 1;
+        let text = err.to_string();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && trimmed != root_msg.trim() && !parts.iter().any(|p| p == trimmed)
+        {
+            parts.push(trimmed.to_owned());
+        }
+        source = err.source();
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join(" <- ");
+    let redacted = crate::redaction::redact_credentials(&redact_values(&joined, sensitive_values));
+    Some(redacted.chars().take(256).collect())
 }
 
 fn strip_ephemeral_session_headers(headers: &mut Vec<(String, String)>) {
@@ -5658,37 +6230,9 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         let disable_thinking = self.adapter.supports_serialized_thinking_disable();
         let removed_prompt_cache_key = std::cell::Cell::new(false);
         let invalid = || ProviderError::invalid("ephemeral request body is invalid JSON");
-        let mut prepared = if !anthropic_wire && !has_explicit_breakpoints {
-            // Fast spliced path: edit only small top-level fields without
-            // parsing or re-encoding `messages`/`input`.
-            let edit = |body: &mut Value| {
-                let mut changed =
-                    apply_compaction_effort_and_thinking(body, low_effort, disable_thinking, false);
-                if let Some(obj) = body.as_object_mut() {
-                    if obj.remove("cache_control").is_some() {
-                        changed = true;
-                    }
-                    if obj.remove("prompt_cache_key").is_some() {
-                        removed_prompt_cache_key.set(true);
-                        changed = true;
-                    }
-                    if responses_wire && obj.get("store").and_then(Value::as_bool) != Some(false) {
-                        obj.insert("store".into(), Value::Bool(false));
-                        changed = true;
-                    }
-                }
-                changed
-            };
-            match request.edited_body(self.adapter(), &edit) {
-                Ok(Some(rebuilt)) => rebuilt,
-                Ok(None) => request,
-                Err(None) => return Err(invalid()),
-                Err(Some(error)) => return Err(error),
-            }
-        } else {
-            let mut body: Value = serde_json::from_slice(&request.body).map_err(|_| invalid())?;
+        let edit_ephemeral_top_level = |body: &mut Value| -> bool {
             let mut changed = apply_compaction_effort_and_thinking(
-                &mut body,
+                body,
                 low_effort,
                 disable_thinking,
                 anthropic_wire,
@@ -5706,6 +6250,20 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                     changed = true;
                 }
             }
+            changed
+        };
+        let mut prepared = if !anthropic_wire && !has_explicit_breakpoints {
+            // Fast spliced path: edit only small top-level fields without
+            // parsing or re-encoding `messages`/`input`.
+            match request.edited_body(self.adapter(), &edit_ephemeral_top_level) {
+                Ok(Some(rebuilt)) => rebuilt,
+                Ok(None) => request,
+                Err(None) => return Err(invalid()),
+                Err(Some(error)) => return Err(error),
+            }
+        } else {
+            let mut body: Value = serde_json::from_slice(&request.body).map_err(|_| invalid())?;
+            let mut changed = edit_ephemeral_top_level(&mut body);
             if anthropic_wire {
                 if let Some(system) = body.get_mut("system").and_then(Value::as_array_mut) {
                     for block in system {
@@ -5771,13 +6329,10 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         ) {
             return Ok(request);
         }
-        // On the Anthropic wire effort and thinking are part of the cache key:
-        // a ping that lowered them would write an entry real traffic never
-        // reads, at the price of the whole prefix.
+        // Preserve `reasoning_effort` and thinking settings on keep-alive pings
+        // across all wires so pings hit the exact same cache bucket as real turns.
         let anthropic_wire = self.adapter.wire_kind() == ProviderKind::Anthropic;
         let responses_wire = self.adapter.wire_kind() == ProviderKind::OpenAiCodex;
-        let lower_effort = !anthropic_wire;
-        let low_effort = self.adapter.compaction_low_effort();
         let edit = |body: &mut Value| {
             let mut changed = rewrite_output_limits(body, |current| (current > 16).then_some(16));
             if responses_wire {
@@ -5801,9 +6356,6 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                         changed = true;
                     }
                 }
-            }
-            if lower_effort {
-                changed |= apply_compaction_effort_and_thinking(body, low_effort, false, false);
             }
             changed
         };
@@ -5939,7 +6491,14 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             return Ok(request);
         }
         let anthropic_wire = self.adapter.wire_kind() == ProviderKind::Anthropic;
+        let vertex_wire = self.adapter.wire_kind() == ProviderKind::GoogleVertex;
         let target_model = model_override.filter(|m| !m.is_empty() && *m != self.adapter.model());
+        let vertex_url = if vertex_wire {
+            target_model.and_then(|m| vertex::rewrite_vertex_model_url(&request.url, m))
+        } else {
+            None
+        };
+        let url_rewritten = vertex_url.is_some();
         let low_effort = self.adapter.compaction_low_effort();
         let disable_thinking = self.adapter.supports_serialized_thinking_disable();
         let edit = |body: &mut Value| {
@@ -5955,29 +6514,47 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                 });
             }
             if let Some(target_model) = target_model {
-                body["model"] = Value::String(target_model.to_owned());
-                if anthropic_wire && claude_reasoning_levels(target_model).is_empty() {
-                    if let Some(obj) = body.as_object_mut() {
-                        obj.remove("output_config");
-                        obj.remove("thinking");
+                if vertex_wire {
+                    if url_rewritten {
+                        changed |= vertex::rewrite_vertex_thinking_config(body, target_model);
+                        if let Some(obj) = body.as_object_mut() {
+                            if obj.remove("prompt_cache_key").is_some() {
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        changed |= apply_compaction_effort_and_thinking(
+                            body,
+                            low_effort,
+                            disable_thinking,
+                            anthropic_wire,
+                        );
                     }
                 } else {
-                    apply_compaction_effort_and_thinking(
-                        body,
-                        Some("low"),
-                        anthropic_wire,
-                        anthropic_wire,
-                    );
-                }
-                if anthropic_wire && !claude_supports_fast_mode(target_model) {
-                    if let Some(obj) = body.as_object_mut() {
-                        obj.remove("speed");
+                    body["model"] = Value::String(target_model.to_owned());
+                    if anthropic_wire && claude_reasoning_levels(target_model).is_empty() {
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.remove("output_config");
+                            obj.remove("thinking");
+                        }
+                    } else {
+                        apply_compaction_effort_and_thinking(
+                            body,
+                            Some("low"),
+                            anthropic_wire,
+                            anthropic_wire,
+                        );
                     }
+                    if anthropic_wire && !claude_supports_fast_mode(target_model) {
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.remove("speed");
+                        }
+                    }
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("prompt_cache_key");
+                    }
+                    changed = true;
                 }
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("prompt_cache_key");
-                }
-                changed = true;
             } else {
                 changed |= apply_compaction_effort_and_thinking(
                     body,
@@ -5990,6 +6567,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         };
         let mut updated = match request.edited_body(self.adapter(), &edit) {
             Ok(Some(rebuilt)) => rebuilt,
+            Ok(None) if url_rewritten => request,
             Ok(None) => return Ok(request),
             Err(None) => {
                 return Err(ProviderError::invalid(
@@ -5998,15 +6576,18 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             }
             Err(Some(error)) => return Err(error),
         };
-        if let Some(target_model) =
-            model_override.filter(|m| !m.is_empty() && *m != self.adapter.model())
-        {
-            strip_ephemeral_session_headers(&mut updated.headers);
-            updated = updated.with_routing_identity(
-                self.adapter.kind(),
-                self.adapter.wire_kind(),
-                target_model,
-            );
+        if let Some(url) = vertex_url {
+            updated.url = url;
+        }
+        if let Some(target_model) = target_model {
+            if !vertex_wire || url_rewritten {
+                strip_ephemeral_session_headers(&mut updated.headers);
+                updated = updated.with_routing_identity(
+                    self.adapter.kind(),
+                    self.adapter.wire_kind(),
+                    target_model,
+                );
+            }
         }
         Ok(updated)
     }
@@ -6086,6 +6667,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                 antigravity::antigravity_model(model).map(|m| m.max_output_tokens)
             }
             ProviderKind::QoderCli => qoder::qoder_model(model).map(|m| m.max_output_tokens),
+            ProviderKind::GoogleVertex => vertex::vertex_model(model).map(|m| m.max_output_tokens),
         }
         .map(u64::from)
     }
@@ -6766,9 +7348,8 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             }
             return outcome;
         }
-        if self.adapter.stream_wire() == StreamWire::Connect {
-            // Connect adapters need a unary pre-request (Devin's GetUserJwt /
-            // AssignModel) that splices fresh auth into the prepared body.
+        if self.adapter.needs_preflight() {
+            // Connect JWT exchange / Vertex ADC token refresh before streaming.
             request = tokio::time::timeout(
                 self.timeouts.idle.min(self.timeouts.first_semantic),
                 self.adapter.connect_preflight(&self.client, request),
@@ -6824,20 +7405,26 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
         } else {
             None
         };
-        let turn_routing = request.turn_routing;
-        let sensitive_values = request.sensitive_values;
+        let turn_routing = request.turn_routing.take();
+        let mut sensitive_values = std::mem::take(&mut request.sensitive_values);
         let routing = self.adapter.turn_state_header().zip(turn_routing.clone());
-        let request_url = request.url;
-        let request_headers = request.headers;
+        let mut request_url = std::mem::take(&mut request.url);
+        let mut request_headers = std::mem::take(&mut request.headers);
         // `Bytes`: every attempt shares the body instead of copying it.
-        let mut full_body = bytes::Bytes::from(request.body);
+        let mut full_body = bytes::Bytes::from(std::mem::take(&mut request.body));
+        const MAX_INNER_ATTEMPTS: usize = 3;
+        let mut attempts = 0usize;
         let mut pending_delta_body = delta_body;
         // The identity body of an attempt the provider refused compressed,
         // resent once uncompressed, with its delta flag.
         let mut identity_retry: Option<(bytes::Bytes, bool)> = None;
         let mut compression_refused: Option<u16> = None;
         let mut stale_socket_retried = false;
+        let mut preflight_401_retried = false;
+        let mut fell_back_from_delta = false;
         let response = loop {
+            attempts += 1;
+            let can_retry = attempts < MAX_INNER_ATTEMPTS;
             let (identity_body, sending_delta) = match identity_retry.take() {
                 Some(retry) => retry,
                 None => match pending_delta_body.take() {
@@ -6906,15 +7493,25 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                 })?;
             let response = match send_result {
                 Ok(response) => response,
-                Err(error) if !stale_socket_retried && is_stale_pooled_socket_error(&error) => {
+                Err(error)
+                    if can_retry && !stale_socket_retried && is_stale_pooled_socket_error(&error) =>
+                {
                     stale_socket_retried = true;
                     identity_retry = Some((identity_body, sending_delta));
                     continue;
                 }
                 Err(error) => {
+                    let safe_to_retry = error.is_connect();
+                    let source_chain = extract_error_source_chain(&error, &sensitive_values);
+                    let mut message = format!("connection or response headers: {}", error.without_url());
+                    if let Some(chain) = source_chain {
+                        message.push_str(" (cause: ");
+                        message.push_str(&chain);
+                        message.push(')');
+                    }
                     return Err(ProviderError::Transport {
-                        safe_to_retry: error.is_connect(),
-                        message: format!("connection or response headers: {}", error.without_url()),
+                        safe_to_retry,
+                        message,
                     });
                 }
             };
@@ -6939,15 +7536,16 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                 if let Some((codec, _)) = &encoded {
                     on_request_encoding(codec.token());
                 } else if let Some(refused) = compression_refused {
-                    // Identity went through where the compressed body did not.
-                    if refused == 400 {
+                    // Only blacklist the origin when the encoding was the sole
+                    // change between the failing and succeeding attempts.
+                    if refused == 400 && !fell_back_from_delta {
                         note_request_compression_rejected(&request_url);
                     }
                     on_request_encoding("identity_after_refusal");
                 }
                 break response;
             }
-            if encoded.is_some() && status.as_u16() == 415 {
+            if can_retry && encoded.is_some() && status.as_u16() == 415 {
                 // 415 names the unsupported encoding outright: drain bounded error
                 // body so HTTP/1.1 connections can return cleanly to the pool, then
                 // remember this origin and resend uncompressed once.
@@ -6961,7 +7559,8 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             }
             let retry_after =
                 parse_retry_after_headers(response.headers(), std::time::SystemTime::now());
-            const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+            let request_id = extract_request_id(response.headers(), &sensitive_values);
+            const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
             let error_body_timeout = self.timeouts.idle.min(Duration::from_secs(5));
             let mut stream = response.bytes_stream();
             let mut body = Vec::with_capacity(MAX_ERROR_BODY_BYTES);
@@ -6974,7 +7573,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                 body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
             }
             let body = String::from_utf8_lossy(&body);
-            let structured_error = serde_json::from_str::<Value>(&body).ok().and_then(|value| {
+            let mut structured_error = serde_json::from_str::<Value>(&body).ok().and_then(|value| {
                 structured_provider_error(
                     &value,
                     Some(status.as_u16()),
@@ -6982,7 +7581,13 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                     &sensitive_values,
                 )
             });
-            if encoded.is_some()
+            if let (Some(ProviderError::Api { metadata, .. }), Some(req_id)) =
+                (structured_error.as_mut(), request_id.clone())
+            {
+                metadata.request_id = Some(req_id);
+            }
+            if can_retry
+                && encoded.is_some()
                 && status.as_u16() == 400
                 && (structured_error.is_none() || looks_like_compression_rejection(&body))
             {
@@ -6994,7 +7599,34 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                 continue;
             }
             self.adapter.on_http_error(status.as_u16());
-            if sending_delta {
+            if can_retry
+                && status.as_u16() == 401
+                && self.adapter.needs_preflight()
+                && !connect_wire
+                && !preflight_401_retried
+            {
+                preflight_401_retried = true;
+                request.url = std::mem::take(&mut request_url);
+                request.headers = std::mem::take(&mut request_headers);
+                request.body = full_body.to_vec();
+                request.turn_routing = turn_routing.clone();
+                request.sensitive_values = std::mem::take(&mut sensitive_values);
+                request = tokio::time::timeout(
+                    self.timeouts.idle.min(self.timeouts.first_semantic),
+                    self.adapter.connect_preflight(&self.client, request),
+                )
+                .await
+                .map_err(|_| ProviderError::Transport {
+                    safe_to_retry: false,
+                    message: "provider pre-request timed out".into(),
+                })??;
+                request_url = std::mem::take(&mut request.url);
+                request_headers = std::mem::take(&mut request.headers);
+                full_body = bytes::Bytes::from(std::mem::take(&mut request.body));
+                sensitive_values = std::mem::take(&mut request.sensitive_values);
+                continue;
+            }
+            if can_retry && sending_delta {
                 if let Some(disable_run) = delta_fallback_kind(status.as_u16(), &body) {
                     if let Some(routing) = turn_routing.as_ref() {
                         if disable_run {
@@ -7011,7 +7643,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                             routing.reset_delta_chain();
                         }
                     }
-                    compression_refused = None;
+                    fell_back_from_delta = true;
                     on_delta_transport("fallback_full");
                     continue;
                 }
@@ -7020,14 +7652,23 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             if let Some(error) = structured_error {
                 return Err(error);
             }
+            let mut message = format!(
+                "http {}: {}",
+                status.as_u16(),
+                truncate_error(&crate::redaction::redact_credentials(&redact_values(
+                    &body,
+                    &sensitive_values
+                )))
+            );
+            if let Some(req_id) = request_id {
+                message.push_str(" (request_id: ");
+                message.push_str(&req_id);
+                message.push(')');
+            }
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 retry_after,
-                message: format!(
-                    "http {}: {}",
-                    status.as_u16(),
-                    truncate_error(&redact_values(&body, &sensitive_values))
-                ),
+                message,
             });
         };
         let drain_after_done = http_version_needs_pool_drain(response.version());
@@ -7831,21 +8472,31 @@ fn structured_provider_error(
         value
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
-            .map(|value| truncate_error(&redact_values(value, sensitive_values)))
+            .map(|value| {
+                truncate_error(&crate::redaction::redact_credentials(&redact_values(
+                    value,
+                    sensitive_values,
+                )))
+            })
     };
     let metadata = ProviderErrorMetadata {
         status,
         code: field(error.get("code")),
         error_type: field(error.get("type")).filter(|value| value != "error"),
         detail_code: field(error.pointer("/details/error_code")),
+        param: field(error.get("param")),
         retry_after,
+        ..Default::default()
     };
     metadata.classification_code()?;
     let message = error
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("provider error");
-    let message = truncate_error(&redact_values(message, sensitive_values));
+    let message = truncate_error(&crate::redaction::redact_credentials(&redact_values(
+        message,
+        sensitive_values,
+    )));
     Some(ProviderError::Api {
         metadata: Box::new(metadata),
         message,
@@ -8133,6 +8784,8 @@ fn stream_semantic_timeout(saw_first_semantic: bool) -> ProviderError {
     }
 }
 
+const MAX_RETRY_AFTER_SECS: u64 = 3600;
+
 fn parse_retry_after_headers(
     headers: &reqwest::header::HeaderMap,
     now: std::time::SystemTime,
@@ -8142,7 +8795,7 @@ fn parse_retry_after_headers(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok())
     {
-        return Some(Duration::from_millis(ms));
+        return Some(Duration::from_millis(ms.min(MAX_RETRY_AFTER_SECS * 1000)));
     }
     headers
         .get(reqwest::header::RETRY_AFTER)
@@ -8153,9 +8806,10 @@ fn parse_retry_after_headers(
 fn parse_retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration> {
     let value = value.trim();
     if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
-        // An overflowing numeric delay is still an instruction to wait, never
-        // permission to fall back to a short retry.
-        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+        // Cap absurd/overflowing numeric delays so callers wait meaningfully
+        // without overflowing downstream timers.
+        let secs = value.parse::<u64>().unwrap_or(MAX_RETRY_AFTER_SECS);
+        return Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)));
     }
     httpdate::parse_http_date(value)
         .ok()
@@ -8177,6 +8831,9 @@ pub(crate) fn redact_provider_error_values(
                 &mut metadata.code,
                 &mut metadata.error_type,
                 &mut metadata.detail_code,
+                &mut metadata.request_id,
+                &mut metadata.param,
+                &mut metadata.error_source,
             ]
             .into_iter()
             .flatten()
@@ -8236,6 +8893,7 @@ pub fn provider_kind_name(kind: ProviderKind) -> &'static str {
         ProviderKind::Devin => "devin",
         ProviderKind::AntigravityCli => "antigravity-cli",
         ProviderKind::QoderCli => "qoder-cli",
+        ProviderKind::GoogleVertex => "google-vertex",
     }
 }
 
@@ -8561,6 +9219,62 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash = Fnv1a64::new();
     hash.write(bytes);
     hash.finish()
+}
+
+pub(super) fn hash_json_value(hasher: &mut impl std::hash::Hasher, value: &Value) {
+    use std::hash::Hash;
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(b) => {
+            1u8.hash(hasher);
+            b.hash(hasher);
+        }
+        Value::Number(n) => {
+            2u8.hash(hasher);
+            if let Some(u) = n.as_u64() {
+                0u8.hash(hasher);
+                u.hash(hasher);
+            } else if let Some(i) = n.as_i64() {
+                1u8.hash(hasher);
+                i.hash(hasher);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(hasher);
+                f.to_bits().hash(hasher);
+            }
+        }
+        Value::String(s) => {
+            3u8.hash(hasher);
+            s.len().hash(hasher);
+            hasher.write(s.as_bytes());
+        }
+        Value::Array(items) => {
+            4u8.hash(hasher);
+            items.len().hash(hasher);
+            for item in items {
+                hash_json_value(hasher, item);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(hasher);
+            map.len().hash(hasher);
+            for (k, v) in map {
+                k.len().hash(hasher);
+                hasher.write(k.as_bytes());
+                hash_json_value(hasher, v);
+            }
+        }
+    }
+}
+
+/// Fast direct structural hash of tool JSON definitions without serialization.
+pub(super) fn tools_value_fingerprint(tools: &[Value]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write_usize(tools.len());
+    for tool in tools {
+        hash_json_value(&mut hasher, tool);
+    }
+    hasher.finish()
 }
 
 fn canonical_push(output: &mut String, value: &str) {
@@ -9184,127 +9898,6 @@ fn normalize_media_type(media_type: &str) -> Result<String, ProviderError> {
         return Err(ProviderError::invalid("invalid multimodal media type"));
     }
     Ok(media_type)
-}
-
-fn invalid_base64() -> ProviderError {
-    ProviderError::invalid("invalid base64 multimodal payload")
-}
-
-/// Rejects what [`normalize_base64`] rejects.
-pub(super) fn validate_base64(data: &str) -> Result<(), ProviderError> {
-    if data.is_empty() || !data.len().is_multiple_of(4) {
-        return Err(invalid_base64());
-    }
-    let bytes = data.as_bytes();
-    if !bytes
-        .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'/' || *byte == b'=')
-    {
-        return Err(invalid_base64());
-    }
-    if bytes[..bytes.len() - 2].contains(&b'=') {
-        return Err(invalid_base64());
-    }
-    if bytes.ends_with(b"==") {
-        if !matches!(bytes[bytes.len() - 3], b'A' | b'Q' | b'g' | b'w') {
-            return Err(invalid_base64());
-        }
-    } else if bytes.ends_with(b"=") {
-        let second_last = bytes[bytes.len() - 2];
-        if second_last == b'=' || base64_value(second_last).is_none() {
-            return Err(invalid_base64());
-        }
-    } else if bytes[bytes.len() - 2] == b'=' {
-        return Err(invalid_base64());
-    }
-    Ok(())
-}
-
-/// Whether already-validated base64 is exactly what re-encoding its decoded
-/// bytes would produce: padding only in the final quad, and zero spare bits
-/// in the last sextet that carries them.
-fn is_canonical_base64(data: &[u8]) -> bool {
-    let Some((last, body)) = data.as_chunks::<4>().0.split_last() else {
-        return false;
-    };
-    if body.iter().flatten().any(|byte| *byte == b'=') {
-        return false;
-    }
-    let canonical_sextet =
-        |byte: u8, spare_mask: u8| base64_value(byte).is_some_and(|value| value & spare_mask == 0);
-    match *last {
-        [a, b, c, d] if ![a, b, c, d].contains(&b'=') => true,
-        [a, b, b'=', b'='] => base64_value(a).is_some() && canonical_sextet(b, 0b1111),
-        [a, b, c, b'='] => {
-            base64_value(a).is_some() && base64_value(b).is_some() && canonical_sextet(c, 0b11)
-        }
-        _ => false,
-    }
-}
-
-fn normalize_base64(data: &str) -> Result<String, ProviderError> {
-    validate_base64(data)?;
-    // Canonical input is returned as it is: the decode and re-encode below
-    // would reproduce it byte for byte.
-    if is_canonical_base64(data.as_bytes()) {
-        return Ok(data.to_owned());
-    }
-    Ok(round_trip_base64(data))
-}
-
-/// Decodes `data` leniently (padding positions are zero-filled) and encodes
-/// the bytes canonically. Expects input accepted by [`validate_base64`].
-fn round_trip_base64(data: &str) -> String {
-    let mut decoded = Vec::with_capacity(data.len() / 4 * 3);
-    for chunk in data.as_bytes().chunks(4) {
-        let mut value = 0u32;
-        for (index, byte) in chunk.iter().enumerate() {
-            value |= u32::from(base64_value(*byte).unwrap_or(0)) << (18 - 6 * index);
-        }
-        decoded.push((value >> 16) as u8);
-        if chunk.len() >= 3 && chunk[2] != b'=' {
-            decoded.push((value >> 8) as u8);
-        }
-        if chunk.len() >= 4 && chunk[3] != b'=' {
-            decoded.push(value as u8);
-        }
-    }
-    encode_standard_base64(&decoded)
-}
-
-fn base64_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-pub(crate) fn encode_standard_base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let mut value = 0u32;
-        for (index, byte) in chunk.iter().enumerate() {
-            value |= u32::from(*byte) << (16 - 8 * index);
-        }
-        out.push(ALPHABET[((value >> 18) & 63) as usize] as char);
-        out.push(ALPHABET[((value >> 12) & 63) as usize] as char);
-        if chunk.len() >= 2 {
-            out.push(ALPHABET[((value >> 6) & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() >= 3 {
-            out.push(ALPHABET[(value & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 fn provider_event_retained_bytes(event: &ProviderEvent) -> usize {
@@ -10421,30 +11014,67 @@ pub(super) fn apply_chat_cache_breakpoints(body: &mut Value) {
         .iter()
         .rposition(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
     {
-        if let Some(tail) = last_assistant
+        if let Some(tail_idx) = last_assistant
             .checked_sub(1)
             .filter(|&idx| idx >= first_non_system_idx)
-            .and_then(|idx| messages.get_mut(idx))
         {
-            if let Some(text) = tail
-                .get("content")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-            {
-                if !text.is_empty() {
-                    tail["content"] =
-                        json!([{"type": "text", "text": text, "cache_control": marker}]);
+            // Quantized 16-message milestone breakpoint for long sessions so
+            // mid-history remains anchored within lookback windows.
+            if tail_idx >= first_non_system_idx + 16 {
+                let milestone = ((tail_idx - 1) / 16) * 16;
+                let floor = milestone.saturating_sub(15).max(first_non_system_idx + 1);
+                if milestone > first_non_system_idx && milestone < tail_idx {
+                    for idx in (floor..=milestone).rev() {
+                        if apply_chat_message_breakpoint(&mut messages[idx], &marker) {
+                            break;
+                        }
+                    }
                 }
-            } else if let Some(block) = tail
-                .get_mut("content")
-                .and_then(Value::as_array_mut)
-                .and_then(|blocks| blocks.last_mut())
-                .and_then(Value::as_object_mut)
-            {
-                block.entry("cache_control").or_insert(marker);
+            }
+            // Walk back when the immediate predecessor is a `role: "tool"` string
+            // message so we never rewrite string tool content into a content array.
+            for idx in (first_non_system_idx..=tail_idx).rev() {
+                if apply_chat_message_breakpoint(&mut messages[idx], &marker) {
+                    break;
+                }
             }
         }
     }
+}
+
+fn apply_chat_message_breakpoint(message: &mut Value, marker: &Value) -> bool {
+    let is_tool = message.get("role").and_then(Value::as_str) == Some("tool");
+    if let Some(text) = message
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        if is_tool || text.is_empty() {
+            return false;
+        }
+        message["content"] = json!([{"type": "text", "text": text, "cache_control": marker}]);
+        return true;
+    }
+    if let Some(block) = message
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+        .and_then(|blocks| blocks.iter_mut().rev().find(is_non_empty_chat_block))
+        .and_then(Value::as_object_mut)
+    {
+        block
+            .entry("cache_control")
+            .or_insert_with(|| marker.clone());
+        return true;
+    }
+    false
+}
+
+fn is_non_empty_chat_block(block: &&mut Value) -> bool {
+    !(block.get("type").and_then(Value::as_str) == Some("text")
+        && block
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(str::is_empty))
 }
 
 /// Synchronizes a prefix-cached entry vector without holding `cache` while
@@ -10535,6 +11165,7 @@ pub(crate) fn hash_message_identity<H: std::hash::Hasher>(h: &mut H, message: &P
     message.content.hash(h);
     message.name.hash(h);
     message.tool_call_id.hash(h);
+    message.is_error.hash(h);
     message.content_blocks.len().hash(h);
     for block in &message.content_blocks {
         match block {
@@ -10684,13 +11315,7 @@ impl OpenAiCompatibleAdapter {
     }
 
     fn scope_prompt_cache_key(&self, body: &mut Value) {
-        let Some(session_id) = self.session_id.as_deref() else {
-            return;
-        };
-        if let Some(key) = body.get("prompt_cache_key").and_then(Value::as_str) {
-            body["prompt_cache_key"] =
-                Value::String(scope_prompt_cache_key_bounded(key, session_id));
-        }
+        scope_prompt_cache_key_field(body, self.session_id.as_deref());
     }
 
     pub(crate) fn set_system_prompt(&mut self, prompt: impl Into<String>) {
@@ -10940,6 +11565,19 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
         Some(Self {
             config: self.config.clone(),
             session_id: Some(opencode::new_conversation_id()),
+            tool_result_images: self.tool_result_images,
+            supports_closing_tool_choice: self.supports_closing_tool_choice,
+            supports_prompt_cache_key_opt_in: self.supports_prompt_cache_key_opt_in,
+            supports_explicit_chat_cache_breakpoints: self.supports_explicit_chat_cache_breakpoints,
+            tools_cache: Mutex::new(None),
+            wire_prefix_cache: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn fork_conversation_for_context(&self) -> Option<Self> {
+        Some(Self {
+            config: self.config.clone(),
+            session_id: self.session_id.clone(),
             tool_result_images: self.tool_result_images,
             supports_closing_tool_choice: self.supports_closing_tool_choice,
             supports_prompt_cache_key_opt_in: self.supports_prompt_cache_key_opt_in,
@@ -11627,13 +12265,15 @@ impl AnthropicAdapter {
 
     fn build_cached_input(&self, message: &ProviderMessage, fp: u64) -> CachedAnthropicInput {
         let entry = if message.role == "tool" {
-            CachedAnthropicEntry::ToolResult {
-                block: json!({
-                    "type": "tool_result",
-                    "tool_use_id": message.tool_call_id.as_deref().map(anthropic_tool_use_id),
-                    "content": anthropic_message_content(message)
-                }),
+            let mut block = json!({
+                "type": "tool_result",
+                "tool_use_id": message.tool_call_id.as_deref().map(anthropic_tool_use_id),
+                "content": anthropic_message_content(message)
+            });
+            if message.is_error {
+                block["is_error"] = Value::Bool(true);
             }
+            CachedAnthropicEntry::ToolResult { block }
         } else if message.role == "user" {
             let coalesced_override = split_shared_workspace_snapshot(&message.content)
                 .is_some()
@@ -13428,6 +14068,7 @@ mod finalization_tests {
                 error_type: None,
                 detail_code: None,
                 retry_after: None,
+                ..Default::default()
             };
             assert!(metadata.is_transient(), "unknown gateway status: {status}");
         }
@@ -13438,6 +14079,7 @@ mod finalization_tests {
             error_type: None,
             detail_code: None,
             retry_after: None,
+            ..Default::default()
         };
         assert!(!unknown_rate_limit.is_transient());
 
@@ -13456,6 +14098,7 @@ mod finalization_tests {
                     .or_else(|| Some("server_error".into())),
                 detail_code: (field == "detail_code").then(|| value.to_owned()),
                 retry_after: None,
+                ..Default::default()
             };
             assert!(!metadata.is_transient(), "permanent {field} must win");
         }
@@ -13466,6 +14109,7 @@ mod finalization_tests {
             error_type: None,
             detail_code: None,
             retry_after: None,
+            ..Default::default()
         };
         assert!(recognized.is_transient());
         let mut recognized_on_terminal_status = recognized;
@@ -13695,6 +14339,7 @@ mod finalization_tests {
                     error_type: None,
                     detail_code: None,
                     retry_after: None,
+                    ..Default::default()
                 }),
                 message: "Authorization: Bearer unregistered-api-token".into(),
             },
@@ -14171,22 +14816,6 @@ mod finalization_tests {
     }
 
     #[test]
-    fn claude_default_effort_follows_the_generation() {
-        assert_eq!(claude_default_effort("claude-opus-5-5"), Some("medium"));
-        assert_eq!(
-            claude_default_effort("anthropic/claude-opus-5-5"),
-            Some("medium")
-        );
-        assert_eq!(claude_default_effort("claude-sonnet-4-6"), Some("high"));
-        assert_eq!(
-            claude_default_effort("claude-opus-4-5-20251101"),
-            Some("high")
-        );
-        assert_eq!(claude_default_effort("claude-haiku-5-5"), None);
-        assert_eq!(claude_default_effort("gpt-5.6-sol"), None);
-    }
-
-    #[test]
     fn closing_without_tools_drops_the_bound_thinking() {
         let client = claude_client("https://opencode.ai/zen/go/v1/messages");
         let tools = [read_tool()];
@@ -14517,7 +15146,7 @@ mod retry_after_tests {
         );
         assert_eq!(
             parse_retry_after("999999999999999999999999", now),
-            Some(Duration::from_secs(u64::MAX))
+            Some(Duration::from_secs(MAX_RETRY_AFTER_SECS))
         );
         for invalid in ["", "-1", "1.5", "tomorrow"] {
             assert_eq!(parse_retry_after(invalid, now), None);
@@ -16497,17 +17126,9 @@ mod prepare_equivalence_tests {
                     }
                 }
             }
-            // On the Anthropic wire effort and thinking are part of the cache key:
-            // a ping that lowered them would write an entry real traffic never
-            // reads, at the price of the whole prefix.
-            if !anthropic_wire {
-                changed |= apply_compaction_effort_and_thinking(
-                    &mut body,
-                    self.adapter.compaction_low_effort(),
-                    false,
-                    false,
-                );
-            }
+            // Keep `reasoning_effort` and thinking unchanged across all wires
+            // so keep-alive pings hit the same cache bucket as real traffic.
+            let _ = anthropic_wire;
             // Keep-alive pings must always reach the remote provider to renew KV-cache TTL
             // and must never short-circuit through the local response cache.
             if !changed {
@@ -18636,5 +19257,581 @@ mod request_compression_tests {
                 json!({"type": "text", "text": "follow up string"}),
             ]
         );
+    }
+
+    #[test]
+    fn anthropic_tool_result_sets_is_error_true_for_failed_tool() {
+        let adapter = AnthropicAdapter::new(ProviderConfig::anthropic(
+            "https://api.anthropic.com/v1/messages",
+            "claude-sonnet-4-6",
+            "k",
+        ))
+        .unwrap();
+        let msgs = vec![
+            ProviderMessage::user("hello"),
+            ProviderMessage::assistant(
+                "",
+                vec![ProviderToolCall {
+                    id: "call_err".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ProviderMessage::tool("bash", "call_err", "exit status 1").with_error(true),
+        ];
+        let wire = adapter.wire_messages_inner(&msgs, true).0;
+        assert_eq!(wire[2]["content"][0]["type"], "tool_result");
+        assert_eq!(wire[2]["content"][0]["is_error"], true);
+
+        // Changing only `is_error` must alter message identity so wire cache never reuses stale blocks.
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        hash_message_identity(&mut h1, &ProviderMessage::tool("bash", "call_err", "exit status 1"));
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        hash_message_identity(&mut h2, &msgs[2]);
+        assert_ne!(
+            std::hash::Hasher::finish(&h1),
+            std::hash::Hasher::finish(&h2)
+        );
+    }
+
+    #[test]
+    fn mark_shared_prefix_anchor_thinking_only_milestone_walks_backward() {
+        let mut messages = Vec::new();
+        // Long enough history so `anthropic_slice_reaches` passes 16 KiB.
+        let big = "x".repeat(2048);
+        for i in 0..19 {
+            if i == 16 {
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": [{"type": "thinking", "thinking": "hmm", "signature": "sig"}]
+                }));
+            } else if i == 18 {
+                messages.push(json!({"role": "assistant", "content": "final"}));
+            } else {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                messages.push(json!({"role": role, "content": format!("{big}-{i}")}));
+            }
+        }
+        let mut body = json!({"messages": messages});
+        mark_shared_prefix_anchor(
+            &mut body,
+            json!({"type": "ephemeral", "ttl": "1h"}),
+            json!({"type": "ephemeral", "ttl": "5m"}),
+        );
+        // Index 16 is thinking-only, so it must remain unmarked and walk backward to index 15.
+        assert!(body["messages"][16]["content"][0].get("cache_control").is_none());
+        assert_eq!(
+            body["messages"][15]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "5m"})
+        );
+    }
+
+    #[test]
+    fn apply_chat_cache_breakpoints_skips_tool_string_and_adds_milestone() {
+        let mut messages = vec![json!({"role": "system", "content": "sys"})];
+        for i in 0..20 {
+            match i % 3 {
+                0 => messages.push(json!({"role": "user", "content": format!("u-{i}")})),
+                1 => messages.push(json!({"role": "assistant", "content": format!("a-{i}")})),
+                _ => messages.push(json!({"role": "tool", "tool_call_id": format!("t-{i}"), "content": format!("out-{i}")})),
+            }
+        }
+        // Make last_assistant - 1 a tool string message.
+        messages.push(json!({"role": "tool", "tool_call_id": "t-last", "content": "raw output"}));
+        messages.push(json!({"role": "assistant", "content": "done"}));
+        let mut body = json!({"messages": messages});
+        apply_chat_cache_breakpoints(&mut body);
+
+        let msgs = body["messages"].as_array().unwrap();
+        let last_tool = &msgs[msgs.len() - 2];
+        assert_eq!(last_tool["role"], "tool");
+        assert!(last_tool["content"].is_string(), "tool string content must not be rewritten");
+        // Preceding non-tool message should carry the breakpoint.
+        let prev = &msgs[msgs.len() - 3];
+        assert_eq!(
+            prev["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        // A milestone breakpoint should also exist in the mid-history region.
+        let mid_marked = msgs[1..=16].iter().any(|m| {
+            m["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b.get("cache_control").is_some()))
+        });
+        assert!(mid_marked, "expected a mid-history milestone breakpoint");
+    }
+
+    #[test]
+    fn normalized_provider_code_includes_upstream_stream_interrupted_and_overflow_codes() {
+        assert_eq!(
+            normalized_provider_code("upstream_stream_interrupted").as_deref(),
+            Some("upstream_stream_interrupted")
+        );
+        for code in [
+            "context_length_exceeded",
+            "context_window_exceeded",
+            "model_context_window_exceeded",
+            "prompt_too_long",
+            "request_too_large",
+            "content_filter",
+        ] {
+            assert_eq!(normalized_provider_code(code).as_deref(), Some(code));
+            assert!(PERMANENT_CODES.contains(&code));
+        }
+    }
+
+    #[test]
+    fn structured_provider_error_extracts_param_and_redacts_credentials() {
+        let value = json!({
+            "error": {
+                "code": "invalid_parameter",
+                "type": "invalid_request_error",
+                "param": "max_tokens",
+                "message": "bad value with Authorization: Bearer secret-tok-123"
+            }
+        });
+        let err = structured_provider_error(&value, Some(400), None, &[]).expect("structured");
+        let ProviderError::Api { metadata, message } = err else {
+            panic!("expected Api error");
+        };
+        assert_eq!(metadata.param.as_deref(), Some("max_tokens"));
+        assert!(!message.contains("secret-tok-123"), "{message}");
+        assert!(message.contains("[REDACTED]"), "{message}");
+    }
+
+    #[test]
+    fn provider_error_diagnostic_quota_and_display() {
+        let quota = ProviderError::quota_exhausted(Some(429), "monthly cap reached")
+            .with_context("openai", "gpt-5.4");
+        assert!(quota.is_quota_exhausted());
+        assert!(!quota.is_recoverable_for_retry());
+        let diag = quota.diagnostic();
+        assert_eq!(diag.kind, ProviderErrorKind::QuotaExhausted);
+        assert!(!diag.retryable);
+        assert_eq!(diag.status, Some(429));
+        assert_eq!(diag.code.as_deref(), Some("quota_exceeded"));
+        assert_eq!(diag.provider.as_deref(), Some("openai"));
+        assert_eq!(diag.model.as_deref(), Some("gpt-5.4"));
+        assert!(diag.user_hint.is_some());
+        assert_eq!(
+            quota.to_string(),
+            "api error (429, quota_exceeded): monthly cap reached"
+        );
+
+        let transport = ProviderError::Transport {
+            safe_to_retry: false,
+            message: "socket closed".into(),
+        };
+        assert!(transport.is_recoverable_for_retry());
+        assert_eq!(transport.diagnostic().kind, ProviderErrorKind::Network);
+
+        let truncated = ProviderError::invalid(STREAM_ENDED_EARLY_MESSAGE);
+        assert!(truncated.is_recoverable_for_retry());
+        assert_eq!(
+            truncated.diagnostic().kind,
+            ProviderErrorKind::StreamTruncated
+        );
+
+        let http_503 = ProviderError::Http {
+            status: 503,
+            retry_after: Some(Duration::from_secs(2)),
+            message: "overloaded".into(),
+        };
+        assert!(http_503.is_recoverable_for_retry());
+        assert_eq!(http_503.diagnostic().kind, ProviderErrorKind::Overloaded);
+    }
+
+    #[test]
+    fn prepare_keep_alive_ping_preserves_reasoning_effort() {
+        let adapter = OpenAiCompatibleAdapter::new(
+            ProviderConfig::openai(
+                "https://api.openai.com/v1/chat/completions",
+                "gpt-5.4",
+                "k",
+            )
+            .with_reasoning_effort("high"),
+        )
+        .unwrap();
+        let client = HttpProviderClient::new(adapter, Duration::from_secs(1)).unwrap();
+        let ping = client
+            .prepare_keep_alive_ping(&[ProviderMessage::user("hi")], &[])
+            .unwrap();
+        let body: Value = serde_json::from_slice(&ping.body).unwrap();
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["max_completion_tokens"], 16);
+    }
+
+    #[test]
+    fn compression_rejection_ignores_generic_bad_request_and_matches_codecs() {
+        assert!(!looks_like_compression_rejection("bad request: invalid json"));
+        assert!(!looks_like_compression_rejection("invalid utf-8 in prompt"));
+        assert!(!looks_like_compression_rejection("library error: broken pipe"));
+        assert!(looks_like_compression_rejection("unsupported content-encoding: gzip"));
+        assert!(looks_like_compression_rejection("failed to decompress zstd body"));
+        assert!(looks_like_compression_rejection("encoding br not supported"));
+    }
+
+    #[tokio::test]
+    async fn send_inner_caps_attempts_at_three_and_parses_large_error_body_with_request_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Large (>4 KiB) JSON error body + x-request-id header.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let padding = "p".repeat(5_000);
+            let body = format!(
+                r#"{{"padding":"{padding}","error":{{"code":"invalid_parameter","type":"invalid_request_error","param":"temperature","message":"bad temp"}}}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nx-request-id: req-large-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
+            format!("http://{addr}/v1/chat/completions"),
+            "gpt-5.4",
+            "k",
+        ))
+        .unwrap();
+        let client = HttpProviderClient::new(adapter, Duration::from_secs(5))
+            .unwrap()
+            .with_request_compression(RequestCompressionPolicy::disabled());
+        let err = client
+            .stream_messages(&[ProviderMessage::user("hi")], |_| {})
+            .await
+            .expect_err("expected 400 error");
+        server.await.unwrap();
+        let ProviderError::Api { metadata, message } = err else {
+            panic!("expected structured Api error from >4 KiB body, got {err:?}");
+        };
+        assert_eq!(metadata.code.as_deref(), Some("invalid_parameter"));
+        assert_eq!(metadata.param.as_deref(), Some("temperature"));
+        assert_eq!(metadata.request_id.as_deref(), Some("req-large-42"));
+        assert_eq!(message, "bad temp");
+
+        // 2. Delta fallback with compression enabled must never reset compression_refused or exceed 3 POSTs.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server2 = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener2.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"error":{"code":"invalid_request_error","message":"previous_response not found and unsupported content-encoding"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let adapter2 = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
+            format!("http://{addr2}/v1/chat/completions"),
+            "gpt-5.4",
+            "k",
+        ))
+        .unwrap();
+        let client2 = HttpProviderClient::new(adapter2, Duration::from_secs(5))
+            .unwrap()
+            .with_request_compression(RequestCompressionPolicy::all(RequestCompression::Gzip));
+        let prepared = client2
+            .prepare_messages_with_tools(&[ProviderMessage::user("z".repeat(4_096))], &[])
+            .unwrap()
+            .with_turn_routing(&TurnRouting::default());
+        let err = client2
+            .stream_prepared_cancellable(prepared, std::future::pending::<()>(), |_| {})
+            .await
+            .expect_err("expected 400 error");
+        server2.abort();
+        assert!(matches!(err, ProviderError::Api { .. }), "{err:?}");
+        assert!(
+            hits.load(std::sync::atomic::Ordering::Relaxed) <= 3,
+            "send_inner exceeded 3 POST attempts: {}",
+            hits.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn fork_conversation_for_context_shares_cache_key_on_chat_adapter() {
+        let adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
+            "https://api.openai.com/v1/chat/completions",
+            "gpt-5.4",
+            "k",
+        ))
+        .unwrap()
+        .with_session_id("parent-chat-session");
+        let isolated = adapter.fork_conversation().unwrap();
+        assert_ne!(isolated.session_id, adapter.session_id);
+        let shared = adapter.fork_conversation_for_context().unwrap();
+        assert_eq!(shared.session_id, adapter.session_id);
+    }
+
+    #[test]
+    fn override_request_model_and_compaction_rewrite_vertex_url_and_thinking_without_body_model() {
+        let adapter = GoogleVertexAdapter::new(
+            vertex::VERTEX_DEFAULT_BASE_URL,
+            "gemini-4-neon",
+            "test-key",
+            Some("xhigh"),
+        )
+        .unwrap();
+        let client = HttpProviderClient::new(adapter, Duration::from_secs(5)).unwrap();
+        let req = client
+            .prepare_messages_with_tools(&[ProviderMessage::user("hi")], &[])
+            .unwrap();
+        let orig_key = req.prompt_cache_routing_key().to_owned();
+        let overridden = override_request_model(client.adapter(), req, "gemini-2.5-pro");
+        let body: Value = serde_json::from_slice(&overridden.body).unwrap();
+        assert!(body.get("model").is_none());
+        assert!(overridden
+            .url
+            .contains("/models/gemini-2.5-pro:streamGenerateContent?alt=sse"));
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            32768
+        );
+        assert!(body["generationConfig"]["thinkingConfig"]
+            .get("thinkingLevel")
+            .is_none());
+        assert!(overridden
+            .prompt_cache_routing_key()
+            .contains("gemini-2.5-pro"));
+        assert_ne!(overridden.prompt_cache_routing_key(), orig_key);
+
+        let compacted = client
+            .prepare_compaction_with_limit_and_model(
+                &[ProviderMessage::user("summarize")],
+                2_048,
+                false,
+                Some("gemini-3.5-flash-lite"),
+            )
+            .unwrap();
+        let compact_body: Value = serde_json::from_slice(&compacted.body).unwrap();
+        assert!(compact_body.get("model").is_none());
+        assert!(compacted
+            .url
+            .contains("/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse"));
+        assert_eq!(
+            compact_body["generationConfig"]["maxOutputTokens"],
+            2_048
+        );
+        assert_eq!(
+            compact_body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "HIGH"
+        );
+        assert!(compacted
+            .prompt_cache_routing_key()
+            .contains("gemini-3.5-flash-lite"));
+    }
+
+    #[test]
+    fn body_output_token_limit_reads_vertex_generation_config() {
+        let adapter = GoogleVertexAdapter::new(
+            vertex::VERTEX_DEFAULT_BASE_URL,
+            "gemini-4-neon",
+            "test-key",
+            Some("high"),
+        )
+        .unwrap()
+        .with_max_output_tokens(4_096);
+        let req = adapter.build_messages_request(&[ProviderMessage::user("hi")]);
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body_output_token_limit(&body), Some(4_096));
+    }
+
+    #[tokio::test]
+    async fn send_inner_retries_preflight_once_on_401_with_updated_header() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct PreflightMockAdapter {
+            url: String,
+            preflight_calls: Arc<AtomicUsize>,
+            error_401_calls: Arc<AtomicUsize>,
+        }
+
+        impl ProviderAdapter for PreflightMockAdapter {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::OpenAiCompatible
+            }
+
+            fn model(&self) -> &str {
+                "mock-model"
+            }
+
+            fn needs_preflight(&self) -> bool {
+                true
+            }
+
+            fn connect_preflight<'a>(
+                &'a self,
+                _client: &'a Client,
+                mut request: PreparedProviderRequest,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn Future<Output = Result<PreparedProviderRequest, ProviderError>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let call = self.preflight_calls.fetch_add(1, Ordering::Relaxed) + 1;
+                let token = if call == 1 { "stale" } else { "fresh" };
+                Box::pin(async move {
+                    request
+                        .headers
+                        .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+                    request
+                        .headers
+                        .push(("Authorization".into(), format!("Bearer {token}")));
+                    Ok(request)
+                })
+            }
+
+            fn on_http_error(&self, status: u16) {
+                if status == 401 {
+                    self.error_401_calls.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            fn build_request(&self, prompt: &str) -> HttpRequest {
+                HttpRequest {
+                    url: self.url.clone(),
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: json!({"prompt": prompt}).to_string(),
+                }
+            }
+
+            fn parse_event(&self, value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
+                let mut events = Vec::new();
+                if let Some(text) = value.get("text").and_then(Value::as_str) {
+                    events.push(ProviderEvent::TextDelta(text.to_owned()));
+                }
+                if let Some(reason) = value.get("stop").and_then(Value::as_str) {
+                    events.push(ProviderEvent::Stopped {
+                        reason: reason.to_owned(),
+                    });
+                }
+                Ok(events)
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if req.contains("authorization: bearer fresh") {
+                        let body = "data: {\"text\":\"ok\",\"stop\":\"stop\"}\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = r#"{"error":{"message":"expired token"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let preflight_calls = Arc::new(AtomicUsize::new(0));
+        let error_401_calls = Arc::new(AtomicUsize::new(0));
+        let client = HttpProviderClient::new(
+            PreflightMockAdapter {
+                url: format!("http://{addr}/stream"),
+                preflight_calls: Arc::clone(&preflight_calls),
+                error_401_calls: Arc::clone(&error_401_calls),
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_request_compression(RequestCompressionPolicy::disabled());
+
+        let mut saw_text = String::new();
+        client
+            .stream_messages(&[ProviderMessage::user("hi")], |event| {
+                if let ProviderEvent::TextDelta(t) = event {
+                    saw_text.push_str(&t);
+                }
+            })
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(saw_text, "ok");
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        assert_eq!(preflight_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(error_401_calls.load(Ordering::Relaxed), 1);
+
+        // Persistent 401 must only retry preflight once (2 total POSTs).
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let hits2_srv = Arc::clone(&hits2);
+        let server2 = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener2.accept().await else {
+                    break;
+                };
+                hits2_srv.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"error":{"message":"still unauthorized"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let preflight2 = Arc::new(AtomicUsize::new(0));
+        let errors2 = Arc::new(AtomicUsize::new(0));
+        let client2 = HttpProviderClient::new(
+            PreflightMockAdapter {
+                url: format!("http://{addr2}/stream"),
+                preflight_calls: Arc::clone(&preflight2),
+                error_401_calls: Arc::clone(&errors2),
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_request_compression(RequestCompressionPolicy::disabled());
+        let err = client2
+            .stream_messages(&[ProviderMessage::user("hi")], |_| {})
+            .await
+            .expect_err("expected 401 after single retry");
+        server2.abort();
+        assert!(matches!(err, ProviderError::Api { .. } | ProviderError::Http { status: 401, .. }), "{err:?}");
+        assert_eq!(hits2.load(Ordering::Relaxed), 2);
+        assert_eq!(preflight2.load(Ordering::Relaxed), 2);
     }
 }

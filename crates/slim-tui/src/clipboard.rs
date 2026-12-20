@@ -103,9 +103,34 @@ fn copy_text_platform(text: &str) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+struct GlobalLockGuard(windows_sys::Win32::Foundation::HGLOBAL);
+
+#[cfg(windows)]
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Memory::GlobalUnlock(self.0);
+        }
+    }
+}
+
+/// Decodes a UTF-16 clipboard buffer up to the first NUL terminator (or end of
+/// slice if unterminated) and normalizes CRLF/CR line endings to LF.
+#[cfg(any(windows, test))]
+fn decode_clipboard_utf16(slice: &[u16]) -> String {
+    let len = slice.iter().position(|&unit| unit == 0).unwrap_or(slice.len());
+    let text = String::from_utf16_lossy(&slice[..len]);
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text
+    }
+}
+
+#[cfg(windows)]
 fn paste_text_platform() -> io::Result<String> {
     use windows_sys::Win32::System::DataExchange::{GetClipboardData, OpenClipboard};
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize};
     use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 
     unsafe {
@@ -120,17 +145,22 @@ fn paste_text_platform() -> io::Result<String> {
                 "clipboard has no unicode text",
             ));
         }
+        let max_u16 = GlobalSize(memory) / std::mem::size_of::<u16>();
         let source = GlobalLock(memory).cast::<u16>();
         if source.is_null() {
             return Err(io::Error::last_os_error());
         }
+        let _lock_guard = GlobalLockGuard(memory);
         let mut len = 0usize;
-        while *source.add(len) != 0 {
+        while len < max_u16 && *source.add(len) != 0 {
             len += 1;
         }
-        let text = String::from_utf16_lossy(std::slice::from_raw_parts(source, len));
-        GlobalUnlock(memory);
-        Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
+        let slice = if len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(source, len)
+        };
+        Ok(decode_clipboard_utf16(slice))
     }
 }
 
@@ -404,4 +434,23 @@ fn paste_text_platform() -> io::Result<String> {
         io::ErrorKind::Unsupported,
         "clipboard is unavailable on this platform",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_clipboard_utf16;
+
+    #[test]
+    fn decode_clipboard_utf16_handles_empty_unterminated_and_embedded_nul() {
+        assert_eq!(decode_clipboard_utf16(&[]), "");
+        assert_eq!(decode_clipboard_utf16(&[0]), "");
+
+        let unterminated: Vec<u16> = "a\r\nb\rc".encode_utf16().collect();
+        assert_eq!(decode_clipboard_utf16(&unterminated), "a\nb\nc");
+
+        let mut embedded: Vec<u16> = "head".encode_utf16().collect();
+        embedded.push(0);
+        embedded.extend("tail".encode_utf16());
+        assert_eq!(decode_clipboard_utf16(&embedded), "head");
+    }
 }

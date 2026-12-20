@@ -6,8 +6,8 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
 use slim_tui::api::{
-    LoginProvider, ModelAlias, OpenCodeCatalogSource, OpenCodeModelView, ReasoningEffort,
-    UiCommand, UiEvent,
+    CatalogSource, LoginProvider, ModelAlias, OpenCodeModelView, ReasoningEffort, UiCommand,
+    UiEvent,
 };
 use slim_tui::app::{AppState, EffortTarget, ModelRow};
 use slim_tui::reducer::{reduce, Action, Effect};
@@ -123,7 +123,7 @@ fn codex_alias_filters_and_adjusts_effort_inline() {
 
     let frame_text = render_to_string(&state);
     assert!(
-        frame_text.contains("/ lu"),
+        frame_text.contains("❯ lu"),
         "filter is visible on its own row"
     );
     assert!(frame_text.contains("Luna"), "match stays visible");
@@ -148,8 +148,9 @@ fn codex_alias_filters_and_adjusts_effort_inline() {
     );
     let effects = reduce(&mut state, Action::Key(press(KeyCode::Enter)));
     assert!(effects.contains(&Effect::Send(UiCommand::SetModel {
+        provider: LoginProvider::OpenAiCodex,
         model: ModelAlias::Luna.id().into(),
-        effort: ReasoningEffort::XHigh,
+        effort: Some(ReasoningEffort::XHigh),
         fast: false,
     })));
 }
@@ -174,7 +175,7 @@ fn opencode_catalog_filters_and_enter_sends_selection() {
     assert!(state.model_overlay.is_none(), "closed on select");
     assert!(effects.iter().any(|effect| matches!(
         effect,
-        Effect::Send(UiCommand::SetOpenCodeModel { model, .. }) if model == "qwen3-coder"
+        Effect::Send(UiCommand::SetModel { provider: LoginProvider::OpenCodeGo, model, .. }) if model == "qwen3-coder"
     )));
 }
 
@@ -185,12 +186,11 @@ fn luna_picker_selects_reasoning_and_speed_and_cancel_does_not_apply_speed() {
     type_text(&mut state, "luna");
     assert!(render_to_string(&state).contains("GPT-5.6 Luna"));
     let normal = render_to_string(&state);
-    assert!(normal.contains("velocidade Normal"));
+    assert!(normal.contains("Normal"));
     assert!(!normal.contains("Ultra"));
     reduce(&mut state, Action::Key(press(KeyCode::Tab)));
     let fast = render_to_string(&state);
-    assert!(fast.contains("velocidade Rápida"));
-    assert!(fast.contains("⇥ velocidade"), "{fast}");
+    assert!(fast.contains("Rápida"));
     reduce(&mut state, Action::Key(press(KeyCode::Esc)));
     assert!(
         !state.codex_fast,
@@ -207,8 +207,9 @@ fn luna_picker_selects_reasoning_and_speed_and_cancel_does_not_apply_speed() {
     reduce(&mut state, Action::Key(press(KeyCode::Right)));
     let effects = reduce(&mut state, Action::Key(press(KeyCode::Enter)));
     assert!(effects.contains(&Effect::Send(UiCommand::SetModel {
+        provider: LoginProvider::OpenAiCodex,
         model: ModelAlias::Luna.id().into(),
-        effort: ReasoningEffort::Max,
+        effort: Some(ReasoningEffort::Max),
         fast: true,
     })));
 }
@@ -263,12 +264,11 @@ fn catalog_effort_is_inline_without_codex_speed() {
     let mut state = state_with_zen_catalog();
     select_row(&mut state, |row| matches!(row, ModelRow::Zen(0)));
     let frame = render_to_string(&state);
-    // The focused row carries its effort as a meter over the offered levels.
+    // The focused row carries its effort cleanly as compact text.
     let focused = frame
         .lines()
-        .find(|line| line.contains('›') && line.contains("High"))
+        .find(|line| line.contains('→') && line.contains("High"))
         .unwrap_or_else(|| panic!("effort control is rendered:\n{frame}"));
-    assert!(focused.contains("← ▰▰▰▱ →"), "{focused}");
     assert!(focused.contains("High"), "{focused}");
     // Context and output read as compact token counts in the detail pane.
     assert!(frame.contains("contexto 1M · saída 131k"), "{frame}");
@@ -277,16 +277,20 @@ fn catalog_effort_is_inline_without_codex_speed() {
         "catalog models have no service tier:\n{frame}"
     );
     reduce(&mut state, Action::Key(press(KeyCode::Left)));
+    let after = render_to_string(&state);
     assert!(
-        render_to_string(&state).contains("← ▰▰▱▱ →"),
-        "the meter follows the arrows"
+        after
+            .lines()
+            .any(|line| line.contains('→') && line.contains("Medium")),
+        "effort label updates with Left arrow:\n{after}"
     );
     let effects = reduce(&mut state, Action::Key(press(KeyCode::Enter)));
     assert!(state.effort_overlay.is_none());
     assert!(effects.iter().any(|effect| matches!(
         effect,
-        Effect::Send(UiCommand::SetZenModel {
-            effort: ReasoningEffort::Medium,
+        Effect::Send(UiCommand::SetModel {
+            provider: LoginProvider::OpenCodeZen,
+            effort: Some(ReasoningEffort::Medium),
             ..
         })
     )));
@@ -350,7 +354,7 @@ fn spaces_in_a_model_search_are_text_and_enter_uses_the_first_match() {
     );
     let effects = reduce(&mut state, Action::Key(press(KeyCode::Enter)));
     assert!(effects.iter().any(|effect| matches!(effect,
-        Effect::Send(UiCommand::SetOpenCodeModel { model, .. }) if model == "grok-4"
+        Effect::Send(UiCommand::SetModel { provider: LoginProvider::OpenCodeGo, model, .. }) if model == "grok-4"
     )));
 }
 
@@ -372,7 +376,7 @@ fn catalog_refresh_keeps_model_identity_and_removed_focus_cannot_apply() {
     );
     state.apply_event(UiEvent::OpenCodeCatalogLoaded {
         models: updated.clone(),
-        source: OpenCodeCatalogSource::Live,
+        source: CatalogSource::Live,
     });
     let overlay = state.model_overlay.as_ref().unwrap();
     let rows = overlay.rows(&state.model_catalogs());
@@ -382,12 +386,12 @@ fn catalog_refresh_keeps_model_identity_and_removed_focus_cannot_apply() {
     updated.retain(|model| model.id != "model-050");
     state.apply_event(UiEvent::OpenCodeCatalogLoaded {
         models: updated.clone(),
-        source: OpenCodeCatalogSource::Live,
+        source: CatalogSource::Live,
     });
     assert!(state.model_overlay.as_ref().unwrap().selection_lost);
     state.apply_event(UiEvent::OpenCodeCatalogLoaded {
         models: updated,
-        source: OpenCodeCatalogSource::Live,
+        source: CatalogSource::Live,
     });
     assert!(
         state.model_overlay.as_ref().unwrap().selection_lost,
@@ -396,7 +400,7 @@ fn catalog_refresh_keeps_model_identity_and_removed_focus_cannot_apply() {
     let effects = reduce(&mut state, Action::Key(press(KeyCode::Enter)));
     assert!(!effects
         .iter()
-        .any(|effect| matches!(effect, Effect::Send(UiCommand::SetOpenCodeModel { .. }))));
+        .any(|effect| matches!(effect, Effect::Send(UiCommand::SetModel { provider: LoginProvider::OpenCodeGo, .. }))));
     assert!(state.model_overlay.is_some());
 }
 
@@ -429,7 +433,7 @@ fn active_model_identity_includes_the_provider_when_catalog_ids_overlap() {
     assert!(matches!(rows[overlay.selected], ModelRow::Catalog(0)));
     let frame = render_to_string(&state);
     assert!(frame.contains("Catalog Sol"), "{frame}");
-    assert!(frame.contains("● em uso"), "{frame}");
+    assert!(frame.contains("✓ Catalog Sol"), "{frame}");
 }
 
 #[test]
@@ -442,7 +446,7 @@ fn selected_model_stays_visible_in_a_hundred_row_catalog() {
     let frame = render_at(&state, 80, 24);
 
     assert!(
-        frame.contains("›   Model 080"),
+        frame.contains("→") && frame.contains("Model 080"),
         "selected model must remain visible in the picker viewport:\n{frame}"
     );
     assert!(frame.contains('/'), "picker must expose position feedback");
@@ -459,27 +463,13 @@ fn groups_are_headings_and_models_sit_under_them() {
         .iter()
         .find(|row| row.contains("▾ OpenAI Codex"))
         .unwrap_or_else(|| panic!("{frame}"));
-    assert!(heading.contains("OpenAI Codex ─"), "{heading}");
-    assert!(
-        heading
-            .trim_end()
-            .trim_end_matches('│')
-            .trim_end()
-            .ends_with(" 3"),
-        "the heading counts the group's models\n{heading}"
-    );
+    assert!(heading.contains("OpenAI Codex (3)"), "{heading}");
+    assert!(!heading.contains("─"), "no dashed rule on heading: {heading}");
     let collapsed = rows
         .iter()
         .find(|row| row.contains("▸ OpenCode Go"))
         .unwrap_or_else(|| panic!("{frame}"));
-    assert!(
-        collapsed
-            .trim_end()
-            .trim_end_matches('│')
-            .trim_end()
-            .ends_with(" 2"),
-        "{collapsed}"
-    );
+    assert!(collapsed.contains("OpenCode Go (2)"), "{collapsed}");
     let column = |row: &str, needle: &str| row[..row.find(needle).unwrap()].chars().count();
     let title_column = column(heading, "OpenAI");
     let model = rows
@@ -487,14 +477,13 @@ fn groups_are_headings_and_models_sit_under_them() {
         .find(|row| row.contains("GPT-5.6 Terra"))
         .unwrap_or_else(|| panic!("{frame}"));
     assert!(
-        column(model, "GPT-5.6") > title_column,
-        "models sit one step in under their heading\n{frame}"
+        column(model, "GPT-5.6") >= title_column,
+        "models align cleanly under their heading\n{frame}"
     );
     // The cursor starts on the active model, the first of three models.
     assert!(frame.contains("1/3 modelos"), "{frame}");
-    assert!(frame.contains("OpenAI Codex · GPT-5.6 Sol"), "{frame}");
     assert!(frame.contains("gpt-5.6-sol"), "{frame}");
-    assert!(frame.contains("só nesta sessão"), "{frame}");
+    assert!(frame.contains("contexto 272k"), "{frame}");
 
     // On a heading, the pane describes the group.
     reduce(&mut state, Action::Key(press(KeyCode::Up)));
@@ -515,17 +504,21 @@ fn overlay_geometry_is_stable_while_filtering() {
     let lines: Vec<&str> = frame.lines().collect();
     let top = lines
         .iter()
-        .position(|line| line.starts_with("› /model"))
-        .unwrap_or_else(|| panic!("header row missing:\n{frame}"));
+        .position(|line| line.trim_start().starts_with("❯ filtrar por nome"))
+        .unwrap_or_else(|| panic!("input row missing:\n{frame}"));
     let bottom = lines
         .iter()
-        .position(|line| line.contains("↵ aplicar"))
+        .position(|line| line.contains("Enter aplicar"))
         .expect("hint bar");
-    assert_eq!(top, 0, "the panel owns the first row:\n{frame}");
-    assert!(
-        !frame.contains('╭'),
-        "a picker is rules, not a box:\n{frame}"
-    );
+    assert!(top > 0, "bottom-docked Pi sheet keeps rows above:\n{frame}");
+    let rule_rows = lines
+        .iter()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && trimmed.chars().all(|c| c == '─')
+        })
+        .count();
+    assert_eq!(rule_rows, 1, "single top hairline:\n{frame}");
     assert!(
         lines[bottom].contains("esforço"),
         "the hint bar names what the picker offers:\n{frame}"
@@ -533,10 +526,17 @@ fn overlay_geometry_is_stable_while_filtering() {
     type_text(&mut state, "astra");
     let filtered = render_to_string(&state);
     let filtered_lines: Vec<&str> = filtered.lines().collect();
-    assert!(filtered_lines[top].starts_with("› /model"));
     assert!(
-        filtered_lines[bottom].contains("↵ aplicar"),
-        "the panel keeps its geometry while filtering:\n{filtered}"
+        filtered_lines
+            .iter()
+            .any(|line| line.trim_start().starts_with("❯ astra")),
+        "{filtered}"
+    );
+    assert!(
+        filtered_lines
+            .iter()
+            .any(|line| line.contains("Enter aplicar")),
+        "the panel keeps its action hints while filtering:\n{filtered}"
     );
 }
 
@@ -578,23 +578,21 @@ fn open_design_ladder_sets_the_effort_column_width_like_any_catalog() {
             .find(|row| row.contains(needle))
             .unwrap_or_else(|| panic!("{needle} missing:\n{frame}"))
     };
-    // Column of the level label: the first non-blank cell after the meter.
+    // Column of the compact text effort label aligns across catalogs.
     let label_column = |row: &str| {
-        let cells: Vec<char> = row.chars().collect();
-        let meter_end = cells
-            .iter()
-            .rposition(|c| matches!(c, '\u{25b0}' | '\u{25b1}' | '\u{2192}'))
-            .unwrap_or_else(|| panic!("no meter in {row}"));
-        meter_end
-            + cells[meter_end..]
-                .iter()
-                .position(|c| c.is_alphabetic())
-                .unwrap_or_else(|| panic!("no level label in {row}"))
+        row.find("High")
+            .or_else(|| row.find("Low"))
+            .or_else(|| row.find("Medium"))
+            .or_else(|| row.find("Ultra"))
+            .or_else(|| row.find("None"))
+            .unwrap_or_else(|| panic!("no level label in {row}"))
     };
+    let right_edge = |row: &str| row.trim_end().chars().count();
+    let _ = label_column;
     assert_eq!(
-        label_column(row_of("OD Deep")),
-        label_column(row_of("GPT-5.6 Sol")),
-        "the level column is one axis for every group:\n{frame}"
+        right_edge(row_of("OD Deep")),
+        right_edge(row_of("GPT-5.6 Sol")),
+        "right-aligned effort/speed metadata shares the same right edge:\n{frame}"
     );
 }
 

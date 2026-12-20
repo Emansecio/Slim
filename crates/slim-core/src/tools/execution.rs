@@ -234,6 +234,78 @@ fn present_read_records(
     }
 }
 
+pub(super) fn utf8_floor_boundary(s: &str, index: usize) -> usize {
+    let mut end = index.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+pub(super) fn utf8_ceil_boundary(s: &str, index: usize) -> usize {
+    let mut start = index.min(s.len());
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
+pub(super) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    &s[..utf8_floor_boundary(s, max_bytes)]
+}
+
+/// Computes UTF-8-safe 1/3-head + 2/3-tail byte boundaries snapped to line
+/// boundaries when a newline lies within half of each budget. Also returns
+/// `(first_omitted_line, last_omitted_line, total_lines)` (1-based) for
+/// multi-line text.
+pub(crate) fn line_aligned_head_tail_bounds(
+    text: &str,
+    max_bytes: usize,
+) -> (usize, usize, Option<(usize, usize, usize)>) {
+    if text.len() <= max_bytes {
+        return (text.len(), text.len(), None);
+    }
+    let head_budget = max_bytes / 3;
+    let tail_budget = max_bytes.saturating_sub(head_budget);
+    let raw_head_end = utf8_floor_boundary(text, head_budget);
+    let mut head_end = match text[..raw_head_end].rfind('\n') {
+        Some(pos) if pos + 1 >= head_budget / 2 => pos + 1,
+        _ => raw_head_end,
+    };
+    let raw_tail_start = utf8_ceil_boundary(text, text.len().saturating_sub(tail_budget));
+    let mut tail_start = match text[raw_tail_start..].find('\n') {
+        Some(rel) if rel <= tail_budget / 2 => raw_tail_start + rel + 1,
+        _ => raw_tail_start,
+    };
+    if head_end > tail_start {
+        head_end = raw_head_end;
+        tail_start = raw_tail_start.max(head_end);
+    }
+    let line_info = if text.as_bytes().contains(&b'\n') {
+        let count_lines = |s: &str| {
+            if s.is_empty() {
+                0
+            } else {
+                s.bytes().filter(|&b| b == b'\n').count()
+                    + usize::from(!s.ends_with('\n'))
+            }
+        };
+        let total = count_lines(text);
+        let head_lines = text[..head_end].bytes().filter(|&b| b == b'\n').count();
+        let tail_lines = count_lines(&text[tail_start..]);
+        let first_omitted = head_lines
+            .saturating_add(1)
+            .min(total.max(1));
+        let last_omitted = total
+            .saturating_sub(tail_lines)
+            .max(first_omitted);
+        Some((first_omitted, last_omitted, total))
+    } else {
+        None
+    };
+    (head_end, tail_start, line_info)
+}
+
 pub(crate) fn present_unstructured(
     name: &str,
     output: &str,
@@ -251,7 +323,10 @@ pub(crate) fn present_unstructured(
         // Account for the truncation marker bytes up front so the presented
         // output never exceeds `budget.max_bytes`.
         let max_marker_len = format!(
-            "\n[truncated {} bytes by result limit; model sees first {} and last {} bytes]\n",
+            "\n[truncated {}B (lines {}-{} of {}); kept first {}B and last {}B; use artifact_read for full output]\n",
+            output.len(),
+            output.len(),
+            output.len(),
             output.len(),
             budget.max_bytes,
             budget.max_bytes
@@ -263,41 +338,31 @@ pub(crate) fn present_unstructured(
             if SHORT_NOTICE.len() <= budget.max_bytes || output.len() <= SHORT_NOTICE.len() {
                 return ToolPresentation::bounded(SHORT_NOTICE.to_owned(), 0, false);
             }
-            let mut end = budget.max_bytes.min(output.len());
-            while end > 0 && !output.is_char_boundary(end) {
-                end -= 1;
-            }
-            return ToolPresentation::bounded(output[..end].to_owned(), 0, false);
+            return ToolPresentation::bounded(truncate_utf8(output, budget.max_bytes).to_owned(), 0, false);
         }
-        let head_target = content_budget / 2 + content_budget % 2;
-        let tail_target = content_budget.saturating_sub(head_target);
-        let mut head_end = head_target.min(output.len());
-        while head_end > 0 && !output.is_char_boundary(head_end) {
-            head_end -= 1;
-        }
-        let mut tail_start = output.len().saturating_sub(tail_target);
-        while tail_start < output.len() && !output.is_char_boundary(tail_start) {
-            tail_start += 1;
-        }
+        let (head_end, tail_start, line_info) = line_aligned_head_tail_bounds(output, content_budget);
         let tail_bytes = output.len().saturating_sub(tail_start);
         let discarded_bytes = output
             .len()
             .saturating_sub(head_end.saturating_add(tail_bytes));
+        let lines_part = match line_info {
+            Some((first, last, total)) => format!(" (lines {first}-{last} of {total})"),
+            None => String::new(),
+        };
+        let sep = if head_end > 0 && !output[..head_end].ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
         let text = format!(
-            "{}\n[truncated {discarded_bytes} bytes by result limit; model sees first {head_end} and last {tail_bytes} bytes]\n{}",
+            "{}{sep}[truncated {discarded_bytes}B{lines_part}; kept first {head_end}B and last {tail_bytes}B; use artifact_read for full output]\n{}",
             &output[..head_end],
             &output[tail_start..]
         );
         return ToolPresentation::bounded(text, 0, false);
     }
     let marker = "\n[tool result truncated by aggregate presentation budget; omitted content is not a complete record]";
-    let mut end = budget
-        .max_bytes
-        .saturating_sub(marker.len())
-        .min(output.len());
-    while end > 0 && !output.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = utf8_floor_boundary(output, budget.max_bytes.saturating_sub(marker.len()));
     ToolPresentation::bounded(format!("{}{marker}", &output[..end]), 0, false)
 }
 
@@ -554,8 +619,9 @@ pub(crate) enum PreparedToolArguments {
         max_lines: Option<usize>,
         outline: bool,
         raw: bool,
-        ranges: Vec<(usize, usize)>,
+        ranges: Vec<(isize, isize)>,
         symbols: Vec<String>,
+        references: bool,
     },
     List {
         offset: usize,
@@ -569,6 +635,8 @@ pub(crate) enum PreparedToolArguments {
         max_hits: usize,
         cursor: Option<String>,
         glob: Option<String>,
+        files_only: bool,
+        max_per_file: Option<usize>,
     },
     Write {
         content: String,
@@ -1005,6 +1073,16 @@ fn materialize_defaults_and_paths(
                     if let Some(edits) = map.get_mut("edits").and_then(Value::as_array_mut) {
                         normalize_patch_edit_list(edits, admission_notes)?;
                     }
+                    for alias in [
+                        "file_path",
+                        "filepath",
+                        "file",
+                        "filePath",
+                        "filename",
+                        "absolute_path",
+                    ] {
+                        rename_argument(map, alias, "path", admission_notes)?;
+                    }
                 }
             }
         }
@@ -1053,7 +1131,11 @@ fn materialize_defaults_and_paths(
             }
             match (has_search_query(object), has_search_patterns(object)) {
                 (false, false) => {
-                    return Err("search requires exactly one of query or patterns".into());
+                    return Err(missing_required_arg_error(
+                        "search",
+                        "query",
+                        "search requires exactly one of query or patterns".to_owned(),
+                    ));
                 }
                 (true, true) => {
                     let Some(query) = object["query"].as_str().map(str::to_owned) else {
@@ -1114,21 +1196,21 @@ fn materialize_defaults_and_paths(
             if let Some(files) = object.get_mut("files") {
                 let array = files
                     .as_array_mut()
-                    .ok_or("patch files must be an array of {path, edits} objects")?;
+                    .ok_or("patch files must be an array of {path, edits} objects (expected files: [{ path, edits: [{ expected, replacement }] }])")?;
                 if array.is_empty() || array.len() > 16 {
-                    return Err("patch files must contain 1..=16 entries".into());
+                    return Err("patch files must contain 1..=16 entries (expected files: [{ path, edits: [{ expected, replacement }] }])".into());
                 }
                 let first = array.remove(0);
                 let mut first_obj = first
                     .as_object()
                     .cloned()
-                    .ok_or("each patch files entry must be an object with path and edits")?;
+                    .ok_or("each patch files entry must be an object with path and edits (expected files: [{ path, edits: [{ expected, replacement }] }])")?;
                 let first_path = first_obj
                     .remove("path")
-                    .ok_or("each patch files entry needs string field `path`")?;
+                    .ok_or("each patch files entry needs string field `path` (expected files: [{ path, edits: [{ expected, replacement }] }])")?;
                 let first_edits = first_obj
                     .remove("edits")
-                    .ok_or("each patch files entry needs `edits`")?;
+                    .ok_or("each patch files entry needs `edits` (expected files: [{ path, edits: [{ expected, replacement }] }])")?;
                 if array.is_empty() {
                     object.remove("files");
                 }
@@ -1145,7 +1227,13 @@ fn materialize_defaults_and_paths(
         let path = object
             .get("path")
             .and_then(Value::as_str)
-            .ok_or_else(|| "missing required string field `path`".to_owned())?;
+            .ok_or_else(|| {
+                missing_required_arg_error(
+                    tool_name,
+                    "path",
+                    "missing required string field `path`".to_owned(),
+                )
+            })?;
         if path.is_empty() {
             return Err("path must not be empty".to_owned());
         }
@@ -1179,9 +1267,9 @@ fn materialize_defaults_and_paths(
         if let Some(files) = object.get_mut("files") {
             let entries = files
                 .as_array_mut()
-                .ok_or("patch files must be an array of {path, edits} objects")?;
+                .ok_or("patch files must be an array of {path, edits} objects (expected files: [{ path, edits: [{ expected, replacement }] }])")?;
             if entries.is_empty() || entries.len() > 16 {
-                return Err("patch files must contain 1..=16 entries".into());
+                return Err("patch files must contain 1..=16 entries (expected files: [{ path, edits: [{ expected, replacement }] }])".into());
             }
             let mut seen_identities: std::collections::HashSet<String> = target_paths
                 .iter()
@@ -1190,12 +1278,12 @@ fn materialize_defaults_and_paths(
             for entry in entries.iter_mut() {
                 let entry_obj = entry
                     .as_object_mut()
-                    .ok_or("each patch files entry must be an object with path and edits")?;
+                    .ok_or("each patch files entry must be an object with path and edits (expected files: [{ path, edits: [{ expected, replacement }] }])")?;
                 let file_path = entry_obj
                     .get("path")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .ok_or("each patch files entry needs non-empty string field `path`")?
+                    .ok_or("each patch files entry needs non-empty string field `path` (expected files: [{ path, edits: [{ expected, replacement }] }])")?
                     .to_owned();
                 let spelled = workspace_relative_spelling(cwd, &file_path);
                 if spelled.is_some() {
@@ -1230,6 +1318,7 @@ fn native_argument_keys(tool_name: &str) -> Option<&'static [&'static str]> {
             "outline",
             "ranges",
             "symbols",
+            "references",
             "raw",
         ]),
         "list" => Some(&["path", "offset", "max_entries", "cursor"]),
@@ -1241,6 +1330,8 @@ fn native_argument_keys(tool_name: &str) -> Option<&'static [&'static str]> {
             "context_lines",
             "max_hits",
             "max_entries",
+            "files_only",
+            "max_per_file",
             "offset",
             "cursor",
         ]),
@@ -1389,7 +1480,14 @@ fn normalize_argument_aliases(
         return Ok(());
     };
     if allowed.contains(&"path") {
-        for alias in ["file_path", "filepath", "file"] {
+        for alias in [
+            "file_path",
+            "filepath",
+            "file",
+            "filePath",
+            "filename",
+            "absolute_path",
+        ] {
             rename_argument(object, alias, "path", admission_notes)?;
         }
     }
@@ -1435,12 +1533,7 @@ fn normalize_argument_aliases(
             }
         }
         "patch" => {
-            for alias in ["old_string", "old_text", "old", "search", "find", "target"] {
-                rename_argument(object, alias, "expected", admission_notes)?;
-            }
-            for alias in ["new_string", "new_text", "new", "replace"] {
-                rename_argument(object, alias, "replacement", admission_notes)?;
-            }
+            normalize_patch_pair(object, admission_notes)?;
         }
         "shell" => {
             // A free-text label that never changes what runs.
@@ -1449,8 +1542,94 @@ fn normalize_argument_aliases(
             rename_argument(object, "cmd", "command", admission_notes)?;
             rename_argument(object, "yield_time_ms", "yield_ms", admission_notes)?;
             rename_argument(object, "timeout", "timeout_ms", admission_notes)?;
+            for alias in ["timeoutSeconds", "timeout_seconds", "timeout_s"] {
+                if let Some(val) = object.remove(alias).filter(|v| !v.is_null()) {
+                    let secs = match &val {
+                        Value::Number(n) => n.as_u64().or_else(|| {
+                            n.as_f64()
+                                .filter(|f| f.fract() == 0.0 && (0.0..=9.0e15).contains(f))
+                                .map(|f| f as u64)
+                        }),
+                        Value::String(s) => s.trim().parse::<u64>().ok(),
+                        _ => None,
+                    }
+                    .filter(|&s| s > 0)
+                    .ok_or_else(|| format!("argument `{alias}` must be a positive integer (seconds)"))?;
+                    let ms_u64 = secs.saturating_mul(1000);
+                    let ms = Value::from(ms_u64);
+                    match object.get("timeout_ms").filter(|existing| !existing.is_null()) {
+                        None => {
+                            object.insert("timeout_ms".into(), ms);
+                        }
+                        Some(existing) => {
+                            let existing_ms = existing
+                                .as_u64()
+                                .or_else(|| existing.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+                            if existing_ms != Some(ms_u64) {
+                                return Err(format!(
+                                    "`{alias}` conflicts with `timeout_ms`; pass only `timeout_ms`"
+                                ));
+                            }
+                        }
+                    }
+                    admission_notes.push(format!("{alias} ({secs}s) -> timeout_ms ({ms_u64}ms)"));
+                }
+            }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn missing_required_arg_error(tool_name: &str, _field: &str, base_msg: String) -> String {
+    let Some(keys) = native_argument_keys(tool_name) else {
+        return base_msg;
+    };
+    let required: &[&str] = match tool_name {
+        "read" => &["path"],
+        "write" => &["path", "content"],
+        "patch" => &["path", "edits"],
+        "shell" => &["command"],
+        _ => &[],
+    };
+    let formatted: Vec<String> = keys
+        .iter()
+        .map(|k| {
+            if required.contains(k) {
+                format!("{k} (required)")
+            } else {
+                (*k).to_owned()
+            }
+        })
+        .collect();
+    format!("{base_msg}; {tool_name} accepts: {}", formatted.join(", "))
+}
+
+fn normalize_patch_pair(
+    map: &mut serde_json::Map<String, Value>,
+    admission_notes: &mut Vec<String>,
+) -> Result<(), String> {
+    for alias in [
+        "old_string",
+        "oldString",
+        "old_text",
+        "oldText",
+        "old",
+        "search",
+        "find",
+        "target",
+    ] {
+        rename_argument(map, alias, "expected", admission_notes)?;
+    }
+    for alias in [
+        "new_string",
+        "newString",
+        "new_text",
+        "newText",
+        "new",
+        "replace",
+    ] {
+        rename_argument(map, alias, "replacement", admission_notes)?;
     }
     Ok(())
 }
@@ -1463,12 +1642,7 @@ fn normalize_patch_edit_list(
         let Some(map) = edit.as_object_mut() else {
             continue;
         };
-        for alias in ["old_string", "old_text", "old", "search", "find", "target"] {
-            rename_argument(map, alias, "expected", admission_notes)?;
-        }
-        for alias in ["new_string", "new_text", "new", "replace"] {
-            rename_argument(map, alias, "replacement", admission_notes)?;
-        }
+        normalize_patch_pair(map, admission_notes)?;
         if map.get("replace_all").is_some_and(Value::is_null) {
             map.remove("replace_all");
         } else if let Some(val) = map.get_mut("replace_all") {
@@ -1485,7 +1659,16 @@ fn normalize_patch_edit_list(
 /// that emit `"field": null` for omitted parameters are not rejected.
 fn strip_null_optional_fields(tool_name: &str, object: &mut serde_json::Map<String, Value>) {
     let optional_fields: &[&str] = match tool_name {
-        "read" => &["offset", "max_lines", "lines", "outline", "raw", "ranges", "symbols"],
+        "read" => &[
+            "offset",
+            "max_lines",
+            "lines",
+            "outline",
+            "raw",
+            "ranges",
+            "symbols",
+            "references",
+        ],
         "list" => &["path", "offset", "max_entries", "cursor"],
         "search" => &[
             "path",
@@ -1494,6 +1677,8 @@ fn strip_null_optional_fields(tool_name: &str, object: &mut serde_json::Map<Stri
             "max_hits",
             "max_entries",
             "context_lines",
+            "files_only",
+            "max_per_file",
             "cursor",
             "query",
             "patterns",
@@ -1527,7 +1712,8 @@ fn coerce_bool_fields(
     admission_notes: &mut Vec<String>,
 ) {
     let fields: &[&str] = match tool_name {
-        "read" => &["outline", "raw"],
+        "read" => &["outline", "raw", "references"],
+        "search" => &["files_only"],
         "patch" => &["rollback_on_check_fail", "replace_all"],
         "shell" => &["background", "stdin", "no_cache"],
         _ => return,
@@ -1618,7 +1804,7 @@ fn coerce_integer_fields(
     let fields: &[&str] = match tool_name {
         "read" => &["offset", "max_lines", "lines"],
         "list" => &["offset", "max_entries"],
-        "search" => &["offset", "max_hits", "max_entries", "context_lines"],
+        "search" => &["offset", "max_hits", "max_entries", "context_lines", "max_per_file"],
         "shell" => &["timeout_ms", "yield_ms"],
         _ => return,
     };
@@ -1730,12 +1916,22 @@ fn typed_arguments(
             .get(name)
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| format!("missing string argument: {name}"))
+            .ok_or_else(|| {
+                missing_required_arg_error(
+                    tool_name,
+                    name,
+                    format!("missing string argument: {name}"),
+                )
+            })
     };
     let nonempty_string_argument = |name: &str| {
         string_argument(name).and_then(|value| {
             if value.is_empty() {
-                Err(format!("missing string argument: {name}"))
+                Err(missing_required_arg_error(
+                    tool_name,
+                    name,
+                    format!("missing string argument: {name}"),
+                ))
             } else {
                 Ok(value)
             }
@@ -1766,12 +1962,16 @@ fn typed_arguments(
             });
             let outline = optional_bool_argument(arguments, "outline")?.unwrap_or(false);
             let raw = optional_bool_argument(arguments, "raw")?.unwrap_or(false);
+            let references = optional_bool_argument(arguments, "references")?.unwrap_or(false);
             let ranges = parse_read_ranges(arguments)?;
             let symbols = parse_read_symbols(arguments)?;
             if outline && (!ranges.is_empty() || !symbols.is_empty()) {
                 return Err(
                     "read `outline: true` cannot be combined with `ranges` or `symbols`".into(),
                 );
+            }
+            if references && symbols.is_empty() {
+                return Err("read `references: true` requires non-empty `symbols`".into());
             }
             let out_of_workspace = target_paths
                 .first()
@@ -1781,11 +1981,12 @@ fn typed_arguments(
                     || max_lines.is_some()
                     || outline
                     || raw
+                    || references
                     || !ranges.is_empty()
                     || !symbols.is_empty())
             {
                 return Err(
-                    "out-of-workspace MCP image files only support direct image reads without offset, max_lines, outline, raw, ranges, or symbols"
+                    "out-of-workspace MCP image files only support direct image reads without offset, max_lines, outline, raw, references, ranges, or symbols"
                         .into(),
                 );
             }
@@ -1796,6 +1997,7 @@ fn typed_arguments(
                 raw,
                 ranges,
                 symbols,
+                references,
             })
         }
         "list" => {
@@ -1850,14 +2052,39 @@ fn typed_arguments(
                 MAX_HITS_CAP,
                 admission_notes,
             );
+            let files_only = optional_bool_argument(arguments, "files_only")?.unwrap_or(false);
+            let max_per_file = if arguments.get("max_per_file").is_some() {
+                let requested = integer_argument(arguments, "max_per_file")?;
+                if requested == 0 {
+                    return Err(format!("search max_per_file must be 1..={MAX_HITS_CAP}"));
+                }
+                Some(clamp_limit(
+                    arguments,
+                    "max_per_file",
+                    requested,
+                    MAX_HITS_CAP,
+                    admission_notes,
+                ))
+            } else {
+                None
+            };
             let requested_context_lines = integer_argument(arguments, "context_lines")?;
-            let context_lines = requested_context_lines.min(super::search::MAX_CONTEXT_LINES);
-            if context_lines != requested_context_lines {
-                admission_notes.push(format!(
-                    "context_lines {requested_context_lines} -> {context_lines}; maximum"
-                ));
-                arguments["context_lines"] = Value::from(context_lines);
-            }
+            let context_lines = if files_only {
+                if requested_context_lines > 0 {
+                    admission_notes.push("files_only ignores context_lines; set to 0".into());
+                    arguments["context_lines"] = Value::from(0);
+                }
+                0
+            } else {
+                let clamped = requested_context_lines.min(super::search::MAX_CONTEXT_LINES);
+                if clamped != requested_context_lines {
+                    admission_notes.push(format!(
+                        "context_lines {requested_context_lines} -> {clamped}; maximum"
+                    ));
+                    arguments["context_lines"] = Value::from(clamped);
+                }
+                clamped
+            };
             let glob = optional_nonempty_string_argument(arguments, "glob")?;
             if let Some(glob) = &glob {
                 super::search::compile_glob(Path::new("."), glob)
@@ -1870,6 +2097,8 @@ fn typed_arguments(
                 offset,
                 max_hits,
                 cursor: optional_nonempty_string_argument(arguments, "cursor")?,
+                files_only,
+                max_per_file,
             })
         }
         "write" => {
@@ -2377,33 +2606,49 @@ fn optional_bool_argument(arguments: &Value, name: &str) -> Result<Option<bool>,
         .transpose()
 }
 
-fn coerce_range_bound(value: &Value) -> Option<usize> {
+fn coerce_range_bound(value: &Value) -> Option<isize> {
+    if let Some(v) = value.as_i64() {
+        return isize::try_from(v).ok();
+    }
     if let Some(v) = value.as_u64() {
-        return usize::try_from(v).ok();
+        return isize::try_from(v).ok();
     }
     if let Some(s) = value.as_str() {
-        return s.trim().parse::<usize>().ok();
+        return s.trim().parse::<isize>().ok();
     }
     value
         .as_f64()
-        .filter(|f| f.fract() == 0.0 && (0.0..=9.0e15).contains(f))
-        .and_then(|f| usize::try_from(f as u64).ok())
+        .filter(|f| f.fract() == 0.0 && (-9.0e15..=9.0e15).contains(f))
+        .and_then(|f| isize::try_from(f as i64).ok())
 }
 
-fn parse_read_ranges(arguments: &Value) -> Result<Vec<(usize, usize)>, String> {
+fn validate_range_pair(start: isize, end: isize, label: &str) -> Result<(isize, isize), String> {
+    if start == 0 || end == 0 {
+        return Err(format!("{label} bounds must be non-zero integers"));
+    }
+    if (start > 0 && end > 0 && end >= start) || (start < 0 && end < 0 && start <= end) {
+        Ok((start, end))
+    } else {
+        Err(format!(
+            "{label} must be [start, end] with both >= 1 (end >= start) or both <= -1 (start <= end)"
+        ))
+    }
+}
+
+fn parse_read_ranges(arguments: &Value) -> Result<Vec<(isize, isize)>, String> {
     let Some(value) = arguments.get("ranges") else {
         return Ok(Vec::new());
     };
     let array = value
         .as_array()
         .ok_or_else(|| "argument `ranges` must be an array of [start, end] pairs".to_owned())?;
-    // Accept single-pair shorthand `[10, 20]` as `[[10, 20]]`.
+    // Accept single-pair shorthand `[10, 20]` or `[-30, -1]`.
     if array.len() == 2 && !array[0].is_array() && !array[1].is_array() {
         if let (Some(start), Some(end)) =
             (coerce_range_bound(&array[0]), coerce_range_bound(&array[1]))
         {
-            if start >= 1 && end >= start {
-                return Ok(vec![(start, end)]);
+            if let Ok(pair) = validate_range_pair(start, end, "read ranges") {
+                return Ok(vec![pair]);
             }
         }
     }
@@ -2417,14 +2662,12 @@ fn parse_read_ranges(arguments: &Value) -> Result<Vec<(usize, usize)>, String> {
             .filter(|pair| pair.len() == 2)
             .ok_or_else(|| format!("read ranges[{idx}] must be a [start, end] pair"))?;
         let start = coerce_range_bound(&pair[0])
-            .filter(|&v| v >= 1)
-            .ok_or_else(|| format!("read ranges[{idx}][0] must be an integer >= 1"))?;
+            .ok_or_else(|| format!("read ranges[{idx}][0] must be a non-zero integer"))?;
         let end = coerce_range_bound(&pair[1])
-            .filter(|&v| v >= start)
-            .ok_or_else(|| format!("read ranges[{idx}][1] must be an integer >= start"))?;
-        parsed.push((start, end));
+            .ok_or_else(|| format!("read ranges[{idx}][1] must be a non-zero integer"))?;
+        parsed.push(validate_range_pair(start, end, &format!("read ranges[{idx}]"))?);
     }
-    Ok(super::outline::merge_line_ranges(parsed))
+    Ok(parsed)
 }
 
 fn parse_read_symbols(arguments: &Value) -> Result<Vec<String>, String> {
@@ -4031,5 +4274,89 @@ mod tests {
                 prepared.error
             );
         }
+    }
+
+    #[test]
+    fn wave_a_shell_truncation_uses_one_third_head_and_two_thirds_tail_on_lines() {
+        let mut text = String::new();
+        for i in 1..=120 {
+            text.push_str(&format!("log line {i:03} payload\n"));
+        }
+        let budget = 600usize;
+        let presented = present_unstructured("shell", &text, PresentationBudget { max_bytes: budget });
+        assert!(!presented.complete);
+        assert!(presented.text.len() <= budget, "len={} > {budget}", presented.text.len());
+        let (head, rest) = presented.text.split_once("[truncated ").expect("marker");
+        let (marker, tail) = rest.split_once("]\n").expect("marker end");
+        assert!(head.ends_with('\n'), "head cut mid-line: {head:?}");
+        assert!(tail.starts_with("log line "), "tail cut mid-line: {tail:?}");
+        assert!(head.len() < tail.len(), "expected 1/3 head < 2/3 tail: {} vs {}", head.len(), tail.len());
+        assert!(marker.contains("lines ") && marker.contains("artifact_read"), "{marker}");
+
+        // Single giant UTF-8 line falls back cleanly without panicking or exceeding budget.
+        let giant = "é".repeat(1000);
+        let single = present_unstructured("shell", &giant, PresentationBudget { max_bytes: 300 });
+        assert!(single.text.len() <= 300);
+        assert!(single.text.contains("[truncated "));
+    }
+
+    #[test]
+    fn wave_a_aliases_and_missing_required_error_list_parameters() {
+        let root = std::env::temp_dir().join(format!("slim-wave-a-aliases-{}", std::process::id()));
+        let _ = fs::create_dir_all(&root);
+        let canon = canonical_workspace(&root).unwrap();
+        let registry = crate::tools::ToolRegistry::default();
+
+        for (tool, args) in [
+            ("read", json!({"filePath": "a.rs"})),
+            ("read", json!({"filename": "a.rs"})),
+            ("read", json!({"absolute_path": "a.rs"})),
+            ("patch", json!({"path": "a.rs", "edits": [{"oldText": "x", "newText": "y"}]})),
+            ("patch", json!({"path": "a.rs", "edits": [{"oldString": "x", "newString": "y"}]})),
+            ("patch", json!({"path": "a.rs", "edits": [{"expected": "a", "replacement": "b"}], "files": [{"filePath": "b.rs", "edits": [{"oldText": "c", "newText": "d"}]}]})),
+            ("shell", json!({"command": "echo hi", "timeoutSeconds": 12})),
+        ] {
+            let prep = registry.prepare_invocation(OperatingMode::Auto, &canon, tool, &args.to_string());
+            assert!(prep.error.is_none(), "{tool} {args} failed: {:?}", prep.error);
+            if tool == "shell" {
+                match prep.arguments {
+                    PreparedToolArguments::Shell { timeout_ms, .. } => assert_eq!(timeout_ms, 12_000),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+
+        let missing = registry.prepare_invocation(OperatingMode::Auto, &canon, "read", "{}");
+        let err = missing.error.expect("missing path error");
+        assert!(err.starts_with("missing required string field `path`"), "{err}");
+        assert!(err.contains("read accepts:") && err.contains("path (required)"), "{err}");
+        assert!(err.contains("references") && err.contains("ranges"), "{err}");
+
+        let missing_cmd = registry.prepare_invocation(OperatingMode::Auto, &canon, "shell", "{}");
+        let err = missing_cmd.error.expect("missing command error");
+        assert!(err.starts_with("missing string argument: command"), "{err}");
+        assert!(err.contains("shell accepts:") && err.contains("command (required)"), "{err}");
+
+        let zero_timeout = registry.prepare_invocation(
+            OperatingMode::Auto,
+            &canon,
+            "shell",
+            r#"{"command":"echo hi","timeoutSeconds":0}"#,
+        );
+        assert!(zero_timeout.error.is_some());
+
+        let same_timeout = registry.prepare_invocation(
+            OperatingMode::Auto,
+            &canon,
+            "shell",
+            r#"{"command":"echo hi","timeoutSeconds":5,"timeout_ms":"5000"}"#,
+        );
+        assert!(same_timeout.error.is_none(), "{:?}", same_timeout.error);
+
+        let missing_search = registry.prepare_invocation(OperatingMode::Auto, &canon, "search", "{}");
+        let s_err = missing_search.error.expect("missing query/patterns");
+        assert!(s_err.contains("search accepts:") && s_err.contains("files_only"), "{s_err}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -106,9 +106,15 @@ pub fn plan_turn(blocks: &[Block], user: usize) -> Option<(usize, WorkState)> {
     let first = turn.iter().position(is_work_block)?;
     let folded = &turn[first..last];
     if folded.len() < MIN_FOLDED_BLOCKS
-        || folded
-            .iter()
-            .any(|block| matches!(block.kind(), BlockKind::Receipt(_)))
+        || folded.iter().any(|block| {
+            matches!(
+                block.kind(),
+                BlockKind::Receipt(_)
+                    | BlockKind::InteractionRequest(_)
+                    | BlockKind::System(_)
+                    | BlockKind::QueuedUser(_)
+            )
+        })
     {
         return None;
     }
@@ -310,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fold_covers_the_whole_stretch_whatever_sits_inside_it() {
+    fn system_notice_inside_the_stretch_prevents_swallowing_it() {
         let blocks = [
             user(),
             thought(),
@@ -320,11 +326,11 @@ mod tests {
             tool("2", "read", BlockLifecycle::Complete),
             answer("fim"),
         ];
-        let (at, work) = plan_turn(&blocks, 0).expect("folds the whole stretch");
-        assert_eq!(at, 1, "from the first agent output");
-        assert_eq!(work.until, blocks[6].id);
-        assert_eq!(work.tally, "2 leituras", "the tally counts the whole turn");
-        // A notice before any agent output stays above the header.
+        assert!(
+            plan_turn(&blocks, 0).is_none(),
+            "system notices must remain visible instead of disappearing inside Trabalhou"
+        );
+        // A notice before any agent output stays above the header and allows folding after it.
         let late = [
             user(),
             system("s"),
@@ -336,35 +342,23 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_prompt_inside_the_stretch_neither_blocks_nor_corrupts_the_fold() {
+    fn queued_prompt_inside_the_stretch_is_never_folded() {
         let queued = block(
             "q",
             BlockKind::QueuedUser("depois".into()),
             BlockLifecycle::Pending,
         );
-        let mut blocks = vec![
+        let blocks = vec![
             user(),
             thought(),
             queued,
             tool("1", "read", BlockLifecycle::Complete),
             answer("fim"),
         ];
-        let (at, work) = plan_turn(&blocks, 0).expect("folds around the queued prompt");
-        blocks.insert(
-            at,
-            block("w", BlockKind::Work(work), BlockLifecycle::Complete),
+        assert!(
+            plan_turn(&blocks, 0).is_none(),
+            "pending queued user prompts must never disappear inside Trabalhou"
         );
-        assert_eq!(span_end(&blocks, 1), 5);
-        assert_eq!(
-            collapsed_row_over(&blocks, 3),
-            Some(1),
-            "queued block is folded"
-        );
-        // The queue pops it later: the stretch still ends at the answer.
-        blocks.remove(3);
-        assert_eq!(span_end(&blocks, 1), 4);
-        assert_eq!(collapsed_row_over(&blocks, 3), Some(1));
-        assert_eq!(collapsed_row_over(&blocks, 4), None, "the answer stays out");
     }
 
     #[test]

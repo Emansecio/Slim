@@ -3,8 +3,8 @@ use super::*;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AgentLoopConfig {
     /// Run ceiling, uncapped unless configured: a run ends on the provider, on
-    /// the time budget or on the no-progress guards, never on a turn count of
-    /// its own accord.
+    /// the time budget, on a repeated failed tool call, or on a `TuningLoop`
+    /// stagnation stop, never on a turn count of its own accord.
     pub max_turns: usize,
     /// Per-turn mutating native action slots; then_run reserves a second slot.
     pub max_mutating_tool_calls: usize,
@@ -37,10 +37,6 @@ pub struct AgentLoopConfig {
     /// mode switches (gating mutations locally at admission) so KV-cache prefixes
     /// remain intact across `Plan -> Auto` transitions.
     pub stable_tool_envelope: bool,
-    /// Opt-in cache keep-alive pings before TTL expiry (OFF by default).
-    pub cache_keep_alive: bool,
-    /// Maximum session idle duration allowed for cache keep-alive pings (seconds, capped at 900).
-    pub cache_keep_alive_max_secs: u64,
     /// Optional cumulative total token cap for bounded subagent/task runs.
     pub max_total_tokens: Option<u64>,
     /// Prompt the agent once per unvalidated mutation wave before concluding a
@@ -81,8 +77,6 @@ impl Default for AgentLoopConfig {
             time_budget: None,
             adaptive_reasoning: true,
             stable_tool_envelope: true,
-            cache_keep_alive: false,
-            cache_keep_alive_max_secs: 900,
             max_total_tokens: None,
             verify_before_finish: false,
         }
@@ -101,8 +95,9 @@ pub enum AgentLoopStop {
     /// `max_total_tokens` budget exhausted.
     TokenLimit,
     RepeatedFailedTool,
-    /// The causal ledger asked to stop (repeated evidence / stagnant turns):
-    /// continuing would only burn turns without progress.
+    /// The causal ledger stopped on `TuningLoop` stagnation (consecutive
+    /// tuning-only turns without structural progress). General repeated-evidence
+    /// and stagnant-turn anomalies only emit warnings.
     NoProgress,
     Cancelled,
 }

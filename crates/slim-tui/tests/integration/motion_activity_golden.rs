@@ -165,7 +165,7 @@ fn retry_detail_is_visible_until_the_next_provider_phase() {
         .expect("next phase"),
     );
     let frame = render_state(&state, caps(false)).join("\n");
-    assert!(frame.contains("Aguardando resposta do provedor"), "{frame}");
+    assert!(frame.contains("Conectando ao provedor"), "{frame}");
     assert!(
         !frame.contains("Pensando"),
         "provider plumbing is not reasoning\n{frame}"
@@ -860,7 +860,8 @@ fn visible_activity_rail_prevents_working_footer_duplication() {
     let frame = render_state(&state, caps(false)).join("\n");
     assert_eq!(frame.matches("Trabalhando").count(), 1, "{frame}");
     let footer = frame.lines().last().expect("footer");
-    assert!(footer.contains("Trabalhando · Esc parar"), "{footer}");
+    assert!(footer.contains("Trabalhando"), "{footer}");
+    assert!(footer.contains("Esc parar"), "{footer}");
     assert!(
         !footer.contains("Shift+Tab"),
         "the run owns the row; the footer keeps the stop only\n{footer}"

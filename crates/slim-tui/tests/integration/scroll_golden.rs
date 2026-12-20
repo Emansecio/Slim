@@ -212,7 +212,7 @@ fn latest_short_turn_page_fills_from_its_prompt_after_long_history() {
     );
     assert_eq!(
         transcript[0].trim_end_matches(['│', '┃']).trim(),
-        "▏ ● LATEST_QUESTION"
+        "❯ LATEST_QUESTION"
     );
     assert!(frame.contains("LATEST_ANSWER"));
     assert!(
@@ -252,13 +252,9 @@ fn turn_boundary_adds_one_row_only_before_later_user() {
         .position(|row| row.contains("SECOND_QUESTION"))
         .expect("second question");
 
-    assert!(
-        first_question >= 1,
-        "a page-fill row precedes the first prompt\n{frame}"
-    );
-    assert!(
-        rows[first_question - 1].trim().is_empty(),
-        "a short conversation gets one page-fill row above its first turn\n{frame}"
+    assert_eq!(
+        first_question, 0,
+        "short conversations anchor at the top without a page-fill row\n{frame}"
     );
     assert!(
         second_question >= 2,
@@ -284,7 +280,7 @@ fn overflowing_response_switches_to_live_tail() {
         text: (0..40)
             .map(|index| format!("line {index}"))
             .collect::<Vec<_>>()
-            .join("\n"),
+            .join("\n\n"),
     });
     state.apply_event(UiEvent::AssistantEnded);
     let frame = render_at_size(&state, 80, 12);

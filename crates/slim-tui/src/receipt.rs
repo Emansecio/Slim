@@ -41,7 +41,9 @@ impl ReceiptState {
     /// A turn that changed no file has no receipt, unless it was interrupted
     /// while it ran commands: the row then says where the run stopped.
     pub fn is_worth_showing(&self) -> bool {
-        self.files > 0 || (self.outcome == ReceiptOutcome::Interrupted && self.commands > 0)
+        self.files > 0
+            || self.last_command_ok == Some(false)
+            || (self.outcome == ReceiptOutcome::Interrupted && self.commands > 0)
     }
 
     /// The result as separate segments, in reading order: files, lines, and
@@ -380,9 +382,11 @@ mod tests {
             user(),
             tool("shell", "command=x", BlockLifecycle::Failed, None),
         ];
-        assert_eq!(
-            turn_receipt(&last_failed, ReceiptOutcome::Completed).last_command_ok,
-            Some(false)
+        let last_failed_receipt = turn_receipt(&last_failed, ReceiptOutcome::Completed);
+        assert_eq!(last_failed_receipt.last_command_ok, Some(false));
+        assert!(
+            last_failed_receipt.is_worth_showing(),
+            "failed commands must always earn a receipt even without file edits"
         );
     }
 

@@ -14,15 +14,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::catalog_fetch::MAX_CATALOG_BYTES;
+use super::base64::decode_base64_url;
 use super::{
-    normalize_messages, redact_values, ConnectFrameParser, HttpRequest, PreparedProviderRequest,
-    ProviderAdapter, ProviderCapabilities, ProviderError, ProviderEvent, ProviderKind,
-    ProviderMessage, StreamWire, UsageBreakdown,
+    normalize_messages, redact_values, tools_value_fingerprint, ConnectFrameParser, HttpRequest,
+    PreparedProviderRequest, ProviderAdapter, ProviderCapabilities, ProviderError, ProviderEvent,
+    ProviderKind, ProviderMessage, StreamWire, UsageBreakdown,
 };
 
 /// Base host for Devin's Cascade API (Connect protocol over HTTP/1.1).
@@ -48,7 +47,6 @@ fn is_internal_display(option: u64) -> bool {
 const DISPLAY_OPTION_MODEL_ROUTER: u64 = 3;
 
 const MAX_MODEL_ID_BYTES: usize = 128;
-const MAX_CATALOG_ENTRIES: usize = 1024;
 /// `GetCliModelConfigs` returns the whole account catalog (600+ configs).
 const MAX_MODEL_CONFIGS_BYTES: usize = 16 * 1024 * 1024;
 /// OpenAI-routed models reject replayed tool-call ids past 40 chars.
@@ -548,7 +546,7 @@ struct PendingChatBody {
     /// Encoded once the chat uid is final: Gemini needs scalar schema types.
     /// Shared with [`ToolsMemo`] while the tool list stays the same.
     tools: Arc<[Value]>,
-    /// [`tools_fingerprint`] of `tools`, the key of the encoded-tools memo.
+    /// [`tools_value_fingerprint`] of `tools`, the key of the encoded-tools memo.
     tools_fp: u64,
     /// Compactable history byte count captured when this request was prepared.
     history_bytes: usize,
@@ -574,19 +572,34 @@ struct CachedDevinJwt {
     refresh_after: Instant,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum JwtFailureKind {
-    Http(u16),
-    Transport { safe_to_retry: bool },
+    Http {
+        status: u16,
+        retry_after: Option<Duration>,
+    },
+    Transport {
+        safe_to_retry: bool,
+    },
+    TransientRemote,
+    Api(Box<super::ProviderErrorMetadata>),
     InvalidResponse,
 }
 
 impl JwtFailureKind {
     fn from_error(err: &ProviderError) -> (Self, String) {
         match err {
-            ProviderError::Http { status, message, .. } => {
-                (Self::Http(*status), message.clone())
-            }
+            ProviderError::Http {
+                status,
+                retry_after,
+                message,
+            } => (
+                Self::Http {
+                    status: *status,
+                    retry_after: *retry_after,
+                },
+                message.clone(),
+            ),
             ProviderError::Transport {
                 safe_to_retry,
                 message,
@@ -596,24 +609,34 @@ impl JwtFailureKind {
                 },
                 message.clone(),
             ),
+            ProviderError::TransientRemote { message } => (Self::TransientRemote, message.clone()),
+            ProviderError::Api { metadata, message } => {
+                (Self::Api(metadata.clone()), message.clone())
+            }
             ProviderError::InvalidResponse { message } | ProviderError::Remote { message } => {
                 (Self::InvalidResponse, message.clone())
             }
-            other => (Self::InvalidResponse, format!("{other:?}")),
+            ProviderError::Cancelled => (Self::InvalidResponse, "cancelled".into()),
+            ProviderError::MalformedToolCall => (Self::InvalidResponse, "malformed tool call".into()),
         }
     }
 
     fn into_error(self, message: String) -> ProviderError {
         match self {
-            Self::Http(status) => ProviderError::Http {
+            Self::Http {
                 status,
-                retry_after: None,
+                retry_after,
+            } => ProviderError::Http {
+                status,
+                retry_after,
                 message,
             },
             Self::Transport { safe_to_retry } => ProviderError::Transport {
                 safe_to_retry,
                 message,
             },
+            Self::TransientRemote => ProviderError::TransientRemote { message },
+            Self::Api(metadata) => ProviderError::Api { metadata, message },
             Self::InvalidResponse => ProviderError::InvalidResponse { message },
         }
     }
@@ -694,38 +717,6 @@ fn jwt_cache_key(endpoint: &str, api_key: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn decode_base64url_segment(segment: &str) -> Option<Vec<u8>> {
-    fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'-' | b'+' => Some(62),
-            b'_' | b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let bytes: Vec<u8> = segment
-        .bytes()
-        .filter(|&b| b != b'=')
-        .map(val)
-        .collect::<Option<_>>()?;
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks(4) {
-        if chunk.len() < 2 {
-            return None;
-        }
-        out.push((chunk[0] << 2) | (chunk[1] >> 4));
-        if chunk.len() >= 3 {
-            out.push((chunk[1] << 4) | (chunk[2] >> 2));
-        }
-        if chunk.len() >= 4 {
-            out.push((chunk[2] << 6) | chunk[3]);
-        }
-    }
-    Some(out)
-}
-
 fn jwt_cache_ttl(jwt: &str) -> Duration {
     const DEFAULT_TTL: Duration = Duration::from_secs(300);
     jwt_exp_cache_ttl(jwt).unwrap_or(DEFAULT_TTL)
@@ -735,7 +726,7 @@ fn jwt_cache_ttl(jwt: &str) -> Duration {
 /// capped at 15 min); `None` when the token carries no readable `exp`.
 fn jwt_exp_cache_ttl(jwt: &str) -> Option<Duration> {
     const SAFETY_MARGIN_SECS: u64 = 60;
-    let payload = jwt.split('.').nth(1).and_then(decode_base64url_segment)?;
+    let payload = jwt.split('.').nth(1).and_then(decode_base64_url)?;
     let json = serde_json::from_slice::<Value>(&payload).ok()?;
     let exp = json.get("exp").and_then(Value::as_u64)?;
     let now = SystemTime::now()
@@ -1459,112 +1450,6 @@ impl DevinCatalogEntry {
     }
 }
 
-#[derive(Deserialize)]
-struct DevinModelsDocument {
-    #[serde(default)]
-    models: Vec<DevinCatalogEntrySerde>,
-}
-
-#[derive(Deserialize)]
-struct DevinCatalogEntrySerde {
-    id: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    context_window: Option<u64>,
-    #[serde(default)]
-    max_output_tokens: Option<u32>,
-    #[serde(default)]
-    accepts_images: bool,
-    #[serde(default)]
-    model_router: bool,
-    #[serde(default)]
-    default: bool,
-    #[serde(default)]
-    request_model: Option<String>,
-    #[serde(default)]
-    effort_routes: Vec<(String, String)>,
-    #[serde(default)]
-    parallel_tool_calls: bool,
-}
-
-/// Parse a cached `~/.slim/devin-models.json` snapshot.
-pub fn parse_devin_models_json(bytes: &[u8]) -> Result<Vec<DevinCatalogEntry>, ProviderError> {
-    let invalid = |message: &str| ProviderError::invalid(format!("Devin catalog {message}"));
-    if bytes.len() > MAX_CATALOG_BYTES {
-        return Err(invalid("exceeds its bound"));
-    }
-    let document: DevinModelsDocument =
-        serde_json::from_slice(bytes).map_err(|_| invalid("schema is invalid"))?;
-    if document.models.len() > MAX_CATALOG_ENTRIES {
-        return Err(invalid("exceeds its model bound"));
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut entries = Vec::new();
-    for entry in document.models {
-        if !is_devin_model_id(&entry.id) || is_fusion_devin_model_id(&entry.id) {
-            continue;
-        }
-        if !seen.insert(entry.id.clone()) {
-            return Err(invalid("contains a duplicate model id"));
-        }
-        let known = devin_model(&entry.id);
-        entries.push(DevinCatalogEntry {
-            name: entry
-                .name
-                .filter(|name| !name.is_empty())
-                .or_else(|| known.map(|model| model.name.to_owned()))
-                .unwrap_or_else(|| entry.id.clone()),
-            context_window: entry
-                .context_window
-                .or_else(|| known.map(|model| model.context_window))
-                .unwrap_or(200_000)
-                .max(1),
-            max_output_tokens: entry
-                .max_output_tokens
-                .or_else(|| known.map(|model| model.max_output_tokens))
-                .unwrap_or(super::DEFAULT_MAX_OUTPUT_TOKENS)
-                .max(1),
-            accepts_images: entry.accepts_images,
-            model_router: entry.model_router || is_devin_router_model(&entry.id),
-            default: entry.default,
-            request_model: entry.request_model.filter(|m| !m.is_empty()),
-            effort_routes: entry.effort_routes,
-            parallel_tool_calls: entry.parallel_tool_calls,
-            id: entry.id,
-        });
-    }
-    Ok(entries)
-}
-
-/// Serialize entries for `~/.slim/devin-models.json` (`{version, models:[…]}`).
-pub fn encode_devin_models_json(entries: &[DevinCatalogEntry]) -> Vec<u8> {
-    let models = entries
-        .iter()
-        .map(|entry| {
-            let mut obj = json!({
-                "id": entry.id,
-                "name": entry.name,
-                "context_window": entry.context_window,
-                "max_output_tokens": entry.max_output_tokens,
-                "accepts_images": entry.accepts_images,
-                "model_router": entry.model_router,
-                "default": entry.default,
-                "parallel_tool_calls": entry.parallel_tool_calls,
-            });
-            if let Some(request_model) = &entry.request_model {
-                obj["request_model"] = json!(request_model);
-            }
-            if !entry.effort_routes.is_empty() {
-                obj["effort_routes"] = json!(entry.effort_routes);
-            }
-            obj
-        })
-        .collect::<Vec<_>>();
-    serde_json::to_vec_pretty(&json!({ "version": 1, "models": models }))
-        .unwrap_or_else(|_| b"{}".to_vec())
-}
-
 #[derive(Default)]
 struct ModelFamily {
     label: String,
@@ -1944,8 +1829,12 @@ pub async fn fetch_devin_model_configs(
             ),
         })?;
     if !response.status().is_success() {
-        return Err(ProviderError::Remote {
-            message: format!("Devin catalog failed ({})", response.status().as_u16()),
+        let status = response.status().as_u16();
+        let retry_after = super::parse_retry_after_headers(response.headers(), SystemTime::now());
+        return Err(ProviderError::Http {
+            status,
+            retry_after,
+            message: format!("Devin catalog failed ({status})"),
         });
     }
     let payload = response
@@ -2292,62 +2181,6 @@ fn message_content_sha256(adapter: &DevinAdapter, message: &ProviderMessage) -> 
         hasher.update([0u8]);
     }
     hasher.finalize().into()
-}
-
-fn hash_json_value(hasher: &mut impl std::hash::Hasher, value: &Value) {
-    use std::hash::Hash;
-    match value {
-        Value::Null => 0u8.hash(hasher),
-        Value::Bool(b) => {
-            1u8.hash(hasher);
-            b.hash(hasher);
-        }
-        Value::Number(n) => {
-            2u8.hash(hasher);
-            if let Some(u) = n.as_u64() {
-                0u8.hash(hasher);
-                u.hash(hasher);
-            } else if let Some(i) = n.as_i64() {
-                1u8.hash(hasher);
-                i.hash(hasher);
-            } else if let Some(f) = n.as_f64() {
-                2u8.hash(hasher);
-                f.to_bits().hash(hasher);
-            }
-        }
-        Value::String(s) => {
-            3u8.hash(hasher);
-            s.len().hash(hasher);
-            hasher.write(s.as_bytes());
-        }
-        Value::Array(items) => {
-            4u8.hash(hasher);
-            items.len().hash(hasher);
-            for item in items {
-                hash_json_value(hasher, item);
-            }
-        }
-        Value::Object(map) => {
-            5u8.hash(hasher);
-            map.len().hash(hasher);
-            for (k, v) in map {
-                k.len().hash(hasher);
-                hasher.write(k.as_bytes());
-                hash_json_value(hasher, v);
-            }
-        }
-    }
-}
-
-/// Fast direct structural hash of the tools' JSON without string serialization.
-fn tools_fingerprint(tools: &[Value]) -> u64 {
-    use std::hash::Hasher;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    hasher.write_usize(tools.len());
-    for tool in tools {
-        hash_json_value(&mut hasher, tool);
-    }
-    hasher.finish()
 }
 
 fn message_prefix_fingerprint(adapter: &DevinAdapter, index: usize, message: &ProviderMessage) -> u64 {
@@ -2879,7 +2712,7 @@ impl DevinAdapter {
     /// The request's tool list, shared with the previous request while the
     /// tools are unchanged instead of cloned every turn.
     fn shared_tools(&self, tools: &[Value]) -> (Arc<[Value]>, u64, u64, [u8; 32]) {
-        let fp = tools_fingerprint(tools);
+        let fp = tools_value_fingerprint(tools);
         let mut memo = self
             .tools_memo
             .lock()
@@ -3058,6 +2891,7 @@ impl DevinAdapter {
                 ),
             })?;
         let status = response.status();
+        let retry_after = super::parse_retry_after_headers(response.headers(), SystemTime::now());
         let payload = response
             .bytes()
             .await
@@ -3072,7 +2906,7 @@ impl DevinAdapter {
             let detail = devin_http_error_detail(&payload);
             return Err(ProviderError::Http {
                 status: status.as_u16(),
-                retry_after: None,
+                retry_after,
                 message: format!(
                     "devin {operation} error ({}): {}",
                     status.as_u16(),
@@ -3647,7 +3481,11 @@ fn parse_connect_frame_with_state(
             let delta = args[prev_len..].to_owned();
             *entry = args;
             delta
-        } else if prev_len >= 2 && args == entry.as_str() {
+        } else if prev_len == 1 && entry.as_str() == "{" && args.starts_with('{') && args.len() > 1 {
+            let delta = args[1..].to_owned();
+            *entry = args;
+            delta
+        } else if (prev_len >= 2 || entry.as_str() == "{") && args == entry.as_str() {
             String::new()
         } else {
             entry.push_str(&args);
@@ -3705,54 +3543,72 @@ fn parse_trailer_with_state(
     let text = String::from_utf8_lossy(payload);
     let text = text.trim();
     if !text.is_empty() {
-        if let Ok(value) = serde_json::from_str::<Value>(text) {
-            if let Some(error) = value.get("error") {
-                let code = error
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                let message = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("provider rejected the stream");
-                let message = redact_values(message, ctx.sensitive_values);
-                let is_large_history = code.eq_ignore_ascii_case("invalid_argument")
-                    && message.to_ascii_lowercase().contains("internal error")
-                    && !state.saw_output
-                    && ctx.history_bytes >= LARGE_HISTORY_RECOVERY_BYTES;
-                if is_large_history {
-                    return Err(ProviderError::Api {
-                        metadata: Box::new(super::ProviderErrorMetadata {
-                            status: None,
-                            code: Some("context_length_exceeded".to_owned()),
-                            error_type: None,
-                            detail_code: None,
-                            retry_after: None,
-                        }),
-                        message: format!("devin stream rejected ({code}): {message}"),
-                    });
-                }
-                let transient = matches!(
-                    code,
-                    "internal" | "unavailable" | "resource_exhausted" | "deadline_exceeded"
-                );
-                return Err(if transient {
-                    ProviderError::TransientRemote {
-                        message: format!("devin stream rejected ({code}): {message}"),
-                    }
-                } else {
-                    ProviderError::Api {
-                        metadata: Box::new(super::ProviderErrorMetadata {
-                            status: None,
-                            code: Some(code.to_owned()),
-                            error_type: None,
-                            detail_code: None,
-                            retry_after: None,
-                        }),
-                        message: format!("devin stream rejected ({code}): {message}"),
-                    }
+        let value = serde_json::from_str::<Value>(text).map_err(|error| {
+            ProviderError::InvalidResponse {
+                message: format!(
+                    "devin stream trailer is malformed JSON: {}",
+                    redact_values(&error.to_string(), ctx.sensitive_values)
+                ),
+            }
+        })?;
+        if !value.is_object() {
+            return Err(ProviderError::InvalidResponse {
+                message: "devin stream trailer is not a JSON object".into(),
+            });
+        }
+        if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+            if !error.is_object() {
+                return Err(ProviderError::InvalidResponse {
+                    message: "devin stream trailer has invalid error field".into(),
                 });
             }
+            let code = error
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("provider rejected the stream");
+            let message = redact_values(message, ctx.sensitive_values);
+            let is_large_history = code.eq_ignore_ascii_case("invalid_argument")
+                && message.to_ascii_lowercase().contains("internal error")
+                && !state.saw_output
+                && ctx.history_bytes >= LARGE_HISTORY_RECOVERY_BYTES;
+            if is_large_history {
+                return Err(ProviderError::Api {
+                    metadata: Box::new(super::ProviderErrorMetadata {
+                        status: None,
+                        code: Some("context_length_exceeded".to_owned()),
+                        error_type: None,
+                        detail_code: None,
+                        retry_after: None,
+                        ..Default::default()
+                    }),
+                    message: format!("devin stream rejected ({code}): {message}"),
+                });
+            }
+            let transient = matches!(
+                code,
+                "internal" | "unavailable" | "resource_exhausted" | "deadline_exceeded"
+            );
+            return Err(if transient {
+                ProviderError::TransientRemote {
+                    message: format!("devin stream rejected ({code}): {message}"),
+                }
+            } else {
+                ProviderError::Api {
+                    metadata: Box::new(super::ProviderErrorMetadata {
+                        status: None,
+                        code: Some(code.to_owned()),
+                        error_type: None,
+                        detail_code: None,
+                        retry_after: None,
+                        ..Default::default()
+                    }),
+                    message: format!("devin stream rejected ({code}): {message}"),
+                }
+            });
         }
     }
     state.saw_trailer = true;
@@ -4295,6 +4151,34 @@ mod tests {
             events.last(),
             Some(ProviderEvent::Stopped { reason }) if reason == "tool_use"
         ));
+    }
+
+    #[test]
+    fn tool_call_cumulative_args_after_single_open_brace() {
+        let adapter = adapter();
+        let collect = |chunks: &[&str]| -> String {
+            let mut out = String::new();
+            let req = adapter.prepare(&[ProviderMessage::user("hi")], &[]);
+            let mut parser = adapter.new_connect_parser(&req).unwrap();
+            for chunk in chunks {
+                let mut frame = Vec::new();
+                proto_message_field(&mut frame, 6, encode_tool_call("call-1", "read", chunk));
+                for event in parser.parse_frame(&frame, false).unwrap() {
+                    if let ProviderEvent::ToolCallDelta { arguments, .. } = event {
+                        out.push_str(&arguments);
+                    }
+                }
+            }
+            out
+        };
+        assert_eq!(
+            collect(&["{", r#"{"path":"a.rs""#, r#"{"path":"a.rs","offset":1}"#]),
+            r#"{"path":"a.rs","offset":1}"#
+        );
+        assert_eq!(
+            collect(&["{", r#"{"path":"a.rs"}"#]),
+            r#"{"path":"a.rs"}"#
+        );
     }
 
     #[test]
@@ -5165,23 +5049,6 @@ mod tests {
 
     #[test]
     fn l4_catalog_roundtrip_model_override_digest_and_blank_session_id() {
-        // AG-11: encode/parse preserve request_model, effort_routes, parallel_tool_calls.
-        let original = vec![DevinCatalogEntry {
-            id: "claude-opus-4-7".into(),
-            name: "Claude Opus 4.7".into(),
-            context_window: 200_000,
-            max_output_tokens: 64_000,
-            accepts_images: true,
-            model_router: false,
-            default: true,
-            request_model: Some("opus-4-7-default".into()),
-            effort_routes: vec![("low".into(), "opus-low".into()), ("high".into(), "opus-high".into())],
-            parallel_tool_calls: true,
-        }];
-        let json = encode_devin_models_json(&original);
-        let decoded = parse_devin_models_json(&json).unwrap();
-        assert_eq!(decoded, original);
-
         // AG-10: with_model_override recomputes request.body_digest.
         let adapter = DevinAdapter::new(DEVIN_DEFAULT_BASE_URL, "claude-opus-4-6", "key", None).unwrap();
         let cold_fast = DevinAdapter::new(DEVIN_DEFAULT_BASE_URL, "swe-1-6-fast", "key", None)
@@ -5296,5 +5163,61 @@ mod tests {
             1,
             "coalesced waiters must share single failure"
         );
+    }
+
+    #[test]
+    fn malformed_non_empty_trailer_returns_err_instead_of_stop() {
+        let adapter = DevinAdapter::new(DEVIN_DEFAULT_BASE_URL, "swe-2-1", "key", None).unwrap();
+        let err = adapter
+            .parse_connect_frame(b"{not-json", true)
+            .expect_err("malformed trailer must fail");
+        assert!(matches!(err, ProviderError::InvalidResponse { .. }), "{err:?}");
+
+        let err = adapter
+            .parse_connect_frame(b"[1,2,3]", true)
+            .expect_err("non-object trailer must fail");
+        assert!(matches!(err, ProviderError::InvalidResponse { .. }), "{err:?}");
+
+        let err = adapter
+            .parse_connect_frame(br#"{"error":"oops"}"#, true)
+            .expect_err("non-object error trailer must fail");
+        assert!(matches!(err, ProviderError::InvalidResponse { .. }), "{err:?}");
+
+        // Valid empty object trailer still ends cleanly.
+        let events = adapter
+            .parse_connect_frame(b"{}", true)
+            .expect("empty object trailer is clean");
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::Stopped { reason } if reason == "stop")));
+    }
+
+    #[test]
+    fn jwt_failure_kind_preserves_api_transient_and_retry_after() {
+        let api_err = ProviderError::Api {
+            metadata: Box::new(super::super::ProviderErrorMetadata {
+                status: Some(429),
+                code: Some("rate_limit_exceeded".into()),
+                retry_after: Some(Duration::from_secs(9)),
+                ..Default::default()
+            }),
+            message: "slow down".into(),
+        };
+        let (kind, msg) = JwtFailureKind::from_error(&api_err);
+        assert_eq!(kind.into_error(msg), api_err);
+
+        let tr_err = ProviderError::TransientRemote {
+            message: "upstream reset".into(),
+        };
+        let (kind, msg) = JwtFailureKind::from_error(&tr_err);
+        assert_eq!(kind.into_error(msg), tr_err);
+
+        let http_err = ProviderError::Http {
+            status: 503,
+            retry_after: Some(Duration::from_secs(4)),
+            message: "busy".into(),
+        };
+        let (kind, msg) = JwtFailureKind::from_error(&http_err);
+        assert_eq!(kind.into_error(msg), http_err);
     }
 }

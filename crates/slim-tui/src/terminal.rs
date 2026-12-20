@@ -89,13 +89,19 @@ static ACTIVE_CONSOLE: std::sync::Mutex<Option<console::ConsoleState>> =
 /// Installs a panic hook that restores terminal state before delegating to the
 /// previously installed hook, ensuring errors are readable on a clean terminal
 /// buffer and raw mode is disabled even on panic (tui-design ecosystem-rust).
+static MOUSE_CAPTURE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub fn install_panic_hook() {
     static HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
     HOOK_INSTALLED.call_once(|| {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |panic_info| {
             let mut stdout = io::stdout();
-            let _ = restore_surface(&mut stdout, true);
+            let _ = restore_surface(
+                &mut stdout,
+                MOUSE_CAPTURE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed),
+            );
             let _ = disable_raw_mode();
             #[cfg(windows)]
             if let Ok(mut guard) = ACTIVE_CONSOLE.lock() {
@@ -109,6 +115,10 @@ pub fn install_panic_hook() {
 }
 
 impl TerminalGuard {
+    pub fn set_mouse_capture(&mut self, enabled: bool) {
+        self.mouse_capture = enabled;
+        MOUSE_CAPTURE_ACTIVE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
     /// Captures Windows console state, installs the panic hook, and enables
     /// raw mode so the caller can buffer the entire §22.1 entry sequence into
     /// a single `flush()`. Dropping the returned guard rolls back raw mode and
@@ -145,22 +155,6 @@ impl TerminalGuard {
             return Err(error);
         }
         Ok(guard)
-    }
-
-    pub fn enable_mouse_capture<W: Write>(&mut self, stdout: &mut W) -> io::Result<()> {
-        stdout.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
-        stdout.flush()?;
-        self.mouse_capture = true;
-        Ok(())
-    }
-
-    pub(crate) fn enable_mouse_capture_queued<W: Write>(
-        &mut self,
-        writer: &mut W,
-    ) -> io::Result<()> {
-        writer.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
-        self.mouse_capture = true;
-        Ok(())
     }
 
     pub fn restore<W: Write>(&mut self, stdout: &mut W) -> io::Result<()> {

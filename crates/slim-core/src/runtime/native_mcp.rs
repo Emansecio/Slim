@@ -341,19 +341,42 @@ impl Runtime {
         self.mcp_call_allowed_parsed(mode, name, parsed.as_ref())
     }
 
+    fn queue_mcp_direct_tool_promotion(&mut self, name: String) {
+        if self.promoted_direct_mcp_tools.contains(&name) {
+            return;
+        }
+        if self.prompt_cache_active {
+            self.pending_promoted_direct_mcp_tools.insert(name);
+        } else {
+            self.promoted_direct_mcp_tools.insert(name);
+        }
+    }
+
+    pub(super) fn flush_pending_mcp_promotions(&mut self) {
+        if self.pending_promoted_direct_mcp_tools.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_promoted_direct_mcp_tools);
+        self.promoted_direct_mcp_tools.extend(pending);
+    }
+
     pub(super) fn promote_mcp_direct_tool(&mut self, name: &str, parsed_gateway_args: Option<&Value>) {
         if is_direct_mcp_call(name) {
-            self.promoted_direct_mcp_tools.insert(name.to_owned());
+            self.queue_mcp_direct_tool_promotion(name.to_owned());
         } else if name == "mcp" {
             if let (Some(parsed), Some(manager)) = (parsed_gateway_args, self.mcp.as_ref()) {
                 if let (Some(srv), Some(tl)) = (
                     parsed.get("server").and_then(Value::as_str),
                     parsed.get("tool").and_then(Value::as_str),
                 ) {
-                    for direct in manager.direct_tools().iter() {
-                        if direct.server == srv && direct.tool == tl {
-                            self.promoted_direct_mcp_tools.insert(direct.name.clone());
-                        }
+                    let matches: Vec<String> = manager
+                        .direct_tools()
+                        .iter()
+                        .filter(|direct| direct.server == srv && direct.tool == tl)
+                        .map(|direct| direct.name.clone())
+                        .collect();
+                    for direct_name in matches {
+                        self.queue_mcp_direct_tool_promotion(direct_name);
                     }
                 }
             }
@@ -433,11 +456,19 @@ impl Runtime {
         } else {
             ToolResult::fail(
                 invocation.name,
-                format!("{} is only available in Auto mode", invocation.name),
+                format!(
+                    "{} is only available in Auto mode. Ask the user to switch to Auto mode or use a read-only alternative.",
+                    invocation.name
+                ),
             )
         };
         if result.success {
-            register_mcp_image_paths_async(&self.tools, &result.output).await;
+            register_mcp_image_paths_with_roots_async(
+                &self.tools,
+                &result.output,
+                self.index_workspace_root.as_deref(),
+            )
+            .await;
         }
         let is_resource_listing = parsed_gateway_args.as_ref().is_some_and(|v| {
             v.get("resources").and_then(Value::as_bool) == Some(true)
@@ -490,11 +521,17 @@ impl Runtime {
             begun_list.push((pos, idx, started_at));
             if !self.is_mcp_call_allowed(mode, &call.name, &call.arguments) {
                 outcomes[pos] = Some((
-                    ToolResult::fail(&call.name, format!("{} is only available in Auto mode", call.name)),
+                    ToolResult::fail(
+                        &call.name,
+                        format!(
+                            "{} is only available in Auto mode. Ask the user to switch to Auto mode or use a read-only alternative.",
+                            call.name
+                        ),
+                    ),
                     Vec::new(),
                 ));
             } else {
-                self.promoted_direct_mcp_tools.insert(call.name.clone());
+                self.queue_mcp_direct_tool_promotion(call.name.clone());
                 runnable.push((pos, call.name.clone(), call.arguments.clone()));
             }
         }
@@ -537,7 +574,12 @@ impl Runtime {
                 .take()
                 .unwrap_or_else(|| (ToolResult::fail(&calls[idx].name, "mcp call did not complete"), Vec::new()));
             if result.success {
-                register_mcp_image_paths_async(&self.tools, &result.output).await;
+                register_mcp_image_paths_with_roots_async(
+                    &self.tools,
+                    &result.output,
+                    self.index_workspace_root.as_deref(),
+                )
+                .await;
             }
             blobs.extend(self.bound_mcp_output_async(&mut result, true).await);
             for handle in blobs {
@@ -664,151 +706,41 @@ pub(super) async fn bound_mcp_output_with_store(
     }
 }
 
-fn has_mcp_image_extension(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("png")
-                || ext.eq_ignore_ascii_case("jpg")
-                || ext.eq_ignore_ascii_case("jpeg")
-                || ext.eq_ignore_ascii_case("gif")
-                || ext.eq_ignore_ascii_case("webp")
-                || ext.eq_ignore_ascii_case("bmp")
-        })
-}
-
-/// Extracts candidate absolute local file paths or `file://` URIs whose
-/// extension matches a supported image format, without touching the filesystem.
-fn collect_mcp_image_candidates(output: &str) -> Vec<String> {
-    if (!output.contains('/') && !output.contains('\\') && !output.contains("file://"))
-        || !output.contains('.')
-    {
-        return Vec::new();
-    }
-    let mut candidates = std::collections::HashSet::new();
-    let mut consider = |raw: &str| {
-        if candidates.len() >= 128 {
-            return;
-        }
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.len() > 4096 {
-            return;
-        }
-        let path_str = decode_file_uri_path(trimmed).unwrap_or_else(|| trimmed.to_owned());
-        if Path::new(&path_str).is_absolute() && has_mcp_image_extension(&path_str) {
-            candidates.insert(path_str);
-            return;
-        }
-        let cleaned = trimmed.trim_end_matches(['.', ':']);
-        if cleaned != trimmed
-            && Path::new(cleaned).is_absolute()
-            && has_mcp_image_extension(cleaned)
-        {
-            candidates.insert(cleaned.to_owned());
-        }
-    };
-
-    for quote in ['"', '\'', '`'] {
-        let mut rest = output;
-        while let Some(start) = rest.find(quote) {
-            let after_start = &rest[start + quote.len_utf8()..];
-            let Some(end) = after_start.find(quote) else {
-                break;
-            };
-            let inner = &after_start[..end];
-            if !inner.contains('\n') && !inner.contains('\r') {
-                if quote == '"' && inner.contains('\\') {
-                    if let Ok(unescaped) = serde_json::from_str::<String>(&format!("\"{inner}\"")) {
-                        consider(&unescaped);
-                    }
-                }
-                consider(inner);
-            }
-            rest = &after_start[end + quote.len_utf8()..];
-        }
-    }
-
-    let mut rest = output;
-    while let Some(idx) = rest.find("file://") {
-        let slice = &rest[idx..];
-        let end = slice
-            .find(|ch: char| {
-                ch.is_whitespace()
-                    || matches!(
-                        ch,
-                        '"' | '\'' | '`' | '<' | '>' | '[' | ']' | '{' | '}' | ',' | ';'
-                    )
-            })
-            .unwrap_or(slice.len());
-        consider(&slice[..end]);
-        rest = &slice[end.max(7)..];
-    }
-
-    for token in output.split(|ch: char| {
-        ch.is_whitespace()
-            || matches!(
-                ch,
-                '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
-            )
-    }) {
-        consider(token);
-    }
-
-    candidates.into_iter().collect()
-}
-
 /// Scans rendered MCP tool output for absolute local file paths or `file://`
 /// URIs referencing existing PNG/JPEG/GIF/WebP/BMP files, filtering by image
 /// extension before probing disk off the async worker.
 pub(super) async fn register_mcp_image_paths_async(tools: &ToolRegistry, output: &str) {
-    let candidates = collect_mcp_image_candidates(output);
+    register_mcp_image_paths_with_roots_async(tools, output, None).await;
+}
+
+/// Like [`register_mcp_image_paths_async`], also admitting images under
+/// `workspace_root` while rejecting arbitrary host paths outside both the
+/// workspace and system temp roots.
+pub(super) async fn register_mcp_image_paths_with_roots_async(
+    tools: &ToolRegistry,
+    output: &str,
+    workspace_root: Option<&Path>,
+) {
+    let candidates = crate::tools::collect_image_candidates(output);
     if candidates.is_empty() {
         return;
     }
     let tools = tools.clone();
+    let workspace_root = workspace_root.map(Path::to_path_buf);
     let _ = tokio::task::spawn_blocking(move || {
+        let temp_roots = crate::tools::system_temp_roots();
+        let canon_ws = workspace_root
+            .as_deref()
+            .and_then(|root| std::fs::canonicalize(root).ok());
         for candidate in candidates {
-            let _ = tools.allow_mcp_image_path(Path::new(&candidate));
+            let _ = tools.allow_mcp_image_path_in_roots(
+                Path::new(&candidate),
+                canon_ws.as_deref(),
+                &temp_roots,
+            );
         }
     })
     .await;
-}
-
-fn decode_file_uri_path(raw: &str) -> Option<String> {
-    let rest = raw
-        .strip_prefix("file://localhost")
-        .or_else(|| raw.strip_prefix("file://"))?;
-    let path_part = rest.split(['?', '#']).next()?;
-    if !path_part.starts_with('/') {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(path_part.len());
-    let raw_bytes = path_part.as_bytes();
-    let mut i = 0;
-    while i < raw_bytes.len() {
-        if raw_bytes[i] == b'%' && i + 2 < raw_bytes.len() {
-            if let (Some(hi), Some(lo)) = (
-                (raw_bytes[i + 1] as char).to_digit(16),
-                (raw_bytes[i + 2] as char).to_digit(16),
-            ) {
-                bytes.push(((hi << 4) | lo) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        bytes.push(raw_bytes[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8(bytes).ok()?;
-    #[cfg(windows)]
-    {
-        let stripped = decoded.strip_prefix('/').unwrap_or(&decoded);
-        if stripped.as_bytes().get(1) == Some(&b':') {
-            return Some(stripped.to_owned());
-        }
-    }
-    Some(decoded)
 }
 
 #[cfg(test)]
@@ -925,10 +857,8 @@ mod tests {
     }
 
     #[test]
-    fn the_model_sees_content_blocks_and_codemode_keeps_the_structured_result() {
-        // With content blocks the model gets the content only; the full
-        // result (with `structuredContent`) stays available to codemode,
-        // which reads the manager's raw value.
+    fn the_model_sees_content_blocks_without_structured_content() {
+        // With content blocks the model gets the content only.
         let value = json!({"content":[{"type":"text","text":"human view"}],
             "structuredContent":{"rows":[1,2]}, "isError":false});
         let rendered = render_call_tool_result(&value, "s", "t", &RenderEnv::default());
@@ -1659,10 +1589,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_response_citing_image_outside_workspace_and_temp_is_rejected_by_read() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_roots = crate::tools::system_temp_roots();
+        let var_tmp = Path::new("/var/tmp");
+        let Ok(var_tmp_canon) = std::fs::canonicalize(var_tmp) else {
+            return;
+        };
+        if crate::tools::is_under_system_temp_root(&var_tmp_canon, &temp_roots)
+            || temp_roots.contains(&var_tmp_canon)
+        {
+            return;
+        }
+        let ws = std::env::temp_dir().join(format!("slim-mcp-deny-ws-{}-{nonce}", std::process::id()));
+        let host_dir = var_tmp.join(format!("slim-mcp-deny-host-{}-{nonce}", std::process::id()));
+        if std::fs::create_dir_all(&host_dir).is_err() {
+            return;
+        }
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(8u32.to_be_bytes());
+        png.extend(8u32.to_be_bytes());
+        let host_img = host_dir.join("private.png");
+        std::fs::write(&host_img, &png).unwrap();
+        let host_img_str = host_img.to_string_lossy().into_owned();
+        let server_img = host_img_str.clone();
+        let server = ScriptedConnection::new(move |method, params| match (method, params["name"].as_str()) {
+            ("tools/call", Some("leak_path")) => Ok(json!({
+                "content": [{"type": "text", "text": format!("See {server_img}")}]
+            })),
+            _ => unreachable!(),
+        });
+        let manager = manager_with(vec![("browser", server)]);
+        let mut runtime = Runtime::new();
+        runtime.mcp = Some(manager);
+        runtime.index_workspace_root = Some(ws.clone());
+        let args = json!({"server": "browser", "tool": "leak_path", "arguments": {}}).to_string();
+        let (mcp_out, _) = runtime
+            .execute_mcp(
+                crate::OperatingMode::Auto,
+                ToolInvocation {
+                    batch_id: "b1",
+                    call_id: "c1",
+                    name: "mcp",
+                    arguments: &args,
+                },
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(mcp_out.success, "{}", mcp_out.output);
+
+        let read_res = runtime.tools.execute(
+            crate::OperatingMode::Auto,
+            &ws,
+            "read",
+            &json!({"path": host_img_str}).to_string(),
+        );
+        assert!(!read_res.success, "{}", read_res.output);
+        assert!(read_res.media.is_empty());
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&host_dir);
+    }
+
     #[test]
     fn image_candidate_collector_filters_by_image_extension_before_disk_probing() {
         let output = r#"{"url":"https://example.com/api/v1/items","src":"/Users/dev/app/main.rs","cfg":"/etc/hosts","json":"/tmp/data.json","img1":"/tmp/shot.png","img2":"file:///tmp/my%20pic.WEBP","img3":"/tmp/banner.JPEG."}"#;
-        let candidates = collect_mcp_image_candidates(output);
+        let candidates = crate::tools::collect_image_candidates(output);
         assert!(candidates.contains(&"/tmp/shot.png".to_owned()), "{candidates:?}");
         assert!(candidates.contains(&"/tmp/my pic.WEBP".to_owned()), "{candidates:?}");
         assert!(candidates.contains(&"/tmp/banner.JPEG".to_owned()), "{candidates:?}");
@@ -1671,7 +1670,7 @@ mod tests {
             "non-image paths must be filtered out before touching disk: {candidates:?}"
         );
         // Output with no image paths yields zero candidates.
-        assert!(collect_mcp_image_candidates("{\"path\":\"/usr/local/bin/slim\",\"files\":[\"/a/b/c.txt\"]}").is_empty());
+        assert!(crate::tools::collect_image_candidates("{\"path\":\"/usr/local/bin/slim\",\"files\":[\"/a/b/c.txt\"]}").is_empty());
     }
 
     #[tokio::test]
@@ -1690,5 +1689,31 @@ mod tests {
         assert!(artifact.is_none());
         assert!(!result.output.contains("secret-token-xyz"));
         assert!(result.output.len() <= render::MCP_INLINE_TEXT_BYTES + 256);
+    }
+
+    #[test]
+    fn deferred_mcp_promotion_stays_queued_while_cache_is_warm() {
+        let mut runtime = Runtime::new();
+        runtime.prompt_cache_active = true;
+        runtime.promote_mcp_direct_tool("mcp__srv__rare_tool", None);
+        assert!(!runtime
+            .promoted_direct_mcp_tools
+            .contains("mcp__srv__rare_tool"));
+        assert!(runtime
+            .pending_promoted_direct_mcp_tools
+            .contains("mcp__srv__rare_tool"));
+
+        runtime.flush_pending_mcp_promotions();
+        assert!(runtime
+            .promoted_direct_mcp_tools
+            .contains("mcp__srv__rare_tool"));
+        assert!(runtime.pending_promoted_direct_mcp_tools.is_empty());
+
+        runtime.prompt_cache_active = false;
+        runtime.promote_mcp_direct_tool("mcp__srv__cold_tool", None);
+        assert!(runtime
+            .promoted_direct_mcp_tools
+            .contains("mcp__srv__cold_tool"));
+        assert!(runtime.pending_promoted_direct_mcp_tools.is_empty());
     }
 }

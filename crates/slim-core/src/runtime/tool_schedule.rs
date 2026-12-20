@@ -118,7 +118,7 @@ pub(super) fn is_serial_barrier(prepared: &PreparedToolInvocation) -> bool {
     }
     matches!(
         prepared.name.as_str(),
-        "shell" | "shell_job" | "subagent_control" | "subagent" | "mcp" | "codemode" | "batch_code"
+        "shell" | "shell_job" | "subagent_control" | "subagent" | "mcp"
     ) || matches!(
         &prepared.arguments,
         PreparedToolArguments::Write {
@@ -263,7 +263,7 @@ pub(super) fn phase1_snapshot_indices<P: Borrow<PreparedToolInvocation>>(
 /// is a dependency barrier only while it is still pending: once completed
 /// (successfully or otherwise), a read whose dependency was that mutation may
 /// join the next parallel wave. Serial barriers remain fail-closed: a pending
-/// mutating shell/MCP/codemode call blocks every later snapshot until it has
+/// mutating shell/MCP call blocks every later snapshot until it has
 /// completed.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn phase1_snapshot_indices_ready<P: Borrow<PreparedToolInvocation>>(

@@ -224,10 +224,11 @@ fn jobs_detail_discards_previous_output_pages_and_palette_resume_requires_confir
     );
     state.palette_query = Some("/resume".into());
     let effects = key(&mut state, KeyCode::Enter);
-    assert!(state.job_exit_confirm.is_some());
+    assert!(
+        state.session_picker.is_some(),
+        "palette /resume must open the same session picker as /resume"
+    );
     assert!(!effects.contains(&Effect::Send(UiCommand::ResumePrevious)));
-    let effects = key(&mut state, KeyCode::Enter);
-    assert!(effects.contains(&Effect::Send(UiCommand::ResumePrevious)));
 }
 
 #[test]

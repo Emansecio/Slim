@@ -40,18 +40,6 @@ fn render_to_string(state: &AppState, width: u16, height: u16) -> String {
     out
 }
 
-fn corner_columns(line: &str, left: char, right: char) -> (usize, usize) {
-    let left = line
-        .chars()
-        .position(|glyph| glyph == left)
-        .expect("left corner");
-    let right = line
-        .chars()
-        .position(|glyph| glyph == right)
-        .expect("right corner");
-    (left, right)
-}
-
 fn conversation_with_context() -> AppState {
     let mut state = AppState::new();
     state.cwd = r"D:\Slim".into();
@@ -323,7 +311,7 @@ fn composer_multiline_expands_and_reports_total_lines_in_the_label() {
     let frame = render_to_string(&state, 80, 24);
     assert!(frame.lines().any(|line| line.contains("alpha")), "{frame}");
     assert!(
-        frame.lines().any(|line| line.contains("> bravo")),
+        frame.lines().any(|line| line.contains("❯ bravo")),
         "{frame}"
     );
     assert!(
@@ -454,21 +442,18 @@ fn boxed_composer_and_todo_dock_at_normal_height() {
     assert!(frame.contains("✓ mapear fluxo"), "completed glyph");
     assert!(frame.contains("○ revisar diff"), "pending glyph");
 
-    // Rounded composer box: model/effort on the footer metadata row; mode and
-    // controls occupy the surrounding footer rows.
+    // Open hairline composer: model/effort on the single split footer row; controls
+    // flush-right without a redundant Auto mode prefix.
     assert!(frame.contains("GPT-5.6 Sol (high)"), "composer label");
-    let footer = frame.lines().rev().take(2).collect::<Vec<_>>();
+    let footer = frame.lines().rev().take(1).collect::<Vec<_>>();
     assert!(footer
         .iter()
-        .any(|line| line.trim_start().starts_with("Auto")));
-    assert!(footer
-        .iter()
-        .any(|line| line.contains("GPT-5.6 Sol (high)")));
+        .any(|line| line.contains("GPT-5.6 Sol (high)") && !line.trim_start().starts_with("Auto")));
     assert!(footer.iter().any(|line| line.contains("/ comandos")));
     let draft_row = frame
         .lines()
-        .find(|line| line.contains("> draft text"))
-        .expect("draft inside the box");
+        .find(|line| line.contains("❯ draft text"))
+        .expect("draft inside the composer");
     assert!(draft_row.contains('─') || frame.lines().any(|l| l.contains('─')));
 }
 
@@ -480,37 +465,52 @@ fn grok_footer_keeps_aligned_inset_box_and_adjacent_status() {
         state.composer.insert_text("draft");
         let frame = render_to_string(&state, width, 24);
         let lines = frame.lines().collect::<Vec<_>>();
-        let top_index = lines
+        assert!(!frame.contains('╭'), "no rounded corners at width={width}");
+        assert!(!frame.contains('╰'), "no rounded corners at width={width}");
+        let rule_rows: Vec<usize> = lines
             .iter()
-            .position(|line| line.contains('╭'))
-            .expect("top border");
-        let bottom_index = lines
-            .iter()
-            .position(|line| line.contains('╰'))
-            .expect("bottom border");
-        let top = corner_columns(lines[top_index], '╭', '╮');
-        let bottom = corner_columns(lines[bottom_index], '╰', '╯');
+            .enumerate()
+            .filter(|(_, line)| {
+                let t = line.trim();
+                !t.is_empty() && t.starts_with('─') && t.ends_with('─')
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let top_index = rule_rows[0];
+        let bottom_index = rule_rows[1];
+        let span = |line: &str| {
+            let first = line.chars().position(|c| c == '─').unwrap();
+            let last = line
+                .chars()
+                .enumerate()
+                .filter(|(_, c)| *c == '─')
+                .map(|(i, _)| i)
+                .last()
+                .unwrap();
+            (first, last)
+        };
+        let top = span(lines[top_index]);
+        let bottom = span(lines[bottom_index]);
 
-        assert_eq!(top, bottom, "symmetric corners at width={width}");
-        let band_width = usize::from(width);
-        let band_x = (usize::from(width) - band_width) / 2;
+        assert_eq!(top, bottom, "symmetric hairlines at width={width}");
+        let inset = if width >= 60 { 2 } else { 1 };
         assert_eq!(
             top,
-            (band_x + 1, band_x + band_width - 2),
-            "one-cell inset inside the terminal width"
+            (inset, usize::from(width) - 1 - inset),
+            "symmetric inset at width={width}"
         );
+        let footer_rows = if width >= 72 { 1 } else { 2 };
         assert_eq!(
             bottom_index + 1,
-            lines.len() - 2,
-            "composer is directly above the two-row footer"
+            lines.len() - footer_rows,
+            "composer sits directly above the footer at width={width}"
         );
         assert!(frame.contains("GPT-5.6 Sol (high)"));
-        assert!(frame.contains("Auto"));
+        assert!(!frame.contains("Auto · "));
         if width >= 80 {
-            assert!(frame.contains("Shift+Tab"));
             assert!(frame.contains("/ comandos"));
         } else {
-            assert!(frame.contains("⇧Tab") || frame.contains("Auto"));
+            assert!(frame.contains("/"));
         }
     }
 }
@@ -593,8 +593,11 @@ fn working_activity_reads_once_in_the_footer_below_the_composer() {
     let lines = frame.lines().collect::<Vec<_>>();
     let top_index = lines
         .iter()
-        .position(|line| line.contains('╭'))
-        .expect("top border");
+        .position(|line| {
+            let t = line.trim();
+            !t.is_empty() && t.chars().all(|c| c == '─')
+        })
+        .expect("top hairline");
     assert!(top_index > 0);
     assert!(
         !lines[top_index - 1].contains("Trabalhando"),
@@ -696,14 +699,20 @@ fn working_activity_takes_no_row_of_its_own() {
     });
     let frame = render_to_string(&state, 100, 24);
     let rows = frame.lines().collect::<Vec<_>>();
-    let bottom = rows.iter().rposition(|row| row.contains('╰')).unwrap();
+    let bottom = rows
+        .iter()
+        .rposition(|row| {
+            let t = row.trim();
+            !t.is_empty() && t.chars().all(|c| c == '─')
+        })
+        .unwrap();
     assert_eq!(
-        bottom + 3,
+        bottom + 2,
         rows.len(),
-        "two footer rows follow the composer"
+        "single split footer row follows the composer at width 100"
     );
-    assert!(rows[bottom + 2].contains("Pensando"), "{frame}");
-    assert!(rows[bottom + 2].contains("Esc parar"), "{frame}");
+    assert!(rows[bottom + 1].contains("Pensando"), "{frame}");
+    assert!(rows[bottom + 1].contains("Esc parar"), "{frame}");
     assert!(
         !rows[..bottom].iter().any(|row| row.contains("Esc parar")),
         "{frame}"
@@ -900,9 +909,29 @@ fn wide_composer_uses_full_width_for_wrapping_with_and_without_inspector() {
         state.composer.insert_text("x".repeat(150));
         let frame = render_to_string(&state, 200, 24);
         let lines = frame.lines().collect::<Vec<_>>();
-        let top = lines.iter().rposition(|line| line.contains('╭')).unwrap();
-        let bottom = lines.iter().rposition(|line| line.contains('╰')).unwrap();
-        assert_eq!(corner_columns(lines[top], '╭', '╮'), (1, 198));
+        let rule_rows: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                let t = line.trim();
+                !t.is_empty() && t.starts_with('─') && t.ends_with('─')
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let top = rule_rows[rule_rows.len() - 2];
+        let bottom = rule_rows[rule_rows.len() - 1];
+        let span = |line: &str| {
+            let first = line.chars().position(|c| c == '─').unwrap();
+            let last = line
+                .chars()
+                .enumerate()
+                .filter(|(_, c)| *c == '─')
+                .map(|(i, _)| i)
+                .last()
+                .unwrap();
+            (first, last)
+        };
+        assert_eq!(span(lines[top]), (2, 197));
         assert_eq!(bottom - top, 2, "draft fits in one row at full width");
         assert!(lines[top + 1].contains(&"x".repeat(150)));
     }
@@ -939,13 +968,20 @@ fn jobs_panel_narrow_footer_and_output_keep_the_visual_contract() {
     // State already says how a job ended; no `key=value` telemetry, and a
     // clean exit adds nothing to `concluído`.
     assert!(
-        frame.contains("shell-1 · rodando") && frame.contains("shell-2 · concluído"),
+        frame.contains("echo progress")
+            && frame.contains("rodando · 1s · shell-1")
+            && frame.contains("echo done")
+            && frame.contains("concluído · 2s · shell-2"),
         "{frame}"
     );
     assert!(!frame.contains("exit="), "{frame}");
     for width in [40, 80] {
         let frame = render_to_string(&state, width, 8);
-        assert!(frame.contains("shell-1"), "{frame}");
+        if width < 52 {
+            assert!(frame.contains("echo progress"), "{frame}");
+        } else {
+            assert!(frame.contains("shell-1"), "{frame}");
+        }
         assert!(frame.contains("Esc"), "{frame}");
     }
     let overlay = state.jobs_overlay.as_mut().unwrap();

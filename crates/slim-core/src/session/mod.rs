@@ -1,7 +1,6 @@
 mod attempts;
 mod branch_v2;
 mod capabilities;
-mod effects;
 mod event_log;
 mod history_rebuild;
 mod inspection;
@@ -27,21 +26,13 @@ pub use crate::context::CompactionReason;
 pub use attempts::{
     Attempt, AttemptErrorClass, AttemptLedger, AttemptLedgerError, RetryAttempt, RetryPlanError,
 };
-pub use branch_v2::{
-    branch_v2, create_durable_branch_compacted, create_durable_branch_compacted_with_policy,
-    DurableBranch,
-};
+pub use branch_v2::branch_v2;
 pub use capabilities::{
     AuthorizationGrant, AuthorizationRequirement, CapabilityCatalog, CapabilityDescriptor,
-    CapabilityDispatch, CapabilityDispatcher, CapabilityExecutionState, CapabilityKind,
-    CapabilityLedgerError, CapabilityRequest, CapabilitySelection, CapabilityService,
-    CapabilityTerminal, ChildPromotion, ChildRequest, DurableChildStatus, TaskGoalAssurance,
-    TaskMutation, TaskMutationRequest, TaskTodoStatus, CAPABILITY_SCHEMA_VERSION,
-    MAX_ACTIVE_CHILDREN, MAX_BASE_ID_BYTES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_QUEUE,
-    MAX_CHILD_DEPTH, MAX_CHILD_QUEUE, MAX_DISCOVERED_SKILLS, MAX_FACT_BYTES,
-    MAX_MCP_CATALOG_ENTRIES,
+    CapabilityKind, CapabilityLedgerError, CapabilitySelection, CapabilityService,
+    TaskGoalAssurance, TaskMutation, TaskMutationRequest, TaskTodoStatus,
+    CAPABILITY_SCHEMA_VERSION, MAX_BASE_ID_BYTES, MAX_CAPABILITY_ID_BYTES, MAX_FACT_BYTES,
 };
-pub use effects::{planned_provider_effects, Effect, EffectId, EffectPlanError};
 pub use event_log::SessionWriter;
 pub use history_rebuild::{
     rebuild_provider_history, rebuild_provider_history_from, RebuiltHistory, RebuiltPrefix,
@@ -50,8 +41,7 @@ pub use history_rebuild::{
 pub use inspection::{inspect_session, SessionFormat, SessionInspection};
 pub use jsonl_repo::JsonlRepo;
 pub use manual_drive::{
-    drive_manual, drive_manual_async, restore_manual_run, ConflictKind, ManualDrive,
-    ManualDriveError, ManualExecutor, ManualRunSpec, ProviderResponse, RunTelemetryContext,
+    ConflictKind, ManualDriveError, ManualRunSpec, ProviderResponse, RunTelemetryContext,
     RunTelemetryTerminal,
 };
 pub use manual_journal::ManualRunJournal;

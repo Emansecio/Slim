@@ -20,10 +20,10 @@ use std::path::{Path, PathBuf};
 use slim_core::mcp::McpExposure;
 
 use crate::config::{
-    clear_mcp_disable_override_to, global_config_path, load_layered_lenient_for,
-    mcp_server_defined_in, merge_layer_as, project_config_path, remove_mcp_server,
-    remove_mcp_server_from, upsert_mcp_server_to, FileConfig, FileMcpConfig, FileMcpOAuthConfig,
-    FileMcpServerConfig, LayeredConfig, McpOrigin,
+    defining_mcp_file, global_config_path, load_layered_lenient_for, mcp_server_defined_in,
+    merge_layer_as, project_config_path, remove_mcp_server, remove_mcp_server_from,
+    upsert_mcp_server_to, write_mcp_server_enabled, FileConfig, FileMcpConfig, FileMcpOAuthConfig,
+    FileMcpServerConfig, LayeredConfig, McpConfigLayer, McpOrigin,
 };
 use crate::mcp::import;
 use crate::mcp::trust::{TrustDecision, TrustStore};
@@ -795,16 +795,20 @@ fn remove(context: &Context, args: &[String]) -> i32 {
 
 /// The file that defines `name`: the project file when it does (it wins when
 /// both do), else the global one.
-fn defining_file(context: &Context, name: &str) -> Result<Option<(Scope, PathBuf)>, String> {
-    for scope in [Scope::Project, Scope::Global] {
-        let Ok(path) = context.path(scope) else {
-            continue;
-        };
-        if mcp_server_defined_in(&path, name)? {
-            return Ok(Some((scope, path)));
-        }
-    }
-    Ok(None)
+fn defining_file(
+    context: &Context,
+    name: &str,
+) -> Result<Option<(Scope, McpConfigLayer, PathBuf)>, String> {
+    let global = context.path(Scope::Global).ok();
+    Ok(
+        defining_mcp_file(&context.workspace, global.as_deref(), name)?.map(|(layer, path)| {
+            let scope = match layer {
+                McpConfigLayer::Project => Scope::Project,
+                McpConfigLayer::Global => Scope::Global,
+            };
+            (scope, layer, path)
+        }),
+    )
 }
 
 fn set_enabled(context: &Context, args: &[String], enabled: bool) -> i32 {
@@ -821,7 +825,7 @@ fn set_enabled(context: &Context, args: &[String], enabled: bool) -> i32 {
         Ok(loaded) => loaded,
         Err(error) => return fail(&error),
     };
-    let (scope, path) = match defining_file(context, &name) {
+    let (scope, layer, path) = match defining_file(context, &name) {
         Ok(Some(found)) => found,
         Ok(None) => {
             return fail(&format!(
@@ -843,27 +847,10 @@ fn set_enabled(context: &Context, args: &[String], enabled: bool) -> i32 {
         );
         return 0;
     }
-    // A project entry that only disables a global server is lifted by
-    // deleting it: `enabled = true` would turn it into a project definition
-    // that needs the workspace to be trusted.
-    let lifted = if enabled && scope == Scope::Project {
-        match clear_mcp_disable_override_to(&path, &name) {
-            Ok(lifted) => lifted,
-            Err(error) => return fail(&format!("Could not update {}: {error}", path.display())),
-        }
-    } else {
-        false
+    let lifted = match write_mcp_server_enabled(layer, &path, &name, enabled) {
+        Ok(lifted) => lifted,
+        Err(error) => return fail(&format!("Could not update {}: {error}", path.display())),
     };
-    // Merging into the existing table changes `enabled` and nothing else.
-    let update = FileMcpServerConfig {
-        enabled: Some(enabled),
-        ..FileMcpServerConfig::default()
-    };
-    if !lifted {
-        if let Err(error) = upsert_mcp_server_to(&path, &name, &update) {
-            return fail(&format!("Could not update {}: {error}", path.display()));
-        }
-    }
     if lifted {
         let effective_enabled = context
             .load()

@@ -83,7 +83,7 @@ fn palette_end_keeps_the_last_grouped_command_visible() {
         "group heading must render:\n{frame}"
     );
     assert!(
-        frame.contains("› /jobs"),
+        frame.contains("→ /jobs"),
         "End-selected command must remain visible:\n{frame}"
     );
 }
@@ -97,10 +97,10 @@ fn login_end_keeps_the_last_provider_visible_in_a_short_viewport() {
     let frame = render(&state, 80, 12);
     assert_eq!(
         state.login_overlay.as_ref().map(|overlay| overlay.selected),
-        Some(8)
+        Some(11)
     );
     assert!(
-        frame.contains("> Devin"),
+        frame.contains("→ Google Vertex AI"),
         "last provider must be visible after End:\n{frame}"
     );
     assert!(
@@ -125,10 +125,10 @@ fn model_cursor_highlight_does_not_move_the_active_model_marker() {
     );
     let active_row = frame
         .lines()
-        .find(|line| line.contains("GPT-5.6 Sol") && line.contains('●'))
+        .find(|line| line.contains("GPT-5.6 Sol") && line.contains('✓'))
         .expect("active model row");
     assert!(
-        active_row.contains("●"),
+        active_row.contains("✓"),
         "active model keeps its static marker:\n{frame}"
     );
     let selected_row = frame
@@ -136,11 +136,11 @@ fn model_cursor_highlight_does_not_move_the_active_model_marker() {
         .find(|line| line.contains("GPT-5.6 Terra"))
         .expect("selected model row");
     assert!(
-        selected_row.contains("›   GPT-5.6 Terra"),
+        selected_row.contains("→") && selected_row.contains("GPT-5.6 Terra"),
         "cursor highlight follows the selected row:\n{frame}"
     );
     assert!(
-        !selected_row.contains("●"),
+        !selected_row.contains("✓"),
         "active marker must not follow the cursor:\n{frame}"
     );
 }

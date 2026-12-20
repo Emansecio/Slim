@@ -69,7 +69,7 @@ impl Composer {
     }
 
     pub fn try_insert_text(&mut self, text: impl Into<String>) -> Result<(), ComposerError> {
-        let text = text.into();
+        let text = normalize_newlines(text.into());
         let added_chars = text.chars().count();
         if self
             .char_count
@@ -107,7 +107,7 @@ impl Composer {
     }
 
     pub fn try_paste(&mut self, payload: impl Into<String>) -> Result<u64, ComposerError> {
-        let payload = payload.into();
+        let payload = normalize_newlines(payload.into());
         let added_chars = payload.chars().count();
         if self
             .char_count
@@ -430,16 +430,82 @@ impl Composer {
         true
     }
 
+    pub fn is_multiline(&self) -> bool {
+        self.newline_count > 0
+    }
+
+    pub fn cursor_on_first_line(&self) -> bool {
+        let mut offset = 0usize;
+        for element in &self.elements {
+            if offset >= self.cursor {
+                break;
+            }
+            match element {
+                TextElement::Text(text) => {
+                    for ch in text.chars() {
+                        if offset >= self.cursor {
+                            return true;
+                        }
+                        if ch == '\n' {
+                            return false;
+                        }
+                        offset += 1;
+                    }
+                }
+                TextElement::Paste { payload, .. } => {
+                    offset += payload.chars().count();
+                }
+            }
+        }
+        true
+    }
+
+    pub fn cursor_on_last_line(&self) -> bool {
+        self.line_end_from(self.cursor) == self.char_count
+    }
+
+    pub fn move_up(&mut self) -> bool {
+        self.typing = false;
+        let (prev_start, line_start) = self.line_bounds_before(self.cursor);
+        if line_start == 0 {
+            return false;
+        }
+        let col = self.cursor - line_start;
+        let prev_end = line_start - 1;
+        let prev_len = prev_end - prev_start;
+        let target = self.snap_out_of_paste(prev_start + col.min(prev_len), false);
+        let changed = target != self.cursor;
+        self.cursor = target;
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
+    pub fn move_down(&mut self) -> bool {
+        self.typing = false;
+        let (_, line_start) = self.line_bounds_before(self.cursor);
+        let line_end = self.line_end_from(self.cursor);
+        if line_end == self.char_count {
+            return false;
+        }
+        let col = self.cursor - line_start;
+        let next_start = line_end + 1;
+        let next_end = self.line_end_from(next_start);
+        let next_len = next_end - next_start;
+        let target = self.snap_out_of_paste(next_start + col.min(next_len), true);
+        let changed = target != self.cursor;
+        self.cursor = target;
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
     pub fn move_home(&mut self) -> bool {
         self.typing = false;
-        let target = self
-            .payload_chars()
-            .take(self.cursor)
-            .enumerate()
-            .filter_map(|(index, character)| (character == '\n').then_some(index + 1))
-            .last()
-            .unwrap_or(0);
-        let target = self.snap_out_of_paste(target, false);
+        let (_, line_start) = self.line_bounds_before(self.cursor);
+        let target = self.snap_out_of_paste(line_start, false);
         let changed = target != self.cursor;
         self.cursor = target;
         if changed {
@@ -450,19 +516,66 @@ impl Composer {
 
     pub fn move_end(&mut self) -> bool {
         self.typing = false;
-        let target = self
-            .payload_chars()
-            .enumerate()
-            .skip(self.cursor)
-            .find_map(|(index, character)| (character == '\n').then_some(index))
-            .unwrap_or(self.char_count);
-        let target = self.snap_out_of_paste(target, true);
+        let target = self.snap_out_of_paste(self.line_end_from(self.cursor), true);
         let changed = target != self.cursor;
         self.cursor = target;
         if changed {
             self.bump();
         }
         changed
+    }
+
+    /// Returns `(prev_line_start, current_line_start)` in char offsets,
+    /// treating `TextElement::Paste` as a single-line atom without `\n`.
+    fn line_bounds_before(&self, pos: usize) -> (usize, usize) {
+        let mut offset = 0usize;
+        let mut prev_start = 0usize;
+        let mut line_start = 0usize;
+        for element in &self.elements {
+            if offset >= pos {
+                break;
+            }
+            match element {
+                TextElement::Text(text) => {
+                    for ch in text.chars() {
+                        if offset >= pos {
+                            break;
+                        }
+                        if ch == '\n' {
+                            prev_start = line_start;
+                            line_start = offset + 1;
+                        }
+                        offset += 1;
+                    }
+                }
+                TextElement::Paste { payload, .. } => {
+                    offset += payload.chars().count();
+                }
+            }
+        }
+        (prev_start, line_start)
+    }
+
+    /// Returns the char offset of the first `\n` at or after `pos` inside a
+    /// `Text` element, or `self.char_count` if none exists.
+    fn line_end_from(&self, pos: usize) -> usize {
+        let mut offset = 0usize;
+        for element in &self.elements {
+            match element {
+                TextElement::Text(text) => {
+                    for ch in text.chars() {
+                        if offset >= pos && ch == '\n' {
+                            return offset;
+                        }
+                        offset += 1;
+                    }
+                }
+                TextElement::Paste { payload, .. } => {
+                    offset += payload.chars().count();
+                }
+            }
+        }
+        self.char_count
     }
 
     pub fn clear(&mut self) {
@@ -836,6 +949,29 @@ impl Composer {
     }
 }
 
+fn normalize_newlines(text: String) -> String {
+    if !text.contains('\r') {
+        return text;
+    }
+    let mut normalized = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'\r' {
+            normalized.push_str(&text[start..index]);
+            normalized.push('\n');
+            if bytes.get(index + 1) == Some(&b'\n') {
+                index += 1;
+            }
+            start = index + 1;
+        }
+        index += 1;
+    }
+    normalized.push_str(&text[start..]);
+    normalized
+}
+
 fn element_chars(element: &TextElement) -> usize {
     match element {
         TextElement::Text(text) => text.chars().count(),
@@ -947,13 +1083,7 @@ fn append_visual_unit(
         let current_line = lines.len().saturating_sub(1);
         let current_cell = *used;
         if cursor.is_none() && cursor_byte <= byte {
-            // At a full row, place the caret at the beginning of the row
-            // created by this newline so it remains inside the viewport.
-            *cursor = Some(if current_cell >= width {
-                (current_line + 1, 0)
-            } else {
-                (current_line, current_cell)
-            });
+            *cursor = Some((current_line, current_cell));
         }
         lines.push(String::new());
         *used = 0;
@@ -1182,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_places_full_row_cursor_before_newline_on_following_row() {
+    fn snapshot_keeps_full_row_cursor_before_newline_on_same_row() {
         let mut composer = Composer::default();
         composer.insert_text("ab\ncd");
         assert!(composer.move_home());
@@ -1190,8 +1320,83 @@ mod tests {
 
         let snapshot = composer.display_snapshot(2);
         assert_eq!(snapshot.lines, vec!["ab", "cd"]);
-        assert_eq!(snapshot.cursor_line, 1);
-        assert_eq!(snapshot.cursor_cell, 0);
+        assert_eq!(snapshot.cursor_line, 0);
+        assert_eq!(snapshot.cursor_cell, 2);
+    }
+
+    #[test]
+    fn snapshot_distinguishes_cursor_before_and_after_newline_on_full_row() {
+        let mut composer = Composer::default();
+        composer.insert_text("abcd\nhello");
+        assert!(composer.move_home());
+        assert_eq!(composer.cursor(), 5);
+        let after_nl = composer.display_snapshot(4);
+        assert_eq!(after_nl.cursor_line, 1);
+        assert_eq!(after_nl.cursor_cell, 0);
+
+        assert!(composer.move_left());
+        assert_eq!(composer.cursor(), 4);
+        let before_nl = composer.display_snapshot(4);
+        assert_eq!(before_nl.cursor_line, 0);
+        assert_eq!(before_nl.cursor_cell, 4);
+    }
+
+    #[test]
+    fn try_insert_text_and_try_paste_normalize_crlf_and_cr() {
+        let mut composer = Composer::default();
+        composer.try_insert_text("line1\rline2").unwrap();
+        assert_eq!(composer.payload(), "line1\nline2");
+        assert_eq!(composer.line_count(), 2);
+        assert!(composer.is_multiline());
+
+        composer.clear();
+        composer.try_insert_text("a\r\nb\rc").unwrap();
+        assert_eq!(composer.payload(), "a\nb\nc");
+        assert_eq!(composer.line_count(), 3);
+        assert_eq!(composer.cursor(), 5);
+
+        composer.clear();
+        composer.try_paste("a\r\nb\rc").unwrap();
+        assert_eq!(composer.payload(), "a\nb\nc");
+        assert_eq!(composer.line_count(), 1);
+        assert_eq!(composer.cursor(), 5);
+    }
+
+    #[test]
+    fn line_navigation_treats_paste_as_single_line_atom() {
+        // First line: "x" + Paste("a\nb") + "y"  (offsets: x=0, paste=1..4, y=4)
+        // Newline at 5
+        // Second line: "zz" (offsets: 6..8)
+        let mut draft = Composer::default();
+        draft.insert_text("x");
+        draft.paste("a\nb");
+        draft.insert_text("y\nzz");
+
+        assert!(draft.cursor_on_last_line());
+        assert!(!draft.cursor_on_first_line());
+        assert!(draft.move_home());
+        assert_eq!(draft.cursor(), 6);
+        assert!(draft.move_end());
+        assert_eq!(draft.cursor(), 8);
+
+        // Moving up from end of "zz" (col 2) lands inside paste (1..4) and snaps to 1.
+        assert!(draft.move_up());
+        assert_eq!(draft.cursor(), 1);
+        assert!(draft.cursor_on_first_line());
+        assert!(!draft.cursor_on_last_line());
+        assert!(!draft.move_up());
+
+        assert!(draft.move_home());
+        assert_eq!(draft.cursor(), 0);
+        assert!(draft.move_end());
+        assert_eq!(draft.cursor(), 5);
+        assert!(draft.cursor_on_first_line());
+        assert!(!draft.cursor_on_last_line());
+
+        assert!(draft.move_down());
+        assert_eq!(draft.cursor(), 8);
+        assert!(draft.cursor_on_last_line());
+        assert!(!draft.move_down());
     }
 
     #[test]
@@ -1280,6 +1485,26 @@ mod tests {
         );
         assert!(draft.undo());
         assert_eq!(draft.payload(), "ver @sr l1\nl2 fim");
+    }
+
+    #[test]
+    fn move_up_and_down_navigate_multiline_lines() {
+        let mut draft = Composer::default();
+        draft.insert_text("first line\nhi\nthird line");
+        assert!(draft.is_multiline());
+        assert!(draft.cursor_on_last_line());
+        assert!(draft.move_up());
+        assert!(!draft.cursor_on_first_line() && !draft.cursor_on_last_line());
+        assert_eq!(draft.cursor(), "first line\nhi".chars().count());
+        assert!(draft.move_up());
+        assert!(draft.cursor_on_first_line());
+        assert_eq!(draft.cursor(), 2);
+        assert!(!draft.move_up());
+        assert!(draft.move_down());
+        assert_eq!(draft.cursor(), "first line\nhi".chars().count());
+        assert!(draft.move_down());
+        assert!(draft.cursor_on_last_line());
+        assert!(!draft.move_down());
     }
 
     #[test]

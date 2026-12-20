@@ -1,8 +1,57 @@
-use super::ProviderError;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use std::time::Duration;
 
+use super::ProviderError;
+
 pub(super) const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_CATALOG_ENTRIES: usize = 256;
+pub(super) const MAX_MODEL_ID_BYTES: usize = 128;
 const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Checks whether a model id/slug is non-empty, bounded, and ASCII-safe.
+pub(super) fn validate_model_id(id: &str, allow_colon: bool) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_MODEL_ID_BYTES
+        && id.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'_' | b'/' | b'-')
+                || (allow_colon && byte == b':')
+        })
+}
+
+#[derive(Deserialize)]
+struct OpenAiCatalogDocument<T> {
+    #[serde(default)]
+    object: Option<String>,
+    data: Vec<T>,
+}
+
+/// Parses an OpenAI-style `{ "object": "list", "data": [...] }` catalog payload
+/// within `MAX_CATALOG_BYTES`.
+pub(super) fn parse_catalog_list<T: DeserializeOwned>(
+    bytes: &[u8],
+    label: &str,
+    require_object_list: bool,
+) -> Result<Vec<T>, ProviderError> {
+    if bytes.len() > MAX_CATALOG_BYTES {
+        return Err(ProviderError::invalid(format!(
+            "{label} catalog exceeds its bound"
+        )));
+    }
+    let document: OpenAiCatalogDocument<T> = serde_json::from_slice(bytes)
+        .map_err(|_| ProviderError::invalid(format!("{label} catalog schema is invalid")))?;
+    let bad_object = match document.object.as_deref() {
+        Some(object) => object != "list",
+        None => require_object_list,
+    };
+    if bad_object {
+        return Err(ProviderError::invalid(format!(
+            "{label} catalog schema is invalid"
+        )));
+    }
+    Ok(document.data)
+}
 
 fn build_catalog_request(
     client: &reqwest::Client,
@@ -36,8 +85,13 @@ pub(super) async fn fetch_bounded_catalog(
             )),
         })?;
     if !response.status().is_success() {
-        return Err(ProviderError::Remote {
-            message: format!("{label} catalog failed ({})", response.status().as_u16()),
+        let status = response.status().as_u16();
+        let retry_after =
+            super::parse_retry_after_headers(response.headers(), std::time::SystemTime::now());
+        return Err(ProviderError::Http {
+            status,
+            retry_after,
+            message: format!("{label} catalog failed ({status})"),
         });
     }
     let over_bound = || ProviderError::invalid(format!("{label} catalog exceeds its bound"));

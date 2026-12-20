@@ -835,19 +835,12 @@ pub(crate) fn footer_lines(
             format!("{outcome} · {duration}{pending}"),
             truncate_display_width(&format!("{outcome}{pending}"), width),
         ])
+    } else if state.slash_suggestions.is_some() {
+        String::new()
     } else {
-        fit(vec![
-            "/ comandos · Shift+Tab modo · Ctrl+C sair".into(),
-            "/ comandos · Shift+Tab modo".into(),
-            "/ comandos".into(),
-            "/".into(),
-        ])
+        fit(vec!["/ comandos".into(), "/".into()])
     };
-    let mode_line = if state.authenticated && !state.working && !state.scroll.is_pinned() {
-        fit(vec![format!("{mode} · Shift+Tab modo"), mode.to_owned()])
-    } else {
-        truncate_display_width(mode, width)
-    };
+    let mode_line = truncate_display_width(mode, width);
     let jobs = state.running_jobs();
     let controls = if jobs > 0 {
         let jobs = if jobs == 1 {
@@ -888,12 +881,7 @@ pub(crate) fn footer_lines(
             {
                 controls
             } else {
-                fit(vec![
-                    format!("{mode} · Shift+Tab · / comandos"),
-                    format!("{mode} · / comandos"),
-                    format!("{mode} · /"),
-                    mode.to_owned(),
-                ])
+                fit(vec!["/ comandos".into(), "/".into()])
             };
             let context = format_context(state, true);
             if context != "ctx --"
@@ -908,19 +896,8 @@ pub(crate) fn footer_lines(
             vec![line]
         }
         2 => {
-            let prefix = format!("{mode} · ");
-            let metadata = model_metadata(
-                state,
-                width.saturating_sub(unicode_width::UnicodeWidthStr::width(prefix.as_str())),
-            );
-            vec![
-                if metadata.is_empty() {
-                    truncate_display_width(mode, width)
-                } else {
-                    format!("{prefix}{metadata}")
-                },
-                controls,
-            ]
+            let metadata = model_metadata(state, width);
+            vec![metadata, controls]
         }
         _ => vec![mode_line, model_metadata(state, width), controls],
     }

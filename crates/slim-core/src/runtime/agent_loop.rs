@@ -250,7 +250,7 @@ struct BatchReport {
     budget_cut: ToolBudgetCut,
     suppressed: Vec<ProviderToolCall>,
     repeated_failure: bool,
-    /// `(answer, reason)` from `then_run.final` or `codemode` `finish(answer)`:
+    /// `(answer, reason)` from `then_run.final`:
     /// the run may end with it, without another turn.
     concluded: Option<(String, &'static str)>,
 }
@@ -1157,6 +1157,10 @@ impl Runtime {
             .compaction_handle
             .as_ref()
             .is_some_and(|handle| handle.has_warm_cache(ctx.provider, ctx.model, now));
+        if !warm_cache {
+            self.flush_pending_mcp_promotions();
+            self.frozen_promoted_direct_mcp_tools = Some(self.promoted_direct_mcp_tools.clone());
+        }
         self.prompt_cache_active = caps.supports_explicit_cache_breakpoints
             || caps.supports_prompt_cache_key
             || caps.supports_prompt_cache_options
@@ -1521,7 +1525,10 @@ impl Runtime {
             request =
                 self.prepare_loop_request(ctx.client, st.messages, &tools, ctx.mode, &st.channel)?;
         };
-        if st.config.adaptive_reasoning && st.clean_check_passed {
+        if st.config.adaptive_reasoning
+            && st.clean_check_passed
+            && ctx.client.adapter().supports_effort_independent_cache()
+        {
             request = ctx
                 .client
                 .adapter()
@@ -2112,15 +2119,30 @@ impl Runtime {
         // instead of raising `max_tokens` and asking for continuation.
         if provider_stop == ProviderTurnStop::ContextWindowExceeded
             && !st.recovery.overflow_retry_used
-            && st.config.context_compaction_enabled
-            && self.compaction_policy().enabled
-            && self.compaction_handle.is_some()
             && active.more_turns
         {
-            st.recovery.overflow_retry_used = true;
-            st.recovery.overflow_compaction_pending = true;
-            st.routing.reset_delta_chain();
-            return Ok(TurnEnd::NextTurn);
+            let can_compact = st.config.context_compaction_enabled
+                && self.compaction_policy().enabled
+                && self.compaction_handle.is_some();
+            if can_compact {
+                st.recovery.overflow_retry_used = true;
+                st.recovery.overflow_compaction_pending = true;
+                st.routing.reset_delta_chain();
+                return Ok(TurnEnd::NextTurn);
+            }
+            if super::recovery::shrink_history_for_overflow(
+                st.messages,
+                &mut st.recovery.overflow_shrink_step,
+            ) {
+                st.usage_anchor = None;
+                if let Some(handle) = &self.compaction_handle {
+                    handle.clear_usage_anchor();
+                }
+                st.governor.forget_compacted_evidence();
+                st.recovery.overflow_retry_used = true;
+                st.routing.reset_delta_chain();
+                return Ok(TurnEnd::NextTurn);
+            }
         }
         // Truncated tools are never executed. Preserve the partial answer
         // and completed tool results, then ask for a small next step.
@@ -2589,7 +2611,7 @@ impl Runtime {
             self.app.discard_projected_payloads();
             return Ok(Some(AgentLoopStop::NoProgress));
         }
-        // A passing `then_run.final` or `codemode` `finish()` concludes the
+        // A passing `then_run.final` concludes the
         // run: advisory steers must not hold it.
         if report.concluded.is_none() && active.more_turns && !self.is_cancelled() {
             if let Some(steer) = self.enter_finalize_phase(st) {
@@ -2836,13 +2858,7 @@ impl Runtime {
         st: &mut LoopState<'_>,
     ) -> Result<AgentLoopResult, ProviderError> {
         self.clear_speculative_reads();
-        if self.is_cancelled() || st.stop == AgentLoopStop::Cancelled {
-            st.cancel_mid_run_speculative();
-        } else {
-            // Detach any in-flight speculative compaction on normal completion
-            // so it finishes into `CompactionHandle` for an instant next-turn swap.
-            let _ = st.mid_run_speculative.take();
-        }
+        st.cancel_mid_run_speculative();
         // A terminal budget/filter/stop must not leave hidden native work alive.
         if !self.session_shell_jobs {
             self.shell_jobs.shutdown().await;
@@ -2949,7 +2965,7 @@ impl Runtime {
             .map_or(window, |cap| window.min(cap));
         let effective_settings = policy.effective_settings_for_window(effective_window);
         if effective_window == 0
-            || current_tokens.saturating_mul(100) < effective_window.saturating_mul(65)
+            || current_tokens.saturating_mul(100) < effective_window.saturating_mul(58)
             || crate::context::should_compact(current_tokens, effective_window, &effective_settings)
         {
             return;
@@ -3293,20 +3309,23 @@ impl Runtime {
             let hint_cwd = cwd.to_path_buf();
             let prompt_clone = raw_user_prompt.clone();
             let hint_cancel = self.cancellation.clone();
-            let hint_fut = tokio::task::spawn_blocking(move || {
-                let _work = hint_cancel
-                    .as_ref()
-                    .map(CancellationToken::track_native_work);
-                if let Some(parent) = parent_root.as_deref() {
-                    workspace::query_context_hint_existing_only(parent, &prompt_clone)
-                } else {
-                    workspace::query_context_hint(&hint_cwd, &prompt_clone)
-                }
-            });
+            let hint_fut = tokio::time::timeout(
+                std::time::Duration::from_millis(40),
+                tokio::task::spawn_blocking(move || {
+                    let _work = hint_cancel
+                        .as_ref()
+                        .map(CancellationToken::track_native_work);
+                    if let Some(parent) = parent_root.as_deref() {
+                        workspace::query_context_hint_existing_only(parent, &prompt_clone)
+                    } else {
+                        workspace::query_context_hint(&hint_cwd, &prompt_clone)
+                    }
+                }),
+            );
             let (snap_res, hint_res) = tokio::join!(snap_fut, hint_fut);
             (
                 snap_res.ok().flatten(),
-                Some(hint_res.ok().flatten()),
+                Some(hint_res.ok().and_then(|res| res.ok()).flatten()),
             )
         };
         let Some(snapshot) = snapshot else {
@@ -3340,16 +3359,20 @@ impl Runtime {
                     let cwd_buf = cwd.to_path_buf();
                     let prompt_clone = raw_user_prompt.clone();
                     let cancel = self.cancellation.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let _work = cancel.as_ref().map(CancellationToken::track_native_work);
-                        if let Some(parent) = parent_root.as_deref() {
-                            workspace::query_context_hint_existing_only(parent, &prompt_clone)
-                        } else {
-                            workspace::query_context_hint(&cwd_buf, &prompt_clone)
-                        }
-                    })
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(40),
+                        tokio::task::spawn_blocking(move || {
+                            let _work = cancel.as_ref().map(CancellationToken::track_native_work);
+                            if let Some(parent) = parent_root.as_deref() {
+                                workspace::query_context_hint_existing_only(parent, &prompt_clone)
+                            } else {
+                                workspace::query_context_hint(&cwd_buf, &prompt_clone)
+                            }
+                        }),
+                    )
                     .await
                     .ok()
+                    .and_then(|res| res.ok())
                     .flatten()
                 }
             };
@@ -3588,13 +3611,12 @@ impl Runtime {
         mode: crate::OperatingMode,
         frame: &mode::ChannelFrame,
     ) -> mode::ChannelOverlay<'a> {
-        mode::ChannelOverlay::apply_with_mcp_and_cache_policy(
+        mode::ChannelOverlay::apply_with_mcp(
             messages,
             mode,
             self.can_ask(mode),
             Some(&mut lock_mutex(&self.write_projection_cache)),
             frame,
-            !self.prompt_cache_active,
         )
     }
 
@@ -3977,5 +3999,66 @@ mod usage_anchor_tests {
                 context_tokens: 56_528,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn context_window_exceeded_without_compaction_uses_shrink_history_fallback() {
+        let root = crate::runtime::temp_root::TempRoot::new("ctx-window-exceeded-shrink");
+        let adapter = crate::provider::AnthropicAdapter::new(crate::provider::ProviderConfig::anthropic(
+            "https://api.anthropic.com/v1/messages",
+            "claude-sonnet-4-6",
+            "key",
+        ))
+        .expect("anthropic adapter");
+        let client = HttpProviderClient::new(adapter, std::time::Duration::from_secs(5)).expect("client");
+        let mut runtime = Runtime::new();
+        let huge = "x".repeat(40 * 1024);
+        let mut messages = vec![
+            ProviderMessage::user("go"),
+            ProviderMessage::assistant(
+                "reading",
+                vec![ProviderToolCall {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ProviderMessage::tool("read", "call-1", huge.clone()),
+            ProviderMessage::assistant("ok", Vec::new()),
+        ];
+        let ctx = LoopCtx::new(&client, &[], crate::OperatingMode::Auto, &root, 0);
+        let mut st = LoopState::new(
+            &mut messages,
+            1,
+            AgentLoopConfig {
+                context_compaction_enabled: false,
+                ..AgentLoopConfig::default()
+            },
+            None,
+            mode::ChannelFrame::default(),
+        );
+        let mut active = ActiveTurn {
+            provider_turn: ProviderTurnResult {
+                next_seq: 1,
+                blocks_tools: false,
+                stop: ProviderTurnStop::ContextWindowExceeded,
+                responses_reasoning: Vec::new(),
+                chat_reasoning: None,
+            },
+            tools: Arc::from(Vec::<Value>::new()),
+            current_output_limit: None,
+            event_start: 0,
+            usage: None,
+            usage_cumulative: false,
+            context_tokens: None,
+            more_turns: true,
+        };
+        let end = runtime
+            .finish_or_continue(&ctx, &mut st, &mut active)
+            .await
+            .expect("finish_or_continue");
+        assert!(matches!(end, TurnEnd::NextTurn));
+        assert!(st.recovery.overflow_retry_used);
+        assert!(st.messages[2].content.len() < huge.len() / 2);
     }
 }

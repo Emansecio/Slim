@@ -10,9 +10,10 @@ use slim_core::context::{CompactionHandle, CompactionPolicy};
 use slim_core::provider::{
     claude_context_window, claude_max_output_tokens, clinepass_model, codex_model,
     command_code_model, devin_model, history_response_cache_scope_for_adapter, open_design_model,
-    xai_model, zen_model, DevinCatalogEntry, HttpProviderClient, ProviderAdapter,
-    ProviderContentBlock, ProviderError, ProviderKind, ProviderPricing, ProviderTimeouts,
-    DEFAULT_MAX_OUTPUT_TOKENS,
+    provider_kind_name, xai_model, zen_model, DevinCatalogEntry, HttpProviderClient,
+    ProviderAdapter,
+    ProviderContentBlock, ProviderError, ProviderErrorDiagnostic, ProviderErrorKind,
+    ProviderKind, ProviderPricing, ProviderTimeouts, DEFAULT_MAX_OUTPUT_TOKENS,
 };
 use slim_core::runtime::{
     tool_call_is_read_only, AgentLoopConfig, AgentLoopResult, AgentLoopStop, CancellationToken,
@@ -62,6 +63,7 @@ pub struct ProviderRequest {
     pub model: String,
     pub api_key: String,
     pub account_id: Option<String>,
+    pub oauth: bool,
     pub timeout: Duration,
 }
 
@@ -588,10 +590,6 @@ pub struct ProviderRunOptions {
     pub mcp_readonly_allowlist: Vec<String>,
     /// Host-owned in-process MCP servers injected directly into [`McpManager`].
     pub extra_mcp_connections: Vec<InProcessMcpServer>,
-    /// Opt-in predictive KV-cache TTL keep-alive (`None` uses default `false`).
-    pub cache_keep_alive: Option<bool>,
-    /// Maximum idle seconds covered by keep-alive pings (capped at 900).
-    pub cache_keep_alive_max_secs: Option<u64>,
     /// True when `mcp` is owned by an outer shared hub (do not `disconnect_all`
     /// the parent on session exit).
     pub shared_mcp_external: bool,
@@ -768,6 +766,24 @@ pub struct ProviderHeadlessResult {
     pub tool_process_facts: Vec<ToolProcessFact>,
     /// Final outputs of background shell jobs, keyed to the original call.
     pub tool_job_outputs: Vec<ToolJobOutputFact>,
+    /// Structured diagnostic fields populated when `stop == "provider_error"`.
+    pub error_diagnostic: Option<ProviderErrorDiagnosticJson>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ProviderErrorDiagnosticJson {
+    pub error_kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_hint: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -846,28 +862,11 @@ pub fn run_fake_headless(request: HeadlessRequest) -> HeadlessResult {
     }
 }
 
-pub fn run_provider_headless(
-    request: ProviderRequest,
-) -> Result<ProviderHeadlessResult, ProviderError> {
-    run_provider_headless_with_options(request, ProviderRunOptions::default())
-}
-
 pub fn run_provider_headless_with_options(
     request: ProviderRequest,
     options: ProviderRunOptions,
 ) -> Result<ProviderHeadlessResult, ProviderError> {
     run_provider_headless_inner(request, None, options)
-}
-
-pub fn run_provider_headless_with_session(
-    request: ProviderRequest,
-    session_path: impl AsRef<Path>,
-) -> Result<ProviderHeadlessResult, ProviderError> {
-    run_provider_headless_with_session_and_options(
-        request,
-        session_path,
-        ProviderRunOptions::default(),
-    )
 }
 
 pub fn run_provider_headless_with_session_and_options(
@@ -876,20 +875,6 @@ pub fn run_provider_headless_with_session_and_options(
     options: ProviderRunOptions,
 ) -> Result<ProviderHeadlessResult, ProviderError> {
     run_provider_headless_inner(request, Some(session_path.as_ref()), options)
-}
-
-/// Execute one explicitly requested prompt against a healthy durable v2
-/// session. This is intentionally separate from the legacy `--session` path:
-/// v1 remains the default writer and is never silently migrated.
-pub fn run_provider_headless_with_resume(
-    request: ProviderRequest,
-    session_path: impl AsRef<Path>,
-) -> Result<ProviderHeadlessResult, ProviderError> {
-    run_provider_headless_with_resume_and_options(
-        request,
-        session_path,
-        ProviderRunOptions::default(),
-    )
 }
 
 /// Resume a durable v2 session after a read-only preflight and persist a new
@@ -903,8 +888,10 @@ pub fn run_provider_headless_with_resume_and_options(
 ) -> Result<ProviderHeadlessResult, ProviderError> {
     let preflight = preflight_session(session_path.as_ref())
         .map_err(|error| resume_error(error.to_string()))?;
-    run_provider_resume_with_preflight_events(request, preflight, options, None)
-        .map(into_result_reporting_warnings)
+    let result = run_provider_resume_with_preflight_events(request, preflight, options, None)
+        .map(into_result_reporting_warnings);
+    shutdown_cli_provider_pools();
+    result
 }
 
 pub(crate) fn run_provider_headless_with_resume_preflight_and_options(
@@ -912,8 +899,10 @@ pub(crate) fn run_provider_headless_with_resume_preflight_and_options(
     preflight: SessionPreflight,
     options: ProviderRunOptions,
 ) -> Result<ProviderHeadlessResult, ProviderError> {
-    run_provider_resume_with_preflight_events(request, preflight, options, None)
-        .map(into_result_reporting_warnings)
+    let result = run_provider_resume_with_preflight_events(request, preflight, options, None)
+        .map(into_result_reporting_warnings);
+    shutdown_cli_provider_pools();
+    result
 }
 
 /// The result of a run no interface watches: its warnings go to stderr.
@@ -1183,9 +1172,15 @@ async fn run_provider_resume_with_preflight_events_inner(
         journal.clone(),
     );
     let executed = executor.execute_async().await;
-    // A run that reached no tool batch still records its checkpoint; wait for
-    // it off the executor rather than inside the terminal append.
-    settle_deferred_checkpoint(&journal).await;
+    // Plain conversational turns with no tool calls never wait on a slow
+    // background checkpoint; tool-bearing runs bound the wait to 250 ms so the
+    // TUI can never stay stuck in "Respondendo" after the reply lands.
+    let wait_for_checkpoint = executed.is_ok()
+        && executor
+            .execution
+            .as_ref()
+            .is_some_and(|execution| !execution.tool_results.is_empty());
+    settle_deferred_checkpoint(&journal, wait_for_checkpoint).await;
     let drive_result = match executed {
         Ok(response) => journal
             .lock()
@@ -1259,19 +1254,22 @@ async fn run_provider_resume_with_preflight_events_inner(
             if let Err(persist_error) = persist_commits_off_executor(&journal, commits).await {
                 if !matches!(error, ProviderError::Cancelled) {
                     return Err(resume_error(format!(
-                        "{error:?}; additionally failed to persist compaction checkpoint: {persist_error:?}"
+                        "{error}; additionally failed to persist compaction checkpoint: {persist_error}"
                     )));
                 }
             }
             Err(error)
         }
-        Err(other) => Err(resume_error(format!("{other:?}"))),
+        Err(other) => Err(resume_error(format!("{other}"))),
     }
 }
 
-/// Waits on a blocking thread for the turn checkpoint the journal still
-/// expects, then records it. A capture that failed records nothing, as before.
-async fn settle_deferred_checkpoint(journal: &std::sync::Arc<std::sync::Mutex<ManualRunJournal>>) {
+/// Waits briefly for the deferred turn checkpoint when tools ran (or takes it
+/// immediately if already ready on conversational turns), then records it.
+async fn settle_deferred_checkpoint(
+    journal: &std::sync::Arc<std::sync::Mutex<ManualRunJournal>>,
+    wait_for_checkpoint: bool,
+) {
     let pending = journal
         .lock()
         .ok()
@@ -1279,10 +1277,19 @@ async fn settle_deferred_checkpoint(journal: &std::sync::Arc<std::sync::Mutex<Ma
     let Some(pending) = pending else {
         return;
     };
-    let fact = tokio::task::spawn_blocking(move || pending.recv().ok().flatten())
+    let fact = if !wait_for_checkpoint {
+        pending.try_recv().ok().flatten()
+    } else {
+        tokio::task::spawn_blocking(move || {
+            pending
+                .recv_timeout(Duration::from_millis(250))
+                .ok()
+                .flatten()
+        })
         .await
         .ok()
-        .flatten();
+        .flatten()
+    };
     if let (Some(fact), Ok(mut guard)) = (fact, journal.lock()) {
         let _ = guard.record_fact(fact);
     }
@@ -2015,6 +2022,7 @@ fn input_required_result(request: &ProviderRequest) -> ProviderHeadlessResult {
         tool_process_facts: Vec::new(),
         tool_job_outputs: Vec::new(),
         stop_message: None,
+        error_diagnostic: None,
     }
 }
 
@@ -2052,7 +2060,7 @@ impl DurableProviderExecutor {
 impl DurableProviderExecutor {
     async fn execute_async(&mut self) -> Result<ProviderResponse, ProviderError> {
         let options = self.options.clone();
-        let mut execution = execute_provider_turn_with_local_lsp(
+        let mut execution = execute_provider_turn_with_mcp(
             self.request.clone(),
             TranscriptCapture::Durable(self.journal.clone()),
             options,
@@ -2299,21 +2307,16 @@ fn run_telemetry_terminal(
     })
 }
 
-fn provider_kind_name(provider: ProviderKind) -> &'static str {
-    match provider {
-        ProviderKind::OpenAiCompatible => "openai-compatible",
-        ProviderKind::OpenAiCodex => "openai-codex",
-        ProviderKind::Anthropic => "anthropic",
-        ProviderKind::OpenCodeGo => "opencode-go",
-        ProviderKind::OpenCodeZen => "opencode-zen",
-        ProviderKind::ClinePass => "clinepass",
-        ProviderKind::CommandCode => "command-code",
-        ProviderKind::Xai => "xai",
-        ProviderKind::OpenDesign => "open-design",
-        ProviderKind::Devin => "devin",
-        ProviderKind::AntigravityCli => "antigravity-cli",
-        ProviderKind::QoderCli => "qoder-cli",
-    }
+fn shutdown_cli_provider_pools() {
+    let _ = provider_runtime_block_on(async {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                slim_core::provider::shutdown_antigravity_cli_pool(),
+                slim_core::provider::shutdown_qoder_cli_pool_async(),
+            );
+        })
+        .await;
+    });
 }
 
 fn run_provider_headless_inner(
@@ -2321,7 +2324,10 @@ fn run_provider_headless_inner(
     session_path: Option<&Path>,
     options: ProviderRunOptions,
 ) -> Result<ProviderHeadlessResult, ProviderError> {
-    execute_provider_turn(request, session_path, options).map(into_result_reporting_warnings)
+    let result =
+        execute_provider_turn(request, session_path, options).map(into_result_reporting_warnings);
+    shutdown_cli_provider_pools();
+    result
 }
 
 pub(crate) fn execute_provider_turn(
@@ -2389,7 +2395,7 @@ pub(crate) fn execute_provider_turn(
         options.workspace_root = Some(workspace);
         return run_provider_resume_with_preflight_events(request, preflight, options, None);
     }
-    block_on_provider(execute_provider_turn_with_local_lsp(
+    block_on_provider(execute_provider_turn_with_mcp(
         request, false, options, None, None, None,
     ))
 }
@@ -2410,7 +2416,7 @@ impl From<bool> for TranscriptCapture {
     }
 }
 
-async fn execute_provider_turn_with_local_lsp(
+async fn execute_provider_turn_with_mcp(
     request: ProviderRequest,
     capture_transcript: impl Into<TranscriptCapture>,
     mut options: ProviderRunOptions,
@@ -2859,10 +2865,6 @@ pub(crate) async fn execute_provider_turn_async(
     loop_config.stable_tool_envelope = resolve_stable_tool_envelope(options.stable_tool_envelope);
     loop_config.verify_before_finish = resolve_verify_before_finish();
     runtime.set_verify_command(resolve_verify_command(options.verify_command.as_deref()));
-    loop_config.cache_keep_alive = options.cache_keep_alive.unwrap_or(false);
-    if let Some(secs) = options.cache_keep_alive_max_secs {
-        loop_config.cache_keep_alive_max_secs = secs.min(900);
-    }
     let tool_limits = ToolLoopLimits {
         max_mutating_tool_calls: loop_config.max_mutating_tool_calls,
         max_read_tool_calls: loop_config.max_read_tool_calls,
@@ -2897,6 +2899,7 @@ pub(crate) async fn execute_provider_turn_async(
         request.model,
         api_key.clone(),
         request.account_id,
+        request.oauth,
         options.codex_fast,
         options.anthropic_fast,
         reasoning_effort.as_deref(),
@@ -2935,6 +2938,7 @@ pub(crate) async fn execute_provider_turn_async(
     }
     let has_partial_output = !text.trim().is_empty();
     let mut provider_failure = None;
+    let mut error_diagnostic = None;
     let (validated_completion, stop, code, tool_results) = match loop_result {
         Ok(loop_result) => (
             derive_validated_completion(loop_result.stop, &events),
@@ -2943,13 +2947,10 @@ pub(crate) async fn execute_provider_turn_async(
             loop_result.tool_results,
         ),
         Err(error) => {
-            if matches!(
-                &error,
-                ProviderError::InvalidResponse { message }
-                if message.contains("sensitive material")
-            ) {
+            if error.diagnostic().kind == ProviderErrorKind::SensitiveMaterialBlocked {
                 return Err(error);
             }
+            error_diagnostic = Some(diagnostic_json_for_error(&error));
             let (code, stop, message) = provider_failure_details(error);
             if !has_partial_output {
                 text.clone_from(&message);
@@ -3035,6 +3036,7 @@ pub(crate) async fn execute_provider_turn_async(
             tool_process_facts,
             tool_job_outputs,
             stop_message,
+            error_diagnostic,
         },
         history: Some(history),
         turn_transcript: runtime.take_turn_transcript(),
@@ -3055,6 +3057,7 @@ async fn dispatch_bound_adapter(
     model: String,
     api_key: String,
     account_id: Option<String>,
+    oauth: bool,
     codex_fast: bool,
     anthropic_fast: bool,
     reasoning_effort: Option<&str>,
@@ -3076,7 +3079,7 @@ async fn dispatch_bound_adapter(
         endpoint,
         model,
         api_key,
-        oauth: provider == ProviderKind::Anthropic && account_id.is_some(),
+        oauth,
         account_id,
         max_output_tokens,
         effort: reasoning_effort.map(str::to_owned),
@@ -3144,7 +3147,6 @@ fn build_aux_runtime_and_loop(
     cancellation: Option<CancellationToken>,
     context_window_tokens: u64,
     max_output_tokens: u32,
-    cache_keep_alive: bool,
 ) -> Result<(Runtime, AgentLoopConfig), ProviderError> {
     let artifact_root = options
         .artifact_root
@@ -3192,7 +3194,7 @@ fn build_aux_runtime_and_loop(
             h.policy().reserve_tokens
         });
     let output_limit_is_explicit = max_output_tokens_is_explicit(options.max_output_tokens);
-    let mut loop_config = AgentLoopConfig {
+    let loop_config = AgentLoopConfig {
         context_window_tokens,
         context_reserve_tokens: context_reserve_tokens(
             request.kind,
@@ -3208,12 +3210,8 @@ fn build_aux_runtime_and_loop(
         max_result_bytes: resolve_max_result_bytes(options.max_result_bytes)?,
         adaptive_reasoning: resolve_adaptive_reasoning(options.adaptive_reasoning),
         stable_tool_envelope: resolve_stable_tool_envelope(options.stable_tool_envelope),
-        cache_keep_alive,
         ..AgentLoopConfig::default()
     };
-    if let Some(secs) = options.cache_keep_alive_max_secs {
-        loop_config.cache_keep_alive_max_secs = secs.min(900);
-    }
     Ok((runtime, loop_config))
 }
 
@@ -3237,7 +3235,6 @@ pub(crate) async fn execute_speculative_compaction(
         Some(cancellation),
         context_window_tokens,
         max_output_tokens,
-        options.cache_keep_alive.unwrap_or(false),
     )?;
     let timeouts = ProviderTimeouts::production(request.timeout);
     let mut speculative_out = None;
@@ -3248,6 +3245,7 @@ pub(crate) async fn execute_speculative_compaction(
         request.model,
         request.api_key,
         request.account_id,
+        request.oauth,
         options.codex_fast,
         options.anthropic_fast,
         options.reasoning_effort.as_deref(),
@@ -3287,7 +3285,6 @@ pub(crate) async fn run_keep_alive_ping_with_options(
         None,
         context_window_tokens,
         max_output_tokens,
-        true,
     )?;
     let timeouts = ProviderTimeouts::production(request.timeout);
     let mut speculative_out = None;
@@ -3298,6 +3295,7 @@ pub(crate) async fn run_keep_alive_ping_with_options(
         request.model,
         request.api_key,
         request.account_id,
+        request.oauth,
         options.codex_fast,
         options.anthropic_fast,
         options.reasoning_effort.as_deref(),
@@ -3937,6 +3935,20 @@ struct ProviderJsonlResult<'a> {
     tool_process_facts: &'a [ToolProcessFact],
     #[serde(skip_serializing_if = "slice_is_empty")]
     tool_job_outputs: &'a [ToolJobOutputFact],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_kind: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retryable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_hint: Option<&'a str>,
 }
 
 fn slice_is_empty<T>(slice: &[T]) -> bool {
@@ -4084,8 +4096,89 @@ pub fn render_provider_jsonl(result: &ProviderHeadlessResult) -> Result<String, 
         validation_source: result.validation_source.as_deref(),
         tool_process_facts: &result.tool_process_facts,
         tool_job_outputs: &result.tool_job_outputs,
+        error_kind: result.error_diagnostic.as_ref().map(|d| d.error_kind),
+        http_status: result.error_diagnostic.as_ref().and_then(|d| d.http_status),
+        provider_code: result
+            .error_diagnostic
+            .as_ref()
+            .and_then(|d| d.provider_code.as_deref()),
+        request_id: result
+            .error_diagnostic
+            .as_ref()
+            .and_then(|d| d.request_id.as_deref()),
+        retryable: result.error_diagnostic.as_ref().map(|d| d.retryable),
+        retry_after_ms: result
+            .error_diagnostic
+            .as_ref()
+            .and_then(|d| d.retry_after_ms),
+        user_hint: result
+            .error_diagnostic
+            .as_ref()
+            .and_then(|d| d.user_hint.as_deref()),
     })?;
     Ok(format!("{line}\n"))
+}
+
+#[derive(Serialize)]
+struct CliErrorJsonl<'a> {
+    version: u8,
+    kind: &'static str,
+    stop: &'a str,
+    stop_message: String,
+    error_kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<&'a str>,
+    retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_hint: Option<&'a str>,
+}
+
+pub(crate) fn render_cli_error_jsonl(
+    code: ExitCode,
+    message: &str,
+    diagnostic: Option<&ProviderErrorDiagnostic>,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> String {
+    let stop = match code {
+        ExitCode::Cancelled => "cancelled",
+        ExitCode::Auth => "auth_error",
+        ExitCode::InputRequired => "input_required",
+        ExitCode::Provider => "provider_error",
+        _ => "config_error",
+    };
+    let error_kind = diagnostic.map_or(stop, |d| provider_error_kind_name(d.kind));
+    let retry_after_ms = diagnostic
+        .and_then(|d| d.retry_after)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64);
+    let payload = CliErrorJsonl {
+        version: 2,
+        kind: "error",
+        stop,
+        stop_message: crate::redact(message.trim_end()),
+        error_kind,
+        http_status: diagnostic.and_then(|d| d.status),
+        provider_code: diagnostic.and_then(|d| d.code.as_deref()),
+        request_id: diagnostic.and_then(|d| d.request_id.as_deref()),
+        retryable: diagnostic.is_some_and(|d| d.retryable),
+        retry_after_ms,
+        provider: provider.or_else(|| diagnostic.and_then(|d| d.provider.as_deref())),
+        model: model.or_else(|| diagnostic.and_then(|d| d.model.as_deref())),
+        user_hint: diagnostic.and_then(|d| d.user_hint),
+    };
+    serde_json::to_string(&payload)
+        .map(|line| format!("{line}\n"))
+        .unwrap_or_else(|_| "{\"version\":2,\"kind\":\"error\",\"stop\":\"config_error\",\"stop_message\":\"error serialization failed\",\"error_kind\":\"internal\",\"retryable\":false}\n".into())
 }
 
 pub fn load_local_images(paths: &[String]) -> Result<Vec<ProviderContentBlock>, String> {
@@ -4136,12 +4229,8 @@ fn load_local_image(path: &Path) -> Result<ProviderContentBlock, String> {
     }
     Ok(ProviderContentBlock::image(
         media_type,
-        encode_base64(&bytes),
+        base64::engine::general_purpose::STANDARD.encode(&bytes),
     ))
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 fn resolve_context_window_tokens(explicit: Option<u64>) -> Result<u64, ProviderError> {
@@ -4245,9 +4334,11 @@ pub(crate) fn known_model_context_window(
             .and_then(|c| c.load_or_fallback().find(model).map(|m| m.context_window))
             .or_else(|| slim_core::provider::qoder_model(model).map(|m| m.context_window))
             .or(Some(200_000)),
-        ProviderKind::Anthropic => command_code_model(model)
-            .map(|model| model.context_window)
-            .or_else(|| claude_context_window(model)),
+        ProviderKind::GoogleVertex => slim_core::provider::vertex_model(model)
+            .map(|m| m.context_window)
+            .or(Some(1_048_576)),
+        ProviderKind::Anthropic => claude_context_window(model)
+            .or_else(|| command_code_model(model).map(|model| model.context_window)),
         ProviderKind::OpenAiCompatible | ProviderKind::OpenCodeGo | ProviderKind::OpenCodeZen => {
             None
         }
@@ -4395,6 +4486,9 @@ fn known_model_max_output_tokens(kind: ProviderKind, model: &str) -> Option<u32>
             })
             .or_else(|| slim_core::provider::qoder_model(model).map(|m| m.max_output_tokens))
             .or(Some(64_000)),
+        ProviderKind::GoogleVertex => slim_core::provider::vertex_model(model)
+            .map(|m| m.max_output_tokens)
+            .or(Some(65_536)),
         // Claude's documented limits; a Command Code model that is not Claude
         // keeps the default.
         ProviderKind::Anthropic | ProviderKind::CommandCode => claude_max_output_tokens(model),
@@ -4847,43 +4941,170 @@ fn exit_code_for_stop(stop: AgentLoopStop) -> ExitCode {
     }
 }
 
-fn provider_failure_details(error: ProviderError) -> (ExitCode, &'static str, String) {
-    match error {
-        ProviderError::Cancelled => (
-            ExitCode::Cancelled,
-            "cancelled",
-            "provider request cancelled".into(),
-        ),
-        ProviderError::Transport { message, .. } => (
-            ExitCode::Provider,
-            "provider_error",
-            format!("provider transport failed: {}", crate::redact(&message)),
-        ),
-        ProviderError::MalformedToolCall => (
-            ExitCode::Provider,
-            "provider_error",
-            "provider returned a malformed tool call".into(),
-        ),
+pub(crate) fn provider_error_kind_name(kind: ProviderErrorKind) -> &'static str {
+    match kind {
+        ProviderErrorKind::Auth => "auth",
+        ProviderErrorKind::Permission => "permission",
+        ProviderErrorKind::QuotaExhausted => "quota_exhausted",
+        ProviderErrorKind::RateLimit => "rate_limit",
+        ProviderErrorKind::Overloaded => "overloaded",
+        ProviderErrorKind::ContextOverflow => "context_overflow",
+        ProviderErrorKind::OutputLimitRejected => "output_limit_rejected",
+        ProviderErrorKind::BadRequest => "bad_request",
+        ProviderErrorKind::ModelNotFound => "model_not_found",
+        ProviderErrorKind::Timeout => "timeout",
+        ProviderErrorKind::Network => "network",
+        ProviderErrorKind::StreamTruncated => "stream_truncated",
+        ProviderErrorKind::EmptyResponse => "empty_response",
+        ProviderErrorKind::MalformedToolCall => "malformed_tool_call",
+        ProviderErrorKind::ProtocolInvalid => "protocol_invalid",
+        ProviderErrorKind::SensitiveMaterialBlocked => "sensitive_material_blocked",
+        ProviderErrorKind::Cancelled => "cancelled",
+        ProviderErrorKind::Internal => "internal",
+        ProviderErrorKind::Unknown => "unknown",
+    }
+}
+
+fn diagnostic_json_for_error(error: &ProviderError) -> ProviderErrorDiagnosticJson {
+    let diag = error.diagnostic();
+    ProviderErrorDiagnosticJson {
+        error_kind: provider_error_kind_name(diag.kind),
+        http_status: diag.status,
+        provider_code: diag.code.map(|v| crate::redact(&v)),
+        request_id: diag.request_id.map(|v| crate::redact(&v)),
+        retryable: diag.retryable,
+        retry_after_ms: diag
+            .retry_after
+            .map(|d| d.as_millis().min(u64::MAX as u128) as u64),
+        user_hint: diag.user_hint.map(str::to_owned),
+    }
+}
+
+fn format_diagnostic_suffix(diag: &ProviderErrorDiagnostic) -> String {
+    let mut parts = Vec::new();
+    if let Some(status) = diag.status {
+        parts.push(format!("status={status}"));
+    }
+    if let Some(code) = diag.code.as_deref() {
+        let code = crate::redact(code);
+        if !code.is_empty() {
+            parts.push(format!("code={code}"));
+        }
+    }
+    if let Some(request_id) = diag.request_id.as_deref() {
+        let request_id = crate::redact(request_id);
+        if !request_id.is_empty() {
+            parts.push(format!("request_id={request_id}"));
+        }
+    }
+    if let Some(retry_after) = diag.retry_after {
+        let ms = retry_after.as_millis().min(u64::MAX as u128) as u64;
+        parts.push(format!("retry_after_ms={ms}"));
+    }
+    if let Some(provider) = diag.provider.as_deref() {
+        let provider = crate::redact(provider);
+        if !provider.is_empty() {
+            parts.push(format!("provider={provider}"));
+        }
+    }
+    if let Some(model) = diag.model.as_deref() {
+        let model = crate::redact(model);
+        if !model.is_empty() {
+            parts.push(format!("model={model}"));
+        }
+    }
+    let mut suffix = String::new();
+    if !parts.is_empty() {
+        suffix.push_str(" [");
+        suffix.push_str(&parts.join(" "));
+        suffix.push(']');
+    }
+    if let Some(hint) = diag.user_hint {
+        suffix.push_str(" Hint: ");
+        suffix.push_str(hint);
+    }
+    suffix
+}
+
+pub(crate) fn provider_error_details(
+    error: &ProviderError,
+    with_error_prefix: bool,
+) -> (ExitCode, &'static str, String) {
+    let diag = error.diagnostic();
+    let exit_code = match diag.kind {
+        ProviderErrorKind::Auth | ProviderErrorKind::Permission => ExitCode::Auth,
+        ProviderErrorKind::Internal | ProviderErrorKind::SensitiveMaterialBlocked => {
+            ExitCode::Internal
+        }
+        ProviderErrorKind::Cancelled => ExitCode::Cancelled,
+        _ => ExitCode::Provider,
+    };
+    let stop = if diag.kind == ProviderErrorKind::Cancelled {
+        "cancelled"
+    } else {
+        "provider_error"
+    };
+    let base = match error {
+        ProviderError::Cancelled => "provider request cancelled".into(),
+        ProviderError::Transport { message, .. } => {
+            format!("provider transport failed: {}", crate::redact(message))
+        }
+        ProviderError::MalformedToolCall => "provider returned a malformed tool call".into(),
         ProviderError::TransientRemote { message }
         | ProviderError::Remote { message }
         | ProviderError::Api { message, .. }
         | ProviderError::Http { message, .. }
-        | ProviderError::InvalidResponse { message } => (
-            ExitCode::Provider,
-            "provider_error",
-            format!("provider error: {}", crate::redact(&message)),
-        ),
+        | ProviderError::InvalidResponse { message } => {
+            let redacted = crate::redact(message);
+            if with_error_prefix {
+                format!("provider error: {redacted}")
+            } else {
+                redacted
+            }
+        }
+    };
+    let suffix = if matches!(error, ProviderError::Cancelled) {
+        String::new()
+    } else {
+        format_diagnostic_suffix(&diag)
+    };
+    (exit_code, stop, format!("{base}{suffix}"))
+}
+
+fn provider_failure_details(error: ProviderError) -> (ExitCode, &'static str, String) {
+    provider_error_details(&error, true)
+}
+
+fn collect_secret_variants(secret: &str) -> Vec<String> {
+    let mut secrets = Vec::new();
+    if !secret.is_empty() {
+        secrets.push(secret.to_owned());
+        // AntigravityCli passes a serialized JSON AgyCredential blob as `api_key`.
+        if let Ok(agy) = serde_json::from_str::<slim_core::provider::AgyCredential>(secret) {
+            if !agy.access.is_empty() {
+                secrets.push(agy.access);
+            }
+            if !agy.refresh.is_empty() {
+                secrets.push(agy.refresh);
+            }
+        }
     }
+    secrets
+}
+
+fn redact_with_secrets(value: String, secrets: &[String]) -> String {
+    let mut out = value;
+    for secret in secrets {
+        out = out.replace(secret, "[REDACTED]");
+    }
+    crate::redact(&out)
 }
 
 fn redact_provider_error(error: ProviderError, secret: &str) -> ProviderError {
-    let redact = |message: String| {
-        if secret.is_empty() {
-            message
-        } else {
-            message.replace(secret, "[REDACTED]")
-        }
-    };
+    // Note: `slim_core::provider::redact_provider_error_values` is `pub(crate)`,
+    // so CLI scrubs all metadata fields, inner AgyCredential tokens, and patterns here.
+    let secrets = collect_secret_variants(secret);
+    let redact = |value: String| redact_with_secrets(value, &secrets);
     match error {
         ProviderError::Api {
             mut metadata,
@@ -4893,13 +5114,16 @@ fn redact_provider_error(error: ProviderError, secret: &str) -> ProviderError {
                 &mut metadata.code,
                 &mut metadata.error_type,
                 &mut metadata.detail_code,
+                &mut metadata.request_id,
+                &mut metadata.param,
+                &mut metadata.error_source,
+                &mut metadata.provider,
+                &mut metadata.model,
             ]
             .into_iter()
             .flatten()
             {
-                if !secret.is_empty() {
-                    *value = value.replace(secret, "[REDACTED]");
-                }
+                *value = redact_with_secrets(std::mem::take(value), &secrets);
             }
             ProviderError::Api {
                 metadata,
@@ -4958,6 +5182,178 @@ fn resolve_pricing() -> Option<UsagePricing> {
         cache_write_micros_per_million,
         cache_read_micros_per_million,
     })
+}
+
+#[cfg(test)]
+mod batch_d_tests {
+    use super::*;
+
+    #[test]
+    fn provider_error_details_maps_exit_codes_and_preserves_metadata() {
+        let auth_401 = ProviderError::Http {
+            status: 401,
+            retry_after: None,
+            message: "unauthorized".into(),
+        };
+        let (code, stop, msg) = provider_error_details(&auth_401, true);
+        assert_eq!(code, ExitCode::Auth);
+        assert_eq!(stop, "provider_error");
+        assert!(msg.contains("status=401"), "got: {msg}");
+
+        let auth_403 = ProviderError::Http {
+            status: 403,
+            retry_after: None,
+            message: "forbidden".into(),
+        };
+        assert_eq!(provider_error_details(&auth_403, false).0, ExitCode::Auth);
+
+        let local_err = ProviderError::InvalidResponse {
+            message: "request blocked because it contains sensitive material".into(),
+        };
+        assert_eq!(
+            provider_error_details(&local_err, false).0,
+            ExitCode::Internal
+        );
+
+        let api_err = ProviderError::Api {
+            metadata: Box::new(slim_core::provider::ProviderErrorMetadata {
+                status: Some(429),
+                code: Some("rate_limit_exceeded".into()),
+                request_id: Some("req_abc123".into()),
+                retry_after: Some(Duration::from_millis(2500)),
+                provider: Some("anthropic".into()),
+                model: Some("claude-sonnet-4-6".into()),
+                ..Default::default()
+            }),
+            message: "too many requests".into(),
+        };
+        let (code, _, msg) = provider_error_details(&api_err, true);
+        assert_eq!(code, ExitCode::Provider);
+        assert!(msg.contains("status=429"), "got: {msg}");
+        assert!(msg.contains("code=rate_limit_exceeded"), "got: {msg}");
+        assert!(msg.contains("request_id=req_abc123"), "got: {msg}");
+        assert!(msg.contains("retry_after_ms=2500"), "got: {msg}");
+        assert!(msg.contains("provider=anthropic"), "got: {msg}");
+        assert!(msg.contains("model=claude-sonnet-4-6"), "got: {msg}");
+    }
+
+    #[test]
+    fn redact_provider_error_scrubs_inner_antigravity_tokens() {
+        let blob = serde_json::to_string(&slim_core::provider::AgyCredential {
+            access: "agy-access-secret-999".into(),
+            refresh: "agy-refresh-secret-888".into(),
+            expires_ms: 1_900_000_000_000,
+            email: Some("dev@example.com".into()),
+            account_id: Some("acct-1".into()),
+        })
+        .expect("serialize agy cred");
+        let err = ProviderError::Api {
+            metadata: Box::new(slim_core::provider::ProviderErrorMetadata {
+                request_id: Some("id-agy-access-secret-999".into()),
+                error_source: Some("src-agy-refresh-secret-888".into()),
+                ..Default::default()
+            }),
+            message: "failed with agy-access-secret-999 and agy-refresh-secret-888".into(),
+        };
+        let redacted = redact_provider_error(err, &blob);
+        match redacted {
+            ProviderError::Api { metadata, message } => {
+                assert!(!message.contains("agy-access-secret-999"));
+                assert!(!message.contains("agy-refresh-secret-888"));
+                assert!(!metadata
+                    .request_id
+                    .unwrap_or_default()
+                    .contains("agy-access-secret-999"));
+                assert!(!metadata
+                    .error_source
+                    .unwrap_or_default()
+                    .contains("agy-refresh-secret-888"));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn known_model_context_window_prefers_claude_metadata_for_anthropic() {
+        assert_eq!(
+            known_model_context_window(ProviderKind::Anthropic, "claude-sonnet-4-6", None),
+            claude_context_window("claude-sonnet-4-6")
+        );
+        assert_eq!(
+            known_model_context_window(ProviderKind::Anthropic, "claude-sonnet-4-6", None),
+            Some(1_000_000)
+        );
+    }
+
+    #[test]
+    fn cli_error_jsonl_emits_structured_fields() {
+        let diag = ProviderError::Api {
+            metadata: Box::new(slim_core::provider::ProviderErrorMetadata {
+                status: Some(429),
+                code: Some("rate_limit_error".into()),
+                request_id: Some("req_42".into()),
+                retry_after: Some(Duration::from_secs(3)),
+                provider: Some("anthropic".into()),
+                model: Some("claude-sonnet-4-6".into()),
+                ..Default::default()
+            }),
+            message: "rate limited".into(),
+        }
+        .diagnostic();
+        let line = render_cli_error_jsonl(
+            ExitCode::Provider,
+            "rate limited",
+            Some(&diag),
+            Some("anthropic"),
+            Some("claude-sonnet-4-6"),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(line.trim()).expect("valid jsonl");
+        assert_eq!(parsed["kind"], "error");
+        assert_eq!(parsed["error_kind"], "rate_limit");
+        assert_eq!(parsed["http_status"], 429);
+        assert_eq!(parsed["provider_code"], "rate_limit_error");
+        assert_eq!(parsed["request_id"], "req_42");
+        assert_eq!(parsed["retry_after_ms"], 3000);
+        assert_eq!(parsed["provider"], "anthropic");
+        assert_eq!(parsed["model"], "claude-sonnet-4-6");
+    }
+
+    #[test]
+    fn settle_deferred_checkpoint_returns_immediately_when_not_waiting() {
+        let dir = std::env::temp_dir().join(format!(
+            "slim-settle-cp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("sess.jsonl");
+        let header = slim_core::session::DurableSessionHeader::new(
+            "s-settle",
+            "1",
+            dir.to_string_lossy(),
+            None,
+            None,
+        );
+        let repo = JsonlRepo::create(&path, header).expect("create repo");
+        let spec = ManualRunSpec::new("op-1", "att-1", "in-1", "out-1", "Oi", 0);
+        let mut journal = ManualRunJournal::start(repo, spec).expect("start journal");
+        let (_tx, rx) = std::sync::mpsc::channel();
+        journal.defer_fact(rx);
+        let journal = std::sync::Arc::new(std::sync::Mutex::new(journal));
+
+        let started = std::time::Instant::now();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(settle_deferred_checkpoint(&journal, false));
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 

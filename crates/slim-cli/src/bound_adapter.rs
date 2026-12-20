@@ -10,10 +10,11 @@ use reqwest::Client;
 use serde_json::Value;
 use slim_core::provider::{
     AnthropicAdapter, AntigravityCliAdapter, ClinePassAdapter, CommandCodeAdapter,
-    ConnectFrameParser, DevinAdapter, HttpRequest, OpenAiCodexAdapter, OpenAiCompatibleAdapter,
-    OpenCodeGoAdapter, OpenCodeZenAdapter, OpenDesignAdapter, PreparedProviderRequest,
-    ProviderAdapter, ProviderCapabilities, ProviderConfig, ProviderError, ProviderEvent,
-    ProviderKind, ProviderMessage, QoderCliAdapter, StreamWire, ThinkingDisplay, XaiAdapter,
+    ConnectFrameParser, DevinAdapter, GoogleVertexAdapter, HttpRequest, OpenAiCodexAdapter,
+    OpenAiCompatibleAdapter, OpenCodeGoAdapter, OpenCodeZenAdapter, OpenDesignAdapter,
+    PreparedProviderRequest, ProviderAdapter, ProviderCapabilities, ProviderConfig, ProviderError,
+    ProviderEvent, ProviderKind, ProviderMessage, QoderCliAdapter, StreamWire, ThinkingDisplay,
+    XaiAdapter,
 };
 use slim_core::ReasoningClassification;
 
@@ -50,6 +51,7 @@ pub(crate) enum BoundProviderAdapter {
     Devin(Box<DevinAdapter>),
     AntigravityCli(Box<AntigravityCliAdapter>),
     QoderCli(Box<QoderCliAdapter>),
+    GoogleVertex(Box<GoogleVertexAdapter>),
 }
 
 macro_rules! delegate_adapter {
@@ -67,6 +69,7 @@ macro_rules! delegate_adapter {
             Self::Devin($adapter) => $body,
             Self::AntigravityCli($adapter) => $body,
             Self::QoderCli($adapter) => $body,
+            Self::GoogleVertex($adapter) => $body,
         }
     };
 }
@@ -86,6 +89,7 @@ macro_rules! map_adapter {
             Self::Devin($adapter) => Self::Devin(Box::new($body)),
             Self::AntigravityCli($adapter) => Self::AntigravityCli(Box::new($body)),
             Self::QoderCli($adapter) => Self::QoderCli(Box::new($body)),
+            Self::GoogleVertex($adapter) => Self::GoogleVertex(Box::new($body)),
         }
     };
 }
@@ -105,6 +109,7 @@ macro_rules! map_adapter_opt {
             Self::Devin($adapter) => ($body).map(|v| Self::Devin(Box::new(v))),
             Self::AntigravityCli($adapter) => ($body).map(|v| Self::AntigravityCli(Box::new(v))),
             Self::QoderCli($adapter) => ($body).map(|v| Self::QoderCli(Box::new(v))),
+            Self::GoogleVertex($adapter) => ($body).map(|v| Self::GoogleVertex(Box::new(v))),
         }
     };
 }
@@ -199,6 +204,8 @@ impl BoundProviderAdapter {
                     spec.thinking_display,
                 );
                 let a = AnthropicAdapter::new(cfg)?.with_fast_mode(spec.anthropic_fast);
+                // AnthropicAdapter does not expose `with_session_id`; `spec.provider_session_id`
+                // is intentionally unused on this provider route.
                 Ok(Self::Anthropic(Box::new(a)))
             }
             ProviderKind::OpenCodeGo => finish_gateway!(
@@ -295,6 +302,15 @@ impl BoundProviderAdapter {
                     a = a.with_session_id(&id);
                 }
                 Ok(Self::QoderCli(Box::new(a)))
+            }
+            ProviderKind::GoogleVertex => {
+                let mut a =
+                    GoogleVertexAdapter::new(&spec.endpoint, &spec.model, &spec.api_key, effort)?
+                        .with_max_output_tokens(spec.max_output_tokens);
+                if let Some(sys) = spec.system_prompt {
+                    a = a.with_system_prompt(sys);
+                }
+                Ok(Self::GoogleVertex(Box::new(a)))
             }
         }
     }
