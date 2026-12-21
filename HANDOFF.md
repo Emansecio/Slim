@@ -59,3 +59,56 @@ Resultado medido nos arquivos alterados: −197 linhas líquidas
 - `crates/slim-core/src/provider/open_design.rs`
 - `crates/slim-core/src/provider.rs` (`ProviderError::invalid`, `hash_message_identity`)
 - `crates/slim-core/src/provider/codex.rs`
+
+---
+
+# HANDOFF — provider nativo `gemini-web2api` (2026-12-21)
+
+## Objetivo
+
+Integrar o serviço local Gemini-Web2API (`127.0.0.1:8007`, cota do Gemini Web)
+como provedor nativo do Slim, com o mesmo identificador usado no Pi e no OpenCode.
+
+## Estado atual
+
+- Novo `ProviderKind::GeminiWeb2Api` (`gemini-web2api`) sobre o
+  `HostedChatAdapter` compartilhado: `crates/slim-core/src/provider/gemini_web2api.rs`.
+- Modelos embutidos de chat: `gemini-auto` (padrão), `gemini-default`,
+  `gemini-carbon`, `gemini-neon`, `gemini-helium` — contexto 1.048.576,
+  saída 65.536, reasoning `low|medium|high`. Catálogo de `GET /v1/models`
+  filtra não-chat (imagem/vídeo/música/GIF/task/deep-research).
+- Registry/headless/bound adapter/fast client/auth/`provider_compatible_model`
+  ligados nos dois crates. Credencial: `SLIM_API_KEY` > `GEMINI_WEB2API_KEY` >
+  slot `gemini-web2api` em `~/.slim/auth.json` (gravado nesta máquina).
+- Binário publicado com `./refresh-slim.sh --keep` em `~/.local/bin/slim`.
+- Não ligado ainda: entrada de `/login` e grupo no picker `/models` da TUI.
+  O startup da TUI aceita `--provider`/`SLIM_PROVIDER`/`active_provider`.
+
+## Checks executados
+
+- `cargo check -p slim-core` e `cargo check -p slim-cli` → limpos
+  (2 warnings pré-existentes de dead code no registry).
+- `cargo test -p slim-core --test providers gemini_web2api` → 5 passam
+  (novo `tests/providers/gemini_web2api_provider.rs`).
+- `cargo test -p slim-cli --lib provider_registry` → 1 passa.
+- Runtime real: `slim --headless --provider gemini-web2api --model gemini-auto`
+  respondeu `OK` só com a chave do `auth.json`; tool `read` executou e retornou
+  o conteúdo num workspace mínimo. No checkout grande do Slim, o modelo web
+  alucinou `Path not found` sem chamar a ferramenta (1 turno, 0 tool calls) —
+  limitação do bridge por prompt do upstream, não do adapter.
+
+## Próximo passo
+
+1. Ligar `LoginProvider::GeminiWeb2Api` no `slim-tui` (login, grupo `/models`,
+   `/model <id>` textual, catálogo via `fetch_gemini_web2api_catalog`) e
+   rodar `visual_snapshots` se o menu de login mudar.
+2. Sem commit/push (não autorizado).
+
+## Caminhos
+
+- `crates/slim-core/src/provider/gemini_web2api.rs`
+- `crates/slim-core/tests/providers/gemini_web2api_provider.rs`
+- `crates/slim-core/src/provider.rs`, `crates/slim-cli/src/provider_registry.rs`
+- `crates/slim-cli/src/bound_adapter.rs`, `headless.rs`, `fast_client.rs`,
+  `auth.rs`, `lib.rs`, `cli.rs`
+- `docs/reference/CLI-AND-RUNTIME.md` (seção "Gemini Web2API (local)")
