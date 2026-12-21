@@ -219,9 +219,9 @@ fn sol_preserves_reasoning_and_tools_in_normal_and_fast_requests() {
             assert_eq!(body.get("service_tier"), fast.then_some(&json!("priority")));
             assert_eq!(body["store"], false);
             assert_eq!(body["tools"][0]["name"], "read");
-            assert_eq!(body["input"][2]["arguments"], r#"{"path":"file.txt"}"#);
-            assert_eq!(body["input"][3]["call_id"], "read-1");
-            assert_eq!(body["input"][3]["output"], "1: evidence");
+            assert_eq!(body["input"][1]["arguments"], r#"{"path":"file.txt"}"#);
+            assert_eq!(body["input"][2]["call_id"], "read-1");
+            assert_eq!(body["input"][2]["output"], "1: evidence");
             assert!(body.get("temperature").is_none());
             assert!(body.get("top_p").is_none());
         }
@@ -1736,9 +1736,17 @@ fn anthropic_request_marks_the_system_prompt_not_the_tools_with_cache_control() 
     let capabilities = anthropic.capabilities();
     assert!(capabilities.supports_top_level_cache_control);
     assert!(capabilities.supports_explicit_cache_breakpoints);
-    assert!(capabilities.supports_cache_ttl);
+    // Custom/proxy Anthropic endpoints do not advertise cache TTL support.
+    assert!(!capabilities.supports_cache_ttl);
     assert!(capabilities.reports_cache_read_tokens);
     assert!(capabilities.reports_cache_write_tokens);
+    let official = AnthropicAdapter::new(ProviderConfig::anthropic(
+        "https://api.anthropic.com/v1/messages",
+        "claude-test",
+        "secret-b",
+    ))
+    .expect("official adapter");
+    assert!(official.capabilities().supports_cache_ttl);
     let body: serde_json::Value = serde_json::from_str(
         &anthropic
             .build_messages_request_with_tools(
