@@ -1350,6 +1350,33 @@ sobrescritas.
 optando pela rotação zero-data-retention documentada — upstreams sem
 capacidade ZDR respondem 422 em vez de degradar para retenção.
 
+## Gemini Web2API (local)
+
+O provider nativo `gemini-web2api` usa um serviço local
+[Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API), que converte a
+sessão/cota do Gemini Web em API compatível com OpenAI. O endpoint padrão é
+`http://127.0.0.1:8007/v1/chat/completions`. O mesmo identificador
+`gemini-web2api` é usado nas configs locais do Pi e do OpenCode.
+
+```bash
+slim --headless --provider gemini-web2api --model gemini-auto --prompt "hello"
+```
+
+Modelos de chat embutidos: `gemini-auto` (padrão), `gemini-default`,
+`gemini-carbon`, `gemini-neon` e `gemini-helium`, com contexto de 1.048.576
+tokens, saída de 65.536 e `--effort low|medium|high`. O parser de catálogo
+`GET /v1/models` descarta os modelos não-chat do mesmo endpoint (imagem,
+vídeo, música, GIF, task e deep-research). IDs de chat futuros são aceitos
+pelo adapter, mas só os embutidos têm janela conhecida no headless; para os
+demais, defina `SLIM_CONTEXT_WINDOW_TOKENS`.
+
+Credencial: `SLIM_API_KEY` > `GEMINI_WEB2API_KEY` > chave salva no slot
+`gemini-web2api` de `~/.slim/auth.json`. Aliases: `geminiweb2api`,
+`gemini_web2api`, `web2api`, `gemini-web`. Nunca coloque a chave em
+`slim.toml`. A entrada de `/login` e o grupo no picker `/models` da TUI ainda
+não foram ligados; o startup da TUI aceita o provider por `--provider`,
+`SLIM_PROVIDER` ou `active_provider` salvo.
+
 ## Open Design
 
 O provider nativo `open-design` usa o gateway Open Design Cloud no formato
