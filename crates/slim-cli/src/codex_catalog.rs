@@ -251,16 +251,14 @@ fn read_cache_inner(
     path: &Path,
     scope: Option<&str>,
 ) -> Result<Option<(Vec<CodexCatalogEntry>, Option<SystemTime>)>, CodexCatalogError> {
-    let (bytes, _) = match catalog::read_bounded(path, MAX_CATALOG_BYTES) {
+    let (bytes, stamp) = match catalog::read_bounded(path, MAX_CATALOG_BYTES) {
         Ok(ok) => ok,
         Err(DiskError::Missing) => return Ok(None),
         Err(DiskError::Unsafe) => return Err(CodexCatalogError::UnsafeCache),
         Err(DiskError::Oversized) => return Err(CodexCatalogError::Oversized),
         Err(DiskError::Io) => return Err(CodexCatalogError::CacheIo),
     };
-    let modified = std::fs::symlink_metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok());
+    let modified = stamp.map(catalog::FileStamp::modified);
     #[derive(serde::Deserialize)]
     struct CodexCacheFile {
         version: u64,
@@ -322,7 +320,8 @@ pub async fn fetch_codex_catalog(
     remember_slugs(&entries);
     let write_path = cache_path.to_path_buf();
     let write_entries = entries.clone();
-    let write_key = catalog_key(endpoint, account_id);
+    let key = catalog_key(endpoint, account_id);
+    let write_key = key.clone();
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let _ = handle
             .spawn_blocking(move || write_cache(&write_path, &write_entries, &write_key))
@@ -333,7 +332,7 @@ pub async fn fetch_codex_catalog(
     if let Ok(mut guard) = MEMORY_CACHE.lock() {
         *guard = Some(MemoryCache {
             cache_path: cache_path.to_path_buf(),
-            key: catalog_key(endpoint, account_id),
+            key,
             expires_at: Instant::now() + CACHE_TTL,
             entries: entries.clone(),
         });

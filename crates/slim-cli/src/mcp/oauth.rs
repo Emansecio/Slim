@@ -84,14 +84,6 @@ pub(crate) struct FileOAuthStore {
 }
 
 impl FileOAuthStore {
-    #[cfg(test)]
-    pub(crate) fn at(path: impl Into<PathBuf>, name: &str, url: &str) -> Self {
-        Self {
-            path: Ok(path.into()),
-            key: store_key(name, url),
-        }
-    }
-
     /// The store at the default location. A location that cannot be resolved
     /// makes every operation fail with that reason.
     pub(crate) fn for_server(name: &str, url: &str) -> Self {

@@ -40,5 +40,4 @@ name = "slim"
 path = "src/main.rs"
 
 [dev-dependencies]
-crossterm = "0.28"
 proptest = { workspace = true }

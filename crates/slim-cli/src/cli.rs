@@ -491,38 +491,26 @@ where
             }
         };
         let provider_key = crate::provider_registry::canonical_key_for_kind(kind);
+        let fail_provider = |code: ExitCode, message: &str| {
+            failure_for_format(format, code, message, None, Some(provider_key), None)
+        };
         let default_endpoint = default_provider_endpoint(kind);
         if codex_fast.is_some() && kind != ProviderKind::OpenAiCodex {
-            return failure_for_format(
-                format,
+            return fail_provider(
                 ExitCode::InputRequired,
                 "--fast/--normal require the openai-codex provider\n",
-                None,
-                Some(provider_key),
-                None,
             );
         }
         if anthropic_fast && kind != ProviderKind::Anthropic {
-            return failure_for_format(
-                format,
+            return fail_provider(
                 ExitCode::InputRequired,
                 "--anthropic-fast requires the anthropic provider\n",
-                None,
-                Some(provider_key),
-                None,
             );
         }
         let layered_config = match crate::config::load_layered() {
             Ok(config) => config,
             Err(error) => {
-                return failure_for_format(
-                    format,
-                    ExitCode::Internal,
-                    &format!("config error: {error}\n"),
-                    None,
-                    Some(provider_key),
-                    None,
-                )
+                return fail_provider(ExitCode::Internal, &format!("config error: {error}\n"));
             }
         };
         let workspace = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
@@ -539,14 +527,7 @@ where
         let compaction_policy = match layered_config.compaction_policy() {
             Ok(policy) => policy,
             Err(error) => {
-                return failure_for_format(
-                    format,
-                    ExitCode::Internal,
-                    &format!("config error: {error}\n"),
-                    None,
-                    Some(provider_key),
-                    None,
-                )
+                return fail_provider(ExitCode::Internal, &format!("config error: {error}\n"));
             }
         };
         let credential = match crate::auth::resolve_provider_credential(kind) {
@@ -560,13 +541,9 @@ where
                 {
                     crate::auth::qoder_local_credential()
                 } else {
-                    return failure_for_format(
-                        format,
+                    return fail_provider(
                         ExitCode::Auth,
                         "Qoder CLI is not authenticated (run `qodercli login`, set QODER_PERSONAL_ACCESS_TOKEN, or connect in Settings)\n",
-                        None,
-                        Some(provider_key),
-                        None,
                     );
                 }
             }
@@ -577,24 +554,16 @@ where
                 crate::auth::vertex_adc_credential()
             }
             Ok(None) => {
-                return failure_for_format(
-                    format,
+                return fail_provider(
                     ExitCode::Auth,
                     "provider selected but no API key or OAuth credential was found (SLIM_API_KEY, provider-specific key, or auth.json)\n",
-                    None,
-                    Some(provider_key),
-                    None,
-                )
+                );
             }
             Err(error) => {
-                return failure_for_format(
-                    format,
+                return fail_provider(
                     ExitCode::Auth,
                     &format!("provider auth configuration invalid: {error}\n"),
-                    None,
-                    Some(provider_key),
-                    None,
-                )
+                );
             }
         };
         let mut oauth_context = None;
@@ -606,14 +575,10 @@ where
                     refreshed
                 }
                 Err(error) => {
-                    return failure_for_format(
-                        format,
+                    return fail_provider(
                         ExitCode::Auth,
                         &format!("provider auth configuration invalid: {error}\n"),
-                        None,
-                        Some(provider_key),
-                        None,
-                    )
+                    );
                 }
             }
         } else {
@@ -626,14 +591,10 @@ where
                     ) {
                         Some(account_id) => Some(account_id),
                         None => {
-                            return failure_for_format(
-                                format,
+                            return fail_provider(
                                 ExitCode::Auth,
                                 "Codex OAuth account id is required; use a ChatGPT access token JWT or TUI /login\n",
-                                None,
-                                Some(provider_key),
-                                None,
-                            )
+                            );
                         }
                     }
                 }
@@ -655,14 +616,7 @@ where
             Ok(blocks) => blocks,
             Err(error) => {
                 return finish_output(
-                    failure_for_format(
-                        format,
-                        ExitCode::InputRequired,
-                        &format!("image: {error}\n"),
-                        None,
-                        Some(provider_key),
-                        None,
-                    ),
+                    fail_provider(ExitCode::InputRequired, &format!("image: {error}\n")),
                     oauth_context,
                 )
             }
@@ -974,7 +928,7 @@ fn resolve_layered_endpoint(
     (resolved, warning)
 }
 
-const UNSUPPORTED_PROVIDER_MESSAGE: &str = "unsupported provider; use openai-compatible, openai-codex, anthropic, opencode-go, opencode-zen, clinepass, command-code, xai, open-design, devin, antigravity-cli, or qoder-cli";
+const UNSUPPORTED_PROVIDER_MESSAGE: &str = "unsupported provider; use openai-compatible, openai-codex, anthropic, opencode-go, opencode-zen, clinepass, command-code, xai, open-design, devin, antigravity-cli, qoder-cli, or gemini-web2api";
 
 /// Maps a provider name (flag, `SLIM_PROVIDER`, stored key) to its kind; the
 /// error is the user-facing refusal shared by the headless and TUI entries.

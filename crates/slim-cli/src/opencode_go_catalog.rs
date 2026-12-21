@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,8 +11,9 @@ use slim_core::provider::{
 };
 
 pub use crate::catalog::CatalogSource;
-use crate::catalog::{self, DiskError, FetchError as BoundFetchError, MemoCache};
-pub use crate::opencode_catalog::CatalogErrorKind;
+use crate::catalog::{self, FetchError as BoundFetchError, MemoCache};
+use crate::opencode_catalog::map_disk;
+pub use crate::opencode_catalog::{CatalogError, CatalogErrorKind};
 
 const LABEL: &str = "OpenCode Go";
 const CACHE_VERSION: u32 = 2;
@@ -23,40 +23,11 @@ const SUPPORTED_REASONING_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", 
 
 static MEMO: MemoCache<Vec<OpenCodeModelSpec>> = MemoCache::new();
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CatalogError {
-    kind: CatalogErrorKind,
-}
-
-impl CatalogError {
-    fn new(kind: CatalogErrorKind) -> Self {
-        Self { kind }
-    }
-
-    pub fn kind(&self) -> CatalogErrorKind {
-        self.kind
-    }
-}
-
-impl fmt::Display for CatalogError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.kind {
-            CatalogErrorKind::Oversized => write!(f, "{LABEL} catalog exceeds its bound"),
-            CatalogErrorKind::InvalidSchema => write!(f, "{LABEL} catalog schema is invalid"),
-            CatalogErrorKind::InvalidModelId => write!(f, "{LABEL} catalog model id is invalid"),
-            CatalogErrorKind::DuplicateModelId => {
-                write!(f, "{LABEL} catalog contains a duplicate model id")
-            }
-            CatalogErrorKind::Network => write!(f, "{LABEL} catalog request failed"),
-            CatalogErrorKind::UnsafeCache => write!(f, "{LABEL} catalog cache path is unsafe"),
-            CatalogErrorKind::CacheIo => write!(f, "{LABEL} catalog cache I/O failed"),
-        }
-    }
-}
-
-impl std::error::Error for CatalogError {}
-
 type Kind = CatalogErrorKind;
+
+fn catalog_error(kind: Kind) -> CatalogError {
+    CatalogError::new(kind, LABEL)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogSnapshot {
@@ -115,17 +86,9 @@ pub fn known_model(id: &str) -> bool {
     resolve_model(id).is_some()
 }
 
-fn map_disk(err: DiskError) -> Kind {
-    match err {
-        DiskError::Unsafe => Kind::UnsafeCache,
-        DiskError::Oversized => Kind::Oversized,
-        DiskError::Missing | DiskError::Io => Kind::CacheIo,
-    }
-}
-
 impl OpenCodeCatalog {
     pub fn production() -> Result<Self, CatalogError> {
-        let cache_path = cache_path().ok_or_else(|| CatalogError::new(Kind::UnsafeCache))?;
+        let cache_path = cache_path().ok_or_else(|| catalog_error(Kind::UnsafeCache))?;
         Self::at_with_console(
             OPENCODE_GO_CONSOLE_MODELS_URL,
             OPENCODE_GO_MODELS_URL,
@@ -183,7 +146,7 @@ impl OpenCodeCatalog {
         let key = api_key.map(str::trim).filter(|k| !k.is_empty());
         if let (Some(console_url), Some(key)) = (self.console_url.as_deref(), key) {
             if let Ok(models) = self.fetch_and_parse(console_url, Some(key)).await {
-                self.publish_async(&models).await.map_err(CatalogError::new)?;
+                self.publish_async(&models).await.map_err(catalog_error)?;
                 return Ok(CatalogSnapshot {
                     models,
                     source: CatalogSource::Live,
@@ -195,10 +158,10 @@ impl OpenCodeCatalog {
             Err(FetchError::Unauthorized) if key.is_some() => self
                 .fetch_and_parse(&self.url, None)
                 .await
-                .map_err(|e| CatalogError::new(e.into_kind()))?,
-            Err(e) => return Err(CatalogError::new(e.into_kind())),
+                .map_err(|e| catalog_error(e.into_kind()))?,
+            Err(e) => return Err(catalog_error(e.into_kind())),
         };
-        self.publish_async(&models).await.map_err(CatalogError::new)?;
+        self.publish_async(&models).await.map_err(catalog_error)?;
         Ok(CatalogSnapshot {
             models,
             source: CatalogSource::Live,
@@ -249,7 +212,7 @@ impl OpenCodeCatalog {
 }
 
 pub fn parse_catalog_specs(bytes: &[u8]) -> Result<Vec<OpenCodeModelSpec>, CatalogError> {
-    parse_specs_kind(bytes).map_err(CatalogError::new)
+    parse_specs_kind(bytes).map_err(catalog_error)
 }
 
 pub fn parse_catalog(bytes: &[u8]) -> Result<Vec<String>, CatalogError> {

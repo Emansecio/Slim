@@ -213,6 +213,7 @@ pub(crate) fn fast_micro_reasoning_effort(
         ProviderKind::Xai
         | ProviderKind::ClinePass
         | ProviderKind::CommandCode
+        | ProviderKind::GeminiWeb2Api
         | ProviderKind::OpenDesign => {
             let levels = slim_core::provider::gateway_reasoning_levels(provider, model);
             pick_lowest_micro_effort(levels)

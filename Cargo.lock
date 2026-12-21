@@ -1677,7 +1677,6 @@ name = "slim-cli"
 version = "0.1.0"
 dependencies = [
  "base64",
- "crossterm",
  "directories",
  "getrandom 0.3.4",
  "libc",

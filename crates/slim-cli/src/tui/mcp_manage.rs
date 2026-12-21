@@ -297,5 +297,3 @@ pub(super) fn spawn_startup_notice(
         }
     });
 }
-
-

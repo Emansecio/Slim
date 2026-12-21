@@ -86,6 +86,7 @@ const KNOWN_AUTH_KEYS: &[&str] = &[
     "antigravity-cli",
     "qoder-cli",
     "google-vertex",
+    "gemini-web2api",
     LEGACY_CONTROLLER_KEY,
 ];
 
@@ -528,17 +529,10 @@ fn classify_json_error(error: serde_json::Error) -> AuthError {
 }
 
 fn read_auth_document(path: &Path) -> Result<Option<AuthDocument>, AuthError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(AuthError::Read),
+    let Some(value) = read_secure_json(path)? else {
+        return Ok(None);
     };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(AuthError::InvalidPath);
-    }
-    let contents = secure_auth_file(path)?;
-    let document: AuthDocument =
-        serde_json::from_slice(&contents).map_err(classify_json_error)?;
+    let document: AuthDocument = serde_json::from_value(value).map_err(classify_json_error)?;
     if document.version != 1 {
         return Err(AuthError::UnsupportedVersion);
     }

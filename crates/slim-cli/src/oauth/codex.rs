@@ -12,7 +12,8 @@ use super::callback::{await_callback_listeners, bind_loopback_listeners};
 use super::pkce::{generate_pkce, generate_state};
 use super::token::{
     extract_oauth_error_detail_from_bytes, extract_oauth_error_fields, format_oauth_http_error,
-    parse_oauth_token_response, read_bounded_bytes, TokenParseSpec,
+    parse_oauth_token_response, read_bounded_bytes, refresh_form_token_with_dispatch,
+    TokenParseSpec,
 };
 use super::{
     parse_json_response_bounded, wait_cancelled, OAuthCredential, OAuthEndpoints, OAuthError,
@@ -209,21 +210,30 @@ pub async fn refresh_with_dispatch(
     credential: &OAuthCredential,
     on_dispatch: impl FnOnce() -> Result<(), OAuthError> + Send,
 ) -> Result<OAuthCredential, OAuthError> {
-    let request = client.post(&endpoints.codex_token).form(&[
-        ("grant_type", "refresh_token"),
-        ("refresh_token", credential.refresh.as_str()),
-        ("client_id", CLIENT_ID),
-    ]);
-    on_dispatch()?;
-    let response = request
-        .send()
-        .await
-        .map_err(|_| OAuthError::Transport("Codex token refresh failed".into()))?;
-    let mut refreshed = parse_token(response, Some(&credential.refresh)).await?;
-    if refreshed.account_id.is_none() {
-        refreshed.account_id.clone_from(&credential.account_id);
-    }
+    let mut refreshed = refresh_form_token_with_dispatch(
+        client,
+        &endpoints.codex_token,
+        CLIENT_ID,
+        "Codex token refresh failed",
+        credential,
+        token_parse_spec(Some(&credential.refresh)),
+        on_dispatch,
+    )
+    .await?;
+    let account_id = account_id(&refreshed.access)?;
+    refreshed.account_id = Some(account_id);
     Ok(refreshed)
+}
+
+fn token_parse_spec(prior_refresh: Option<&str>) -> TokenParseSpec<'_> {
+    TokenParseSpec {
+        provider_name: "Codex",
+        prior_refresh,
+        default_expires_secs: None,
+        max_expires_secs: Some(365 * 86_400),
+        expiry_skew_ms: 0,
+        require_non_blank_access: false,
+    }
 }
 
 async fn exchange(
@@ -253,18 +263,7 @@ async fn parse_token(
     response: reqwest::Response,
     prior_refresh: Option<&str>,
 ) -> Result<OAuthCredential, OAuthError> {
-    let mut cred = parse_oauth_token_response(
-        response,
-        TokenParseSpec {
-            provider_name: "Codex",
-            prior_refresh,
-            default_expires_secs: None,
-            max_expires_secs: Some(365 * 86_400),
-            expiry_skew_ms: 0,
-            require_non_blank_access: false,
-        },
-    )
-    .await?;
+    let mut cred = parse_oauth_token_response(response, token_parse_spec(prior_refresh)).await?;
     let account_id = account_id(&cred.access)?;
     cred.account_id = Some(account_id);
     Ok(cred)

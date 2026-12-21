@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +40,12 @@ pub(crate) enum FetchError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FileStamp(SystemTime, u64);
+
+impl FileStamp {
+    pub(crate) fn modified(self) -> SystemTime {
+        self.0
+    }
+}
 
 pub(crate) struct MemoCache<T> {
     inner: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, T)>>>,
@@ -272,4 +281,119 @@ pub(crate) fn validate_model_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+}
+
+#[derive(Deserialize, Serialize)]
+struct VersionedCatalogDoc<E> {
+    version: u32,
+    models: Vec<E>,
+}
+
+pub(crate) struct VersionedCacheMessages<'a> {
+    pub invalid_json: &'a str,
+    pub bad_version: &'a str,
+    pub empty: &'a str,
+}
+
+pub(crate) const CLI_CACHE_MESSAGES: VersionedCacheMessages<'static> = VersionedCacheMessages {
+    invalid_json: "cache is invalid JSON",
+    bad_version: "cache version is unsupported",
+    empty: "cache is empty",
+};
+
+pub(crate) const SCHEMA_CACHE_MESSAGES: VersionedCacheMessages<'static> = VersionedCacheMessages {
+    invalid_json: "schema is invalid",
+    bad_version: "schema is invalid",
+    empty: "schema is invalid",
+};
+
+pub(crate) fn catalog_failure(label: &str, message: &str) -> slim_core::ProviderError {
+    slim_core::ProviderError::InvalidResponse {
+        message: format!("{label} catalog {message}"),
+    }
+}
+
+pub(crate) fn cli_disk_error(label: &str, err: DiskError) -> slim_core::ProviderError {
+    let message = match err {
+        DiskError::Missing => "cache missing",
+        DiskError::Unsafe => "cache path is unsafe",
+        DiskError::Oversized => "cache exceeds size limit",
+        DiskError::Io => "cache unreadable",
+    };
+    catalog_failure(label, message)
+}
+
+pub(crate) fn read_versioned_cache<E, S>(
+    path: &Path,
+    memo: &MemoCache<S>,
+    max_bytes: usize,
+    label: &str,
+    map_disk: impl Fn(DiskError) -> slim_core::ProviderError,
+    messages: VersionedCacheMessages<'_>,
+    convert: impl FnOnce(Vec<E>) -> Result<S, slim_core::ProviderError>,
+) -> Result<S, slim_core::ProviderError>
+where
+    E: DeserializeOwned,
+    S: Clone,
+{
+    let stamp = inspect_cache_file(path, max_bytes).map_err(&map_disk)?;
+    if let Some(cached) = memo.get(path, stamp) {
+        return Ok(cached);
+    }
+    let (raw, stamp) = read_bounded(path, max_bytes).map_err(&map_disk)?;
+    let doc: VersionedCatalogDoc<E> =
+        serde_json::from_slice(&raw).map_err(|_| catalog_failure(label, messages.invalid_json))?;
+    if doc.version != 1 {
+        return Err(catalog_failure(label, messages.bad_version));
+    }
+    if doc.models.is_empty() {
+        return Err(catalog_failure(label, messages.empty));
+    }
+    let snapshot = convert(doc.models)?;
+    memo.insert(path, stamp, snapshot.clone());
+    Ok(snapshot)
+}
+
+pub(crate) async fn write_versioned_cache<E, S>(
+    path: PathBuf,
+    temp_prefix: &'static str,
+    memo: &'static MemoCache<S>,
+    max_bytes: usize,
+    label: &'static str,
+    models: Vec<E>,
+) -> Result<(), slim_core::ProviderError>
+where
+    E: Serialize + Send + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let doc = VersionedCatalogDoc { version: 1, models };
+        let bytes = serde_json::to_vec_pretty(&doc)
+            .map_err(|_| catalog_failure(label, "schema is invalid"))?;
+        write_atomic(&path, temp_prefix, &bytes, max_bytes)
+            .map_err(|_| catalog_failure(label, "cache I/O failed"))?;
+        memo.invalidate(&path);
+        Ok(())
+    })
+    .await
+    .map_err(|_| catalog_failure(label, "cache I/O failed"))?
+}
+
+pub(crate) async fn refresh_if_stale<S, Fut>(
+    path: &Path,
+    ttl: Duration,
+    lock: &tokio::sync::Mutex<()>,
+    refresh: impl FnOnce() -> Fut,
+) -> Result<Option<S>, slim_core::ProviderError>
+where
+    Fut: std::future::Future<Output = Result<S, slim_core::ProviderError>>,
+{
+    if cache_is_fresh(path, ttl) {
+        return Ok(None);
+    }
+    let _guard = lock.lock().await;
+    if cache_is_fresh(path, ttl) {
+        return Ok(None);
+    }
+    refresh().await.map(Some)
 }

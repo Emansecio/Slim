@@ -5,7 +5,10 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
 
 use super::browser::{open_async, validate_browser_url, BrowserLauncher};
-use super::token::{format_oauth_http_error, parse_oauth_token_response, TokenParseSpec};
+use super::token::{
+    format_oauth_http_error, parse_oauth_token_response, refresh_form_token_with_dispatch,
+    TokenParseSpec,
+};
 use super::{
     now_ms, parse_json_response_bounded, wait_cancelled, OAuthCredential, OAuthEndpoints,
     OAuthError, OAuthProgress,
@@ -131,39 +134,34 @@ pub async fn refresh_with_dispatch(
     credential: &OAuthCredential,
     on_dispatch: impl FnOnce() -> Result<(), OAuthError> + Send,
 ) -> Result<OAuthCredential, OAuthError> {
-    let request = client.post(&endpoints.xai_token).form(&[
-        ("grant_type", "refresh_token"),
-        ("refresh_token", credential.refresh.as_str()),
-        ("client_id", CLIENT_ID),
-    ]);
-    on_dispatch()?;
-    let response = request
-        .send()
-        .await
-        .map_err(|_| OAuthError::Transport("xAI token refresh failed".into()))?;
-    let mut refreshed = parse_token(response, Some(&credential.refresh)).await?;
-    if refreshed.account_id.is_none() {
-        refreshed.account_id.clone_from(&credential.account_id);
+    refresh_form_token_with_dispatch(
+        client,
+        &endpoints.xai_token,
+        CLIENT_ID,
+        "xAI token refresh failed",
+        credential,
+        token_parse_spec(Some(&credential.refresh)),
+        on_dispatch,
+    )
+    .await
+}
+
+fn token_parse_spec(prior_refresh: Option<&str>) -> TokenParseSpec<'_> {
+    TokenParseSpec {
+        provider_name: "xAI",
+        prior_refresh,
+        default_expires_secs: Some(3600),
+        max_expires_secs: Some(365 * 86_400),
+        expiry_skew_ms: EXPIRY_SKEW_MS,
+        require_non_blank_access: true,
     }
-    Ok(refreshed)
 }
 
 async fn parse_token(
     response: reqwest::Response,
     prior_refresh: Option<&str>,
 ) -> Result<OAuthCredential, OAuthError> {
-    parse_oauth_token_response(
-        response,
-        TokenParseSpec {
-            provider_name: "xAI",
-            prior_refresh,
-            default_expires_secs: Some(3600),
-            max_expires_secs: Some(365 * 86_400),
-            expiry_skew_ms: EXPIRY_SKEW_MS,
-            require_non_blank_access: true,
-        },
-    )
-    .await
+    parse_oauth_token_response(response, token_parse_spec(prior_refresh)).await
 }
 
 #[derive(Deserialize)]

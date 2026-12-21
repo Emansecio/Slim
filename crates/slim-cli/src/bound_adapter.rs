@@ -10,7 +10,8 @@ use reqwest::Client;
 use serde_json::Value;
 use slim_core::provider::{
     AnthropicAdapter, AntigravityCliAdapter, ClinePassAdapter, CommandCodeAdapter,
-    ConnectFrameParser, DevinAdapter, GoogleVertexAdapter, HttpRequest, OpenAiCodexAdapter,
+    ConnectFrameParser, DevinAdapter, GeminiWeb2ApiAdapter, GoogleVertexAdapter, HttpRequest,
+    OpenAiCodexAdapter,
     OpenAiCompatibleAdapter, OpenCodeGoAdapter, OpenCodeZenAdapter, OpenDesignAdapter,
     PreparedProviderRequest, ProviderAdapter, ProviderCapabilities, ProviderConfig, ProviderError,
     ProviderEvent, ProviderKind, ProviderMessage, QoderCliAdapter, StreamWire, ThinkingDisplay,
@@ -52,6 +53,7 @@ pub(crate) enum BoundProviderAdapter {
     AntigravityCli(Box<AntigravityCliAdapter>),
     QoderCli(Box<QoderCliAdapter>),
     GoogleVertex(Box<GoogleVertexAdapter>),
+    GeminiWeb2Api(Box<GeminiWeb2ApiAdapter>),
 }
 
 macro_rules! delegate_adapter {
@@ -70,6 +72,7 @@ macro_rules! delegate_adapter {
             Self::AntigravityCli($adapter) => $body,
             Self::QoderCli($adapter) => $body,
             Self::GoogleVertex($adapter) => $body,
+            Self::GeminiWeb2Api($adapter) => $body,
         }
     };
 }
@@ -90,6 +93,7 @@ macro_rules! map_adapter {
             Self::AntigravityCli($adapter) => Self::AntigravityCli(Box::new($body)),
             Self::QoderCli($adapter) => Self::QoderCli(Box::new($body)),
             Self::GoogleVertex($adapter) => Self::GoogleVertex(Box::new($body)),
+            Self::GeminiWeb2Api($adapter) => Self::GeminiWeb2Api(Box::new($body)),
         }
     };
 }
@@ -110,6 +114,7 @@ macro_rules! map_adapter_opt {
             Self::AntigravityCli($adapter) => ($body).map(|v| Self::AntigravityCli(Box::new(v))),
             Self::QoderCli($adapter) => ($body).map(|v| Self::QoderCli(Box::new(v))),
             Self::GoogleVertex($adapter) => ($body).map(|v| Self::GoogleVertex(Box::new(v))),
+            Self::GeminiWeb2Api($adapter) => ($body).map(|v| Self::GeminiWeb2Api(Box::new(v))),
         }
     };
 }
@@ -303,6 +308,13 @@ impl BoundProviderAdapter {
                 }
                 Ok(Self::QoderCli(Box::new(a)))
             }
+            ProviderKind::GeminiWeb2Api => finish_gateway!(
+                GeminiWeb2Api,
+                GeminiWeb2ApiAdapter::new(&spec.endpoint, &spec.model, &spec.api_key, effort)?,
+                spec.max_output_tokens,
+                spec.system_prompt,
+                spec.provider_session_id
+            ),
             ProviderKind::GoogleVertex => {
                 let mut a =
                     GoogleVertexAdapter::new(&spec.endpoint, &spec.model, &spec.api_key, effort)?

@@ -13,7 +13,6 @@ mod token;
 mod types;
 mod xai;
 
-
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -320,36 +319,17 @@ impl OAuthService {
         cancel: watch::Receiver<bool>,
     ) -> Result<OAuthCredential, OAuthError> {
         let client = oauth_http_client()?;
+        let endpoints = &self.worker.endpoints;
+        let browser = self.worker.browser.clone();
         let credential = match provider {
             OAuthProvider::Anthropic => {
-                anthropic::login(
-                    &client,
-                    &self.worker.endpoints,
-                    self.worker.browser.clone(),
-                    &progress,
-                    cancel,
-                )
-                .await?
+                anthropic::login(&client, endpoints, browser, &progress, cancel).await?
             }
             OAuthProvider::OpenAiCodex => {
-                codex::login(
-                    &client,
-                    &self.worker.endpoints,
-                    self.worker.browser.clone(),
-                    &progress,
-                    cancel,
-                )
-                .await?
+                codex::login(&client, endpoints, browser, &progress, cancel).await?
             }
             OAuthProvider::Xai => {
-                xai::login(
-                    &client,
-                    &self.worker.endpoints,
-                    self.worker.browser.clone(),
-                    &progress,
-                    cancel,
-                )
-                .await?
+                xai::login(&client, endpoints, browser, &progress, cancel).await?
             }
             OAuthProvider::AntigravityCli => {
                 return Err(OAuthError::Callback(
@@ -515,19 +495,6 @@ impl OAuthService {
 
     pub(crate) fn take_warnings(&self) -> Vec<String> {
         self.worker.take_warnings()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn start_background_refresh_for_test(
-        &self,
-        provider: OAuthProvider,
-        credential: OAuthCredential,
-    ) {
-        self.worker.spawn_background_refresh(
-            provider,
-            credential,
-            Arc::new(RefreshControl::new(provider)),
-        );
     }
 
     async fn shutdown_until(&self, deadline: tokio::time::Instant) -> Vec<String> {
@@ -1023,19 +990,14 @@ impl OAuthWorker {
                 verified_at: std::time::Instant::now(),
             });
         }
-        let remaining = expiry_ms(selected.credential.expires).saturating_sub(now_ms());
-        if remaining > refresh_if_remaining_ms {
-            if allow_background
-                && remaining < OAUTH_BACKGROUND_REFRESH_MS
-                && self.background_refresh_due(provider, &selected.credential)
-            {
-                self.spawn_background_refresh(
-                    provider,
-                    selected.credential.clone(),
-                    Arc::clone(&control),
-                );
-            }
-            return Ok(self.fresh_result(selected.credential, selected.persistence_warning));
+        if let Some(fresh) = self.fresh_if_remaining(
+            provider,
+            &selected,
+            &control,
+            refresh_if_remaining_ms,
+            allow_background,
+        ) {
+            return Ok(fresh);
         }
         lock_mutex(&self.shared).last_verified[slot] = None;
 
@@ -1070,20 +1032,15 @@ impl OAuthWorker {
             drop(refresh_guard);
             return self.return_pending(selected, refresh_if_remaining_ms);
         }
-        let remaining = expiry_ms(selected.credential.expires).saturating_sub(now_ms());
-        if remaining > refresh_if_remaining_ms {
+        if let Some(fresh) = self.fresh_if_remaining(
+            provider,
+            &selected,
+            &control,
+            refresh_if_remaining_ms,
+            allow_background,
+        ) {
             drop(refresh_guard);
-            if allow_background
-                && remaining < OAUTH_BACKGROUND_REFRESH_MS
-                && self.background_refresh_due(provider, &selected.credential)
-            {
-                self.spawn_background_refresh(
-                    provider,
-                    selected.credential.clone(),
-                    Arc::clone(&control),
-                );
-            }
-            return Ok(self.fresh_result(selected.credential, selected.persistence_warning));
+            return Ok(fresh);
         }
         if control.cancelled() {
             drop(refresh_guard);
@@ -1128,6 +1085,34 @@ impl OAuthWorker {
                 .then(|| "OAuth refreshed in memory but is not yet persisted".into())
         });
         Ok(self.fresh_result(refreshed, warning))
+    }
+
+    fn fresh_if_remaining(
+        &self,
+        provider: OAuthProvider,
+        selected: &SelectedCredential,
+        control: &Arc<RefreshControl>,
+        refresh_if_remaining_ms: u64,
+        allow_background: bool,
+    ) -> Option<FreshCredential> {
+        let remaining = expiry_ms(selected.credential.expires).saturating_sub(now_ms());
+        if remaining <= refresh_if_remaining_ms {
+            return None;
+        }
+        if allow_background
+            && remaining < OAUTH_BACKGROUND_REFRESH_MS
+            && self.background_refresh_due(provider, &selected.credential)
+        {
+            self.spawn_background_refresh(
+                provider,
+                selected.credential.clone(),
+                Arc::clone(control),
+            );
+        }
+        Some(self.fresh_result(
+            selected.credential.clone(),
+            selected.persistence_warning.clone(),
+        ))
     }
 
     fn return_pending(
@@ -1718,6 +1703,46 @@ fn select_credential_sync(
     };
 
     if let Some((base_snapshot, successor)) = pending_snapshot {
+        let clear_pending_changed = || {
+            let mut state = lock_mutex(shared);
+            if state.generations[slot] == generation {
+                state.pending[slot].take();
+            }
+            Err(OAuthError::CredentialsChanged)
+        };
+        let complete_pending = |credential: OAuthCredential, snapshot, file_stat| {
+            let mut state = lock_mutex(shared);
+            if state.generations[slot] != generation {
+                return Err(OAuthError::CredentialsChanged);
+            }
+            state.pending[slot].take();
+            Ok(SelectedCredential {
+                credential,
+                snapshot,
+                generation,
+                pending: false,
+                persistence_warning: None,
+                file_stat,
+            })
+        };
+        let keep_pending_with_warning =
+            |credential: OAuthCredential, snapshot, warning: String| {
+                let mut state = lock_mutex(shared);
+                if state.generations[slot] != generation {
+                    return Err(OAuthError::CredentialsChanged);
+                }
+                if let Some(pending) = state.pending[slot].as_mut() {
+                    pending.warning = Some(warning.clone());
+                }
+                Ok(SelectedCredential {
+                    credential,
+                    snapshot,
+                    generation,
+                    pending: true,
+                    persistence_warning: Some(warning),
+                    file_stat: None,
+                })
+            };
         match store.credential_snapshot(provider) {
             Ok((_, current_snapshot)) => {
                 if current_snapshot == base_snapshot {
@@ -1728,45 +1753,14 @@ fn select_credential_sync(
                     ) {
                         Ok(true) => {
                             let file_stat = locked_stat();
-                            let mut state = lock_mutex(shared);
-                            if state.generations[slot] != generation {
-                                return Err(OAuthError::CredentialsChanged);
-                            }
-                            state.pending[slot].take();
-                            return Ok(SelectedCredential {
-                                credential: successor.clone(),
-                                snapshot: base_snapshot.with_oauth(&successor)?,
-                                generation,
-                                pending: false,
-                                persistence_warning: None,
-                                file_stat,
-                            });
+                            let next_snapshot = base_snapshot.with_oauth(&successor)?;
+                            return complete_pending(successor, next_snapshot, file_stat);
                         }
-                        Ok(false) => {
-                            let mut state = lock_mutex(shared);
-                            if state.generations[slot] == generation {
-                                state.pending[slot].take();
-                            }
-                            return Err(OAuthError::CredentialsChanged);
-                        }
+                        Ok(false) => return clear_pending_changed(),
                         Err(error) => {
                             let warning =
                                 format!("OAuth refreshed in memory but was not persisted: {error}");
-                            let mut state = lock_mutex(shared);
-                            if state.generations[slot] != generation {
-                                return Err(OAuthError::CredentialsChanged);
-                            }
-                            if let Some(pending) = state.pending[slot].as_mut() {
-                                pending.warning = Some(warning.clone());
-                            }
-                            return Ok(SelectedCredential {
-                                credential: successor,
-                                snapshot: base_snapshot,
-                                generation,
-                                pending: true,
-                                persistence_warning: Some(warning),
-                                file_stat: None,
-                            });
+                            return keep_pending_with_warning(successor, base_snapshot, warning);
                         }
                     }
                 }
@@ -1774,45 +1768,15 @@ fn select_credential_sync(
                     && current_snapshot.oauth_matches(&successor)
                 {
                     let file_stat = locked_stat();
-                    let mut state = lock_mutex(shared);
-                    if state.generations[slot] != generation {
-                        return Err(OAuthError::CredentialsChanged);
-                    }
-                    state.pending[slot].take();
-                    return Ok(SelectedCredential {
-                        credential: successor,
-                        snapshot: current_snapshot,
-                        generation,
-                        pending: false,
-                        persistence_warning: None,
-                        file_stat,
-                    });
+                    return complete_pending(successor, current_snapshot, file_stat);
                 }
-                let mut state = lock_mutex(shared);
-                if state.generations[slot] == generation {
-                    state.pending[slot].take();
-                }
-                Err(OAuthError::CredentialsChanged)
+                clear_pending_changed()
             }
             Err(error) => {
                 let warning = format!(
                     "OAuth refreshed in memory but auth store could not be reconciled: {error}"
                 );
-                let mut state = lock_mutex(shared);
-                if state.generations[slot] != generation {
-                    return Err(OAuthError::CredentialsChanged);
-                }
-                if let Some(pending) = state.pending[slot].as_mut() {
-                    pending.warning = Some(warning.clone());
-                }
-                Ok(SelectedCredential {
-                    credential: successor,
-                    snapshot: base_snapshot,
-                    generation,
-                    pending: true,
-                    persistence_warning: Some(warning),
-                    file_stat: None,
-                })
+                keep_pending_with_warning(successor, base_snapshot, warning)
             }
         }
     } else {

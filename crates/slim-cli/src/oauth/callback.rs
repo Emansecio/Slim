@@ -88,16 +88,6 @@ async fn accept_any(listeners: &[TcpListener]) -> Result<(TcpStream, SocketAddr)
     }
 }
 
-pub async fn await_callback(
-    listener: TcpListener,
-    path: &str,
-    expected_state: &str,
-    cancel: watch::Receiver<bool>,
-    timeout: Duration,
-) -> Result<String, OAuthError> {
-    await_callback_listeners(vec![listener], path, expected_state, cancel, timeout).await
-}
-
 pub async fn await_callback_listeners(
     listeners: Vec<TcpListener>,
     path: &str,

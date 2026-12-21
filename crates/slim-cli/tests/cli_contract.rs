@@ -67,13 +67,6 @@ fn recover_error_with_jsonl_emits_jsonl_and_prompt_value_is_not_jsonl_flag() {
     assert_eq!(prompt_flag_value.stdout, "success\n");
 }
 
-
-
-
-
-
-
-
 #[test]
 fn binary_defaults_to_tui_and_headless_requires_its_flag() {
     let _lock = env_lock();
@@ -97,8 +90,6 @@ fn binary_defaults_to_tui_and_headless_requires_its_flag() {
     }
 }
 
-
-
 #[test]
 fn help_version_and_unknown_flags_are_stable() {
     let _lock = env_lock();
@@ -108,4 +99,3 @@ fn help_version_and_unknown_flags_are_stable() {
     );
     assert_eq!(run_cli(["--version"], "").stdout, "slim 0.1.0\n");
 }
-

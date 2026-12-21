@@ -6,24 +6,18 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use slim_core::provider::OpenCodeModel;
+use slim_core::provider::{zen_model, zen_models, OPENCODE_ZEN_MODELS_URL};
 
 pub use crate::catalog::CatalogSource;
 use crate::catalog::{self, DiskError, FetchError, MemoCache};
 
+const LABEL: &str = "OpenCode Zen";
+const CACHE_ENV: &str = "SLIM_OPENCODE_ZEN_MODELS_FILE";
+const CACHE_FILE: &str = "opencode-zen-models.json";
+const TEMP_PREFIX: &str = ".opencode-zen-models-";
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 const MAX_CATALOG_ENTRIES: usize = 256;
 static MEMO: MemoCache<CatalogSnapshot> = MemoCache::new();
-
-pub(crate) struct CatalogSpec {
-    pub label: &'static str,
-    pub cache_env: &'static str,
-    pub cache_file: &'static str,
-    pub temp_prefix: &'static str,
-    pub url: &'static str,
-    pub models: fn() -> &'static [OpenCodeModel],
-    pub model: fn(&str) -> Option<&'static OpenCodeModel>,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CatalogErrorKind {
@@ -43,6 +37,10 @@ pub struct CatalogError {
 }
 
 impl CatalogError {
+    pub(crate) fn new(kind: CatalogErrorKind, label: &'static str) -> Self {
+        Self { kind, label }
+    }
+
     pub fn kind(&self) -> CatalogErrorKind {
         self.kind
     }
@@ -95,12 +93,11 @@ struct CacheDocument {
 
 #[derive(Clone)]
 pub(crate) struct CatalogClient {
-    spec: &'static CatalogSpec,
     url: String,
     cache_path: PathBuf,
 }
 
-fn map_disk(err: DiskError) -> Kind {
+pub(crate) fn map_disk(err: DiskError) -> Kind {
     match err {
         DiskError::Unsafe => Kind::UnsafeCache,
         DiskError::Oversized => Kind::Oversized,
@@ -108,20 +105,22 @@ fn map_disk(err: DiskError) -> Kind {
     }
 }
 
+fn zen_error(kind: Kind) -> CatalogError {
+    CatalogError::new(kind, LABEL)
+}
+
 impl CatalogClient {
-    pub(crate) fn production(spec: &'static CatalogSpec) -> Result<Self, CatalogError> {
-        let cache_path = catalog::resolve_cache_path(spec.cache_env, spec.cache_file)
-            .ok_or_else(|| spec.error(Kind::UnsafeCache))?;
-        Self::at(spec, spec.url, cache_path)
+    pub(crate) fn production() -> Result<Self, CatalogError> {
+        let cache_path = catalog::resolve_cache_path(CACHE_ENV, CACHE_FILE)
+            .ok_or_else(|| zen_error(Kind::UnsafeCache))?;
+        Self::at(OPENCODE_ZEN_MODELS_URL, cache_path)
     }
 
     pub(crate) fn at(
-        spec: &'static CatalogSpec,
         url: impl Into<String>,
         cache_path: impl Into<PathBuf>,
     ) -> Result<Self, CatalogError> {
         Ok(Self {
-            spec,
             url: url.into(),
             cache_path: cache_path.into(),
         })
@@ -129,16 +128,13 @@ impl CatalogClient {
 
     pub(crate) fn load_or_fallback(&self) -> CatalogSnapshot {
         self.load_cache().unwrap_or_else(|_| CatalogSnapshot {
-            model_ids: (self.spec.models)()
-                .iter()
-                .map(|m| m.id.to_owned())
-                .collect(),
+            model_ids: zen_models().iter().map(|m| m.id.to_owned()).collect(),
             source: CatalogSource::Fallback,
         })
     }
 
     pub(crate) async fn refresh(&self) -> Result<CatalogSnapshot, CatalogError> {
-        self.refresh_kind().await.map_err(|k| self.spec.error(k))
+        self.refresh_kind().await.map_err(zen_error)
     }
 
     async fn refresh_kind(&self) -> Result<CatalogSnapshot, Kind> {
@@ -150,18 +146,17 @@ impl CatalogClient {
                 FetchError::Oversized => Kind::Oversized,
                 FetchError::Unauthorized | FetchError::Network => Kind::Network,
             })?;
-        let model_ids = parse_kind(self.spec, &bytes)?;
-        let spec = self.spec;
+        let model_ids = parse_kind(&bytes)?;
         let path = self.cache_path.clone();
         let to_write = model_ids.clone();
         tokio::task::spawn_blocking(move || {
-            validate_cached_ids(spec, &to_write)?;
+            validate_cached_ids(&to_write)?;
             let bytes = serde_json::to_vec_pretty(&CacheDocument {
                 version: 1,
                 model_ids: to_write,
             })
             .map_err(|_| Kind::InvalidSchema)?;
-            catalog::write_atomic(&path, spec.temp_prefix, &bytes, MAX_CATALOG_BYTES)
+            catalog::write_atomic(&path, TEMP_PREFIX, &bytes, MAX_CATALOG_BYTES)
                 .map_err(map_disk)?;
             MEMO.invalidate(&path);
             Ok::<_, Kind>(())
@@ -187,7 +182,7 @@ impl CatalogClient {
         if doc.version != 1 {
             return Err(Kind::InvalidSchema);
         }
-        validate_cached_ids(self.spec, &doc.model_ids)?;
+        validate_cached_ids(&doc.model_ids)?;
         let snapshot = CatalogSnapshot {
             model_ids: doc.model_ids,
             source: CatalogSource::Cache,
@@ -197,23 +192,11 @@ impl CatalogClient {
     }
 }
 
-impl CatalogSpec {
-    fn error(&'static self, kind: Kind) -> CatalogError {
-        CatalogError {
-            kind,
-            label: self.label,
-        }
-    }
+pub(crate) fn parse_catalog(bytes: &[u8]) -> Result<Vec<String>, CatalogError> {
+    parse_kind(bytes).map_err(zen_error)
 }
 
-pub(crate) fn parse_catalog(
-    spec: &'static CatalogSpec,
-    bytes: &[u8],
-) -> Result<Vec<String>, CatalogError> {
-    parse_kind(spec, bytes).map_err(|k| spec.error(k))
-}
-
-fn parse_kind(spec: &CatalogSpec, bytes: &[u8]) -> Result<Vec<String>, Kind> {
+fn parse_kind(bytes: &[u8]) -> Result<Vec<String>, Kind> {
     if bytes.len() > MAX_CATALOG_BYTES {
         return Err(Kind::Oversized);
     }
@@ -230,7 +213,7 @@ fn parse_kind(spec: &CatalogSpec, bytes: &[u8]) -> Result<Vec<String>, Kind> {
             return Err(Kind::DuplicateModelId);
         }
     }
-    let supported: Vec<String> = (spec.models)()
+    let supported: Vec<String> = zen_models()
         .iter()
         .filter(|m| live.contains(m.id))
         .map(|m| m.id.to_owned())
@@ -241,13 +224,13 @@ fn parse_kind(spec: &CatalogSpec, bytes: &[u8]) -> Result<Vec<String>, Kind> {
     Ok(supported)
 }
 
-fn validate_cached_ids(spec: &CatalogSpec, model_ids: &[String]) -> Result<(), Kind> {
+fn validate_cached_ids(model_ids: &[String]) -> Result<(), Kind> {
     if model_ids.is_empty() || model_ids.len() > MAX_CATALOG_ENTRIES {
         return Err(Kind::InvalidSchema);
     }
     let mut unique = HashSet::with_capacity(model_ids.len());
     for id in model_ids {
-        if !catalog::validate_model_id(id) || (spec.model)(id).is_none() {
+        if !catalog::validate_model_id(id) || zen_model(id).is_none() {
             return Err(Kind::InvalidModelId);
         }
         if !unique.insert(id) {

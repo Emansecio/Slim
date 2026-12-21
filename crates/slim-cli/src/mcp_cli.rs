@@ -381,13 +381,7 @@ fn parse_pairs(option: &str, pairs: &[String]) -> Result<BTreeMap<String, String
     Ok(map)
 }
 
-fn valid_env_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-}
+use crate::mcp::interpolate::valid_env_name;
 
 fn names_of(config: &LayeredConfig, invalid: &[(String, String)]) -> String {
     let mut names: BTreeSet<&str> = config.mcp.servers.keys().map(String::as_str).collect();

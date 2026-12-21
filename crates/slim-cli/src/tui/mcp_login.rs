@@ -47,26 +47,6 @@ fn publish(manager: &McpManager, revision: &AtomicU64, sink: &EventSink) {
     });
 }
 
-/// Test hook: registers a sign-in for `name` that runs nothing, and returns
-/// what it would observe: the cancel flag and the pasted redirect URLs.
-#[cfg(test)]
-pub(super) fn register_for_tests(
-    logins: &McpLogins,
-    name: &str,
-) -> (watch::Receiver<bool>, mpsc::UnboundedReceiver<String>) {
-    let (paste, pasted) = mpsc::unbounded_channel();
-    let (cancel, cancelled) = watch::channel(false);
-    lock(logins).insert(
-        name.to_owned(),
-        LoginSession {
-            id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
-            paste,
-            cancel,
-        },
-    );
-    (cancelled, pasted)
-}
-
 /// Stops every running sign-in (the TUI is shutting down).
 pub(super) fn cancel_all(logins: &McpLogins) {
     for session in lock(logins).values() {

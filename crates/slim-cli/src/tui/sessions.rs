@@ -5,9 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::SystemTime;
 
@@ -95,24 +93,12 @@ fn save_index_cache(sessions_dir: &Path, cache: &SessionIndexCache) {
     if encoded.len() as u64 > INDEX_CACHE_MAX_BYTES {
         return;
     }
-    let temp = sessions_dir.join(format!(
-        ".tui-index.tmp-{}-{}",
-        std::process::id(),
-        NEXT_META_TEMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(&encoded)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, &path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
+    let _ = crate::catalog::write_atomic(
+        &path,
+        ".tui-index-",
+        &encoded,
+        INDEX_CACHE_MAX_BYTES as usize,
+    );
 }
 
 struct SessionFileStat {
@@ -166,8 +152,6 @@ fn list_sorted_session_files(sessions_dir: &Path) -> Result<Vec<SessionFileStat>
     });
     Ok(files)
 }
-
-static NEXT_META_TEMP: AtomicU64 = AtomicU64::new(1);
 
 /// A durable session of this workspace that automatic and explicit resume may
 /// consider. Only the header was decoded, not the records.
@@ -363,25 +347,9 @@ pub(super) fn write_session_title(session_path: &Path, title: &str) -> Result<()
         updated_ns,
     })
     .map_err(|error| error.to_string())?;
-    let temp = path.with_extension(format!(
-        "tmp-{}-{}",
-        std::process::id(),
-        NEXT_META_TEMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(&encoded)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, &path)
-    })();
-    written.map_err(|error| {
-        let _ = fs::remove_file(&temp);
-        format!("não foi possível salvar o nome da sessão: {error}")
-    })
+    crate::catalog::write_atomic(&path, ".tui-meta-", &encoded, META_MAX_BYTES as usize).map_err(
+        |error| format!("não foi possível salvar o nome da sessão: {error:?}"),
+    )
 }
 
 /// The `/resume` list: the most recent sessions of the workspace with what a
@@ -1046,6 +1014,7 @@ const REFUSED: &str = "Sessão não pode ser retomada";
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use super::*;
 
     #[test]

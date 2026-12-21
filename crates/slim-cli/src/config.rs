@@ -140,24 +140,57 @@ pub struct FileMcpServerConfig {
     pub oauth: Option<FileMcpOAuthConfig>,
 }
 
+macro_rules! impl_mcp_oauth_debug {
+    ($ty:ty, $name:literal) => {
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter
+                    .debug_struct($name)
+                    .field("client_id", &self.client_id)
+                    .field(
+                        "client_secret",
+                        &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+                    )
+                    .field("callback_port", &self.callback_port)
+                    .field("scope", &self.scope)
+                    .field("client_name", &self.client_name)
+                    .field("auth_server_metadata_url", &self.auth_server_metadata_url)
+                    .finish()
+            }
+        }
+    };
+}
+
+macro_rules! mcp_server_debug_struct {
+    ($formatter:expr, $name:literal, $self:expr, $env:expr, $headers:expr) => {
+        $formatter
+            .debug_struct($name)
+            .field("command", &$self.command)
+            .field("args", &$self.args)
+            .field("env", &$env)
+            .field("cwd", &$self.cwd)
+            .field("url", &$self.url)
+            .field("headers", &$headers)
+            .field("enabled", &$self.enabled)
+            .field("timeout_ms", &$self.timeout_ms)
+            .field("description", &$self.description)
+            .field("exposure", &$self.exposure)
+            .field("tool_exposure", &$self.tool_exposure)
+            .field("lazy", &$self.lazy)
+            .field("oauth", &$self.oauth)
+    };
+}
+
 impl std::fmt::Debug for FileMcpServerConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("FileMcpServerConfig")
-            .field("command", &self.command)
-            .field("args", &self.args)
-            .field("env", &self.env.as_ref().map(RedactedMap))
-            .field("cwd", &self.cwd)
-            .field("url", &self.url)
-            .field("headers", &self.headers.as_ref().map(RedactedMap))
-            .field("enabled", &self.enabled)
-            .field("timeout_ms", &self.timeout_ms)
-            .field("description", &self.description)
-            .field("exposure", &self.exposure)
-            .field("tool_exposure", &self.tool_exposure)
-            .field("lazy", &self.lazy)
-            .field("oauth", &self.oauth)
-            .finish()
+        mcp_server_debug_struct!(
+            formatter,
+            "FileMcpServerConfig",
+            self,
+            self.env.as_ref().map(RedactedMap),
+            self.headers.as_ref().map(RedactedMap)
+        )
+        .finish()
     }
 }
 
@@ -179,22 +212,7 @@ pub struct FileMcpOAuthConfig {
     pub auth_server_metadata_url: Option<String>,
 }
 
-impl std::fmt::Debug for FileMcpOAuthConfig {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("FileMcpOAuthConfig")
-            .field("client_id", &self.client_id)
-            .field(
-                "client_secret",
-                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("callback_port", &self.callback_port)
-            .field("scope", &self.scope)
-            .field("client_name", &self.client_name)
-            .field("auth_server_metadata_url", &self.auth_server_metadata_url)
-            .finish()
-    }
-}
+impl_mcp_oauth_debug!(FileMcpOAuthConfig, "FileMcpOAuthConfig");
 
 /// Merged MCP configuration with defaults applied.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -233,23 +251,15 @@ pub struct McpServerConfig {
 
 impl std::fmt::Debug for McpServerConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("McpServerConfig")
-            .field("command", &self.command)
-            .field("args", &self.args)
-            .field("env", &RedactedMap(&self.env))
-            .field("cwd", &self.cwd)
-            .field("url", &self.url)
-            .field("headers", &RedactedMap(&self.headers))
-            .field("enabled", &self.enabled)
-            .field("timeout_ms", &self.timeout_ms)
-            .field("description", &self.description)
-            .field("exposure", &self.exposure)
-            .field("tool_exposure", &self.tool_exposure)
-            .field("lazy", &self.lazy)
-            .field("oauth", &self.oauth)
-            .field("origin", &self.origin)
-            .finish()
+        mcp_server_debug_struct!(
+            formatter,
+            "McpServerConfig",
+            self,
+            RedactedMap(&self.env),
+            RedactedMap(&self.headers)
+        )
+        .field("origin", &self.origin)
+        .finish()
     }
 }
 
@@ -264,24 +274,7 @@ pub struct McpOAuthConfig {
     pub auth_server_metadata_url: Option<String>,
 }
 
-impl std::fmt::Debug for McpOAuthConfig {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("McpOAuthConfig")
-            .field("client_id", &self.client_id)
-            .field(
-                "client_secret",
-                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("callback_port", &self.callback_port)
-            .field("scope", &self.scope)
-            .field("client_name", &self.client_name)
-            .field("auth_server_metadata_url", &self.auth_server_metadata_url)
-            .finish()
-    }
-}
-
-
+impl_mcp_oauth_debug!(McpOAuthConfig, "McpOAuthConfig");
 
 /// Default per-request timeout; progress notifications renew it.
 pub const DEFAULT_MCP_TIMEOUT_MS: u64 = 60_000;
@@ -765,17 +758,6 @@ pub fn upsert_mcp_server_to(
     server: &FileMcpServerConfig,
 ) -> Result<(), String> {
     write_mcp_server(path, name, server, false)
-}
-
-/// Replaces `[mcp.servers.<name>]` outright (no merge with an existing
-/// entry); used by tests.
-#[cfg(test)]
-pub fn replace_mcp_server_to(
-    path: &Path,
-    name: &str,
-    server: &FileMcpServerConfig,
-) -> Result<(), String> {
-    write_mcp_server(path, name, server, true)
 }
 
 /// Whether the TOML at `path` already defines `[mcp.servers.<name>]`.

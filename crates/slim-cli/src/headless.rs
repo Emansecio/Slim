@@ -9,7 +9,8 @@ use sha2::{Digest, Sha256};
 use slim_core::context::{CompactionHandle, CompactionPolicy};
 use slim_core::provider::{
     claude_context_window, claude_max_output_tokens, clinepass_model, codex_model,
-    command_code_model, devin_model, history_response_cache_scope_for_adapter, open_design_model,
+    command_code_model, devin_model, gemini_web2api_model,
+    history_response_cache_scope_for_adapter, open_design_model,
     provider_kind_name, xai_model, zen_model, DevinCatalogEntry, HttpProviderClient,
     ProviderAdapter,
     ProviderContentBlock, ProviderError, ProviderErrorDiagnostic, ProviderErrorKind,
@@ -1031,24 +1032,22 @@ async fn run_provider_resume_with_preflight_events_inner(
             .as_ref()
             .is_some_and(|handle| !handle.has_session_state());
         if !keep_live_history(&options.history, &history) {
-            restore_prefix_anchors(
+            restore_session_cache_state(
                 &preflight,
                 &mut history,
                 applied_checkpoint_id.is_some(),
+                &request,
                 options.compaction.as_ref(),
             );
-            restore_speculative_compaction(&preflight, options.compaction.as_ref());
-            record_session_cold_cache(&preflight, &request, options.compaction.as_ref());
             options.history = history;
         } else if needs_session_state {
-            restore_prefix_anchors(
+            restore_session_cache_state(
                 &preflight,
                 &mut options.history,
                 applied_checkpoint_id.is_some(),
+                &request,
                 options.compaction.as_ref(),
             );
-            restore_speculative_compaction(&preflight, options.compaction.as_ref());
-            record_session_cold_cache(&preflight, &request, options.compaction.as_ref());
         }
         options.task_facts = session_task_facts(&preflight);
         options.artifact_ids = session_artifact_ids(&preflight);
@@ -1087,14 +1086,13 @@ async fn run_provider_resume_with_preflight_events_inner(
     // `prefix.anchors.v1` so the cached wire prefix stays byte-identical
     // across restarts within the provider's TTL.
     let rebuilt_seed = if !keep_live_history(&options.history, &history) {
-        restore_prefix_anchors(
+        restore_session_cache_state(
             &preflight,
             &mut history,
             applied_checkpoint_id.is_some(),
+            &request,
             options.compaction.as_ref(),
         );
-        restore_speculative_compaction(&preflight, options.compaction.as_ref());
-        record_session_cold_cache(&preflight, &request, options.compaction.as_ref());
         options.history = history;
         None
     } else {
@@ -1103,14 +1101,13 @@ async fn run_provider_resume_with_preflight_events_inner(
             .as_ref()
             .is_some_and(|handle| !handle.has_session_state())
         {
-            restore_prefix_anchors(
+            restore_session_cache_state(
                 &preflight,
                 &mut options.history,
                 applied_checkpoint_id.is_some(),
+                &request,
                 options.compaction.as_ref(),
             );
-            restore_speculative_compaction(&preflight, options.compaction.as_ref());
-            record_session_cold_cache(&preflight, &request, options.compaction.as_ref());
         }
         // The live history stands; the untouched rebuild seeds the next run.
         Some(slim_core::session::RebuiltPrefix::new(
@@ -1340,7 +1337,7 @@ async fn run_manual_compaction(
     Ok(execution)
 }
 
-/// [`persist_compaction_commits`] on the blocking pool: every commit replays
+/// [`persist_compaction_commits_with_rebuilt`] on the blocking pool: every commit replays
 /// the whole journal, which must not stall the executor's other tasks. The
 /// journal lock is held on the blocking thread for the duration.
 async fn persist_commits_off_executor(
@@ -1368,14 +1365,6 @@ async fn persist_commits_off_executor(
 /// entries the checkpoint would have replaced. The fingerprint covers only
 /// what the journal records, so this is not expected; each skip is returned as
 /// a warning for the interface to show.
-#[cfg(test)]
-fn persist_compaction_commits(
-    repo: &mut JsonlRepo,
-    commits: Vec<slim_core::context::CompactionCommit>,
-) -> Result<Vec<String>, ProviderError> {
-    Ok(persist_compaction_commits_with_rebuilt(repo, commits)?.0)
-}
-
 fn persist_compaction_commits_with_rebuilt(
     repo: &mut JsonlRepo,
     commits: Vec<slim_core::context::CompactionCommit>,
@@ -1578,26 +1567,72 @@ fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn session_speculative_compaction(
+fn latest_session_fact<T: serde::de::DeserializeOwned>(
     preflight: &SessionPreflight,
-) -> Option<slim_core::context::SpeculativeCompaction> {
-    let now = current_unix_secs();
+    namespace: &str,
+    stop_at_compaction: bool,
+) -> Option<T> {
     for record in preflight.records.iter().rev() {
         match record {
-            slim_core::session::DurableRecord::Compaction { .. } => return None,
+            slim_core::session::DurableRecord::Compaction { .. } if stop_at_compaction => {
+                return None
+            }
             slim_core::session::DurableRecord::Fact { fact, .. }
-                if fact.namespace == "compaction.speculative.v1" && fact.key == "latest" =>
+                if fact.namespace == namespace && fact.key == "latest" =>
             {
-                let spec: slim_core::context::SpeculativeCompaction =
-                    serde_json::from_value(fact.value.clone()).ok()?;
-                return (now.saturating_sub(spec.created_at_unix_secs)
-                    <= SPECULATIVE_COMPACTION_MAX_AGE_SECS)
-                    .then_some(spec);
+                if let Ok(parsed) = serde_json::from_value(fact.value.clone()) {
+                    return Some(parsed);
+                }
+                if stop_at_compaction {
+                    return None;
+                }
             }
             _ => {}
         }
     }
     None
+}
+
+fn append_latest_session_fact<T: serde::Serialize>(
+    repo: &mut JsonlRepo,
+    namespace: &str,
+    payload: &T,
+) -> Result<(), ProviderError> {
+    let value = serde_json::to_value(payload).map_err(|error| resume_error(error.to_string()))?;
+    let seq = repo
+        .next_seq()
+        .map_err(|error| resume_error(error.to_string()))?;
+    repo.append(slim_core::session::DurableRecord::Fact {
+        seq,
+        fact: slim_core::session::DurableFact {
+            namespace: namespace.into(),
+            key: "latest".into(),
+            value,
+        },
+    })
+    .map_err(|error| resume_error(error.to_string()))
+}
+
+fn restore_session_cache_state(
+    preflight: &SessionPreflight,
+    history: &mut [ProviderMessage],
+    compacted: bool,
+    request: &ProviderRequest,
+    compaction: Option<&CompactionHandle>,
+) {
+    restore_prefix_anchors(preflight, history, compacted, compaction);
+    restore_speculative_compaction(preflight, compaction);
+    record_session_cold_cache(preflight, request, compaction);
+}
+
+fn session_speculative_compaction(
+    preflight: &SessionPreflight,
+) -> Option<slim_core::context::SpeculativeCompaction> {
+    let now = current_unix_secs();
+    let spec: slim_core::context::SpeculativeCompaction =
+        latest_session_fact(preflight, "compaction.speculative.v1", true)?;
+    (now.saturating_sub(spec.created_at_unix_secs) <= SPECULATIVE_COMPACTION_MAX_AGE_SECS)
+        .then_some(spec)
 }
 
 fn restore_speculative_compaction(
@@ -1628,37 +1663,13 @@ fn persist_speculative_compaction(
             return Ok(());
         }
     }
-    let value = serde_json::to_value(&spec).map_err(|error| resume_error(error.to_string()))?;
-    let seq = repo
-        .next_seq()
-        .map_err(|error| resume_error(error.to_string()))?;
-    repo.append(slim_core::session::DurableRecord::Fact {
-        seq,
-        fact: slim_core::session::DurableFact {
-            namespace: "compaction.speculative.v1".into(),
-            key: "latest".into(),
-            value,
-        },
-    })
-    .map_err(|error| resume_error(error.to_string()))?;
-    Ok(())
+    append_latest_session_fact(repo, "compaction.speculative.v1", &spec)
 }
 
 fn session_prefix_anchors(
     preflight: &SessionPreflight,
 ) -> Option<slim_core::context::PersistedPrefixAnchors> {
-    preflight
-        .records
-        .iter()
-        .rev()
-        .find_map(|record| match record {
-            slim_core::session::DurableRecord::Fact { fact, .. }
-                if fact.namespace == "prefix.anchors.v1" && fact.key == "latest" =>
-            {
-                serde_json::from_value(fact.value.clone()).ok()
-            }
-            _ => None,
-        })
+    latest_session_fact(preflight, "prefix.anchors.v1", false)
 }
 
 fn restore_prefix_anchors(
@@ -1727,20 +1738,7 @@ fn persist_prefix_anchors(
     if session_prefix_anchors(preflight).as_ref() == Some(&current) {
         return Ok(());
     }
-    let value = serde_json::to_value(&current).map_err(|error| resume_error(error.to_string()))?;
-    let seq = repo
-        .next_seq()
-        .map_err(|error| resume_error(error.to_string()))?;
-    repo.append(slim_core::session::DurableRecord::Fact {
-        seq,
-        fact: slim_core::session::DurableFact {
-            namespace: "prefix.anchors.v1".into(),
-            key: "latest".into(),
-            value,
-        },
-    })
-    .map_err(|error| resume_error(error.to_string()))?;
-    Ok(())
+    append_latest_session_fact(repo, "prefix.anchors.v1", &current)
 }
 
 struct DurableProviderHistory {
@@ -3360,7 +3358,6 @@ fn validated_skill_user_prefix(skill: &SkillInstructions) -> Result<String, Prov
     Ok(prefix)
 }
 
-
 fn derive_validated_completion(stop: AgentLoopStop, events: &[SessionEvent]) -> bool {
     if stop != AgentLoopStop::ProviderCompleted
         || events
@@ -3752,9 +3749,6 @@ fn summarize_timeline_names<'a>(names: impl Iterator<Item = &'a str>) -> String 
     summary.join(", ")
 }
 
-
-
-
 #[derive(Clone, Copy)]
 struct UsagePricing {
     provider: ProviderPricing,
@@ -3884,7 +3878,6 @@ fn request_weighted_cost(request: &slim_core::RequestUsage, pricing: UsagePricin
 fn weighted_cost_micros(weighted: u128) -> Option<u64> {
     weighted.checked_div(1_000_000)?.try_into().ok()
 }
-
 
 fn next_session_suffix() -> u128 {
     std::time::SystemTime::now()
@@ -4318,6 +4311,9 @@ pub(crate) fn known_model_context_window(
             .map(|entry| entry.context_window)
             .or_else(|| slim_core::provider::codex_model(model).map(|entry| entry.context_window)),
         ProviderKind::ClinePass => clinepass_model(model).map(|model| model.context_window),
+        ProviderKind::GeminiWeb2Api => {
+            gemini_web2api_model(model).map(|model| model.context_window)
+        }
         ProviderKind::CommandCode => command_code_context_window(model),
         ProviderKind::Xai => xai_model(model).map(|model| model.context_window),
         ProviderKind::OpenDesign => open_design_context_window(model),
@@ -4458,6 +4454,9 @@ fn known_model_max_output_tokens(kind: ProviderKind, model: &str) -> Option<u32>
     match kind {
         ProviderKind::OpenAiCodex => codex_model(model).map(|model| model.max_output_tokens),
         ProviderKind::ClinePass => clinepass_model(model).map(|model| model.max_output_tokens),
+        ProviderKind::GeminiWeb2Api => {
+            gemini_web2api_model(model).map(|model| model.max_output_tokens)
+        }
         ProviderKind::OpenCodeGo => crate::opencode_go_catalog::resolve_model(model)
             .and_then(|model| model.max_output_tokens),
         ProviderKind::OpenCodeZen => zen_model(model).and_then(|model| model.max_output_tokens),
@@ -5355,12 +5354,3 @@ mod batch_d_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-
-
-
-
-
-
-
-
-

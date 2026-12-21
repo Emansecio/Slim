@@ -81,6 +81,32 @@ pub(super) async fn parse_oauth_token_response(
     })
 }
 
+pub(super) async fn refresh_form_token_with_dispatch(
+    client: &reqwest::Client,
+    token_url: &str,
+    client_id: &str,
+    transport_error: &'static str,
+    credential: &OAuthCredential,
+    spec: TokenParseSpec<'_>,
+    on_dispatch: impl FnOnce() -> Result<(), OAuthError> + Send,
+) -> Result<OAuthCredential, OAuthError> {
+    let request = client.post(token_url).form(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", credential.refresh.as_str()),
+        ("client_id", client_id),
+    ]);
+    on_dispatch()?;
+    let response = request
+        .send()
+        .await
+        .map_err(|_| OAuthError::Transport(transport_error.into()))?;
+    let mut refreshed = parse_oauth_token_response(response, spec).await?;
+    if refreshed.account_id.is_none() {
+        refreshed.account_id.clone_from(&credential.account_id);
+    }
+    Ok(refreshed)
+}
+
 pub(super) async fn format_oauth_http_error(
     response: reqwest::Response,
     label: &str,

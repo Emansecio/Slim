@@ -9,6 +9,7 @@ use slim_core::provider::{
 pub use crate::catalog::CatalogSource;
 use crate::catalog::{self, MemoCache};
 
+const LABEL: &str = "Devin";
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static MEMO: MemoCache<DevinCatalogSnapshot> = MemoCache::new();
@@ -23,12 +24,6 @@ impl DevinCatalogSnapshot {
     pub fn find(&self, id: &str) -> Option<&DevinCatalogEntry> {
         self.models.iter().find(|m| m.id == id)
     }
-}
-
-#[derive(Deserialize, Serialize)]
-struct CacheDocument {
-    version: u32,
-    models: Vec<CacheEntry>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -58,9 +53,7 @@ pub struct DevinCatalog {
 }
 
 fn failure(message: &str) -> slim_core::ProviderError {
-    slim_core::ProviderError::InvalidResponse {
-        message: format!("Devin catalog {message}"),
-    }
+    catalog::catalog_failure(LABEL, message)
 }
 
 impl DevinCatalog {
@@ -131,14 +124,10 @@ impl DevinCatalog {
         api_key: &str,
         ttl: Duration,
     ) -> Result<Option<DevinCatalogSnapshot>, slim_core::ProviderError> {
-        if self.cache_is_fresh(ttl) {
-            return Ok(None);
-        }
-        let _guard = REFRESH_LOCK.lock().await;
-        if self.cache_is_fresh(ttl) {
-            return Ok(None);
-        }
-        self.refresh_unlocked(api_key).await.map(Some)
+        catalog::refresh_if_stale(&self.cache_path, ttl, &REFRESH_LOCK, || {
+            self.refresh_unlocked(api_key)
+        })
+        .await
     }
 
     async fn refresh_unlocked(
@@ -148,35 +137,30 @@ impl DevinCatalog {
         let client = catalog::http_client(slim_core::provider::PRODUCTION_CONNECT_TIMEOUT)
             .map_err(|_| failure("request failed"))?;
         let models = fetch_devin_model_configs(&client, &self.url, api_key).await?;
-        let path = self.cache_path.clone();
-        let to_write = models.clone();
-        tokio::task::spawn_blocking(move || {
-            let bytes = serde_json::to_vec_pretty(&CacheDocument {
-                version: 1,
-                models: to_write
-                    .iter()
-                    .map(|m| CacheEntry {
-                        id: m.id.clone(),
-                        name: m.name.clone(),
-                        context_window: m.context_window,
-                        max_output_tokens: m.max_output_tokens,
-                        accepts_images: m.accepts_images,
-                        model_router: m.model_router,
-                        default: m.default,
-                        request_model: m.request_model.clone(),
-                        effort_routes: m.effort_routes.clone(),
-                        parallel_tool_calls: m.parallel_tool_calls,
-                    })
-                    .collect(),
+        let cache_models = models
+            .iter()
+            .map(|m| CacheEntry {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                context_window: m.context_window,
+                max_output_tokens: m.max_output_tokens,
+                accepts_images: m.accepts_images,
+                model_router: m.model_router,
+                default: m.default,
+                request_model: m.request_model.clone(),
+                effort_routes: m.effort_routes.clone(),
+                parallel_tool_calls: m.parallel_tool_calls,
             })
-            .map_err(|_| failure("schema is invalid"))?;
-            catalog::write_atomic(&path, ".devin-models-", &bytes, MAX_CATALOG_BYTES)
-                .map_err(|_| failure("cache I/O failed"))?;
-            MEMO.invalidate(&path);
-            Ok::<_, slim_core::ProviderError>(())
-        })
-        .await
-        .map_err(|_| failure("cache I/O failed"))??;
+            .collect();
+        catalog::write_versioned_cache(
+            self.cache_path.clone(),
+            ".devin-models-",
+            &MEMO,
+            MAX_CATALOG_BYTES,
+            LABEL,
+            cache_models,
+        )
+        .await?;
         Ok(DevinCatalogSnapshot {
             models,
             source: CatalogSource::Live,
@@ -186,46 +170,41 @@ impl DevinCatalog {
     fn load_cache_from_path(
         cache_path: &Path,
     ) -> Result<DevinCatalogSnapshot, slim_core::ProviderError> {
-        let stamp = catalog::inspect_cache_file(cache_path, MAX_CATALOG_BYTES)
-            .map_err(|_| failure("cache I/O failed"))?;
-        if let Some(cached) = MEMO.get(cache_path, stamp) {
-            return Ok(cached);
-        }
-        let (bytes, stamp) = catalog::read_bounded(cache_path, MAX_CATALOG_BYTES)
-            .map_err(|_| failure("cache I/O failed"))?;
-        let doc: CacheDocument =
-            serde_json::from_slice(&bytes).map_err(|_| failure("schema is invalid"))?;
-        if doc.version != 1 || doc.models.is_empty() {
-            return Err(failure("schema is invalid"));
-        }
-        let models: Vec<DevinCatalogEntry> = doc
-            .models
-            .into_iter()
-            .filter(|e| {
-                slim_core::provider::is_devin_model_id(&e.id)
-                    && !slim_core::provider::is_fusion_devin_model_id(&e.id)
-            })
-            .map(|e| DevinCatalogEntry {
-                id: e.id,
-                name: e.name,
-                context_window: e.context_window.max(1),
-                max_output_tokens: e.max_output_tokens.max(1),
-                accepts_images: e.accepts_images,
-                model_router: e.model_router,
-                default: e.default,
-                request_model: e.request_model,
-                effort_routes: e.effort_routes,
-                parallel_tool_calls: e.parallel_tool_calls,
-            })
-            .collect();
-        if models.is_empty() {
-            return Err(failure("cache is empty"));
-        }
-        let snapshot = DevinCatalogSnapshot {
-            models,
-            source: CatalogSource::Cache,
-        };
-        MEMO.insert(cache_path, stamp, snapshot.clone());
-        Ok(snapshot)
+        catalog::read_versioned_cache(
+            cache_path,
+            &MEMO,
+            MAX_CATALOG_BYTES,
+            LABEL,
+            |_| failure("cache I/O failed"),
+            catalog::SCHEMA_CACHE_MESSAGES,
+            |entries: Vec<CacheEntry>| {
+                let models: Vec<DevinCatalogEntry> = entries
+                    .into_iter()
+                    .filter(|e| {
+                        slim_core::provider::is_devin_model_id(&e.id)
+                            && !slim_core::provider::is_fusion_devin_model_id(&e.id)
+                    })
+                    .map(|e| DevinCatalogEntry {
+                        id: e.id,
+                        name: e.name,
+                        context_window: e.context_window.max(1),
+                        max_output_tokens: e.max_output_tokens.max(1),
+                        accepts_images: e.accepts_images,
+                        model_router: e.model_router,
+                        default: e.default,
+                        request_model: e.request_model,
+                        effort_routes: e.effort_routes,
+                        parallel_tool_calls: e.parallel_tool_calls,
+                    })
+                    .collect();
+                if models.is_empty() {
+                    return Err(failure("cache is empty"));
+                }
+                Ok(DevinCatalogSnapshot {
+                    models,
+                    source: CatalogSource::Cache,
+                })
+            },
+        )
     }
 }

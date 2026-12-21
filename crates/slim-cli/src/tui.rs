@@ -32,6 +32,7 @@ use slim_tui::api::{
     UiChannels, UiCommand, UiEvent, WakeSignal, STREAM_EVENT_CAPACITY,
 };
 
+use crate::auth::provider_kind_for_oauth;
 use crate::cli::parse_cli_args;
 use crate::command_code_catalog::CommandCodeCatalog;
 use crate::exit_codes::ExitCode;
@@ -2105,10 +2106,6 @@ fn oauth_request(
     })
 }
 
-fn provider_kind_for_oauth(provider: OAuthProvider) -> ProviderKind {
-    crate::auth::provider_kind_for_oauth(provider)
-}
-
 impl TuiRuntimeHandle {
     /// Shut down and observe the worker result without exposing panic payloads.
     pub fn finish(mut self) -> Result<Vec<String>, TuiError> {
@@ -2172,8 +2169,9 @@ fn project_sync_tui_events(
     Ok(events)
 }
 
-pub fn spawn_tui_runtime(
+fn spawn_tui_runtime_inner(
     request: ProviderRequest,
+    session_path: Option<PathBuf>,
     options: ProviderRunOptions,
 ) -> Result<(TuiRuntimeHandle, UiChannels), ProviderError> {
     let oauth = OAuthService::production().map_err(|error| ProviderError::InvalidResponse {
@@ -2184,6 +2182,14 @@ pub fn spawn_tui_runtime(
         .as_deref()
         .and_then(ReasoningEffort::parse)
         .unwrap_or(ReasoningEffort::High);
+    let (resume_path, resume_preflight) = match session_path {
+        Some(path) => {
+            let preflight = durable_resume_preflight(&path)
+                .map_err(|message| ProviderError::InvalidResponse { message })?;
+            (Some(preflight.path.clone()), Some(preflight))
+        }
+        None => (None, None),
+    };
     let timeout = request.timeout;
     spawn_tui_session(
         TuiStartup {
@@ -2194,8 +2200,8 @@ pub fn spawn_tui_runtime(
             options,
             initial_prompt: None,
             image_labels: Vec::new(),
-            resume_path: None,
-            resume_preflight: None,
+            resume_path,
+            resume_preflight,
             pending_session_title: None,
             persist_sessions: false,
             endpoint_override: None,
@@ -2210,6 +2216,13 @@ pub fn spawn_tui_runtime(
     )
 }
 
+pub fn spawn_tui_runtime(
+    request: ProviderRequest,
+    options: ProviderRunOptions,
+) -> Result<(TuiRuntimeHandle, UiChannels), ProviderError> {
+    spawn_tui_runtime_inner(request, None, options)
+}
+
 /// Spawn the same TUI bridge with an explicit, preflighted durable resume.
 /// This is the programmatic seam used by the CLI and offline bridge tests;
 /// ordinary TUI callers retain the non-durable path above.
@@ -2218,41 +2231,7 @@ pub fn spawn_tui_runtime_with_resume(
     session_path: impl Into<PathBuf>,
     options: ProviderRunOptions,
 ) -> Result<(TuiRuntimeHandle, UiChannels), ProviderError> {
-    let oauth = OAuthService::production().map_err(|error| ProviderError::InvalidResponse {
-        message: error.to_string(),
-    })?;
-    let effort = options
-        .reasoning_effort
-        .as_deref()
-        .and_then(ReasoningEffort::parse)
-        .unwrap_or(ReasoningEffort::High);
-    let path = session_path.into();
-    let preflight = durable_resume_preflight(&path)
-        .map_err(|message| ProviderError::InvalidResponse { message })?;
-    let timeout = request.timeout;
-    spawn_tui_session(
-        TuiStartup {
-            mode: request.mode,
-            effort,
-            request: Some(request),
-            oauth_session: None,
-            options,
-            initial_prompt: None,
-            image_labels: Vec::new(),
-            resume_path: Some(preflight.path.clone()),
-            resume_preflight: Some(preflight),
-            pending_session_title: None,
-            persist_sessions: false,
-            endpoint_override: None,
-            model_override: None,
-            timeout,
-            layered_config: None,
-            trust_notice: None,
-            queue_bridge: None,
-            subagent_factory: None,
-        },
-        oauth,
-    )
+    spawn_tui_runtime_inner(request, Some(session_path.into()), options)
 }
 
 /// Embedded host seam (GUI clients such as Bancada): the same startup the
@@ -2590,7 +2569,7 @@ impl EventSink {
                         }
                         Err(mpsc::TrySendError::Full(pending)) => {
                             event = pending;
-                            let _ = self.lane_space.wait_timeout(Duration::from_millis(50));
+                            let _ = self.lane_space.wait_timeout(Duration::from_millis(16));
                             self.lane_space.disarm();
                         }
                         Err(mpsc::TrySendError::Disconnected(_)) => {
@@ -4160,13 +4139,7 @@ fn run_worker(
                 shared_handle.manager().clone()
             } else {
                 let overlay = McpManager::with_session_overlays(shared_handle.manager().clone());
-                for extra in &startup.options.extra_mcp_connections {
-                    overlay.insert_connection(
-                        extra.spec.clone(),
-                        Arc::clone(&extra.connection),
-                        extra.tools.clone(),
-                    );
-                }
+                insert_extra_mcp_connections(&overlay, &startup.options.extra_mcp_connections);
                 overlay
             };
             manager.start_background_connect();
@@ -4209,18 +4182,11 @@ fn run_worker(
             };
             match load_result {
                 Ok(load) => {
-                    let manager = crate::mcp::build_mcp_manager(&load, &cwd).or_else(|| {
-                        (!startup.options.extra_mcp_connections.is_empty())
-                            .then(|| crate::mcp::build_empty_mcp_manager(&cwd))
-                    });
-                    if let Some(manager) = manager {
-                        for extra in &startup.options.extra_mcp_connections {
-                            manager.insert_connection(
-                                extra.spec.clone(),
-                                Arc::clone(&extra.connection),
-                                extra.tools.clone(),
-                            );
-                        }
+                    if let Some(manager) = build_mcp_manager_with_extras(
+                        &load,
+                        &cwd,
+                        &startup.options.extra_mcp_connections,
+                    ) {
                         // Enabled, trusted, non-lazy servers connect while the
                         // session opens; nothing here waits for them. One
                         // notice lists what failed, needs a login or waits
@@ -4364,10 +4330,12 @@ fn run_worker(
                                     .as_ref()
                                     .map(|(provider, _)| *provider)
                                 else {
-                                    let _ = sink.send(UiEvent::PromptPreparationFailed {
-                                        admission: prompt_prep.admission,
-                                        message: "OAuth session disappeared during prompt preparation".into(),
-                                    });
+                                    fail_prompt_prep(
+                                        &sink,
+                                        prompt_prep.admission,
+                                        "OAuth session disappeared during prompt preparation"
+                                            .into(),
+                                    );
                                     continue;
                                 };
                                 match oauth_request(
@@ -4383,27 +4351,30 @@ fn run_worker(
                                         startup.oauth_session = Some((provider, credential));
                                     }
                                     Err(error) => {
-                                        let _ = sink.send(UiEvent::PromptPreparationFailed {
-                                            admission: prompt_prep.admission,
-                                            message: error.to_string(),
-                                        });
+                                        fail_prompt_prep(
+                                            &sink,
+                                            prompt_prep.admission,
+                                            error.to_string(),
+                                        );
                                         continue;
                                     }
                                 }
                             }
                             Ok(Ok(None)) => {}
                             Ok(Err(error)) => {
-                                let _ = sink.send(UiEvent::PromptPreparationFailed {
-                                    admission: prompt_prep.admission,
-                                    message: format!("Authentication: {error}"),
-                                });
+                                fail_prompt_prep(
+                                    &sink,
+                                    prompt_prep.admission,
+                                    format!("Authentication: {error}"),
+                                );
                                 continue;
                             }
                             Err(_) => {
-                                let _ = sink.send(UiEvent::PromptPreparationFailed {
-                                    admission: prompt_prep.admission,
-                                    message: "OAuth credential preparation task failed".into(),
-                                });
+                                fail_prompt_prep(
+                                    &sink,
+                                    prompt_prep.admission,
+                                    "OAuth credential preparation task failed".into(),
+                                );
                                 continue;
                             }
                         }
@@ -4420,11 +4391,10 @@ fn run_worker(
                             &mut next_run_id,
                             &mut active,
                             &mut skill_memo,
-                        ).await {
-                            let _ = sink.send(UiEvent::PromptPreparationFailed {
-                                admission: prompt_prep.admission,
-                                message,
-                            });
+                        )
+                        .await
+                        {
+                            fail_prompt_prep(&sink, prompt_prep.admission, message);
                         }
                     }
                 }
@@ -4542,7 +4512,7 @@ fn run_worker(
                                     let space_notify = Arc::clone(&delivery_space);
                                     let inflight = Arc::clone(&delivery_space_inflight);
                                     tokio::task::spawn_blocking(move || {
-                                        let _ = lane_space.wait_timeout(Duration::from_millis(50));
+                                        let _ = lane_space.wait_timeout(Duration::from_millis(16));
                                         lane_space.disarm();
                                         inflight.store(false, Ordering::Release);
                                         space_notify.notify_one();
@@ -4911,11 +4881,11 @@ fn run_worker(
                     // restores the draft instead of waiting for a preparation
                     // that will never start.
                     ActiveEvent::Command(Some(UiCommand::PreparePrompt { admission, .. })) => {
-                        let _ = sink.send(UiEvent::PromptPreparationFailed {
+                        fail_prompt_prep(
+                            &sink,
                             admission,
-                            message: "Aguarde ou cancele a execução antes de enviar um prompt"
-                                .into(),
-                        });
+                            "Aguarde ou cancele a execução antes de enviar um prompt".into(),
+                        );
                     }
                     ActiveEvent::Command(Some(command)) if mcp_manage::is_mutation(&command) => {
                         mcp_manage::refuse_mutation(&sink);
@@ -5091,70 +5061,44 @@ fn run_worker(
                 UiCommand::PreparePrompt { prompt, admission }
                     if !prompt.trim().is_empty() =>
                 {
-                    let skill_instructions = match startup.options.workspace_root.clone() {
-                        Some(workspace_root) => {
-                            let known_skills = skill_memo.names(Some(workspace_root.clone()));
-                            match resolve_slash_skill_command(
-                                &workspace_root,
-                                &prompt,
-                                &known_skills,
-                            ) {
-                                Ok(Some(SlashSkillCommand::Selected { name })) => {
-                                    let _ = sink.send(UiEvent::PromptPreparationHandled {
-                                        admission,
-                                        restore_draft: Some(format!("/{name} ")),
-                                    });
-                                    let _ = sink.send(UiEvent::Notification {
-                                        message: format!(
-                                            "Skill /{name} selected. Add a task and send."
-                                        ),
-                                    });
-                                    continue;
-                                }
-                                Ok(Some(SlashSkillCommand::Invoke { name, body, source })) => {
-                                    Some(SkillInstructions { name, body, source })
-                                }
-                                Ok(None) => None,
-                                Err(message) => {
-                                    let _ = sink.send(UiEvent::PromptPreparationFailed {
-                                        admission,
-                                        message,
-                                    });
-                                    continue;
-                                }
-                            }
+                    let skill_instructions = match resolve_prompt_skill(
+                        startup.options.workspace_root.as_deref(),
+                        &prompt,
+                        &mut skill_memo,
+                    ) {
+                        Ok(PromptSkillOutcome::Selected { name }) => {
+                            let _ = sink.send(UiEvent::PromptPreparationHandled {
+                                admission,
+                                restore_draft: Some(format!("/{name} ")),
+                            });
+                            let _ = sink.send(UiEvent::Notification {
+                                message: format!("Skill /{name} selected. Add a task and send."),
+                            });
+                            continue;
                         }
-                        None => None,
+                        Ok(PromptSkillOutcome::Instructions(instructions)) => instructions,
+                        Err(message) => {
+                            fail_prompt_prep(&sink, admission, message);
+                            continue;
+                        }
                     };
 
                     if startup.resume_path.is_none() {
-                        match create_tui_session_with_queue(&mut startup, Some(prompt.clone())).await {
-                            Ok(Some((session_id, cwd))) => {
-                                let skill_names =
-                                    skill_memo.names(startup.options.workspace_root.clone());
-                                let _ = sink.send(UiEvent::SessionSnapshot {
-                                    session_id: slim_tui::api::SessionId(session_id.into()),
-                                    cwd,
-                                    skill_names,
-                                });
-                                announce_session_title(&mut startup, &sink);
-                            }
-                            Ok(None) => {}
-                            Err(message) => {
-                                let _ = sink.send(UiEvent::PromptPreparationFailed {
-                                    admission,
-                                    message,
-                                });
-                                continue;
-                            }
+                        if let Err(message) = ensure_tui_session_snapshot(
+                            &mut startup,
+                            &prompt,
+                            &mut skill_memo,
+                            &sink,
+                        )
+                        .await
+                        {
+                            fail_prompt_prep(&sink, admission, message);
+                            continue;
                         }
                     }
 
                     if let Err(message) = await_queue_durable(startup.queue_bridge.clone()).await {
-                        let _ = sink.send(UiEvent::PromptPreparationFailed {
-                            admission,
-                            message,
-                        });
+                        fail_prompt_prep(&sink, admission, message);
                         continue;
                     }
 
@@ -5163,111 +5107,92 @@ fn run_worker(
                     {
                         let _ = sink.send(UiEvent::Notification { message });
                     }
-                    let Some((provider, credential)) = startup.oauth_session.clone() else {
-                        if startup.request.is_none() {
-                            let _ = sink.send(UiEvent::PromptPreparationFailed {
-                                admission,
-                                message: "No provider connected. Use /login.".into(),
-                            });
-                            continue;
-                        }
-                        if let Err(message) = start_prompt_run(
-                            PromptRunInput {
-                                prompt,
-                                admission: Some(admission),
-                                skill_instructions,
-                                user_shell_context: user_shell_context.clone(),
-                            },
-                            &mut startup,
-                            &sink,
-                            content_store.clone(),
-                            &mut next_run_id,
-                            &mut active,
-                            &mut skill_memo,
-                        )
-                        .await
-                        {
-                            let _ = sink.send(UiEvent::PromptPreparationFailed {
-                                admission,
-                                message,
-                            });
-                        }
-                        continue;
-                    };
-                    if let Some(fresh) = oauth.try_fast_cached_credential(provider, &credential) {
-                        if let Some(message) = fresh.persistence_warning {
-                            let _ = sink.send(UiEvent::Notification { message });
-                        }
-                        let fresh_cred = fresh.credential;
-                        match oauth_request(
-                            provider,
-                            &fresh_cred,
-                            startup.mode,
-                            startup.endpoint_override_for(provider_kind_for_oauth(provider)),
-                            startup.model_override.as_deref(),
-                            startup.timeout,
-                        ) {
-                            Ok(request) => {
-                                startup.request = Some(request);
-                                startup.oauth_session = Some((provider, fresh_cred));
-                            }
-                            Err(error) => {
-                                let _ = sink.send(UiEvent::PromptPreparationFailed {
+                    match startup.oauth_session.clone() {
+                        None => {
+                            if startup.request.is_none() {
+                                fail_prompt_prep(
+                                    &sink,
                                     admission,
-                                    message: error.to_string(),
+                                    "No provider connected. Use /login.".into(),
+                                );
+                                continue;
+                            }
+                        }
+                        Some((provider, credential)) => {
+                            if let Some(fresh) =
+                                oauth.try_fast_cached_credential(provider, &credential)
+                            {
+                                if let Some(message) = fresh.persistence_warning {
+                                    let _ = sink.send(UiEvent::Notification { message });
+                                }
+                                let fresh_cred = fresh.credential;
+                                match oauth_request(
+                                    provider,
+                                    &fresh_cred,
+                                    startup.mode,
+                                    startup
+                                        .endpoint_override_for(provider_kind_for_oauth(provider)),
+                                    startup.model_override.as_deref(),
+                                    startup.timeout,
+                                ) {
+                                    Ok(request) => {
+                                        startup.request = Some(request);
+                                        startup.oauth_session = Some((provider, fresh_cred));
+                                    }
+                                    Err(error) => {
+                                        fail_prompt_prep(&sink, admission, error.to_string());
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                let request =
+                                    match oauth.request_fresh_credential(provider, credential) {
+                                        Ok(request) => request,
+                                        Err(error) => {
+                                            fail_prompt_prep(
+                                                &sink,
+                                                admission,
+                                                format!("Authentication: {error}"),
+                                            );
+                                            continue;
+                                        }
+                                    };
+                                let task =
+                                    tokio::spawn(async move { request.wait().await.map(Some) });
+                                let _ = sink.send(UiEvent::ActivityChanged {
+                                    label: "Checking authentication".into(),
+                                });
+                                preparing = Some(ActivePromptPreparation {
+                                    admission,
+                                    prompt,
+                                    skill_instructions,
+                                    task,
                                 });
                                 continue;
                             }
                         }
-                        if let Err(message) = start_prompt_run(
-                            PromptRunInput {
-                                prompt,
-                                admission: Some(admission),
-                                skill_instructions,
-                                user_shell_context: user_shell_context.clone(),
-                            },
-                            &mut startup,
-                            &sink,
-                            content_store.clone(),
-                            &mut next_run_id,
-                            &mut active,
-                            &mut skill_memo,
-                        )
-                        .await
-                        {
-                            let _ = sink.send(UiEvent::PromptPreparationFailed {
-                                admission,
-                                message,
-                            });
-                        }
-                        continue;
-                    }
-                    let request = match oauth.request_fresh_credential(provider, credential) {
-                        Ok(request) => request,
-                        Err(error) => {
-                            let _ = sink.send(UiEvent::PromptPreparationFailed {
-                                admission,
-                                message: format!("Authentication: {error}"),
-                            });
-                            continue;
-                        }
                     };
-                    let task = tokio::spawn(async move { request.wait().await.map(Some) });
-                    let _ = sink.send(UiEvent::ActivityChanged {
-                        label: "Checking authentication".into(),
-                    });
-                    preparing = Some(ActivePromptPreparation {
-                        admission,
-                        prompt,
-                        skill_instructions,
-                        task,
-                    });
+                    if let Err(message) = start_prompt_run(
+                        PromptRunInput {
+                            prompt,
+                            admission: Some(admission),
+                            skill_instructions,
+                            user_shell_context: user_shell_context.clone(),
+                        },
+                        &mut startup,
+                        &sink,
+                        content_store.clone(),
+                        &mut next_run_id,
+                        &mut active,
+                        &mut skill_memo,
+                    )
+                    .await
+                    {
+                        fail_prompt_prep(&sink, admission, message);
+                    }
                 }
                 UiCommand::PreparePrompt { admission, .. } => {
-                    let _ = sink.send(UiEvent::PromptPreparationFailed {
-                        admission,
-                        message: "prompt cannot be empty".into(),
-                    });
+                    fail_prompt_prep(&sink, admission, "prompt cannot be empty".into());
                 }
                 UiCommand::CancelPromptPreparation { .. } => {
                     let _ = sink.send(UiEvent::Notification {
@@ -5595,27 +5520,7 @@ fn run_worker(
                         continue;
                     };
                     let _ = sink.send(open_code_catalog_event(catalog.load_or_fallback()));
-                    let api_key = if startup
-                        .endpoint_override_for(ProviderKind::OpenCodeGo)
-                        .is_some()
-                    {
-                        None
-                    } else {
-                        match startup
-                            .request
-                            .as_ref()
-                            .filter(|request| request.kind == ProviderKind::OpenCodeGo)
-                        {
-                            Some(request) => Some(request.api_key.clone()),
-                            None => tokio::task::spawn_blocking(|| {
-                                crate::auth::resolve_api_key(ProviderKind::OpenCodeGo)
-                            })
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .flatten(),
-                        }
-                    };
+                    let api_key = resolve_catalog_api_key(&startup, ProviderKind::OpenCodeGo).await;
                     let sink = sink.clone();
                     open_code_refresh.spawn(
                         async move { catalog.refresh_with_key(api_key.as_deref()).await },
@@ -5672,19 +5577,8 @@ fn run_worker(
                         .unwrap_or_else(|| CLINEPASS_BASE_URL.into());
                     let authenticated = !api_key.is_empty();
                     if !authenticated {
-                        let models = slim_core::provider::clinepass_models()
-                            .iter()
-                            .map(|m| OpenCodeModelView {
-                                id: m.id.to_owned(),
-                                name: m.name.to_owned(),
-                                context_window_tokens: m.context_window,
-                                max_output_tokens: m.max_output_tokens as u64,
-                                reasoning_levels: clinepass_reasoning_levels(m.id),
-                                accepts_images: m.accepts_images,
-                            })
-                            .collect::<Vec<_>>();
                         let _ = sink.send(UiEvent::ClinePassCatalogLoaded {
-                            models,
+                            models: clinepass_fallback_views(),
                             source: UiCatalogSource::Cache,
                         });
                         continue;
@@ -5733,20 +5627,7 @@ fn run_worker(
                             // G240: a 200 with a malformed/empty body must not wipe
                             // the group — fall back to the built-in catalog instead.
                             let (models, source) = if live.is_empty() {
-                                (
-                                    slim_core::provider::clinepass_models()
-                                        .iter()
-                                        .map(|m| OpenCodeModelView {
-                                            id: m.id.to_owned(),
-                                            name: m.name.to_owned(),
-                                            context_window_tokens: m.context_window,
-                                            max_output_tokens: m.max_output_tokens as u64,
-                                            reasoning_levels: clinepass_reasoning_levels(m.id),
-                                            accepts_images: m.accepts_images,
-                                        })
-                                        .collect::<Vec<_>>(),
-                                    UiCatalogSource::Cache,
-                                )
+                                (clinepass_fallback_views(), UiCatalogSource::Cache)
                             } else {
                                 (live, UiCatalogSource::Live)
                             };
@@ -5769,27 +5650,9 @@ fn run_worker(
                     // the active request's, else the saved or environment one.
                     // A custom endpoint is another gateway: the key stays off
                     // the Open Design catalog.
-                    if startup
-                        .endpoint_override_for(ProviderKind::OpenDesign)
-                        .is_some()
-                    {
-                        continue;
-                    }
-                    let api_key = match startup
-                        .request
-                        .as_ref()
-                        .filter(|request| request.kind == ProviderKind::OpenDesign)
-                    {
-                        Some(request) => Some(request.api_key.clone()),
-                        None => tokio::task::spawn_blocking(|| {
-                            crate::auth::resolve_api_key(ProviderKind::OpenDesign)
-                        })
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .flatten(),
-                    };
-                    let Some(api_key) = api_key else {
+                    let Some(api_key) =
+                        resolve_catalog_api_key(&startup, ProviderKind::OpenDesign).await
+                    else {
                         continue;
                     };
                     let sink = sink.clone();
@@ -5817,27 +5680,8 @@ fn run_worker(
                         continue;
                     };
                     let _ = sink.send(devin_catalog_event(catalog.load_or_fallback()));
-                    if startup
-                        .endpoint_override_for(ProviderKind::Devin)
-                        .is_some()
-                    {
-                        continue;
-                    }
-                    let api_key = match startup
-                        .request
-                        .as_ref()
-                        .filter(|request| request.kind == ProviderKind::Devin)
-                    {
-                        Some(request) => Some(request.api_key.clone()),
-                        None => tokio::task::spawn_blocking(|| {
-                            crate::auth::resolve_api_key(ProviderKind::Devin)
-                        })
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .flatten(),
-                    };
-                    let Some(api_key) = api_key else {
+                    let Some(api_key) = resolve_catalog_api_key(&startup, ProviderKind::Devin).await
+                    else {
                         continue;
                     };
                     let sink = sink.clone();
@@ -5980,17 +5824,7 @@ fn run_worker(
                                     .clone()
                                     .or_else(|| std::env::current_dir().ok())
                                     .unwrap_or_else(std::env::temp_dir);
-                                let session_key = startup
-                                    .options
-                                    .provider_session_id
-                                    .clone()
-                                    .or_else(|| {
-                                        startup
-                                            .resume_preflight
-                                            .as_ref()
-                                            .and_then(|p| p.header.as_ref())
-                                            .map(|h| h.id.clone())
-                                    });
+                                let session_key = startup_session_key(&startup);
                                 slim_core::provider::prewarm_antigravity_host_with_tools(
                                     cred,
                                     prewarm_cwd,
@@ -6018,17 +5852,7 @@ fn run_worker(
                     .await
                     {
                         if let Some(request) = startup.request.as_ref() {
-                            let session_key = startup
-                                .options
-                                .provider_session_id
-                                .clone()
-                                .or_else(|| {
-                                    startup
-                                        .resume_preflight
-                                        .as_ref()
-                                        .and_then(|p| p.header.as_ref())
-                                        .map(|h| h.id.clone())
-                                });
+                            let session_key = startup_session_key(&startup);
                             slim_core::provider::prewarm_qoder_host_with_tools(
                                 Some(request.api_key.clone()),
                                 session_key,
@@ -6263,51 +6087,28 @@ fn run_worker(
                 }
                 UiCommand::SendPrompt(prompt) if !prompt.trim().is_empty() => {
                     if let Err(message) = await_queue_durable(startup.queue_bridge.clone()).await {
-                        let _ = sink.send(UiEvent::RestoreDraft {
-                            text: prompt.clone(),
-                        });
-                        let _ = sink.send(UiEvent::RunFailed {
-                            run_id: None,
-                            message,
-                        });
+                        fail_with_draft(&sink, prompt, None, message);
                         continue;
                     }
-                    let skill_instructions = match startup.options.workspace_root.clone() {
-                        Some(workspace_root) => {
-                            let known_skills = skill_memo.names(Some(workspace_root.clone()));
-                            match resolve_slash_skill_command(
-                                &workspace_root,
-                                &prompt,
-                                &known_skills,
-                            ) {
-                                Ok(Some(SlashSkillCommand::Selected { name })) => {
-                                    let _ = sink.send(UiEvent::RestoreDraft {
-                                        text: format!("/{name} "),
-                                    });
-                                    let _ = sink.send(UiEvent::Notification {
-                                        message: format!(
-                                            "Skill /{name} selected. Add a task and send."
-                                        ),
-                                    });
-                                    continue;
-                                }
-                                Ok(Some(SlashSkillCommand::Invoke { name, body, source })) => {
-                                    Some(SkillInstructions { name, body, source })
-                                }
-                                Ok(None) => None,
-                                Err(message) => {
-                                    let _ = sink.send(UiEvent::RestoreDraft {
-                                        text: prompt.clone(),
-                                    });
-                                    let _ = sink.send(UiEvent::RunFailed {
-                                        run_id: None,
-                                        message,
-                                    });
-                                    continue;
-                                }
-                            }
+                    let skill_instructions = match resolve_prompt_skill(
+                        startup.options.workspace_root.as_deref(),
+                        &prompt,
+                        &mut skill_memo,
+                    ) {
+                        Ok(PromptSkillOutcome::Selected { name }) => {
+                            let _ = sink.send(UiEvent::RestoreDraft {
+                                text: format!("/{name} "),
+                            });
+                            let _ = sink.send(UiEvent::Notification {
+                                message: format!("Skill /{name} selected. Add a task and send."),
+                            });
+                            continue;
                         }
-                        None => None,
+                        Ok(PromptSkillOutcome::Instructions(instructions)) => instructions,
+                        Err(message) => {
+                            fail_with_draft(&sink, prompt, None, message);
+                            continue;
+                        }
                     };
                     if let Some((provider, credential)) = startup.oauth_session.take() {
                         let _ = sink.send(UiEvent::ActivityChanged {
@@ -6323,20 +6124,15 @@ fn run_worker(
                                     provider,
                                     &credential,
                                     startup.mode,
-                                    startup.endpoint_override_for(provider_kind_for_oauth(provider)),
+                                    startup
+                                        .endpoint_override_for(provider_kind_for_oauth(provider)),
                                     startup.model_override.as_deref(),
                                     startup.timeout,
                                 ) {
                                     Ok(request) => startup.request = Some(request),
                                     Err(error) => {
                                         startup.oauth_session = Some((provider, credential));
-                                        let _ = sink.send(UiEvent::RestoreDraft {
-                                            text: prompt.clone(),
-                                        });
-                                        let _ = sink.send(UiEvent::RunFailed {
-                                            run_id: None,
-                                            message: error.to_string(),
-                                        });
+                                        fail_with_draft(&sink, prompt, None, error.to_string());
                                         continue;
                                     }
                                 }
@@ -6344,21 +6140,13 @@ fn run_worker(
                             }
                             Err(error) => {
                                 startup.oauth_session = Some((provider, credential));
-                                let _ = sink.send(UiEvent::RestoreDraft {
-                                    text: prompt.clone(),
-                                });
-                                let _ = sink.send(UiEvent::RunFailed {
-                                    run_id: None,
-                                    message: error.to_string(),
-                                });
+                                fail_with_draft(&sink, prompt, None, error.to_string());
                                 continue;
                             }
                         }
                     }
                     let Some(request) = startup.request.as_ref() else {
-                        let _ = sink.send(UiEvent::RestoreDraft {
-                            text: prompt.clone(),
-                        });
+                        let _ = sink.send(UiEvent::RestoreDraft { text: prompt });
                         let _ = sink.send(UiEvent::Notification {
                             message: "No provider connected. Use /login.".into(),
                         });
@@ -6366,38 +6154,16 @@ fn run_worker(
                     };
                     if !startup.image_labels.is_empty() {
                         if let Some(message) = image_model_error(Some(request)) {
-                            let _ = sink.send(UiEvent::RestoreDraft {
-                                text: prompt.clone(),
-                            });
-                            let _ = sink.send(UiEvent::RunFailed {
-                                run_id: None,
-                                message,
-                            });
+                            fail_with_draft(&sink, prompt, None, message);
                             continue;
                         }
                     }
-                    match create_tui_session_with_queue(&mut startup, Some(prompt.clone())).await {
-                        Ok(Some((session_id, cwd))) => {
-                            let skill_names =
-                                skill_memo.names(startup.options.workspace_root.clone());
-                            let _ = sink.send(UiEvent::SessionSnapshot {
-                                session_id: slim_tui::api::SessionId(session_id.into()),
-                                cwd,
-                                skill_names,
-                            });
-                            announce_session_title(&mut startup, &sink);
-                        }
-                        Ok(None) => {}
-                        Err(message) => {
-                            let _ = sink.send(UiEvent::RestoreDraft {
-                                text: prompt.clone(),
-                            });
-                            let _ = sink.send(UiEvent::RunFailed {
-                                run_id: None,
-                                message,
-                            });
-                            continue;
-                        }
+                    if let Err(message) =
+                        ensure_tui_session_snapshot(&mut startup, &prompt, &mut skill_memo, &sink)
+                            .await
+                    {
+                        fail_with_draft(&sink, prompt, None, message);
+                        continue;
                     }
                     let request = startup
                         .request
@@ -6411,15 +6177,9 @@ fn run_worker(
                         });
                         continue;
                     };
-                    let tool_budget = match (
-                        resolve_max_mutating_tool_calls(&startup.options),
-                        resolve_max_read_tool_calls(&startup.options),
-                        resolve_max_turns(&startup.options),
-                    ) {
-                        (Ok(max_mutating), Ok(max_read), Ok(max_turns)) => {
-                            (max_mutating, max_read, max_turns)
-                        }
-                        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+                    let tool_budget = match resolve_run_budgets(&startup.options) {
+                        Ok(budgets) => budgets,
+                        Err(error) => {
                             let _ = sink.send(UiEvent::RunFailed {
                                 run_id: None,
                                 message: provider_error_message(error),
@@ -6449,7 +6209,7 @@ fn run_worker(
                         &request_snapshot,
                     );
                     let run_options = startup.options.clone();
-                    let resume_preflight = if startup.options.shell_jobs.as_ref().is_some_and(|j| j.is_dirty()) { startup.resume_preflight = None; None } else { startup.resume_preflight.take() };
+                    let resume_preflight = take_resume_preflight_if_clean(&mut startup);
                     let initial_skill_names =
                         Some(skill_memo.names(startup.options.workspace_root.clone()));
                     match start_active_run(
@@ -6474,13 +6234,7 @@ fn run_worker(
                             active = Some(run);
                         }
                         Err(message) => {
-                            let _ = sink.send(UiEvent::RestoreDraft {
-                                text: prompt.clone(),
-                            });
-                            let _ = sink.send(UiEvent::RunFailed {
-                                run_id: Some(run_id),
-                                message,
-                            });
+                            fail_with_draft(&sink, prompt, Some(run_id), message);
                         }
                     }
                 }
@@ -7011,30 +6765,17 @@ async fn reload_mcp(
     match mcp_manager.as_ref() {
         Some(manager) => {
             manager.reconcile(load.specs.clone());
-            for extra in &startup.options.extra_mcp_connections {
-                manager.insert_connection(
-                    extra.spec.clone(),
-                    Arc::clone(&extra.connection),
-                    extra.tools.clone(),
-                );
-            }
+            insert_extra_mcp_connections(manager, &startup.options.extra_mcp_connections);
             manager.set_startup_wait(load.startup_wait);
             // New or newly trusted servers connect like those at session start.
             manager.start_background_connect();
         }
         None => {
-            let manager = crate::mcp::build_mcp_manager(&load, &cwd).or_else(|| {
-                (!startup.options.extra_mcp_connections.is_empty())
-                    .then(|| crate::mcp::build_empty_mcp_manager(&cwd))
-            });
-            if let Some(manager) = manager {
-                for extra in &startup.options.extra_mcp_connections {
-                    manager.insert_connection(
-                        extra.spec.clone(),
-                        Arc::clone(&extra.connection),
-                        extra.tools.clone(),
-                    );
-                }
+            if let Some(manager) = build_mcp_manager_with_extras(
+                &load,
+                &cwd,
+                &startup.options.extra_mcp_connections,
+            ) {
                 manager.start_background_connect();
                 startup.options.mcp = Some(McpHandle::new(manager.clone()));
                 *mcp_manager = Some(manager);
@@ -7262,10 +7003,11 @@ fn dispatch_pending_command(
             );
         }
         Some(UiCommand::PreparePrompt { admission, .. }) => {
-            let _ = sink.send(UiEvent::PromptPreparationFailed {
+            fail_prompt_prep(
+                &sink,
                 admission,
-                message: "Aguarde a execução terminar antes de enviar um prompt".into(),
-            });
+                "Aguarde a execução terminar antes de enviar um prompt".into(),
+            );
         }
         Some(UiCommand::Steer(text)) => {
             run.delivery
@@ -7523,6 +7265,155 @@ fn codex_catalog_event(
     UiEvent::CodexCatalogLoaded { models, source }
 }
 
+fn fail_prompt_prep(sink: &EventSink, admission: PromptAdmission, message: String) {
+    let _ = sink.send(UiEvent::PromptPreparationFailed { admission, message });
+}
+
+fn fail_with_draft(sink: &EventSink, text: String, run_id: Option<u64>, message: String) {
+    let _ = sink.send(UiEvent::RestoreDraft { text });
+    let _ = sink.send(UiEvent::RunFailed { run_id, message });
+}
+
+enum PromptSkillOutcome {
+    Instructions(Option<SkillInstructions>),
+    Selected { name: String },
+}
+
+fn resolve_prompt_skill(
+    workspace_root: Option<&Path>,
+    prompt: &str,
+    skill_memo: &mut SkillNameMemo,
+) -> Result<PromptSkillOutcome, String> {
+    let Some(workspace_root) = workspace_root else {
+        return Ok(PromptSkillOutcome::Instructions(None));
+    };
+    let known_skills = skill_memo.names(Some(workspace_root.to_path_buf()));
+    match resolve_slash_skill_command(workspace_root, prompt, &known_skills)? {
+        Some(SlashSkillCommand::Selected { name }) => Ok(PromptSkillOutcome::Selected { name }),
+        Some(SlashSkillCommand::Invoke { name, body, source }) => Ok(
+            PromptSkillOutcome::Instructions(Some(SkillInstructions { name, body, source })),
+        ),
+        None => Ok(PromptSkillOutcome::Instructions(None)),
+    }
+}
+
+async fn ensure_tui_session_snapshot(
+    startup: &mut TuiStartup,
+    prompt: &str,
+    skill_memo: &mut SkillNameMemo,
+    sink: &EventSink,
+) -> Result<(), String> {
+    if let Some((session_id, cwd)) =
+        create_tui_session_with_queue(startup, Some(prompt.to_owned())).await?
+    {
+        let skill_names = skill_memo.names(startup.options.workspace_root.clone());
+        let _ = sink.send(UiEvent::SessionSnapshot {
+            session_id: slim_tui::api::SessionId(session_id.into()),
+            cwd,
+            skill_names,
+        });
+        announce_session_title(startup, sink);
+    }
+    Ok(())
+}
+
+fn insert_extra_mcp_connections(
+    manager: &McpManager,
+    extras: &[crate::headless::InProcessMcpServer],
+) {
+    for extra in extras {
+        manager.insert_connection(
+            extra.spec.clone(),
+            Arc::clone(&extra.connection),
+            extra.tools.clone(),
+        );
+    }
+}
+
+fn build_mcp_manager_with_extras(
+    load: &crate::mcp::McpLoad,
+    cwd: &Path,
+    extras: &[crate::headless::InProcessMcpServer],
+) -> Option<Arc<McpManager>> {
+    let manager = crate::mcp::build_mcp_manager(load, cwd)
+        .or_else(|| (!extras.is_empty()).then(|| crate::mcp::build_empty_mcp_manager(cwd)))?;
+    insert_extra_mcp_connections(&manager, extras);
+    Some(manager)
+}
+
+async fn resolve_catalog_api_key(startup: &TuiStartup, kind: ProviderKind) -> Option<String> {
+    if startup.endpoint_override_for(kind).is_some() {
+        return None;
+    }
+    match startup.request.as_ref().filter(|request| request.kind == kind) {
+        Some(request) => Some(request.api_key.clone()),
+        None => tokio::task::spawn_blocking(move || crate::auth::resolve_api_key(kind))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten(),
+    }
+}
+
+fn startup_session_key(startup: &TuiStartup) -> Option<String> {
+    startup.options.provider_session_id.clone().or_else(|| {
+        startup
+            .resume_preflight
+            .as_ref()
+            .and_then(|p| p.header.as_ref())
+            .map(|h| h.id.clone())
+    })
+}
+
+fn resolve_run_budgets(options: &ProviderRunOptions) -> Result<(usize, usize, usize), ProviderError> {
+    Ok((
+        resolve_max_mutating_tool_calls(options)?,
+        resolve_max_read_tool_calls(options)?,
+        resolve_max_turns(options)?,
+    ))
+}
+
+fn take_resume_preflight_if_clean(startup: &mut TuiStartup) -> Option<SessionPreflight> {
+    if startup
+        .options
+        .shell_jobs
+        .as_ref()
+        .is_some_and(|j| j.is_dirty())
+    {
+        startup.resume_preflight = None;
+        None
+    } else {
+        startup.resume_preflight.take()
+    }
+}
+
+fn parse_reasoning_levels<S: AsRef<str>>(
+    levels: impl IntoIterator<Item = S>,
+) -> Vec<ReasoningEffort> {
+    levels
+        .into_iter()
+        .filter_map(|level| ReasoningEffort::parse(level.as_ref()))
+        .collect()
+}
+
+fn gateway_reasoning_views(kind: ProviderKind, model_id: &str) -> Vec<ReasoningEffort> {
+    parse_reasoning_levels(slim_core::provider::gateway_reasoning_levels(kind, model_id))
+}
+
+fn clinepass_fallback_views() -> Vec<OpenCodeModelView> {
+    slim_core::provider::clinepass_models()
+        .iter()
+        .map(|m| OpenCodeModelView {
+            id: m.id.to_owned(),
+            name: m.name.to_owned(),
+            context_window_tokens: m.context_window,
+            max_output_tokens: m.max_output_tokens as u64,
+            reasoning_levels: clinepass_reasoning_levels(m.id),
+            accepts_images: m.accepts_images,
+        })
+        .collect()
+}
+
 fn open_code_catalog_event(snapshot: CatalogSnapshot) -> UiEvent {
     let models = snapshot
         .models
@@ -7532,16 +7423,14 @@ fn open_code_catalog_event(snapshot: CatalogSnapshot) -> UiEvent {
             name: model.name,
             context_window_tokens: model.context_window.unwrap_or_default(),
             max_output_tokens: model.max_output_tokens.unwrap_or_default() as u64,
-            reasoning_levels: model
-                .reasoning_levels
-                .iter()
-                .filter_map(|level| ReasoningEffort::parse(level))
-                .collect(),
+            reasoning_levels: parse_reasoning_levels(&model.reasoning_levels),
             accepts_images: model.accepts_images,
         })
         .collect();
-    let source = ui_catalog_source(snapshot.source);
-    UiEvent::OpenCodeCatalogLoaded { models, source }
+    UiEvent::OpenCodeCatalogLoaded {
+        models,
+        source: ui_catalog_source(snapshot.source),
+    }
 }
 
 fn zen_catalog_event(snapshot: crate::opencode_zen_catalog::CatalogSnapshot) -> UiEvent {
@@ -7554,16 +7443,14 @@ fn zen_catalog_event(snapshot: crate::opencode_zen_catalog::CatalogSnapshot) -> 
             name: model.name.to_owned(),
             context_window_tokens: model.context_window.unwrap_or_default(),
             max_output_tokens: model.max_output_tokens.unwrap_or_default() as u64,
-            reasoning_levels: model
-                .reasoning_levels
-                .iter()
-                .filter_map(|level| ReasoningEffort::parse(level))
-                .collect(),
+            reasoning_levels: parse_reasoning_levels(model.reasoning_levels),
             accepts_images: model.accepts_images,
         })
         .collect();
-    let source = ui_catalog_source(snapshot.source);
-    UiEvent::ZenCatalogLoaded { models, source }
+    UiEvent::ZenCatalogLoaded {
+        models,
+        source: ui_catalog_source(snapshot.source),
+    }
 }
 
 fn command_code_catalog_event(snapshot: crate::command_code_catalog::CatalogSnapshot) -> UiEvent {
@@ -7571,13 +7458,7 @@ fn command_code_catalog_event(snapshot: crate::command_code_catalog::CatalogSnap
         .models
         .into_iter()
         .map(|model| OpenCodeModelView {
-            reasoning_levels: slim_core::provider::gateway_reasoning_levels(
-                ProviderKind::CommandCode,
-                &model.id,
-            )
-            .iter()
-            .filter_map(|level| ReasoningEffort::parse(level))
-            .collect(),
+            reasoning_levels: gateway_reasoning_views(ProviderKind::CommandCode, &model.id),
             id: model.id,
             name: model.name,
             context_window_tokens: model.context_window,
@@ -7585,8 +7466,10 @@ fn command_code_catalog_event(snapshot: crate::command_code_catalog::CatalogSnap
             accepts_images: false,
         })
         .collect();
-    let source = ui_catalog_source(snapshot.source);
-    UiEvent::CommandCodeCatalogLoaded { models, source }
+    UiEvent::CommandCodeCatalogLoaded {
+        models,
+        source: ui_catalog_source(snapshot.source),
+    }
 }
 
 fn open_design_catalog_event(
@@ -7596,13 +7479,7 @@ fn open_design_catalog_event(
         .models
         .into_iter()
         .map(|model| OpenCodeModelView {
-            reasoning_levels: slim_core::provider::gateway_reasoning_levels(
-                ProviderKind::OpenDesign,
-                &model.id,
-            )
-            .iter()
-            .filter_map(|level| ReasoningEffort::parse(level))
-            .collect(),
+            reasoning_levels: gateway_reasoning_views(ProviderKind::OpenDesign, &model.id),
             id: model.id,
             name: model.name,
             context_window_tokens: model.context_window,
@@ -7610,8 +7487,10 @@ fn open_design_catalog_event(
             accepts_images: model.accepts_images,
         })
         .collect();
-    let source = ui_catalog_source(snapshot.source);
-    UiEvent::OpenDesignCatalogLoaded { models, source }
+    UiEvent::OpenDesignCatalogLoaded {
+        models,
+        source: ui_catalog_source(snapshot.source),
+    }
 }
 
 fn devin_catalog_event(snapshot: crate::devin_catalog::DevinCatalogSnapshot) -> UiEvent {
@@ -7619,11 +7498,9 @@ fn devin_catalog_event(snapshot: crate::devin_catalog::DevinCatalogSnapshot) -> 
         .models
         .into_iter()
         .map(|model| OpenCodeModelView {
-            reasoning_levels: model
-                .effort_routes
-                .iter()
-                .filter_map(|(effort, _)| ReasoningEffort::parse(effort))
-                .collect(),
+            reasoning_levels: parse_reasoning_levels(
+                model.effort_routes.iter().map(|(effort, _)| effort),
+            ),
             id: model.id,
             name: model.name,
             context_window_tokens: model.context_window,
@@ -7631,63 +7508,51 @@ fn devin_catalog_event(snapshot: crate::devin_catalog::DevinCatalogSnapshot) -> 
             accepts_images: model.accepts_images,
         })
         .collect();
-    let source = ui_catalog_source(snapshot.source);
-    UiEvent::DevinCatalogLoaded { models, source }
+    UiEvent::DevinCatalogLoaded {
+        models,
+        source: ui_catalog_source(snapshot.source),
+    }
 }
 
-fn antigravity_catalog_event(
-    snapshot: crate::antigravity_catalog::AntigravityCatalogSnapshot,
-) -> UiEvent {
-    let models = snapshot
-        .models
-        .into_iter()
-        .map(|model| OpenCodeModelView {
-            reasoning_levels: model
-                .reasoning_levels
-                .iter()
-                .filter_map(|level| ReasoningEffort::parse(level))
-                .collect(),
-            id: model.id,
-            name: model.display_name,
-            context_window_tokens: model.context_window,
-            max_output_tokens: u64::from(model.max_output_tokens),
-            accepts_images: true,
-        })
-        .collect();
-    let source = ui_catalog_source(snapshot.source);
-    UiEvent::AntigravityCatalogLoaded { models, source }
+macro_rules! cli_catalog_event {
+    ($fn_name:ident, $snapshot:ty, $variant:ident) => {
+        fn $fn_name(snapshot: $snapshot) -> UiEvent {
+            let models = snapshot
+                .models
+                .into_iter()
+                .map(|model| OpenCodeModelView {
+                    reasoning_levels: parse_reasoning_levels(&model.reasoning_levels),
+                    id: model.id,
+                    name: model.display_name,
+                    context_window_tokens: model.context_window,
+                    max_output_tokens: u64::from(model.max_output_tokens),
+                    accepts_images: true,
+                })
+                .collect();
+            UiEvent::$variant {
+                models,
+                source: ui_catalog_source(snapshot.source),
+            }
+        }
+    };
 }
 
-fn qoder_catalog_event(snapshot: crate::qoder_catalog::QoderCatalogSnapshot) -> UiEvent {
-    let models = snapshot
-        .models
-        .into_iter()
-        .map(|model| OpenCodeModelView {
-            reasoning_levels: model
-                .reasoning_levels
-                .iter()
-                .filter_map(|level| ReasoningEffort::parse(level))
-                .collect(),
-            id: model.id,
-            name: model.display_name,
-            context_window_tokens: model.context_window,
-            max_output_tokens: u64::from(model.max_output_tokens),
-            accepts_images: true,
-        })
-        .collect();
-    let source = ui_catalog_source(snapshot.source);
-    UiEvent::QoderCatalogLoaded { models, source }
-}
+cli_catalog_event!(
+    antigravity_catalog_event,
+    crate::antigravity_catalog::AntigravityCatalogSnapshot,
+    AntigravityCatalogLoaded
+);
+cli_catalog_event!(
+    qoder_catalog_event,
+    crate::qoder_catalog::QoderCatalogSnapshot,
+    QoderCatalogLoaded
+);
 
 fn vertex_catalog_event() -> UiEvent {
     let models = slim_core::provider::vertex_models()
         .iter()
         .map(|model| OpenCodeModelView {
-            reasoning_levels: model
-                .reasoning_levels
-                .iter()
-                .filter_map(|level| ReasoningEffort::parse(level))
-                .collect(),
+            reasoning_levels: parse_reasoning_levels(model.reasoning_levels),
             id: model.id.to_owned(),
             name: model.name.to_owned(),
             context_window_tokens: model.context_window,
@@ -7725,12 +7590,6 @@ fn login_provider(provider: OAuthProvider) -> LoginProvider {
         OAuthProvider::Xai => LoginProvider::Xai,
         OAuthProvider::AntigravityCli => LoginProvider::AntigravityCli,
     }
-}
-
-#[cfg(test)]
-fn associate_projected_run(event: UiEvent, run_id: u64) -> UiEvent {
-    let scope = format!("run-{run_id}");
-    associate_projected_run_with_scope(event, run_id, &scope)
 }
 
 fn associate_projected_run_with_scope(event: UiEvent, run_id: u64, scope: &str) -> UiEvent {
@@ -8669,13 +8528,9 @@ async fn maybe_start_job_wake(
     // its stale (non-empty) value because the run gates require it; it never
     // reaches the model, only this run's durable input record.
     let request = startup.request.clone().expect("checked");
-    let (max_mutating, max_read, max_turns) = match (
-        resolve_max_mutating_tool_calls(&startup.options),
-        resolve_max_read_tool_calls(&startup.options),
-        resolve_max_turns(&startup.options),
-    ) {
-        (Ok(max_mutating), Ok(max_read), Ok(max_turns)) => (max_mutating, max_read, max_turns),
-        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+    let (max_mutating, max_read, max_turns) = match resolve_run_budgets(&startup.options) {
+        Ok(budgets) => budgets,
+        Err(error) => {
             let _ = sink.send(UiEvent::RunFailed {
                 run_id: None,
                 message: provider_error_message(error),
@@ -8692,17 +8547,7 @@ async fn maybe_start_job_wake(
     sync_turn_routing(startup, &request);
     let mut options = startup.options.clone();
     options.job_wake = true;
-    let resume_preflight = if startup
-        .options
-        .shell_jobs
-        .as_ref()
-        .is_some_and(|j| j.is_dirty())
-    {
-        startup.resume_preflight = None;
-        None
-    } else {
-        startup.resume_preflight.take()
-    };
+    let resume_preflight = take_resume_preflight_if_clean(startup);
     match start_active_run(
         run_id,
         None,
@@ -8824,13 +8669,9 @@ async fn start_idle_compaction(
         });
         return;
     };
-    let (max_mutating, max_read, max_turns) = match (
-        resolve_max_mutating_tool_calls(&startup.options),
-        resolve_max_read_tool_calls(&startup.options),
-        resolve_max_turns(&startup.options),
-    ) {
-        (Ok(max_mutating), Ok(max_read), Ok(max_turns)) => (max_mutating, max_read, max_turns),
-        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+    let (max_mutating, max_read, max_turns) = match resolve_run_budgets(&startup.options) {
+        Ok(budgets) => budgets,
+        Err(error) => {
             handle.clear_manual();
             clear_checking_auth(emitted_checking_auth);
             let _ = sink.send(UiEvent::RunFailed {
@@ -8849,17 +8690,7 @@ async fn start_idle_compaction(
     reset_turn_routing(startup);
     let mut options = startup.options.clone();
     options.compact_only = true;
-    let resume_preflight = if startup
-        .options
-        .shell_jobs
-        .as_ref()
-        .is_some_and(|j| j.is_dirty())
-    {
-        startup.resume_preflight = None;
-        None
-    } else {
-        startup.resume_preflight.take()
-    };
+    let resume_preflight = take_resume_preflight_if_clean(startup);
     match start_active_run(
         run_id,
         None,
@@ -10175,15 +10006,3 @@ mod batch_d_tests {
         oauth.shutdown().await;
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-

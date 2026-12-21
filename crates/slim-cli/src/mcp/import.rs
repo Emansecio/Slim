@@ -20,6 +20,7 @@ use crate::config::{
     apply_mcp_servers_to, FileConfig, FileMcpConfig, FileMcpOAuthConfig, FileMcpServerConfig,
     LayeredConfig,
 };
+use crate::mcp::interpolate::valid_env_name;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ImportIssue {
@@ -41,14 +42,6 @@ pub(crate) struct ApplyOutcome {
     pub written: Vec<String>,
     /// Already defined in the target file and left untouched (no `--force`).
     pub kept_existing: Vec<String>,
-}
-
-fn valid_env_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 /// Removes `//` and `/* */` comments and trailing commas outside strings.

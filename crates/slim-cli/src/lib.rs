@@ -103,6 +103,7 @@ pub(crate) fn provider_compatible_model(
         ProviderKind::AntigravityCli => slim_core::provider::is_antigravity_model_id(model),
         ProviderKind::QoderCli => slim_core::provider::is_qoder_model_id(model),
         ProviderKind::GoogleVertex => slim_core::provider::is_vertex_model_id(model),
+        ProviderKind::GeminiWeb2Api => slim_core::provider::is_gemini_web2api_model_id(model),
         ProviderKind::Anthropic | ProviderKind::OpenAiCompatible => true,
     }
 }

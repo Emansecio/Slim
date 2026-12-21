@@ -293,7 +293,6 @@ fn environment_keys_have_priority_over_auth_file() {
     assert!(matches!(key.as_deref(), Some("fixture-provider")));
 }
 
-
 #[test]
 fn auth_file_supports_both_providers() {
     let temp = TempDir::new("providers");
@@ -306,9 +305,6 @@ fn auth_file_supports_both_providers() {
     assert!(matches!(openai.as_deref(), Some("fixture-openai")));
     assert!(matches!(anthropic.as_deref(), Some("fixture-anthropic")));
 }
-
-
-
 
 #[test]
 fn environment_api_key_wins_over_oauth_file() {
@@ -331,13 +327,6 @@ fn environment_api_key_wins_over_oauth_file() {
     assert_eq!(credential.access, "env-wins");
     assert!(!credential.oauth);
 }
-
-
-
-
-
-
-
 
 #[test]
 fn oversized_auth_file_is_rejected_before_allocation() {
@@ -405,7 +394,6 @@ fn auth_errors_and_redaction_do_not_include_fixture_secrets() {
     let redacted = redact("Authorization: Bearer fixture-secret");
     assert!(!redacted.contains("fixture-secret"));
 }
-
 
 #[test]
 fn redaction_masks_sensitive_headers_and_nested_json_values() {
