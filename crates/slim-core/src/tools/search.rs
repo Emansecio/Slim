@@ -801,6 +801,35 @@ fn measure_search_batch_hits_len(
     counter.0
 }
 
+fn write_pattern_tags(
+    w: &mut impl fmt::Write,
+    patterns: &[usize],
+    all_patterns: &[String],
+    use_legend: bool,
+    multiple: bool,
+) -> fmt::Result {
+    if use_legend {
+        w.write_str("[pattern ")?;
+        for (p, &index) in patterns.iter().enumerate() {
+            if p > 0 {
+                w.write_char('|')?;
+            }
+            write!(w, "{}", index + 1)?;
+        }
+        w.write_str("] ")?;
+    } else if multiple {
+        w.write_char('[')?;
+        for (p, &index) in patterns.iter().enumerate() {
+            if p > 0 {
+                w.write_str(" | ")?;
+            }
+            write!(w, "pattern {}: {}", index + 1, all_patterns[index])?;
+        }
+        w.write_str("] ")?;
+    }
+    Ok(())
+}
+
 fn write_search_batch_hits(
     w: &mut impl fmt::Write,
     page: &SearchBatchPage,
@@ -955,25 +984,7 @@ fn write_search_batch_hits(
                         if patterns.is_empty() {
                             write!(w, "{number}- {text}")?;
                         } else {
-                            if use_legend {
-                                w.write_str("[pattern ")?;
-                                for (p, &index) in patterns.iter().enumerate() {
-                                    if p > 0 {
-                                        w.write_char('|')?;
-                                    }
-                                    write!(w, "{}", index + 1)?;
-                                }
-                                w.write_str("] ")?;
-                            } else if multiple {
-                                w.write_char('[')?;
-                                for (p, &index) in patterns.iter().enumerate() {
-                                    if p > 0 {
-                                        w.write_str(" | ")?;
-                                    }
-                                    write!(w, "pattern {}: {}", index + 1, page.patterns[index])?;
-                                }
-                                w.write_str("] ")?;
-                            }
+                            write_pattern_tags(w, patterns, &page.patterns, use_legend, multiple)?;
                             write!(w, "{number}: {text}")?;
                         }
                     } else {
@@ -984,25 +995,7 @@ fn write_search_batch_hits(
                             if patterns.is_empty() {
                                 write!(w, "  {text}")?;
                             } else {
-                                if use_legend {
-                                    w.write_str("[pattern ")?;
-                                    for (p, &index) in patterns.iter().enumerate() {
-                                        if p > 0 {
-                                            w.write_char('|')?;
-                                        }
-                                        write!(w, "{}", index + 1)?;
-                                    }
-                                    w.write_str("] ")?;
-                                } else if multiple {
-                                    w.write_char('[')?;
-                                    for (p, &index) in patterns.iter().enumerate() {
-                                        if p > 0 {
-                                            w.write_str(" | ")?;
-                                        }
-                                        write!(w, "pattern {}: {}", index + 1, page.patterns[index])?;
-                                    }
-                                    w.write_str("] ")?;
-                                }
+                                write_pattern_tags(w, patterns, &page.patterns, use_legend, multiple)?;
                                 write!(w, ": {text}")?;
                             }
                         }
@@ -1598,30 +1591,7 @@ fn search_with_index_or_walker(
                 cancellation,
                 entries,
                 move |path, evidence| {
-                    if let Ok(meta) = std::fs::symlink_metadata(path) {
-                        if !meta.file_type().is_symlink() && meta.is_file() {
-                            let lookup = canonical_lookup_path(path, root, canon_read);
-                            if let Ok(Some(cached)) =
-                                daemon_read.read_file_cached_with_meta(lookup.as_ref(), &meta)
-                            {
-                                if evidence.record_file_metadata(path, &meta) {
-                                    let len = cached.text.len() as u64;
-                                    return Ok(SearchOpenedFile {
-                                        reader: IndexedOrFileReader::Slab(SlabBytesReader {
-                                            text: Arc::clone(&cached.text),
-                                            pos: 0,
-                                        }),
-                                        len,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    let opened = open_search_file(path, evidence)?;
-                    Ok(SearchOpenedFile {
-                        reader: IndexedOrFileReader::File(opened.reader),
-                        len: opened.len,
-                    })
+                    open_search_file_with_slab(path, evidence, root, canon_read, daemon_read)
                 },
             )?;
             scan.unsearched_files = scan.unsearched_files.saturating_add(binary_unsearched);
@@ -1663,35 +1633,43 @@ fn search_with_index_or_walker(
                 cancellation,
                 entries,
                 move |path, evidence| {
-                    if let Ok(meta) = std::fs::symlink_metadata(path) {
-                        if !meta.file_type().is_symlink() && meta.is_file() {
-                            let lookup = canonical_lookup_path(path, root, canon_read);
-                            if let Ok(Some(cached)) =
-                                daemon_read.read_file_cached_with_meta(lookup.as_ref(), &meta)
-                            {
-                                if evidence.record_file_metadata(path, &meta) {
-                                    let len = cached.text.len() as u64;
-                                    return Ok(SearchOpenedFile {
-                                        reader: IndexedOrFileReader::Slab(SlabBytesReader {
-                                            text: Arc::clone(&cached.text),
-                                            pos: 0,
-                                        }),
-                                        len,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    let opened = open_search_file(path, evidence)?;
-                    Ok(SearchOpenedFile {
-                        reader: IndexedOrFileReader::File(opened.reader),
-                        len: opened.len,
-                    })
+                    open_search_file_with_slab(path, evidence, root, canon_read, daemon_read)
                 },
             );
         }
     }
     search_with_walker(root, patterns, hit_limit, context_lines, cancellation, glob)
+}
+
+fn open_search_file_with_slab(
+    path: &Path,
+    evidence: &mut SearchEvidence,
+    root: &Path,
+    canon_root: &Path,
+    daemon: &crate::project_index::ProjectIndexDaemon,
+) -> Result<SearchOpenedFile<IndexedOrFileReader>, SearchOpenFailure> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            let lookup = canonical_lookup_path(path, root, canon_root);
+            if let Ok(Some(cached)) = daemon.read_file_cached_with_meta(lookup.as_ref(), &meta) {
+                if evidence.record_file_metadata(path, &meta) {
+                    let len = cached.text.len() as u64;
+                    return Ok(SearchOpenedFile {
+                        reader: IndexedOrFileReader::Slab(SlabBytesReader {
+                            text: Arc::clone(&cached.text),
+                            pos: 0,
+                        }),
+                        len,
+                    });
+                }
+            }
+        }
+    }
+    let opened = open_search_file(path, evidence)?;
+    Ok(SearchOpenedFile {
+        reader: IndexedOrFileReader::File(opened.reader),
+        len: opened.len,
+    })
 }
 
 fn search_with_walker(
@@ -1893,6 +1871,23 @@ where
             decoded: Option<Arc<(usize, String)>>,
         }
         let mut preceding: VecDeque<PendingContextLine> = VecDeque::new();
+        let push_preceding = |preceding: &mut VecDeque<PendingContextLine>,
+                              line_number: usize,
+                              line_bytes: &mut Vec<u8>,
+                              decoded: Option<Arc<(usize, String)>>| {
+            if context_lines > 0 {
+                preceding.push_back(PendingContextLine {
+                    line_number,
+                    bytes: std::mem::take(line_bytes),
+                    decoded,
+                });
+                if preceding.len() > context_lines {
+                    if let Some(recycled) = preceding.pop_front() {
+                        *line_bytes = recycled.bytes;
+                    }
+                }
+            }
+        };
         let mut last_hit_line: Option<usize> = None;
         let decode_context = |ln: usize, raw: &[u8]| -> Arc<(usize, String)> {
             let text = match std::str::from_utf8(raw) {
@@ -1959,18 +1954,7 @@ where
                     scan_complete = false;
                     break 'walk;
                 }
-                if context_lines > 0 {
-                    preceding.push_back(PendingContextLine {
-                        line_number,
-                        bytes: std::mem::take(&mut line_bytes),
-                        decoded: trailing_ctx,
-                    });
-                    if preceding.len() > context_lines {
-                        if let Some(recycled) = preceding.pop_front() {
-                            line_bytes = recycled.bytes;
-                        }
-                    }
-                }
+                push_preceding(&mut preceding, line_number, &mut line_bytes, trailing_ctx);
                 continue;
             }
             // Byte prefilter: skip UTF-8 conversion cost on lines no pattern
@@ -1985,18 +1969,7 @@ where
                 }
             }
             if !prefilter.is_match(content_bytes) {
-                if context_lines > 0 {
-                    preceding.push_back(PendingContextLine {
-                        line_number,
-                        bytes: std::mem::take(&mut line_bytes),
-                        decoded: trailing_ctx,
-                    });
-                    if preceding.len() > context_lines {
-                        if let Some(recycled) = preceding.pop_front() {
-                            line_bytes = recycled.bytes;
-                        }
-                    }
-                }
+                push_preceding(&mut preceding, line_number, &mut line_bytes, trailing_ctx);
                 continue;
             }
             // Invalid UTF-8 skips the rest of this file (like binary
@@ -2015,18 +1988,7 @@ where
                 })
                 .collect::<Vec<_>>();
             if matched.is_empty() {
-                if context_lines > 0 {
-                    preceding.push_back(PendingContextLine {
-                        line_number,
-                        bytes: std::mem::take(&mut line_bytes),
-                        decoded: trailing_ctx,
-                    });
-                    if preceding.len() > context_lines {
-                        if let Some(recycled) = preceding.pop_front() {
-                            line_bytes = recycled.bytes;
-                        }
-                    }
-                }
+                push_preceding(&mut preceding, line_number, &mut line_bytes, trailing_ctx);
                 continue;
             }
             for &pattern_index in &matched {

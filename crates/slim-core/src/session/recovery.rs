@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::events::SessionEvent;
 
-use super::{SessionHeader, SessionLine, SessionWriter, MAX_DURABLE_SESSION_BYTES};
+use super::{invalid_data, SessionHeader, SessionLine, SessionWriter, MAX_DURABLE_SESSION_BYTES};
 
 #[derive(Debug)]
 pub struct RecoveredSession {
@@ -168,8 +168,4 @@ pub fn branch(path: impl AsRef<Path>, child_id: &str, cutoff_seq: u64) -> io::Re
         writer.append(&event)?;
     }
     Ok(child_path)
-}
-
-fn invalid_data(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
 }

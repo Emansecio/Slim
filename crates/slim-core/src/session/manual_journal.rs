@@ -107,7 +107,7 @@ impl ManualRunJournal {
     }
 
     /// Registers a fact that is still being computed. It is written by
-    /// [`Self::settle_deferred_fact`], which every tool batch and the run's
+    /// `settle_deferred_fact_unsynced`, which every tool batch and the run's
     /// terminal records wait for, so it always lands before any tool effect.
     pub fn defer_fact(&mut self, fact: DeferredFact) {
         self.deferred_fact = Some(fact);
@@ -117,17 +117,6 @@ impl ManualRunJournal {
     /// the executor and record it with [`Self::record_fact`].
     pub fn take_deferred_fact(&mut self) -> Option<DeferredFact> {
         self.deferred_fact.take()
-    }
-
-    /// Blocks until the deferred fact (if any) is computed and records it.
-    pub fn settle_deferred_fact(&mut self) -> io::Result<()> {
-        let Some(pending) = self.deferred_fact.take() else {
-            return Ok(());
-        };
-        match pending.recv() {
-            Ok(Some(fact)) => self.record_fact(fact),
-            Ok(None) | Err(_) => Ok(()),
-        }
     }
 
     fn settle_deferred_fact_unsynced(&mut self) -> io::Result<()> {
@@ -839,30 +828,19 @@ impl ManualRunJournal {
         // key above is already marked so a repeat stays deduplicated. Look up
         // the entry in O(1) via its recorded journal index.
         let records = self.repo.records();
+        let matches_raw = |record: &DurableRecord| match record {
+            DurableRecord::Entry { entry, .. } if entry.entry_id == entry_id => Some(
+                entry.content == message.content
+                    && entry.content_blocks.as_slice() == recorded_blocks,
+            ),
+            _ => None,
+        };
         let is_raw = self
             .tool_entry_indices
             .get(&entry_id)
             .and_then(|&idx| records.get(idx))
-            .and_then(|record| match record {
-                DurableRecord::Entry { entry, .. } if entry.entry_id == entry_id => Some(
-                    entry.content == message.content
-                        && entry.content_blocks.as_slice() == recorded_blocks,
-                ),
-                _ => None,
-            })
-            .unwrap_or_else(|| {
-                records
-                    .iter()
-                    .rev()
-                    .find_map(|record| match record {
-                        DurableRecord::Entry { entry, .. } if entry.entry_id == entry_id => Some(
-                            entry.content == message.content
-                                && entry.content_blocks.as_slice() == recorded_blocks,
-                        ),
-                        _ => None,
-                    })
-                    .unwrap_or(false)
-            });
+            .and_then(matches_raw)
+            .unwrap_or_else(|| records.iter().rev().find_map(matches_raw).unwrap_or(false));
         if is_raw {
             return Ok(());
         }

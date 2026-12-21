@@ -5,7 +5,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::schema_v2::{DurableSessionHeader, DURABLE_SCHEMA_VERSION};
-use super::{SessionHeader, CURRENT_SCHEMA_VERSION};
+use super::{invalid_data, invalid_data_from, SessionHeader, CURRENT_SCHEMA_VERSION};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionFormat {
@@ -42,7 +42,7 @@ pub fn inspect_session(path: impl AsRef<Path>) -> io::Result<SessionInspection> 
     match schema_version {
         value if value == u64::from(CURRENT_SCHEMA_VERSION) => {
             let header: SessionHeader =
-                serde_json::from_value(value_to_json(object)).map_err(invalid_data_from)?;
+                serde_json::from_value(Value::Object(object.clone())).map_err(invalid_data_from)?;
             if header.schema_version != CURRENT_SCHEMA_VERSION {
                 return Err(invalid_data("legacy session schema_version is invalid"));
             }
@@ -53,7 +53,7 @@ pub fn inspect_session(path: impl AsRef<Path>) -> io::Result<SessionInspection> 
         }
         value if value == u64::from(DURABLE_SCHEMA_VERSION) => {
             let header: DurableSessionHeader =
-                serde_json::from_value(value_to_json(object)).map_err(invalid_data_from)?;
+                serde_json::from_value(Value::Object(object.clone())).map_err(invalid_data_from)?;
             if header.schema_version() != DURABLE_SCHEMA_VERSION {
                 return Err(invalid_data("durable session schema_version is invalid"));
             }
@@ -64,16 +64,4 @@ pub fn inspect_session(path: impl AsRef<Path>) -> io::Result<SessionInspection> 
         }
         _ => Err(invalid_data("unknown session schema_version")),
     }
-}
-
-fn value_to_json(object: &serde_json::Map<String, Value>) -> Value {
-    Value::Object(object.clone())
-}
-
-fn invalid_data(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-fn invalid_data_from(error: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }

@@ -385,14 +385,6 @@ impl TrigramIndex {
         Ok(())
     }
 
-    /// Persists a compact snapshot to `~/.slim/cache/trigrams/<root-sha256>.v1.idx`
-    /// without mutating the project workspace directory itself.
-    #[allow(dead_code)]
-    pub(crate) fn save_snapshot(&mut self, canonical_root: &Path) -> io::Result<()> {
-        let buf = self.encode_snapshot();
-        Self::write_snapshot_bytes(canonical_root, &buf)
-    }
-
     #[allow(dead_code)]
     pub(crate) fn save_snapshot_to(&mut self, target: &Path) -> io::Result<()> {
         let buf = self.encode_snapshot();

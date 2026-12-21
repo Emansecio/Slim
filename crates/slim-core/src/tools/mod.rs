@@ -941,6 +941,28 @@ pub struct ToolExecutionProgress {
     pub preview: String,
 }
 
+fn written_digest_entries<'a>(
+    written_files: &'a [(PathBuf, Option<String>, [u8; 32])],
+    prepared: &'a PreparedToolInvocation,
+) -> Vec<(&'a Path, &'a [u8], [u8; 32])> {
+    written_files
+        .iter()
+        .filter_map(|(path, owned_text, sha256)| {
+            let bytes: Option<&[u8]> = if let Some(text) = owned_text.as_deref() {
+                Some(text.as_bytes())
+            } else if prepared.name == "write" {
+                match &prepared.arguments {
+                    PreparedToolArguments::Write { content, .. } => Some(content.as_bytes()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            bytes.map(|b| (path.as_path(), b, *sha256))
+        })
+        .collect()
+}
+
 struct ExecutedTool {
     output: String,
     success: bool,
@@ -1207,6 +1229,25 @@ impl ToolRegistry {
         }
     }
 
+    fn prepare_invocation_in_workspace(
+        &self,
+        mode: OperatingMode,
+        cwd: &Path,
+        workspace: &Result<PathBuf, String>,
+        name: &str,
+        arguments: &str,
+    ) -> PreparedToolInvocation {
+        PreparedToolInvocation::from_workspace_with_mcp_images(
+            mode,
+            cwd,
+            workspace,
+            name,
+            arguments,
+            self.operational_spec(name),
+            Some(&self.services.mcp_image_allowlist),
+        )
+    }
+
     pub(crate) fn prepare_invocation(
         &self,
         mode: OperatingMode,
@@ -1216,15 +1257,7 @@ impl ToolRegistry {
     ) -> PreparedToolInvocation {
         let cwd = cwd.as_ref();
         let workspace = canonical_workspace(cwd);
-        PreparedToolInvocation::from_workspace_with_mcp_images(
-            mode,
-            cwd,
-            &workspace,
-            name,
-            arguments,
-            self.operational_spec(name),
-            Some(&self.services.mcp_image_allowlist),
-        )
+        self.prepare_invocation_in_workspace(mode, cwd, &workspace, name, arguments)
     }
 
     #[cfg(test)]
@@ -1243,15 +1276,7 @@ impl ToolRegistry {
         calls
             .iter()
             .map(|(name, arguments)| {
-                PreparedToolInvocation::from_workspace_with_mcp_images(
-                    mode,
-                    cwd,
-                    &workspace,
-                    name,
-                    arguments,
-                    self.operational_spec(name),
-                    Some(&self.services.mcp_image_allowlist),
-                )
+                self.prepare_invocation_in_workspace(mode, cwd, &workspace, name, arguments)
             })
             .collect()
     }
@@ -1418,31 +1443,7 @@ impl ToolRegistry {
                 let pre_run_paths: Vec<PathBuf> =
                     edited.mutations.iter().map(|m| m.path.clone()).collect();
                 if !pre_run_paths.is_empty() {
-                    let pre_run_entries: Vec<(&Path, &[u8], [u8; 32])> = if pre_run_paths.is_empty()
-                    {
-                        Vec::new()
-                    } else {
-                        edited
-                            .written_files
-                            .iter()
-                            .filter_map(|(path, owned_text, sha256)| {
-                                let bytes: Option<&[u8]> = if let Some(text) = owned_text.as_deref()
-                                {
-                                    Some(text.as_bytes())
-                                } else if prepared.name == "write" {
-                                    match &prepared.arguments {
-                                        PreparedToolArguments::Write { content, .. } => {
-                                            Some(content.as_bytes())
-                                        }
-                                        _ => None,
-                                    }
-                                } else {
-                                    None
-                                };
-                                bytes.map(|b| (path.as_path(), b, *sha256))
-                            })
-                            .collect()
-                    };
+                    let pre_run_entries = written_digest_entries(&edited.written_files, prepared);
                     self.invalidate_cached_evidence_for_paths_with_digests(
                         &pre_run_paths,
                         &pre_run_entries,
@@ -1715,30 +1716,13 @@ impl ToolRegistry {
             // against on-disk metadata).
             let written_entries: Vec<(&Path, &[u8], [u8; 32])> =
                 if outcome.receipt.fused_shell.is_none()
-                && !effects_uncertain
-                && !written_files.is_empty()
-            {
-                written_files
-                    .iter()
-                    .filter_map(|(path, owned_text, sha256)| {
-                        let bytes: Option<&[u8]> = if let Some(text) = owned_text.as_deref() {
-                            Some(text.as_bytes())
-                        } else if prepared.name == "write" {
-                            match &prepared.arguments {
-                                PreparedToolArguments::Write { content, .. } => {
-                                    Some(content.as_bytes())
-                                }
-                                _ => None,
-                            }
-                        } else {
-                                None
-                        };
-                        bytes.map(|b| (path.as_path(), b, *sha256))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+                    && !effects_uncertain
+                    && !written_files.is_empty()
+                {
+                    written_digest_entries(&written_files, prepared)
+                } else {
+                    Vec::new()
+                };
             self.invalidate_cached_evidence_for_paths_with_digests(
                 &outcome.receipt.modified_paths,
                 &written_entries,
@@ -1988,22 +1972,9 @@ impl ToolRegistry {
         paths: &[PathBuf],
     ) {
         crate::workspace_files::invalidate_workspace_listing(canonical_workspace);
-        let mut daemons: Vec<Arc<crate::project_index::ProjectIndexDaemon>> =
-            crate::project_index::existing_for_workspace(canonical_workspace)
-                .into_iter()
-                .collect();
-        for path in paths {
-            for daemon in crate::project_index::existing_all_for_path(path) {
-                if !daemons.iter().any(|known| Arc::ptr_eq(known, &daemon)) {
-                    daemons.push(daemon);
-                }
-            }
-        }
-        for daemon in daemons {
-            if paths.is_empty() {
+        if paths.is_empty() {
+            if let Some(daemon) = crate::project_index::existing_for_workspace(canonical_workspace) {
                 daemon.advance_external_epoch();
-            } else {
-                daemon.record_local_writes(paths);
             }
         }
         let mut cache = lock_mutex(&self.services.evidence_cache);
@@ -4223,7 +4194,6 @@ mod argument_summary_tests {
             "path=src/lib.rs"
         );
     }
-
 
     #[test]
     fn search_summary_names_the_searched_text() {

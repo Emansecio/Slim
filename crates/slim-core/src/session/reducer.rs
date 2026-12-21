@@ -48,10 +48,6 @@ impl DurableState {
             .get(&(namespace.to_owned(), key.to_owned()))
             .map(|fact| &fact.value)
     }
-
-    pub fn operation_history(&self, operation_id: &str) -> Option<&[DurableOperation]> {
-        self.operations.get(operation_id).map(Vec::as_slice)
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

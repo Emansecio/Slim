@@ -166,8 +166,6 @@ impl McpManager {
         }
     }
 
-    // ----- direct tools -------------------------------------------------
-
     /// Tools declared to the provider as `mcp__<server>__<tool>`: the tools
     /// of ready (or, once ready, momentarily disconnected or reconnecting),
     /// enabled, trusted servers whose exposure is `direct`, sorted
@@ -292,18 +290,8 @@ impl McpManager {
         let Ok(entry) = self.entry(server) else {
             return false;
         };
-        let tools = match read_lock(&entry.status).clone() {
-            McpServerStatus::Ready { tools } => Some(tools),
-            McpServerStatus::Disconnected | McpServerStatus::Connecting => {
-                read_lock(&entry.last_tools).clone()
-            }
-            _ => None,
-        };
-        tools.is_some_and(|list| {
-            list.iter()
-                .find(|summary| summary.name == tool_name)
-                .is_some_and(|summary| summary.read_only_hint)
-        })
+        with_cached_tool_summary(&entry, tool_name, |summary| summary.read_only_hint)
+            .unwrap_or(false)
     }
 
     /// Whether a direct MCP tool explicitly advertised `annotations.readOnlyHint == true`.
@@ -318,8 +306,6 @@ impl McpManager {
         };
         self.is_tool_read_only(&server, &tool_name)
     }
-
-    // ----- server awareness ----------------------------------------------
 
     /// The block appended to the channel stanza: one line per enabled,
     /// trusted, non-hidden server (status, tool count, first line of the
@@ -367,8 +353,6 @@ impl McpManager {
         servers.sort_by(|left, right| left.name.cmp(&right.name));
         render_awareness_for(&servers, code_mode)
     }
-
-    // ----- listings --------------------------------------------------------
 
     /// Server list for the model: name, transport and status, plus each
     /// server's description and the start of its instructions. Hidden
@@ -495,8 +479,6 @@ impl McpManager {
             _ => page,
         }
     }
-
-    // ----- search ------------------------------------------------------------
 
     fn search_source(entry: &ServerEntry, tools: Arc<Vec<McpToolSummary>>) -> SearchSource {
         SearchSource {

@@ -684,45 +684,9 @@ impl StreamSpeculator {
             let spec_cancel = self.cfg.spec_cancel.clone();
             let run_cancel = self.cfg.run_cancel.clone();
             let is_shell = is_shell_ro;
-            let handle = tokio::task::spawn_blocking(move || {
-                if run_cancel
-                    .as_ref()
-                    .is_some_and(CancellationToken::is_cancelled)
-                    || spec_cancel.is_cancelled()
-                {
-                    return None;
-                }
-                let _native_work = run_cancel
-                    .as_ref()
-                    .map(CancellationToken::track_native_work);
+            let handle = spawn_speculative_read(run_cancel, spec_cancel.clone(), move || {
                 let prepared = tools_clone.prepare_invocation(mode, cwd, &name_owned, &args_owned);
-                if prepared.error.is_some() {
-                    return None;
-                }
-                if !is_shell
-                    && !prepared
-                        .spec
-                        .is_some_and(|spec| spec.effect_class == ToolEffectClass::SnapshotRead)
-                {
-                    return None;
-                }
-                let fp = prepared.canonical_fingerprint.clone();
-                let outcome = tools_clone.execute_prepared_with_cancellation_and_progress(
-                    &prepared,
-                    Some(&spec_cancel),
-                    |_| {},
-                );
-                Some(if is_shell {
-                    SpeculativeOutcome::ReadOnlyShell {
-                        fingerprint: fp,
-                        outcome,
-                    }
-                } else {
-                    SpeculativeOutcome::Native {
-                        fingerprint: fp,
-                        outcome,
-                    }
-                })
+                execute_speculative_prepared(&tools_clone, &prepared, &spec_cancel, is_shell)
             });
             self.dispatched.push((
                 id.to_owned(),
@@ -763,33 +727,8 @@ impl StreamSpeculator {
         let tools_clone = self.cfg.tools.clone();
         let spec_cancel = self.cfg.spec_cancel.clone();
         let run_cancel = self.cfg.run_cancel.clone();
-        let fp = fingerprint.clone();
-        let handle = tokio::task::spawn_blocking(move || {
-            if run_cancel
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-                || spec_cancel.is_cancelled()
-            {
-                return None;
-            }
-            let _native_work = run_cancel
-                .as_ref()
-                .map(CancellationToken::track_native_work);
-            if !prepared
-                .spec
-                .is_some_and(|spec| spec.effect_class == ToolEffectClass::SnapshotRead)
-            {
-                return None;
-            }
-            let outcome = tools_clone.execute_prepared_with_cancellation_and_progress(
-                &prepared,
-                Some(&spec_cancel),
-                |_| {},
-            );
-            Some(SpeculativeOutcome::Native {
-                fingerprint: fp,
-                outcome,
-            })
+        let handle = spawn_speculative_read(run_cancel, spec_cancel.clone(), move || {
+            execute_speculative_prepared(&tools_clone, &prepared, &spec_cancel, false)
         });
         self.dispatched.push((
             id.to_owned(),
@@ -802,6 +741,58 @@ impl StreamSpeculator {
             },
         ));
     }
+}
+
+fn spawn_speculative_read(
+    run_cancel: Option<CancellationToken>,
+    spec_cancel: CancellationToken,
+    run: impl FnOnce() -> Option<SpeculativeOutcome> + Send + 'static,
+) -> tokio::task::JoinHandle<Option<SpeculativeOutcome>> {
+    tokio::task::spawn_blocking(move || {
+        if run_cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+            || spec_cancel.is_cancelled()
+        {
+            return None;
+        }
+        let _native_work = run_cancel
+            .as_ref()
+            .map(CancellationToken::track_native_work);
+        run()
+    })
+}
+
+fn execute_speculative_prepared(
+    tools: &ToolRegistry,
+    prepared: &crate::tools::PreparedToolInvocation,
+    spec_cancel: &CancellationToken,
+    is_shell: bool,
+) -> Option<SpeculativeOutcome> {
+    if prepared.error.is_some() {
+        return None;
+    }
+    if !is_shell
+        && !prepared
+            .spec
+            .is_some_and(|spec| spec.effect_class == ToolEffectClass::SnapshotRead)
+    {
+        return None;
+    }
+    let fingerprint = prepared.canonical_fingerprint.clone();
+    let outcome =
+        tools.execute_prepared_with_cancellation_and_progress(prepared, Some(spec_cancel), |_| {});
+    Some(if is_shell {
+        SpeculativeOutcome::ReadOnlyShell {
+            fingerprint,
+            outcome,
+        }
+    } else {
+        SpeculativeOutcome::Native {
+            fingerprint,
+            outcome,
+        }
+    })
 }
 
 fn contains_sensitive(secrets: &[String], text: &str) -> bool {

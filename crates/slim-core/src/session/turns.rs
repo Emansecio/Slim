@@ -143,6 +143,17 @@ pub fn fork_session_before_turn_from_preflight(
         return Err(TurnError::OpenWorkBeforeTurn { index: turn_index });
     }
 
+    let (child_path, repo) = write_fork_child(report, child_id, prefix)?;
+    let child_preflight = SessionPreflight::from_open_repo(&repo);
+    drop(repo);
+    Ok((child_path, child_preflight))
+}
+
+fn write_fork_child(
+    report: &SessionPreflight,
+    child_id: &str,
+    records: Vec<DurableRecord>,
+) -> Result<(PathBuf, JsonlRepo), TurnError> {
     let header = report
         .header
         .as_ref()
@@ -164,12 +175,10 @@ pub fn fork_session_before_turn_from_preflight(
         created.to_string(),
         header.cwd.clone(),
         Some(parent_id),
-        prefix.last().map(DurableRecord::seq),
+        records.last().map(DurableRecord::seq),
     );
-    let repo = JsonlRepo::create_with_records(&child_path, child_header, prefix)?;
-    let child_preflight = SessionPreflight::from_open_repo(&repo);
-    drop(repo);
-    Ok((child_path, child_preflight))
+    let repo = JsonlRepo::create_with_records(&child_path, child_header, records)?;
+    Ok((child_path, repo))
 }
 
 /// Create a new session whose history is everything before turn `turn_index`
@@ -197,7 +206,7 @@ pub fn fork_session_before_turn(
 /// and prompt cache prefix without mutating the source.
 pub fn fork_session_completed(path: &Path, child_id: &str) -> Result<PathBuf, TurnError> {
     validate_child_id(child_id).map_err(|error| TurnError::InvalidChildId(error.to_string()))?;
-    let report = healthy_v2(path)?;
+    let mut report = healthy_v2(path)?;
     let turns = scan_turns(&report.records);
     if let Some(last) = turns.last() {
         if !last.terminal {
@@ -210,34 +219,9 @@ pub fn fork_session_completed(path: &Path, child_id: &str) -> Result<PathBuf, Tu
         return Err(TurnError::OpenWorkBeforeTurn { index: turns.len() });
     }
 
-    let header = report
-        .header
-        .as_ref()
-        .ok_or_else(|| TurnError::NotHealthy("durable session header is missing".into()))?;
-    let parent_id = report
-        .session_id
-        .clone()
-        .ok_or_else(|| TurnError::NotHealthy("durable session id is missing".into()))?;
-    let directory = report
-        .path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "session has no directory"))?;
-    let child_path = directory.join(format!("{child_id}.jsonl"));
-    let created = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    let child_header = DurableSessionHeader::new(
-        child_id,
-        created.to_string(),
-        header.cwd.clone(),
-        Some(parent_id),
-        report.records.last().map(DurableRecord::seq),
-    );
-    drop(JsonlRepo::create_with_records(
-        &child_path,
-        child_header,
-        report.records,
-    )?);
+    let records = std::mem::take(&mut report.records);
+    let (child_path, repo) = write_fork_child(&report, child_id, records)?;
+    drop(repo);
     Ok(child_path)
 }
 
@@ -374,7 +358,7 @@ fn scan_turns(records: &[DurableRecord]) -> Vec<TurnInfo> {
 }
 
 /// True when some operation seen in `records` has no terminal record in them.
-fn has_open_operation(records: &[DurableRecord]) -> bool {
+pub(super) fn has_open_operation(records: &[DurableRecord]) -> bool {
     let mut open = BTreeSet::<&str>::new();
     for record in records {
         let DurableRecord::Operation { operation, .. } = record else {

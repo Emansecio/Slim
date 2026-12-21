@@ -260,25 +260,7 @@ impl FileSlab {
                 return None;
             }
         }
-        self.clock = self.clock.saturating_add(1);
-        let clock = self.clock;
-        let unstat_gen = self.unstat_gen;
-        let mut touch_prev = None;
-        let out = if let Some(slot) = self.entries.get_mut(path) {
-            touch_prev = Some(slot.last_used);
-            slot.last_used = clock;
-            if !trust_watcher {
-                slot.verified_gen = unstat_gen;
-            }
-            self.hits = self.hits.saturating_add(1);
-            Some(Arc::clone(&slot.file))
-        } else {
-            None
-        };
-        if let Some(prev) = touch_prev {
-            self.touch_lru(path, prev, clock);
-        }
-        out
+        self.record_hit_and_touch(path, !trust_watcher)
     }
 
     /// Looks up `path` verifying against already-obtained `meta`.
@@ -296,6 +278,14 @@ impl FileSlab {
             self.remove(path);
             return None;
         }
+        self.record_hit_and_touch(path, true)
+    }
+
+    fn record_hit_and_touch(
+        &mut self,
+        path: &Path,
+        refresh_unstat_gen: bool,
+    ) -> Option<Arc<CachedFile>> {
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
         let unstat_gen = self.unstat_gen;
@@ -303,7 +293,9 @@ impl FileSlab {
         let out = if let Some(slot) = self.entries.get_mut(path) {
             touch_prev = Some(slot.last_used);
             slot.last_used = clock;
-            slot.verified_gen = unstat_gen;
+            if refresh_unstat_gen {
+                slot.verified_gen = unstat_gen;
+            }
             self.hits = self.hits.saturating_add(1);
             Some(Arc::clone(&slot.file))
         } else {

@@ -194,16 +194,24 @@ impl DurableQueue {
         Some(entry.item.clone())
     }
 
-    pub fn claim(&mut self, operation_id: &str) -> Result<QueueItem, DurableQueueError> {
+    fn transition_entry(
+        &mut self,
+        operation_id: &str,
+        allowed: impl FnOnce(&QueueStatus) -> bool,
+    ) -> Result<&mut QueueEntry, DurableQueueError> {
         let entry = self.entry(operation_id)?;
-        if entry.status != QueueStatus::Queued {
+        if !allowed(&entry.status) {
             return Err(self.transition_error(operation_id));
         }
         self.remove_pending(operation_id);
-        let entry = self
+        Ok(self
             .entries
             .get_mut(operation_id)
-            .expect("queue entry checked before mutation");
+            .expect("queue entry checked before mutation"))
+    }
+
+    pub fn claim(&mut self, operation_id: &str) -> Result<QueueItem, DurableQueueError> {
+        let entry = self.transition_entry(operation_id, |status| *status == QueueStatus::Queued)?;
         entry.status = QueueStatus::Claimed;
         Ok(entry.item.clone())
     }
@@ -213,30 +221,16 @@ impl DurableQueue {
         operation_id: &str,
         reason: impl Into<String>,
     ) -> Result<(), DurableQueueError> {
-        let entry = self.entry(operation_id)?;
-        if !matches!(entry.status, QueueStatus::Queued | QueueStatus::Claimed) {
-            return Err(self.transition_error(operation_id));
-        }
-        self.remove_pending(operation_id);
-        let entry = self
-            .entries
-            .get_mut(operation_id)
-            .expect("queue entry checked before mutation");
+        let entry = self.transition_entry(operation_id, |status| {
+            matches!(status, QueueStatus::Queued | QueueStatus::Claimed)
+        })?;
         entry.status = QueueStatus::Suspended;
         entry.suspension_reason = Some(reason.into());
         Ok(())
     }
 
     pub fn abort(&mut self, operation_id: &str) -> Result<(), DurableQueueError> {
-        let entry = self.entry(operation_id)?;
-        if entry.status.is_terminal() {
-            return Err(self.transition_error(operation_id));
-        }
-        self.remove_pending(operation_id);
-        let entry = self
-            .entries
-            .get_mut(operation_id)
-            .expect("queue entry checked before mutation");
+        let entry = self.transition_entry(operation_id, |status| !status.is_terminal())?;
         entry.status = QueueStatus::Aborted;
         Ok(())
     }
@@ -246,15 +240,8 @@ impl DurableQueue {
         operation_id: &str,
         outcome: DurableOutcome,
     ) -> Result<(), DurableQueueError> {
-        let entry = self.entry(operation_id)?;
-        if entry.status != QueueStatus::Claimed {
-            return Err(self.transition_error(operation_id));
-        }
-        self.remove_pending(operation_id);
-        let entry = self
-            .entries
-            .get_mut(operation_id)
-            .expect("queue entry checked before mutation");
+        let entry =
+            self.transition_entry(operation_id, |status| *status == QueueStatus::Claimed)?;
         entry.status = QueueStatus::Terminal(outcome);
         Ok(())
     }

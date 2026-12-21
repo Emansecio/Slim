@@ -338,34 +338,13 @@ pub fn prepare_compaction(
     settings: &CompactionSettings,
     usage: ContextUsage,
 ) -> Option<CompactionPreparation> {
-    let end = messages.len();
+    let cut = plan_compaction_cut(messages, settings)?;
     let summary_index = last_compaction_summary_index(messages);
-    if summary_index == end.checked_sub(1) && summary_index.is_some() {
-        return None;
-    }
     let boundary_start = summary_index.map_or(0, |index| index + 1);
     let previous_summary = summary_index
         .and_then(|index| compaction_summary_text(&messages[index]))
         .map(str::to_owned);
-
     let tokens_before = estimate_context_tokens(messages, usage).tokens;
-    let cut_points = find_valid_cut_points(messages, boundary_start, end);
-    if cut_points.is_empty() {
-        return None;
-    }
-
-    let mut cut_index = choose_cut_index(
-        messages,
-        boundary_start,
-        end,
-        settings.keep_recent_tokens,
-        &cut_points,
-    );
-    if let Some(continuation) = live_continuation_start(messages, boundary_start, end) {
-        cut_index = cut_index.min(continuation);
-    }
-    cut_index = keep_tool_pairs_together(messages, boundary_start, end, cut_index);
-    let cut = resolve_cut(messages, boundary_start, cut_index);
 
     let history_end = match (cut.is_split_turn, cut.turn_start_index) {
         (true, Some(turn_start)) => turn_start,

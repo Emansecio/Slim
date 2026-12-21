@@ -220,12 +220,7 @@ fn run_git_with_index(
     }
 }
 
-fn run_git(repo_root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = shadow_git_cmd(repo_root)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("git {:?} failed: {e}", args))?;
+fn finish_git_output(args: &[&str], out: std::process::Output) -> Result<Vec<u8>, String> {
     if out.status.success() {
         Ok(out.stdout)
     } else {
@@ -236,6 +231,15 @@ fn run_git(repo_root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
             stderr
         })
     }
+}
+
+fn run_git(repo_root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = shadow_git_cmd(repo_root)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("git {:?} failed: {e}", args))?;
+    finish_git_output(args, out)
 }
 
 fn run_git_stdin(repo_root: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
@@ -254,16 +258,7 @@ fn run_git_stdin(repo_root: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8
     let out = child
         .wait_with_output()
         .map_err(|e| format!("git {:?} failed: {e}", args))?;
-    if out.status.success() {
-        Ok(out.stdout)
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        Err(if stderr.is_empty() {
-            format!("git {:?} exited with {}", args, out.status)
-        } else {
-            stderr
-        })
-    }
+    finish_git_output(args, out)
 }
 
 /// Per-process guards for the persistent shadow indexes, one per index file,

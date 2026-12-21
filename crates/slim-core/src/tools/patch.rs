@@ -1308,13 +1308,7 @@ fn strip_search_block_prefixes(text: &str) -> Option<String> {
     let mut stripped_any = false;
     let mut out = String::with_capacity(text.len());
     for segment in text.split_inclusive('\n') {
-        let (body, ending) = if let Some(b) = segment.strip_suffix("\r\n") {
-            (b, "\r\n")
-        } else if let Some(b) = segment.strip_suffix('\n') {
-            (b, "\n")
-        } else {
-            (segment, "")
-        };
+        let (body, ending) = super::read::split_line_ending(segment);
         if let Some(rest) = body.strip_prefix("@@") {
             if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
                 saw_header = true;
@@ -1353,13 +1347,7 @@ fn strip_line_number_prefixes(text: &str) -> Option<String> {
     let mut numbered_lines = 0usize;
     let mut saw_dash = false;
     for segment in text.split_inclusive('\n') {
-        let (body, ending) = if let Some(body) = segment.strip_suffix("\r\n") {
-            (body, "\r\n")
-        } else if let Some(body) = segment.strip_suffix('\n') {
-            (body, "\n")
-        } else {
-            (segment, "")
-        };
+        let (body, ending) = super::read::split_line_ending(segment);
         if body.trim().is_empty() {
             out.push_str(body);
             out.push_str(ending);
@@ -1441,13 +1429,7 @@ fn reindent_replacement(
     }
     let mut out = String::with_capacity(replacement.len() + 32);
     for segment in replacement.split_inclusive('\n') {
-        let (body, ending) = if let Some(body) = segment.strip_suffix("\r\n") {
-            (body, "\r\n")
-        } else if let Some(body) = segment.strip_suffix('\n') {
-            (body, "\n")
-        } else {
-            (segment, "")
-        };
+        let (body, ending) = super::read::split_line_ending(segment);
         if body.trim().is_empty() {
             out.push_str(body);
         } else if let Some(rest) = body.strip_prefix(exp_indent) {

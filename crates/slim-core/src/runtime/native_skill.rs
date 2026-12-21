@@ -138,15 +138,13 @@ static SKILL_DISCOVERY_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<PathBuf, CachedSkillDiscovery>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-fn dir_mtime(path: &Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
-}
+use super::workspace::dir_modified_time;
 
 fn skill_roots_mtime(cwd: &Path) -> [Option<std::time::SystemTime>; 3] {
     [
-        dir_mtime(cwd),
-        dir_mtime(&cwd.join(".slim/skills")),
-        dir_mtime(&cwd.join(".agents/skills")),
+        dir_modified_time(cwd),
+        dir_modified_time(&cwd.join(".slim/skills")),
+        dir_modified_time(&cwd.join(".agents/skills")),
     ]
 }
 

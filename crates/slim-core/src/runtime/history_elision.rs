@@ -754,19 +754,7 @@ pub(super) fn drop_earlier_reasoning(messages: &mut [ProviderMessage]) -> Elisio
         if message.role != "assistant" || Some(index) == last_assistant {
             continue;
         }
-        let bytes = message
-            .responses_reasoning
-            .iter()
-            .map(|reasoning| json_value_estimated_bytes(&reasoning.item))
-            .sum::<usize>()
-            + message.chat_reasoning.as_ref().map_or(0, |reasoning| {
-                reasoning.content.len()
-                    + reasoning
-                        .details
-                        .iter()
-                        .map(json_value_estimated_bytes)
-                        .sum::<usize>()
-            });
+        let bytes = message_reasoning_bytes(message);
         if bytes == 0 {
             continue;
         }
@@ -1063,6 +1051,35 @@ fn message_reasoning_bytes(message: &ProviderMessage) -> usize {
         })
 }
 
+fn estimated_pruned_saved_chars(
+    message: &ProviderMessage,
+    idx: usize,
+    last_assistant: Option<usize>,
+) -> u64 {
+    if message.role == "assistant" && Some(idx) != last_assistant {
+        message_reasoning_bytes(message) as u64
+    } else if message.role == "tool" {
+        let img_count = message
+            .content_blocks
+            .iter()
+            .filter(|block| matches!(block, crate::provider::ProviderContentBlock::Image { .. }))
+            .count() as u64;
+        if img_count > 0 {
+            img_count
+                .saturating_mul(crate::context::ESTIMATED_ATTACHMENT_CHARS)
+                .saturating_sub(EARLIER_IMAGE_ELIDED_NOTE.len() as u64 + 1)
+        } else if is_micro_prunable_read_tool(message) {
+            let name = message.name.as_deref().unwrap_or("tool");
+            let note_len = pruned_old_output_note(name, &message.content, true).len();
+            message.content.len().saturating_sub(note_len) as u64
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
 /// Estimates how many characters of old read/search/shell tool results and
 /// earlier assistant reasoning strictly before `cut_index` can be deterministically
 /// collapsed before running an LLM compaction, along with the earliest message
@@ -1076,25 +1093,7 @@ pub(super) fn estimate_micro_prune_plan(
     let mut total_savings = 0u64;
     let mut earliest_pruned = None;
     for (idx, message) in messages.iter().enumerate().take(limit) {
-        let mut saved = 0u64;
-        if message.role == "assistant" && Some(idx) != last_assistant {
-            saved = message_reasoning_bytes(message) as u64;
-        } else if message.role == "tool" {
-            let img_count = message
-                .content_blocks
-                .iter()
-                .filter(|block| matches!(block, crate::provider::ProviderContentBlock::Image { .. }))
-                .count() as u64;
-            if img_count > 0 {
-                saved = img_count
-                    .saturating_mul(crate::context::ESTIMATED_ATTACHMENT_CHARS)
-                    .saturating_sub(EARLIER_IMAGE_ELIDED_NOTE.len() as u64 + 1);
-            } else if is_micro_prunable_read_tool(message) {
-                let name = message.name.as_deref().unwrap_or("tool");
-                let note_len = pruned_old_output_note(name, &message.content, true).len();
-                saved = message.content.len().saturating_sub(note_len) as u64;
-            }
-        }
+        let saved = estimated_pruned_saved_chars(message, idx, last_assistant);
         if saved > 0 {
             total_savings = total_savings.saturating_add(saved);
             earliest_pruned.get_or_insert(idx);
@@ -1128,29 +1127,12 @@ pub(super) fn select_optimal_micro_prune_plan(
         return None;
     }
     let last_assistant = messages.iter().rposition(|message| message.role == "assistant");
-    let mut per_msg_saved_chars = vec![0u64; limit];
-    for (idx, message) in messages.iter().enumerate().take(limit) {
-        let mut saved = 0u64;
-        if message.role == "assistant" && Some(idx) != last_assistant {
-            saved = message_reasoning_bytes(message) as u64;
-        } else if message.role == "tool" {
-            let img_count = message
-                .content_blocks
-                .iter()
-                .filter(|block| matches!(block, crate::provider::ProviderContentBlock::Image { .. }))
-                .count() as u64;
-            if img_count > 0 {
-                saved = img_count
-                    .saturating_mul(crate::context::ESTIMATED_ATTACHMENT_CHARS)
-                    .saturating_sub(EARLIER_IMAGE_ELIDED_NOTE.len() as u64 + 1);
-            } else if is_micro_prunable_read_tool(message) {
-                let name = message.name.as_deref().unwrap_or("tool");
-                let note_len = pruned_old_output_note(name, &message.content, true).len();
-                saved = message.content.len().saturating_sub(note_len) as u64;
-            }
-        }
-        per_msg_saved_chars[idx] = saved;
-    }
+    let per_msg_saved_chars: Vec<u64> = messages
+        .iter()
+        .enumerate()
+        .take(limit)
+        .map(|(idx, message)| estimated_pruned_saved_chars(message, idx, last_assistant))
+        .collect();
 
     let tail_tokens: u64 = messages[limit..]
         .iter()

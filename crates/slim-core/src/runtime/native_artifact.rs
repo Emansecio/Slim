@@ -40,7 +40,7 @@ fn canonical_path_cached(path: &Path) -> Option<PathBuf> {
     canonical_path_cached_in(path, None)
 }
 
-fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool {
+pub(super) fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() {
         return true;
     }

@@ -487,12 +487,6 @@ impl SubagentRunArgs {
     pub fn registry(&self) -> &SubagentRegistry {
         &self.registry
     }
-
-    pub fn worktree_cwd(&self) -> Option<&Path> {
-        self.existing_worktree
-            .as_ref()
-            .map(|wt| wt.wt_cwd.as_path())
-    }
 }
 
 /// A batch needs a copy of the parent's history only when a call actually asks
@@ -1719,6 +1713,16 @@ impl std::fmt::Debug for SubagentRegistry {
     }
 }
 
+fn find_subagent_entry_mut<'a>(
+    entries: &'a mut [SubagentEntry],
+    id: &str,
+) -> Result<&'a mut SubagentEntry, String> {
+    entries
+        .iter_mut()
+        .find(|e| e.info.id == id)
+        .ok_or_else(|| format!("Subagente \"{id}\" não encontrado."))
+}
+
 fn unpause_subagent_entry(e: &mut SubagentEntry, slots_free: bool, running_activity: &str) {
     if let Some(paused_at) = e.paused_at.take() {
         e.paused_duration = e.paused_duration.saturating_add(paused_at.elapsed());
@@ -2616,11 +2620,7 @@ impl SubagentRegistry {
     pub fn pause(&self, id: &str) -> Result<(), String> {
         {
             let mut guard = lock_mutex(&self.inner);
-            let e = guard
-                .entries
-                .iter_mut()
-                .find(|e| e.info.id == id)
-                .ok_or_else(|| format!("Subagente \"{id}\" não encontrado."))?;
+            let e = find_subagent_entry_mut(&mut guard.entries, id)?;
             if e.info.status.is_terminal() {
                 return Err(format!("Subagente \"{id}\" já terminou."));
             }
@@ -2652,11 +2652,7 @@ impl SubagentRegistry {
         let relaunch = {
             let mut guard = lock_mutex(&self.inner);
             let spawner_opt = guard.spawner.clone();
-            let e = guard
-                .entries
-                .iter_mut()
-                .find(|e| e.info.id == id)
-                .ok_or_else(|| format!("Subagente \"{id}\" não encontrado."))?;
+            let e = find_subagent_entry_mut(&mut guard.entries, id)?;
             if !e.info.status.is_terminal() {
                 if let Some(msg) = trimmed {
                     if e.closing {
@@ -2792,11 +2788,7 @@ impl SubagentRegistry {
         let slots_free = self.slots.available_permits() > 0;
         {
             let mut guard = lock_mutex(&self.inner);
-            let e = guard
-                .entries
-                .iter_mut()
-                .find(|e| e.info.id == id)
-                .ok_or_else(|| format!("Subagente \"{id}\" não encontrado."))?;
+            let e = find_subagent_entry_mut(&mut guard.entries, id)?;
             if e.info.status.is_terminal() {
                 return Err(format!("Subagente \"{id}\" já terminou."));
             }
@@ -2832,11 +2824,7 @@ impl SubagentRegistry {
     pub fn cancel(&self, id: &str) -> Result<(), String> {
         {
             let mut guard = lock_mutex(&self.inner);
-            let e = guard
-                .entries
-                .iter_mut()
-                .find(|e| e.info.id == id)
-                .ok_or_else(|| format!("Subagente \"{id}\" não encontrado."))?;
+            let e = find_subagent_entry_mut(&mut guard.entries, id)?;
             if e.info.status.is_terminal() {
                 return Ok(());
             }
@@ -4197,7 +4185,6 @@ mod tests {
         assert_eq!(done.status, SubagentStatus::Completed);
     }
 
-
     #[test]
     fn sanitize_fork_context_strips_unsettled_trailing_tool_call() {
         let messages = vec![
@@ -4399,7 +4386,6 @@ mod tests {
                 .unwrap();
         assert_eq!(large_req.into_spawn_request(None).max_turns, 5000);
     }
-
 
     #[tokio::test]
     async fn apply_child_event_streams_reasoning_and_tracks_step_start_elapsed() {

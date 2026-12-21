@@ -221,29 +221,7 @@ pub(super) fn run_history_recall_from_archive(
     serde_json::to_string(&payload).map_err(|error| error.to_string())
 }
 
-fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    let hay = haystack.as_bytes();
-    if needle_lower.len() > hay.len() {
-        return false;
-    }
-    let first = needle_lower[0];
-    let rest = &needle_lower[1..];
-    let limit = hay.len() - needle_lower.len();
-    for i in 0..=limit {
-        if hay[i].to_ascii_lowercase() == first
-            && hay[i + 1..i + needle_lower.len()]
-                .iter()
-                .zip(rest.iter())
-                .all(|(h, n)| h.to_ascii_lowercase() == *n)
-        {
-            return true;
-        }
-    }
-    false
-}
+use super::native_artifact::contains_ascii_case_insensitive;
 
 impl Runtime {
     pub fn set_session_history_archive(&mut self, path: Option<PathBuf>) {

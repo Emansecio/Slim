@@ -800,6 +800,27 @@ impl CompactionHandle {
         });
     }
 
+    fn snapshot_valid_channel_anchors(
+        &self,
+        messages: &[ProviderMessage],
+        mode: Option<crate::OperatingMode>,
+    ) -> (usize, Vec<StoredChannelAnchor>) {
+        let snapshot = self.with_state(|state| state.channel_anchors.clone());
+        let total = snapshot.len();
+        let valid = snapshot
+            .into_iter()
+            .filter(|anchor| {
+                mode.is_none_or(|expected| anchor.mode == expected)
+                    && messages.get(anchor.message_index).is_some_and(|message| {
+                        message.role == "user"
+                            && compaction_prefix_fingerprint(std::slice::from_ref(message))
+                                == anchor.message_fingerprint
+                    })
+            })
+            .collect();
+        (total, valid)
+    }
+
     /// The remembered anchors (message index, appended text) that still
     /// describe `messages`: the same user message at the same position. A
     /// run in another `mode` advertises other tools, which already changes
@@ -809,64 +830,24 @@ impl CompactionHandle {
         messages: &[ProviderMessage],
         mode: crate::OperatingMode,
     ) -> Vec<(usize, String)> {
-        let snapshot = self.with_state(|state| state.channel_anchors.clone());
-        let mut kept_indices = Vec::with_capacity(snapshot.len());
-        let mut matched = Vec::with_capacity(snapshot.len());
-        for anchor in &snapshot {
-            let valid = anchor.mode == mode
-                && messages.get(anchor.message_index).is_some_and(|message| {
-                    message.role == "user"
-                        && compaction_prefix_fingerprint(std::slice::from_ref(message))
-                            == anchor.message_fingerprint
-                });
-            if valid {
-                kept_indices.push((anchor.message_index, anchor.message_fingerprint.clone()));
-                matched.push((anchor.message_index, anchor.text.clone()));
-            }
-        }
-        if kept_indices.len() != snapshot.len() {
+        let (total, kept) = self.snapshot_valid_channel_anchors(messages, Some(mode));
+        if kept.len() != total {
+            let kept_keys: Vec<(usize, &str)> = kept
+                .iter()
+                .map(|a| (a.message_index, a.message_fingerprint.as_str()))
+                .collect();
             self.with_state_mut(|state| {
                 state.channel_anchors.retain(|anchor| {
                     anchor.mode == mode
-                        && kept_indices.iter().any(|(idx, fp)| {
-                            *idx == anchor.message_index && fp == &anchor.message_fingerprint
+                        && kept_keys.iter().any(|(idx, fp)| {
+                            *idx == anchor.message_index && *fp == anchor.message_fingerprint
                         })
                 });
             });
         }
-        matched
-    }
-
-    /// Returns remembered anchors regardless of historical mode transitions,
-    /// used when the canonical tool envelope stays frozen across `Plan`/`Auto`.
-    pub fn channel_anchors_preserving_modes(
-        &self,
-        messages: &[ProviderMessage],
-    ) -> Vec<(usize, String)> {
-        let snapshot = self.with_state(|state| state.channel_anchors.clone());
-        let mut kept_indices = Vec::with_capacity(snapshot.len());
-        let mut matched = Vec::with_capacity(snapshot.len());
-        for anchor in &snapshot {
-            let valid = messages.get(anchor.message_index).is_some_and(|message| {
-                message.role == "user"
-                    && compaction_prefix_fingerprint(std::slice::from_ref(message))
-                        == anchor.message_fingerprint
-            });
-            if valid {
-                kept_indices.push((anchor.message_index, anchor.message_fingerprint.clone()));
-                matched.push((anchor.message_index, anchor.text.clone()));
-            }
-        }
-        if kept_indices.len() != snapshot.len() {
-            self.with_state_mut(|state| {
-                state.channel_anchors.retain(|anchor| {
-                    kept_indices.iter().any(|(idx, fp)| {
-                        *idx == anchor.message_index && fp == &anchor.message_fingerprint
-                    })
-                });
-            });
-        }
-        matched
+        kept.into_iter()
+            .map(|anchor| (anchor.message_index, anchor.text))
+            .collect()
     }
 
     /// Non-mutating variant of [`Self::channel_anchors`] for read-only callers
@@ -876,36 +857,21 @@ impl CompactionHandle {
         messages: &[ProviderMessage],
         mode: crate::OperatingMode,
     ) -> Vec<(usize, String)> {
-        let snapshot = self.with_state(|state| state.channel_anchors.clone());
-        snapshot
+        self.snapshot_valid_channel_anchors(messages, Some(mode))
+            .1
             .into_iter()
-            .filter(|anchor| {
-                anchor.mode == mode
-                    && messages.get(anchor.message_index).is_some_and(|message| {
-                        message.role == "user"
-                            && compaction_prefix_fingerprint(std::slice::from_ref(message))
-                                == anchor.message_fingerprint
-                    })
-            })
             .map(|anchor| (anchor.message_index, anchor.text))
             .collect()
     }
 
-    /// Non-mutating variant of [`Self::channel_anchors_preserving_modes`].
+    /// Non-mutating variant that preserves anchors across historical mode transitions.
     pub fn channel_anchors_preserving_modes_readonly(
         &self,
         messages: &[ProviderMessage],
     ) -> Vec<(usize, String)> {
-        let snapshot = self.with_state(|state| state.channel_anchors.clone());
-        snapshot
+        self.snapshot_valid_channel_anchors(messages, None)
+            .1
             .into_iter()
-            .filter(|anchor| {
-                messages.get(anchor.message_index).is_some_and(|message| {
-                    message.role == "user"
-                        && compaction_prefix_fingerprint(std::slice::from_ref(message))
-                            == anchor.message_fingerprint
-                })
-            })
             .map(|anchor| (anchor.message_index, anchor.text))
             .collect()
     }
@@ -914,16 +880,9 @@ impl CompactionHandle {
         &self,
         messages: &[ProviderMessage],
     ) -> Vec<(usize, crate::OperatingMode, String)> {
-        let snapshot = self.with_state(|state| state.channel_anchors.clone());
-        snapshot
+        self.snapshot_valid_channel_anchors(messages, None)
+            .1
             .into_iter()
-            .filter(|anchor| {
-                messages.get(anchor.message_index).is_some_and(|message| {
-                    message.role == "user"
-                        && compaction_prefix_fingerprint(std::slice::from_ref(message))
-                            == anchor.message_fingerprint
-                })
-            })
             .map(|anchor| (anchor.message_index, anchor.mode, anchor.text))
             .collect()
     }
@@ -1537,7 +1496,6 @@ a.rs",
         let decoded: SpeculativeCompaction = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, spec);
     }
-
 
     #[test]
     fn lote1_warm_cache_non_destructive_ttl_promo_bounds_and_prefix_anchors() {

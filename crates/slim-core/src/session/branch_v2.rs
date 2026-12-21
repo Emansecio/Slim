@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use super::jsonl_repo::JsonlRepo;
 use super::resume::{preflight_session, PreflightStatus};
-use super::schema_v2::{DurableOperationKind, DurableRecord, DurableSessionHeader};
+use super::schema_v2::{DurableRecord, DurableSessionHeader};
+use super::turns::has_open_operation;
 use super::SessionFormat;
 
 /// Copy a confirmed v2 prefix into a new durable child without repairing or
@@ -152,24 +153,6 @@ fn prepare_durable_branch(
         header: child_header,
         records,
     })
-}
-
-fn has_open_operation(records: &[DurableRecord]) -> bool {
-    let mut open = BTreeSet::<&str>::new();
-    for record in records {
-        let DurableRecord::Operation { operation, .. } = record else {
-            continue;
-        };
-        match operation.kind {
-            DurableOperationKind::Finished { .. } | DurableOperationKind::Aborted => {
-                open.remove(operation.operation_id.as_str());
-            }
-            _ => {
-                open.insert(&operation.operation_id);
-            }
-        }
-    }
-    !open.is_empty()
 }
 
 pub(crate) fn validate_child_id(child_id: &str) -> io::Result<()> {

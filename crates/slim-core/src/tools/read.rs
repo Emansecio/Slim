@@ -26,17 +26,21 @@ const MAX_READ_LINE_BYTES: usize = 1024;
 const READ_LINE_HEAD_BYTES: usize = 400;
 const READ_LINE_TAIL_BYTES: usize = 120;
 
+pub(super) fn split_line_ending(segment: &str) -> (&str, &str) {
+    if let Some(body) = segment.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = segment.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (segment, "")
+    }
+}
+
 /// Clips an isolated giant line (minified JS, base64, single-line JSON) when
 /// its body exceeds `MAX_READ_LINE_BYTES`, preserving UTF-8 boundaries and the
 /// original line ending. Returns `None` for normal lines.
 pub(crate) fn clip_giant_line(chunk: &str) -> Option<String> {
-    let (body, ending) = if let Some(b) = chunk.strip_suffix("\r\n") {
-        (b, "\r\n")
-    } else if let Some(b) = chunk.strip_suffix('\n') {
-        (b, "\n")
-    } else {
-        (chunk, "")
-    };
+    let (body, ending) = split_line_ending(chunk);
     if body.len() <= MAX_READ_LINE_BYTES {
         return None;
     }
@@ -340,38 +344,7 @@ impl ReadService {
             }
             return Ok(out);
         }
-        ensure_not_special_file(canonical)?;
-        let file =
-            std::fs::File::open(canonical).map_err(|error| read_path_error(canonical, error))?;
-        super::execution::verify_opened_path(&file, canonical)?;
-        let metadata = file.metadata()?;
-        if metadata.is_dir() {
-            return Err(directory_read_error());
-        }
-        let stamp = FastStamp::from_file(DependencyKind::File, &file, &metadata, None);
-        let version = FileVersion {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            file_id: stamp.file_id.clone(),
-        };
-        let dependency = DependencyObservation {
-            path: canonical.to_path_buf(),
-            stamp,
-        };
-        if metadata.len() > MAX_READ_FILE_BYTES {
-            return Err(with_context(
-                observed_read_error(
-                    ToolError::InvalidInput {
-                        message: format!(
-                            "read file exceeds the {MAX_READ_FILE_BYTES}-byte safety limit"
-                        ),
-                    },
-                    &dependency,
-                    0,
-                ),
-                slice_hint(canonical),
-            ));
-        }
+        let (file, metadata, version, dependency) = open_and_verify_text_file(canonical)?;
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
         let mut pages = Vec::with_capacity(ranges.len());
@@ -411,33 +384,7 @@ impl ReadService {
             let bytes = cached.version.len;
             return Ok(((*cached.text).to_owned(), dependency, bytes));
         }
-        ensure_not_special_file(canonical)?;
-        let file =
-            std::fs::File::open(canonical).map_err(|error| read_path_error(canonical, error))?;
-        super::execution::verify_opened_path(&file, canonical)?;
-        let metadata = file.metadata()?;
-        if metadata.is_dir() {
-            return Err(directory_read_error());
-        }
-        let stamp = FastStamp::from_file(DependencyKind::File, &file, &metadata, None);
-        let dependency = DependencyObservation {
-            path: canonical.to_path_buf(),
-            stamp,
-        };
-        if metadata.len() > MAX_READ_FILE_BYTES {
-            return Err(with_context(
-                observed_read_error(
-                    ToolError::InvalidInput {
-                        message: format!(
-                            "read file exceeds the {MAX_READ_FILE_BYTES}-byte safety limit"
-                        ),
-                    },
-                    &dependency,
-                    0,
-                ),
-                slice_hint(canonical),
-            ));
-        }
+        let (file, metadata, _, dependency) = open_and_verify_text_file(canonical)?;
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
         let mut bytes_read = 0u64;
@@ -481,40 +428,7 @@ impl ReadService {
                 cancellation,
             );
         }
-        ensure_not_special_file(canonical)?;
-        let file =
-            std::fs::File::open(canonical).map_err(|error| read_path_error(canonical, error))?;
-        super::execution::verify_opened_path(&file, canonical)?;
-        let metadata = file.metadata()?;
-        // Unix opens directories; Windows fails in `read_path_error`.
-        if metadata.is_dir() {
-            return Err(directory_read_error());
-        }
-        let stamp = FastStamp::from_file(DependencyKind::File, &file, &metadata, None);
-        let version = FileVersion {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            file_id: stamp.file_id.clone(),
-        };
-        let dependency = DependencyObservation {
-            path: canonical.to_path_buf(),
-            stamp,
-        };
-        if metadata.len() > MAX_READ_FILE_BYTES {
-            // search skips files over this size too, so it cannot help here.
-            return Err(with_context(
-                observed_read_error(
-                    ToolError::InvalidInput {
-                        message: format!(
-                            "read file exceeds the {MAX_READ_FILE_BYTES}-byte safety limit"
-                        ),
-                    },
-                    &dependency,
-                    0,
-                ),
-                slice_hint(canonical),
-            ));
-        }
+        let (file, metadata, version, dependency) = open_and_verify_text_file(canonical)?;
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
         self.read_range_from_opened_file(
@@ -1073,6 +987,47 @@ impl ReadService {
             index.checkpoints.drain(1..=keep_from);
         }
     }
+}
+
+fn open_and_verify_text_file(
+    canonical: &Path,
+) -> Result<(std::fs::File, std::fs::Metadata, FileVersion, DependencyObservation), ToolExecutionError>
+{
+    ensure_not_special_file(canonical)?;
+    let file =
+        std::fs::File::open(canonical).map_err(|error| read_path_error(canonical, error))?;
+    super::execution::verify_opened_path(&file, canonical)?;
+    let metadata = file.metadata()?;
+    // Unix opens directories; Windows fails in `read_path_error`.
+    if metadata.is_dir() {
+        return Err(directory_read_error());
+    }
+    let stamp = FastStamp::from_file(DependencyKind::File, &file, &metadata, None);
+    let version = FileVersion {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        file_id: stamp.file_id.clone(),
+    };
+    let dependency = DependencyObservation {
+        path: canonical.to_path_buf(),
+        stamp,
+    };
+    if metadata.len() > MAX_READ_FILE_BYTES {
+        // search skips files over this size too, so it cannot help here.
+        return Err(with_context(
+            observed_read_error(
+                ToolError::InvalidInput {
+                    message: format!(
+                        "read file exceeds the {MAX_READ_FILE_BYTES}-byte safety limit"
+                    ),
+                },
+                &dependency,
+                0,
+            ),
+            slice_hint(canonical),
+        ));
+    }
+    Ok((file, metadata, version, dependency))
 }
 
 fn directory_read_error() -> ToolExecutionError {

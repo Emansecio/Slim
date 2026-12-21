@@ -638,33 +638,17 @@ impl ProcessRunner {
         let stderr = join_pipe(stderr_reader, "stderr");
         #[cfg(all(test, windows))]
         performance::mark("readers_joined");
-        let status = status.map_err(|error| {
-            let error = process_error_with_output(error, &stdout, &stderr, observer.as_ref());
-            if capture_may_be_incomplete {
-                io::Error::new(
-                    error.kind(),
-                    format!("{error}\n[pipe capture may be incomplete after interruption]"),
-                )
-            } else {
-                error
-            }
-        })?;
-        let stdout = stdout?;
-        let stderr = stderr?;
-        let result = ProcessRunOutput {
-            output: Output {
-                status,
-                stdout: stdout.bytes,
-                stderr: stderr.bytes,
-            },
+        let result = finalize_observed_output(
+            status,
+            stdout,
+            stderr,
+            observer.as_ref(),
             timed_out,
             cancelled,
             capture_may_be_incomplete,
-            stdout_discarded_bytes: stdout.discarded_bytes,
-            stderr_discarded_bytes: stderr.discarded_bytes,
-            interrupted: interrupt_started.is_some(),
+            interrupt_started.is_some(),
             interrupt_escalated,
-        };
+        )?;
         #[cfg(all(test, windows))]
         performance::mark("result_ready");
         #[cfg(windows)]
@@ -1155,7 +1139,32 @@ fn run_unix_observed(
     capture_may_be_incomplete |= !out_state.eof || !err_state.eof;
     let stdout = out_state.finish(observer);
     let stderr = err_state.finish(observer);
-    let status = status_res.map_err(|error| {
+    finalize_observed_output(
+        status_res,
+        stdout,
+        stderr,
+        observer,
+        timed_out,
+        cancelled,
+        capture_may_be_incomplete,
+        interrupt_started.is_some(),
+        interrupt_escalated,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_observed_output(
+    status: io::Result<std::process::ExitStatus>,
+    stdout: io::Result<PipeCapture>,
+    stderr: io::Result<PipeCapture>,
+    observer: Option<&ProcessObserver>,
+    timed_out: bool,
+    cancelled: bool,
+    capture_may_be_incomplete: bool,
+    interrupted: bool,
+    interrupt_escalated: bool,
+) -> io::Result<ProcessRunOutput> {
+    let status = status.map_err(|error| {
         let error = process_error_with_output(error, &stdout, &stderr, observer);
         if capture_may_be_incomplete {
             io::Error::new(
@@ -1179,7 +1188,7 @@ fn run_unix_observed(
         capture_may_be_incomplete,
         stdout_discarded_bytes: stdout.discarded_bytes,
         stderr_discarded_bytes: stderr.discarded_bytes,
-        interrupted: interrupt_started.is_some(),
+        interrupted,
         interrupt_escalated,
     })
 }

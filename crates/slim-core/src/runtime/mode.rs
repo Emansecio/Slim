@@ -1168,12 +1168,6 @@ mod tests {
         assert_eq!(messages[2].content, "second prompt");
     }
 
-
-
-
-
-
-
     #[test]
     fn completed_large_patch_calls_are_projected_while_failures_stay_verbatim() {
         use crate::provider::{ProviderMessage, ProviderToolCall};

@@ -23,6 +23,7 @@ use super::event_log::{
 use super::recovery::quarantine_torn_tail;
 use super::repository::{validate_next, DurableAppendValidator, DurableRepo};
 use super::schema_v2::{DurableRecord, DurableSessionHeader, MAX_DURABLE_SESSION_BYTES};
+use super::{invalid_data, invalid_data_from};
 
 #[cfg(test)]
 thread_local! {
@@ -981,14 +982,6 @@ fn publish_temp_file(file: &File, temp_path: &Path, final_path: &Path) -> io::Re
     // unlinking the temporary name leaves the already-open inode at the final path.
     // Filesystems without hard links fall back to a guarded rename.
     crate::tools::link_or_rename_into_gap(temp_path, final_path)
-}
-
-fn invalid_data(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-fn invalid_data_from(error: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
 #[cfg(test)]

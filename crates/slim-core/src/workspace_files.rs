@@ -380,45 +380,10 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
 /// unless the file with that exact name exists. Unique, in prompt order;
 /// tokens that do not resolve to a file (`@override`, `a@b.com`) are ignored.
 pub fn mention_paths_in_prompt(root: &Path, prompt: &str) -> Vec<String> {
-    let Ok(root) = fs::canonicalize(root) else {
-        return Vec::new();
-    };
-    let mut found = Vec::<String>::new();
-    let mut candidates = 0;
-    let mut previous: Option<char> = None;
-    for (index, character) in prompt.char_indices() {
-        let starts_mention = character == '@'
-            && previous.is_none_or(|before| {
-                before.is_whitespace() || matches!(before, '(' | '[' | '{' | '<' | '"' | '\'' | '`')
-            });
-        previous = Some(character);
-        if !starts_mention {
-            continue;
-        }
-        let rest = &prompt[index + 1..];
-        let token = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
-        if token.is_empty() || token.len() > MAX_MENTION_TOKEN_BYTES {
-            continue;
-        }
-        let mut candidate = token;
-        loop {
-            if candidates == MAX_MENTION_CANDIDATES {
-                return found;
-            }
-            candidates += 1;
-            if let Ok((_, display)) = resolve_regular_file(&root, candidate) {
-                if !found.contains(&display) {
-                    found.push(display);
-                }
-                break;
-            }
-            match candidate.strip_suffix(is_trailing_punctuation) {
-                Some(shorter) if !shorter.is_empty() => candidate = shorter,
-                _ => break,
-            }
-        }
-    }
-    found
+    collect_mentions(root, prompt, false)
+        .into_iter()
+        .map(|spec| spec.path)
+        .collect()
 }
 
 fn parse_mention_selector(candidate: &str) -> (&str, Option<MentionSelector>) {
@@ -456,6 +421,10 @@ fn parse_mention_selector(candidate: &str) -> (&str, Option<MentionSelector>) {
 /// Like [`mention_paths_in_prompt`], but also recognizes `#L<start>-L<end>`,
 /// `#L<line>`, and `::<symbol>` selectors on workspace files.
 pub fn mention_specs_in_prompt(root: &Path, prompt: &str) -> Vec<MentionSpec> {
+    collect_mentions(root, prompt, true)
+}
+
+fn collect_mentions(root: &Path, prompt: &str, allow_selectors: bool) -> Vec<MentionSpec> {
     let Ok(root) = fs::canonicalize(root) else {
         return Vec::new();
     };
@@ -496,21 +465,23 @@ pub fn mention_specs_in_prompt(root: &Path, prompt: &str) -> Vec<MentionSpec> {
                 }
                 break;
             }
-            let (base, selector) = parse_mention_selector(candidate);
-            if selector.is_some() {
-                if let Ok((_, display)) = resolve_regular_file(&root, base) {
-                    let spec = MentionSpec {
-                        raw: candidate.to_owned(),
-                        path: display,
-                        selector,
-                    };
-                    if !found
-                        .iter()
-                        .any(|s| s.path == spec.path && s.selector == spec.selector)
-                    {
-                        found.push(spec);
+            if allow_selectors {
+                let (base, selector) = parse_mention_selector(candidate);
+                if selector.is_some() {
+                    if let Ok((_, display)) = resolve_regular_file(&root, base) {
+                        let spec = MentionSpec {
+                            raw: candidate.to_owned(),
+                            path: display,
+                            selector,
+                        };
+                        if !found
+                            .iter()
+                            .any(|s| s.path == spec.path && s.selector == spec.selector)
+                        {
+                            found.push(spec);
+                        }
+                        break;
                     }
-                    break;
                 }
             }
             match candidate.strip_suffix(is_trailing_punctuation) {
@@ -778,7 +749,6 @@ mod tests {
         assert_eq!(whole.files, ["a.txt"]);
         let _ = fs::remove_dir_all(&root);
     }
-
 
     #[test]
     fn surgical_line_range_and_symbol_mentions_resolve_and_slice() {

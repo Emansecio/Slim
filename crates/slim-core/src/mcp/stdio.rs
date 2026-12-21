@@ -695,30 +695,10 @@ impl StdioConnection {
             process.process_group(0);
             let mut child = process.spawn()?;
             #[cfg(unix)]
-            let pid = child.id().ok_or_else(|| {
-                McpError::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "mcp stdio child pid unavailable",
-                ))
-            })?;
-            let stdin = child.stdin.take().ok_or_else(|| {
-                McpError::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "mcp stdio stdin unavailable",
-                ))
-            })?;
-            let stdout = child.stdout.take().ok_or_else(|| {
-                McpError::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "mcp stdio stdout unavailable",
-                ))
-            })?;
-            let stderr = child.stderr.take().ok_or_else(|| {
-                McpError::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "mcp stdio stderr unavailable",
-                ))
-            })?;
+            let pid = take_stdio_pipe(child.id(), "child pid")?;
+            let stdin = take_stdio_pipe(child.stdin.take(), "stdin")?;
+            let stdout = take_stdio_pipe(child.stdout.take(), "stdout")?;
+            let stderr = take_stdio_pipe(child.stderr.take(), "stderr")?;
             // Like tool children, the server's group must not outlive Slim when a
             // terminating signal skips destructors; the reaper unregisters it.
             #[cfg(unix)]
@@ -746,24 +726,9 @@ impl StdioConnection {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             let (mut child, job) = crate::process::windows_job::Job::spawn(&mut process)?;
-            let stdin = child.stdin.take().ok_or_else(|| {
-                McpError::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "mcp stdio stdin unavailable",
-                ))
-            })?;
-            let stdout = child.stdout.take().ok_or_else(|| {
-                McpError::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "mcp stdio stdout unavailable",
-                ))
-            })?;
-            let stderr = child.stderr.take().ok_or_else(|| {
-                McpError::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "mcp stdio stderr unavailable",
-                ))
-            })?;
+            let stdin = take_stdio_pipe(child.stdin.take(), "stdin")?;
+            let stdout = take_stdio_pipe(child.stdout.take(), "stdout")?;
+            let stderr = take_stdio_pipe(child.stderr.take(), "stderr")?;
             (ProcessResources { child, job }, stdin, stdout, stderr)
         };
 
@@ -1201,6 +1166,15 @@ fn process_inbound_chunk(
         }
     }
     true
+}
+
+fn take_stdio_pipe<T>(pipe: Option<T>, name: &str) -> Result<T, McpError> {
+    pipe.ok_or_else(|| {
+        McpError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            format!("mcp stdio {name} unavailable"),
+        ))
+    })
 }
 
 fn spawn_writer<W: AsyncWrite + Unpin + Send + 'static>(

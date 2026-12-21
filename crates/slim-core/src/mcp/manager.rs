@@ -1054,29 +1054,7 @@ impl McpManager {
                 let _ = connection.close_for_cleanup().await;
                 self.disconnect_if_generation(&entry, generation, &connection)
                     .await;
-                let (reconnected, reconnected_generation) = match self
-                    .ensure_connected_cancellable(&entry, cancellation)
-                    .await
-                    .pass()
-                {
-                    Ok(reconnected) => reconnected,
-                    Err(outcome) => return outcome,
-                };
-                let slot = entry.connection.lock().await;
-                if entry.generation.load(Ordering::Acquire) == reconnected_generation
-                    && slot
-                        .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, &reconnected))
-                {
-                    match &*read_lock(&entry.status) {
-                        McpServerStatus::Ready { tools } => {
-                            McpRequestOutcome::Completed(Ok(Arc::clone(tools)))
-                        }
-                        _ => McpRequestOutcome::Completed(Err(McpError::Closed)),
-                    }
-                } else {
-                    McpRequestOutcome::Completed(Err(McpError::Closed))
-                }
+                self.reconnect_and_read_tools(&entry, cancellation).await
             }
             McpRequestOutcome::OutcomeUncertain {
                 interruption,
@@ -1099,29 +1077,7 @@ impl McpManager {
                 if cancellation.is_cancelled() {
                     return McpRequestOutcome::Completed(Err(error));
                 }
-                let (reconnected, reconnected_generation) = match self
-                    .ensure_connected_cancellable(&entry, cancellation)
-                    .await
-                    .pass()
-                {
-                    Ok(reconnected) => reconnected,
-                    Err(outcome) => return outcome,
-                };
-                let slot = entry.connection.lock().await;
-                if entry.generation.load(Ordering::Acquire) == reconnected_generation
-                    && slot
-                        .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, &reconnected))
-                {
-                    match &*read_lock(&entry.status) {
-                        McpServerStatus::Ready { tools } => {
-                            McpRequestOutcome::Completed(Ok(Arc::clone(tools)))
-                        }
-                        _ => McpRequestOutcome::Completed(Err(McpError::Closed)),
-                    }
-                } else {
-                    McpRequestOutcome::Completed(Err(McpError::Closed))
-                }
+                self.reconnect_and_read_tools(&entry, cancellation).await
             }
             McpRequestOutcome::InterruptedBeforeSend {
                 interruption,
@@ -1378,18 +1334,40 @@ impl McpManager {
     }
 
     fn is_tool_cacheable_read_only(&self, entry: &ServerEntry, tool_name: &str) -> bool {
-        let tools = match read_lock(&entry.status).clone() {
-            McpServerStatus::Ready { tools } => Some(tools),
-            McpServerStatus::Disconnected | McpServerStatus::Connecting => {
-                read_lock(&entry.last_tools).clone()
-            }
-            _ => None,
-        };
-        tools.is_some_and(|list| {
-            list.iter()
-                .find(|summary| summary.name == tool_name)
-                .is_some_and(|summary| summary.read_only_hint && !summary.destructive_hint)
+        with_cached_tool_summary(entry, tool_name, |summary| {
+            summary.read_only_hint && !summary.destructive_hint
         })
+        .unwrap_or(false)
+    }
+
+    async fn reconnect_and_read_tools(
+        &self,
+        entry: &Arc<ServerEntry>,
+        cancellation: McpCancellation,
+    ) -> McpRequestOutcome<Arc<Vec<McpToolSummary>>> {
+        let (reconnected, reconnected_generation) = match self
+            .ensure_connected_cancellable(entry, cancellation)
+            .await
+            .pass()
+        {
+            Ok(reconnected) => reconnected,
+            Err(outcome) => return outcome,
+        };
+        let slot = entry.connection.lock().await;
+        if entry.generation.load(Ordering::Acquire) == reconnected_generation
+            && slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &reconnected))
+        {
+            match &*read_lock(&entry.status) {
+                McpServerStatus::Ready { tools } => {
+                    McpRequestOutcome::Completed(Ok(Arc::clone(tools)))
+                }
+                _ => McpRequestOutcome::Completed(Err(McpError::Closed)),
+            }
+        } else {
+            McpRequestOutcome::Completed(Err(McpError::Closed))
+        }
     }
 
     /// Transport clean-up every manager request performs once its outcome is
@@ -2385,6 +2363,23 @@ fn merge_cleanup(first: McpCleanupStatus, second: McpCleanupStatus) -> McpCleanu
         }
         _ => McpCleanupStatus::NotRequired,
     }
+}
+
+fn with_cached_tool_summary<R>(
+    entry: &ServerEntry,
+    tool_name: &str,
+    f: impl FnOnce(&McpToolSummary) -> R,
+) -> Option<R> {
+    let tools = {
+        let status = read_lock(&entry.status);
+        match &*status {
+            McpServerStatus::Ready { tools } => Some(Arc::clone(tools)),
+            McpServerStatus::Disconnected | McpServerStatus::Connecting => None,
+            _ => return None,
+        }
+    }
+    .or_else(|| read_lock(&entry.last_tools).clone());
+    tools.and_then(|list| list.iter().find(|summary| summary.name == tool_name).map(f))
 }
 
 #[cfg(test)]

@@ -1390,19 +1390,10 @@ impl Runtime {
                         self.run_guards = run_guards::RunGuards::default();
                     }
                     Ok(CompactionOutcome::Skipped) => {
-                        if trigger.reason == CompactionReason::Overflow {
-                            if super::recovery::shrink_history_for_overflow(
-                                st.messages,
-                                &mut st.recovery.overflow_shrink_step,
-                            ) {
-                                st.usage_anchor = None;
-                                if let Some(handle) = &self.compaction_handle {
-                                    handle.clear_usage_anchor();
-                                }
-                                st.governor.forget_compacted_evidence();
-                                st.routing.reset_delta_chain();
-                                request = None;
-                            }
+                        if trigger.reason == CompactionReason::Overflow
+                            && self.shrink_for_overflow_and_reset(st)
+                        {
+                            request = None;
                         }
                     }
                     Ok(CompactionOutcome::Cancelled) => {
@@ -1412,16 +1403,7 @@ impl Runtime {
                         if trigger.reason == CompactionReason::Overflow
                             && !matches!(error, ProviderError::Cancelled)
                         {
-                            if super::recovery::shrink_history_for_overflow(
-                                st.messages,
-                                &mut st.recovery.overflow_shrink_step,
-                            ) {
-                                st.usage_anchor = None;
-                                if let Some(handle) = &self.compaction_handle {
-                                    handle.clear_usage_anchor();
-                                }
-                                st.governor.forget_compacted_evidence();
-                                st.routing.reset_delta_chain();
+                            if self.shrink_for_overflow_and_reset(st) {
                                 request = None;
                             } else {
                                 return Err(error.into());
@@ -1740,23 +1722,50 @@ impl Runtime {
         if stats.elided == 0 {
             return Ok(false);
         }
-        st.usage_anchor = None;
         if let Some(handle) = &self.compaction_handle {
-            handle.clear_usage_anchor();
             handle.invalidate_speculative();
         }
-        st.governor.forget_compacted_evidence();
         let detail = format!(
             "pruned {} old read outputs before compaction ({} to {} bytes)",
             stats.elided, stats.original_bytes, stats.emitted_bytes
         );
+        self.record_context_pruned(st, &detail)?;
+        Ok(true)
+    }
+
+    fn shrink_for_overflow_and_reset(&mut self, st: &mut LoopState<'_>) -> bool {
+        if !super::recovery::shrink_history_for_overflow(
+            st.messages,
+            &mut st.recovery.overflow_shrink_step,
+        ) {
+            return false;
+        }
+        st.usage_anchor = None;
+        if let Some(handle) = &self.compaction_handle {
+            handle.clear_usage_anchor();
+        }
+        st.governor.forget_compacted_evidence();
+        st.routing.reset_delta_chain();
+        true
+    }
+
+    fn record_context_pruned(
+        &mut self,
+        st: &mut LoopState<'_>,
+        detail: &str,
+    ) -> Result<(), TurnExit> {
+        st.usage_anchor = None;
+        if let Some(handle) = &self.compaction_handle {
+            handle.clear_usage_anchor();
+        }
+        st.governor.forget_compacted_evidence();
         st.next_seq = self.observed_next_seq(st.next_seq);
         push_runtime_event(
             &mut self.app,
             &mut st.next_seq,
-            crate::EventKind::context_pruned(&detail),
+            crate::EventKind::context_pruned(detail),
         )?;
-        Ok(true)
+        Ok(())
     }
 
     /// Cache-aware observation masking: deterministically collapses stale large
@@ -1842,21 +1851,11 @@ impl Runtime {
         }
         st.routing.reset_delta_chain();
         st.compacted_this_turn = true;
-        st.usage_anchor = None;
-        if let Some(handle) = &self.compaction_handle {
-            handle.clear_usage_anchor();
-        }
-        st.governor.forget_compacted_evidence();
         let detail = format!(
             "masked {} stale tool outputs ({} to {} bytes)",
             stats.elided, stats.original_bytes, stats.emitted_bytes
         );
-        st.next_seq = self.observed_next_seq(st.next_seq);
-        push_runtime_event(
-            &mut self.app,
-            &mut st.next_seq,
-            crate::EventKind::context_pruned(&detail),
-        )?;
+        self.record_context_pruned(st, &detail)?;
         Ok(true)
     }
 
@@ -2130,17 +2129,8 @@ impl Runtime {
                 st.routing.reset_delta_chain();
                 return Ok(TurnEnd::NextTurn);
             }
-            if super::recovery::shrink_history_for_overflow(
-                st.messages,
-                &mut st.recovery.overflow_shrink_step,
-            ) {
-                st.usage_anchor = None;
-                if let Some(handle) = &self.compaction_handle {
-                    handle.clear_usage_anchor();
-                }
-                st.governor.forget_compacted_evidence();
+            if self.shrink_for_overflow_and_reset(st) {
                 st.recovery.overflow_retry_used = true;
-                st.routing.reset_delta_chain();
                 return Ok(TurnEnd::NextTurn);
             }
         }
@@ -2919,7 +2909,6 @@ impl Runtime {
         })
     }
 
-    /// Builds the cancelled result.
     fn cancel_loop<A: ProviderAdapter>(
         &mut self,
         ctx: &LoopCtx<'_, A>,

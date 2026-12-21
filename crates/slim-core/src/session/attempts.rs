@@ -333,12 +333,6 @@ impl AttemptLedger {
             .map_or(&[], |operation| operation.attempts.as_slice())
     }
 
-    pub fn operation_is_terminal(&self, operation_id: &str) -> bool {
-        self.operations
-            .get(operation_id)
-            .is_some_and(|operation| operation.terminal)
-    }
-
     pub fn usage(&self, operation_id: &str, attempt_id: &str) -> Option<&DurableUsage> {
         self.usage
             .get(&(operation_id.to_owned(), attempt_id.to_owned()))
@@ -426,7 +420,7 @@ impl AttemptLedger {
         };
 
         match &operation.kind {
-            DurableOperationKind::QueueIntent { .. } => {
+            DurableOperationKind::QueueIntent { .. } | DurableOperationKind::Started { .. } => {
                 let state = self
                     .operations
                     .entry(operation.operation_id.clone())
@@ -444,23 +438,6 @@ impl AttemptLedger {
                 state.started = true;
             }
             DurableOperationKind::Claimed => {}
-            DurableOperationKind::Started { .. } => {
-                let state = self
-                    .operations
-                    .entry(operation.operation_id.clone())
-                    .or_default();
-                if state.terminal {
-                    return Err(AttemptLedgerError::StartedAfterOperationTerminal {
-                        operation_id: operation.operation_id.clone(),
-                    });
-                }
-                if state.started {
-                    return Err(AttemptLedgerError::OperationAlreadyStarted {
-                        operation_id: operation.operation_id.clone(),
-                    });
-                }
-                state.started = true;
-            }
             DurableOperationKind::RetryConfigured { repeatable, policy } => {
                 let state = self
                     .operations

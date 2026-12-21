@@ -1370,45 +1370,7 @@ impl Runtime {
                     && st.recovery.can_retry(st.recovery.compaction_recoveries)
                     && recoverable_provider_error(&error) =>
             {
-                let delay = match provider_recovery_delay(
-                    &error,
-                    st.recovery.compaction_recoveries + 1,
-                    st.recovery.provider_recovery_wait,
-                    st.config.provider_recovery_backoff,
-                ) {
-                    Ok(delay) => delay,
-                    Err(blocked) => {
-                        return Err(annotate_provider_recovery_error(
-                            blocked,
-                            "compaction",
-                            1,
-                            st.recovery.automatic_recoveries,
-                            st.recovery.compaction_recoveries,
-                            "retry wait budget exhausted",
-                        ))
-                    }
-                };
-                st.recovery.compaction_recoveries += 1;
-                st.recovery.automatic_recoveries += 1;
-                st.recovery.provider_recovery_wait += delay;
-                self.announce_retry(
-                    &mut st.next_seq,
-                    &error,
-                    RetryNotice {
-                        phase: ProviderPhase::Compacting,
-                        detail: format!(
-                            "Retrying foreground compaction ({}/{MAX_PROVIDER_RECOVERIES}); waiting {} ms",
-                            st.recovery.compaction_recoveries,
-                            delay.as_millis()
-                        ),
-                        attempt: st.recovery.compaction_recoveries,
-                        limit: MAX_PROVIDER_RECOVERIES,
-                        wait: delay,
-                    },
-                )?;
-                if self.sleep_or_cancel(delay).await {
-                    return Err(ProviderError::Cancelled);
-                }
+                self.wait_compaction_retry(st, &error, 1).await?;
                 self.summarize_with_retry(
                     ctx,
                     st,
@@ -1421,6 +1383,54 @@ impl Runtime {
             }
             Err(error) => Err(error),
         }
+    }
+
+    async fn wait_compaction_retry(
+        &mut self,
+        st: &mut LoopState<'_>,
+        error: &ProviderError,
+        attempts: u32,
+    ) -> Result<(), ProviderError> {
+        let delay = match provider_recovery_delay(
+            error,
+            st.recovery.compaction_recoveries + 1,
+            st.recovery.provider_recovery_wait,
+            st.config.provider_recovery_backoff,
+        ) {
+            Ok(delay) => delay,
+            Err(blocked) => {
+                return Err(annotate_provider_recovery_error(
+                    blocked,
+                    "compaction",
+                    attempts,
+                    st.recovery.automatic_recoveries,
+                    st.recovery.compaction_recoveries,
+                    "retry wait budget exhausted",
+                ))
+            }
+        };
+        st.recovery.compaction_recoveries += 1;
+        st.recovery.automatic_recoveries += 1;
+        st.recovery.provider_recovery_wait += delay;
+        self.announce_retry(
+            &mut st.next_seq,
+            error,
+            RetryNotice {
+                phase: ProviderPhase::Compacting,
+                detail: format!(
+                    "Retrying foreground compaction ({}/{MAX_PROVIDER_RECOVERIES}); waiting {} ms",
+                    st.recovery.compaction_recoveries,
+                    delay.as_millis()
+                ),
+                attempt: st.recovery.compaction_recoveries,
+                limit: MAX_PROVIDER_RECOVERIES,
+                wait: delay,
+            },
+        )?;
+        if self.sleep_or_cancel(delay).await {
+            return Err(ProviderError::Cancelled);
+        }
+        Ok(())
     }
 
     /// Runs a single summary request when it fits the target window; when a
@@ -1658,41 +1668,7 @@ impl Runtime {
                         && !self.is_cancelled() =>
                 {
                     st.next_seq = self.observed_next_seq(st.next_seq);
-                    let delay = match provider_recovery_delay(
-                        &error,
-                        st.recovery.compaction_recoveries + 1,
-                        st.recovery.provider_recovery_wait,
-                        st.config.provider_recovery_backoff,
-                    ) {
-                        Ok(delay) => delay,
-                        Err(blocked) => {
-                            return Err(annotate_provider_recovery_error(
-                                blocked,
-                                "compaction",
-                                attempts,
-                                st.recovery.automatic_recoveries,
-                                st.recovery.compaction_recoveries,
-                                "retry wait budget exhausted",
-                            ))
-                        }
-                    };
-                    st.recovery.compaction_recoveries += 1;
-                    st.recovery.automatic_recoveries += 1;
-                    st.recovery.provider_recovery_wait += delay;
-                    self.announce_retry(
-                        &mut st.next_seq,
-                        &error,
-                        RetryNotice {
-                            phase: ProviderPhase::Compacting,
-                            detail: format!("Retrying foreground compaction ({compaction_recoveries}/{MAX_PROVIDER_RECOVERIES}); waiting {} ms", delay.as_millis(), compaction_recoveries = st.recovery.compaction_recoveries),
-                            attempt: st.recovery.compaction_recoveries,
-                            limit: MAX_PROVIDER_RECOVERIES,
-                            wait: delay,
-                        },
-                    )?;
-                    if self.sleep_or_cancel(delay).await {
-                        return Err(ProviderError::Cancelled);
-                    }
+                    self.wait_compaction_retry(st, &error, attempts).await?;
                 }
                 Err(error) if recoverable_provider_error(&error) => {
                     return Err(annotate_provider_recovery_error(

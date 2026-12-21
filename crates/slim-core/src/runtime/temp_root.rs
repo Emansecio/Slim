@@ -8,7 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(super) struct TempRoot(PathBuf);
 
 impl TempRoot {
-    /// Creates the directory.
     pub(super) fn new(label: &str) -> Self {
         let root = Self::reserved(label);
         std::fs::create_dir_all(&root.0).unwrap();

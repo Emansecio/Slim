@@ -81,9 +81,7 @@ pub(crate) fn clean_text(text: &str, max_chars: usize) -> String {
     crate::mcp::clean_text_bounded(text, max_chars, false)
 }
 
-// ---------------------------------------------------------------------------
 // WWW-Authenticate
-// ---------------------------------------------------------------------------
 
 /// Parses the `Bearer` challenge out of the `WWW-Authenticate` header values
 /// of a response (several challenges and several headers are allowed).
@@ -179,9 +177,7 @@ pub fn parse_www_authenticate<'a>(values: impl IntoIterator<Item = &'a str>) -> 
     }
 }
 
-// ---------------------------------------------------------------------------
 // HTTP helpers
-// ---------------------------------------------------------------------------
 
 /// Reads a response body up to `limit` bytes.
 pub(crate) async fn read_bounded(
@@ -315,9 +311,7 @@ fn origin_url(url: &Url, path: &str) -> Result<Url, McpOAuthError> {
     Ok(origin)
 }
 
-// ---------------------------------------------------------------------------
 // Protected resource metadata (RFC 9728)
-// ---------------------------------------------------------------------------
 
 /// Candidate URLs of the protected resource metadata, most specific first.
 pub(crate) fn protected_resource_candidates(
@@ -387,9 +381,7 @@ pub(crate) fn select_resource(
     Ok(metadata.resource.clone())
 }
 
-// ---------------------------------------------------------------------------
 // Authorization server metadata (RFC 8414 / OIDC)
-// ---------------------------------------------------------------------------
 
 /// Metadata URLs to try for an issuer, in order (RFC 8414 §3.1 with the OIDC
 /// path-append fallback).

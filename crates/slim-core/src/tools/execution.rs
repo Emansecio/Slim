@@ -381,7 +381,7 @@ impl DependencyKind {
     }
 }
 
-fn fmt_u64_stack(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
+fn fmt_u128_into(mut value: u128, buf: &mut [u8]) -> &[u8] {
     let mut idx = buf.len();
     loop {
         idx -= 1;
@@ -394,17 +394,12 @@ fn fmt_u64_stack(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
     &buf[idx..]
 }
 
-fn fmt_u128_stack(mut value: u128, buf: &mut [u8; 39]) -> &[u8] {
-    let mut idx = buf.len();
-    loop {
-        idx -= 1;
-        buf[idx] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
-    }
-    &buf[idx..]
+fn fmt_u64_stack(value: u64, buf: &mut [u8; 20]) -> &[u8] {
+    fmt_u128_into(value as u128, buf)
+}
+
+fn fmt_u128_stack(value: u128, buf: &mut [u8; 39]) -> &[u8] {
+    fmt_u128_into(value, buf)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -556,6 +551,10 @@ impl DependencyObservation {
             }
             return self.stamp_matches();
         }
+        self.dir_modified_matches()
+    }
+
+    fn dir_modified_matches(&self) -> bool {
         let Ok(metadata) = std::fs::metadata(&self.path) else {
             return false;
         };
@@ -585,15 +584,7 @@ impl DependencyObservation {
                 && current.len == self.stamp.len
                 && current.modified_nanos == self.stamp.modified_nanos;
         }
-        let Ok(metadata) = std::fs::metadata(&self.path) else {
-            return false;
-        };
-        let modified_nanos = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_nanos());
-        modified_nanos == self.stamp.modified_nanos && self.stamp.modified_nanos.is_some()
+        self.dir_modified_matches()
     }
 }
 

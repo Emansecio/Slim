@@ -78,26 +78,6 @@ static PROVIDER_L4_HITS: AtomicU64 = AtomicU64::new(0);
 static PROVIDER_L4_MISSES: AtomicU64 = AtomicU64::new(0);
 static VALIDATION_HITS: AtomicU64 = AtomicU64::new(0);
 static VALIDATION_MISSES: AtomicU64 = AtomicU64::new(0);
-static CATALOG_304_HITS: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct CacheDbStats {
-    pub provider_l4_hits: u64,
-    pub provider_l4_misses: u64,
-    pub validation_hits: u64,
-    pub validation_misses: u64,
-    pub catalog_304_hits: u64,
-}
-
-pub fn global_stats() -> CacheDbStats {
-    CacheDbStats {
-        provider_l4_hits: PROVIDER_L4_HITS.load(Ordering::Relaxed),
-        provider_l4_misses: PROVIDER_L4_MISSES.load(Ordering::Relaxed),
-        validation_hits: VALIDATION_HITS.load(Ordering::Relaxed),
-        validation_misses: VALIDATION_MISSES.load(Ordering::Relaxed),
-        catalog_304_hits: CATALOG_304_HITS.load(Ordering::Relaxed),
-    }
-}
 
 pub fn record_validation_hit() {
     VALIDATION_HITS.fetch_add(1, Ordering::Relaxed);
@@ -105,10 +85,6 @@ pub fn record_validation_hit() {
 
 pub fn record_validation_miss() {
     VALIDATION_MISSES.fetch_add(1, Ordering::Relaxed);
-}
-
-pub fn record_catalog_304_hit() {
-    CATALOG_304_HITS.fetch_add(1, Ordering::Relaxed);
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -291,8 +267,6 @@ impl CacheDb {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    // ---- 1. Provider responses -------------------------------------------
-
     pub fn get_provider_response(&self, cache_key: &str) -> Option<String> {
         let now = clamp_i64(now_unix_secs());
         let conn = self.lock_conn();
@@ -371,24 +345,17 @@ impl CacheDb {
                 ])
             });
         if self.provider_prune_due(size as u64) {
-            prune_provider_table(&conn, now);
+            prune_byte_bounded_table(
+                &conn,
+                now,
+                "provider_responses",
+                "cache_key",
+                "last_hit_at",
+                MAX_PROVIDER_CACHE_BYTES,
+                64,
+            );
         }
     }
-
-    pub fn delete_provider_response(&self, cache_key: &str) {
-        let conn = self.lock_conn();
-        let _ = conn.execute(
-            "DELETE FROM provider_responses WHERE cache_key = ?1",
-            params![cache_key],
-        );
-    }
-
-    pub fn clear_provider_responses(&self) {
-        let conn = self.lock_conn();
-        let _ = conn.execute("DELETE FROM provider_responses", []);
-    }
-
-    // ---- 2. Validation receipts ------------------------------------------
 
     pub fn get_validation_receipt(
         &self,
@@ -494,11 +461,17 @@ impl CacheDb {
                 ])
             });
         if self.validation_puts.fetch_add(1, Ordering::Relaxed) % 16 == 0 {
-            prune_validation_table(&conn, now);
+            prune_byte_bounded_table(
+                &conn,
+                now,
+                "validation_receipts",
+                "receipt_key",
+                "created_at",
+                MAX_VALIDATION_CACHE_BYTES,
+                32,
+            );
         }
     }
-
-    // ---- 3. HTTP catalogs (ETag / If-None-Match) -------------------------
 
     pub fn get_catalog(&self, url: &str, scope_key: &str) -> Option<StoredCatalog> {
         let conn = self.lock_conn();
@@ -536,22 +509,6 @@ impl CacheDb {
             )
             .and_then(|mut stmt| stmt.execute(params![url, scope_key, etag, body, now]));
         prune_http_catalogs(&conn, now);
-    }
-
-    pub fn touch_catalog(&self, url: &str, scope_key: &str, etag: Option<&str>) {
-        let now = now_unix_secs() as i64;
-        let conn = self.lock_conn();
-        if let Some(tag) = etag {
-            let _ = conn.execute(
-                "UPDATE http_catalogs SET fetched_at = ?1, etag = ?2 WHERE url = ?3 AND scope_key = ?4",
-                params![now, tag, url, scope_key],
-            );
-        } else {
-            let _ = conn.execute(
-                "UPDATE http_catalogs SET fetched_at = ?1 WHERE url = ?2 AND scope_key = ?3",
-                params![now, url, scope_key],
-            );
-        }
     }
 
     pub fn delete_catalog(&self, url: &str, scope_key: Option<&str>) {
@@ -640,63 +597,31 @@ fn migrate_cache_schema(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-fn prune_provider_table(conn: &Connection, now: i64) {
-    let _ = conn.execute(
-        "DELETE FROM provider_responses WHERE expires_at < ?1",
-        params![now],
+fn prune_byte_bounded_table(
+    conn: &Connection,
+    now: i64,
+    table: &str,
+    key_col: &str,
+    order_col: &str,
+    max_bytes: i64,
+    batch_limit: usize,
+) {
+    let delete_expired = format!("DELETE FROM {table} WHERE expires_at < ?1");
+    let _ = conn.execute(&delete_expired, params![now]);
+    let sum_sql = format!("SELECT COALESCE(SUM(size_bytes), 0) FROM {table}");
+    let evict_sql = format!(
+        "DELETE FROM {table} WHERE {key_col} IN (
+            SELECT {key_col} FROM {table} ORDER BY {order_col} ASC LIMIT {batch_limit}
+         )"
     );
     // Prunes are amortized over several writes, so evict in rounds until the
-    // byte budget holds again (bounded: one round already frees 64 entries).
+    // byte budget holds again.
     for _ in 0..16 {
-        let total: i64 = conn
-            .query_row(
-                "SELECT COALESCE(SUM(size_bytes), 0) FROM provider_responses",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if total <= MAX_PROVIDER_CACHE_BYTES {
+        let total: i64 = conn.query_row(&sum_sql, [], |r| r.get(0)).unwrap_or(0);
+        if total <= max_bytes {
             break;
         }
-        let deleted = conn
-            .execute(
-                "DELETE FROM provider_responses WHERE cache_key IN (
-                    SELECT cache_key FROM provider_responses ORDER BY last_hit_at ASC LIMIT 64
-                 )",
-                [],
-            )
-            .unwrap_or(0);
-        if deleted == 0 {
-            break;
-        }
-    }
-    let _ = conn.execute_batch("PRAGMA incremental_vacuum(32);");
-}
-
-fn prune_validation_table(conn: &Connection, now: i64) {
-    let _ = conn.execute(
-        "DELETE FROM validation_receipts WHERE expires_at < ?1",
-        params![now],
-    );
-    for _ in 0..16 {
-        let total: i64 = conn
-            .query_row(
-                "SELECT COALESCE(SUM(size_bytes), 0) FROM validation_receipts",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if total <= MAX_VALIDATION_CACHE_BYTES {
-            break;
-        }
-        let deleted = conn
-            .execute(
-                "DELETE FROM validation_receipts WHERE receipt_key IN (
-                    SELECT receipt_key FROM validation_receipts ORDER BY created_at ASC LIMIT 32
-                 )",
-                [],
-            )
-            .unwrap_or(0);
+        let deleted = conn.execute(&evict_sql, []).unwrap_or(0);
         if deleted == 0 {
             break;
         }

@@ -102,34 +102,19 @@ async fn run_mcp_direct_dispatch(
             progress,
         )
         .await
+        .pass()
     {
-        McpRequestOutcome::Completed(Ok(value)) => {
-            McpRequestOutcome::Completed(Ok(render_call_tool_result_offloaded(
-                value,
-                &server,
-                &tool,
-                env.store.cloned(),
-                env.secrets,
-                Some(&manager),
-                env.accepts_tool_result_images,
-            )
-            .await))
-        }
-        McpRequestOutcome::Completed(Err(err)) => McpRequestOutcome::Completed(Err(err)),
-        McpRequestOutcome::InterruptedBeforeSend {
-            interruption,
-            cleanup,
-        } => McpRequestOutcome::InterruptedBeforeSend {
-            interruption,
-            cleanup,
-        },
-        McpRequestOutcome::OutcomeUncertain {
-            interruption,
-            cleanup,
-        } => McpRequestOutcome::OutcomeUncertain {
-            interruption,
-            cleanup,
-        },
+        Ok(value) => McpRequestOutcome::Completed(Ok(render_call_tool_result_offloaded(
+            value,
+            &server,
+            &tool,
+            env.store.cloned(),
+            env.secrets,
+            Some(&manager),
+            env.accepts_tool_result_images,
+        )
+        .await)),
+        Err(other) => other,
     };
     mcp_outcome_result(name, outcome)
 }

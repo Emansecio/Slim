@@ -245,105 +245,61 @@ async fn run_pool_job(
                     None
                 }
             };
+            let is_cancelled = || {
+                env.cancellation
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+            };
+            let cancelled_outcome = || ToolExecutionOutcome {
+                result: ToolResult::fail(name.clone(), "cancelled"),
+                receipt: ToolExecutionReceipt::unobserved(
+                    revision_before,
+                    env.tools.workspace_revision(),
+                    elapsed_micros(started_at),
+                ),
+            };
             match awaited {
-                Some(Ok(Some(SpeculativeOutcome::Native {
-                    fingerprint: fp,
-                    outcome: spec_outcome,
-                }))) => {
-                    let post_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
-                    if fp == prepared.canonical_fingerprint
-                        && env.tools.workspace_revision() == revision_before
-                        && spec_outcome.receipt.revision_before == revision_before
-                        && speculative_fs_epoch_matches(entry.fs_epoch_before, post_fs_epoch)
-                        && spec_outcome.result.success
-                        && !env
-                            .cancellation
-                            .as_ref()
-                            .is_some_and(CancellationToken::is_cancelled)
-                    {
-                        spec_outcome
-                    } else if env
-                        .cancellation
-                        .as_ref()
-                        .is_some_and(CancellationToken::is_cancelled)
-                    {
-                        ToolExecutionOutcome {
-                            result: ToolResult::fail(name.clone(), "cancelled"),
-                            receipt: ToolExecutionReceipt::unobserved(
-                                revision_before,
-                                env.tools.workspace_revision(),
-                                elapsed_micros(started_at),
-                            ),
+                None => cancelled_outcome(),
+                other => {
+                    let candidate = match other {
+                        Some(Ok(Some(SpeculativeOutcome::Native {
+                            fingerprint,
+                            outcome,
+                        }))) => {
+                            let post_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
+                            speculative_fs_epoch_matches(entry.fs_epoch_before, post_fs_epoch)
+                                .then_some((fingerprint, outcome))
                         }
-                    } else {
-                        native_outcome(env, kind, &name, &prepared, started_at, revision_before)
-                            .await
-                    }
-                }
-                Some(Ok(Some(SpeculativeOutcome::ReadOnlyShell {
-                    fingerprint: fp,
-                    outcome: spec_outcome,
-                }))) => {
-                    let post_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
-                    let post_git_epoch = daemon.as_ref().map_or(0, |d| d.git_dirty_epoch());
-                    if fp == prepared.canonical_fingerprint
-                        && env.tools.workspace_revision() == revision_before
-                        && spec_outcome.receipt.revision_before == revision_before
-                        && speculative_fs_epoch_matches(entry.fs_epoch_before, post_fs_epoch)
-                        && speculative_fs_epoch_matches(
-                            entry.git_dirty_epoch_before,
-                            post_git_epoch,
-                        )
-                        && spec_outcome.result.success
-                        && !env
-                            .cancellation
-                            .as_ref()
-                            .is_some_and(CancellationToken::is_cancelled)
-                    {
-                        spec_outcome
-                    } else if env
-                        .cancellation
-                        .as_ref()
-                        .is_some_and(CancellationToken::is_cancelled)
-                    {
-                        ToolExecutionOutcome {
-                            result: ToolResult::fail(name.clone(), "cancelled"),
-                            receipt: ToolExecutionReceipt::unobserved(
-                                revision_before,
-                                env.tools.workspace_revision(),
-                                elapsed_micros(started_at),
-                            ),
+                        Some(Ok(Some(SpeculativeOutcome::ReadOnlyShell {
+                            fingerprint,
+                            outcome,
+                        }))) => {
+                            let post_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
+                            let post_git_epoch = daemon.as_ref().map_or(0, |d| d.git_dirty_epoch());
+                            (speculative_fs_epoch_matches(entry.fs_epoch_before, post_fs_epoch)
+                                && speculative_fs_epoch_matches(
+                                    entry.git_dirty_epoch_before,
+                                    post_git_epoch,
+                                ))
+                            .then_some((fingerprint, outcome))
                         }
-                    } else {
-                        native_outcome(env, kind, &name, &prepared, started_at, revision_before)
-                            .await
-                    }
-                }
-                None => ToolExecutionOutcome {
-                    result: ToolResult::fail(name.clone(), "cancelled"),
-                    receipt: ToolExecutionReceipt::unobserved(
-                        revision_before,
-                        env.tools.workspace_revision(),
-                        elapsed_micros(started_at),
-                    ),
-                },
-                _ => {
-                    if env
-                        .cancellation
-                        .as_ref()
-                        .is_some_and(CancellationToken::is_cancelled)
-                    {
-                        ToolExecutionOutcome {
-                            result: ToolResult::fail(name.clone(), "cancelled"),
-                            receipt: ToolExecutionReceipt::unobserved(
-                                revision_before,
-                                env.tools.workspace_revision(),
-                                elapsed_micros(started_at),
-                            ),
+                        _ => None,
+                    };
+                    match candidate {
+                        Some((fp, spec_outcome))
+                            if fp == prepared.canonical_fingerprint
+                                && env.tools.workspace_revision() == revision_before
+                                && spec_outcome.receipt.revision_before == revision_before
+                                && spec_outcome.result.success
+                                && !is_cancelled() =>
+                        {
+                            spec_outcome
                         }
-                    } else {
-                        native_outcome(env, kind, &name, &prepared, started_at, revision_before)
-                            .await
+                        _ if is_cancelled() => cancelled_outcome(),
+                        _ => {
+                            native_outcome(env, kind, &name, &prepared, started_at, revision_before)
+                                .await
+                        }
                     }
                 }
             }
@@ -1858,18 +1814,9 @@ impl Runtime {
                         None => std::future::pending().await,
                     }
                 } => {
-                    let preview = super::native_mcp::progress_preview(&update);
-                    let inv = ToolInvocation::provider(ctx.batch_id, &ctx.calls[call_idx]);
-                    if let Err(error) = push_tool_progress(
-                        &mut self.app,
-                        next_seq,
-                        &self.sensitive_values.0,
-                        inv,
-                        &preview,
-                    ) {
-                        if let Some(cancellation) = &self.cancellation {
-                            cancellation.cancel();
-                        }
+                    if let Err(error) =
+                        self.push_mcp_progress_or_cancel(next_seq, ctx, call_idx, &update)
+                    {
                         if kind.fails_fast() {
                             return Err(error);
                         }
@@ -1896,18 +1843,9 @@ impl Runtime {
             }
             if let Some(rx) = mcp_progress_rx.as_mut() {
                 while let Ok((call_idx, update)) = rx.try_recv() {
-                    let preview = super::native_mcp::progress_preview(&update);
-                    let inv = ToolInvocation::provider(ctx.batch_id, &ctx.calls[call_idx]);
-                    if let Err(error) = push_tool_progress(
-                        &mut self.app,
-                        next_seq,
-                        &self.sensitive_values.0,
-                        inv,
-                        &preview,
-                    ) {
-                        if let Some(cancellation) = &self.cancellation {
-                            cancellation.cancel();
-                        }
+                    if let Err(error) =
+                        self.push_mcp_progress_or_cancel(next_seq, ctx, call_idx, &update)
+                    {
                         if kind.fails_fast() {
                             return Err(error);
                         }
@@ -2361,23 +2299,10 @@ impl Runtime {
                 spec.handle.abort();
             }
         }
-        if let Some(mut outcome) =
+        if let Some(outcome) =
             try_execute_native_inline(&self.tools, prepared, self.cancellation.as_ref())
         {
-            if self.is_cancelled() {
-                mark_cancelled_tool_outcome(&mut outcome);
-            }
-            if let Some(fused_shell) = outcome.receipt.fused_shell.as_mut() {
-                self.redact_sensitive_in_place(&mut fused_shell.1.output);
-            }
-            self.finish_tool(
-                invocation,
-                &mut outcome.result,
-                started_at,
-                &mut following_seq,
-                Some(&outcome.receipt),
-            )?;
-            return Ok((outcome, following_seq));
+            return self.finish_native_outcome(invocation, outcome, started_at, following_seq);
         }
         let tools = self.tools.clone();
         let fallback_tools = tools.clone();
@@ -2402,7 +2327,7 @@ impl Runtime {
         tokio::pin!(task);
         let mut progress_error = None;
         let mut progress_open = true;
-        let mut outcome = loop {
+        let outcome = loop {
             tokio::select! {
                 joined = &mut task => {
                     break joined.unwrap_or_else(|error| ToolExecutionOutcome {
@@ -2455,6 +2380,40 @@ impl Runtime {
         if let Some(error) = progress_error {
             return Err(error);
         }
+        self.finish_native_outcome(invocation, outcome, started_at, following_seq)
+    }
+
+    fn push_mcp_progress_or_cancel(
+        &mut self,
+        next_seq: &mut u64,
+        ctx: &BatchCtx<'_>,
+        call_idx: usize,
+        update: &crate::mcp::McpProgress,
+    ) -> Result<(), ProviderError> {
+        let preview = super::native_mcp::progress_preview(update);
+        let inv = ToolInvocation::provider(ctx.batch_id, &ctx.calls[call_idx]);
+        let result = push_tool_progress(
+            &mut self.app,
+            next_seq,
+            &self.sensitive_values.0,
+            inv,
+            &preview,
+        );
+        if result.is_err() {
+            if let Some(cancellation) = &self.cancellation {
+                cancellation.cancel();
+            }
+        }
+        result
+    }
+
+    fn finish_native_outcome(
+        &mut self,
+        invocation: ToolInvocation<'_>,
+        mut outcome: ToolExecutionOutcome,
+        started_at: Instant,
+        mut following_seq: u64,
+    ) -> Result<(ToolExecutionOutcome, u64), ProviderError> {
         if self.is_cancelled() {
             mark_cancelled_tool_outcome(&mut outcome);
         }
@@ -2798,8 +2757,6 @@ mod tests {
         assert_eq!(results2[0].output, "from-disk\n");
     }
 
-
-
     #[tokio::test]
     async fn prepare_provider_tool_invocations_reuses_speculative_prepared_entries() {
         let root = TempRoot::new("tool-batch-reuse-prepared");
@@ -2837,7 +2794,6 @@ mod tests {
             .iter()
             .any(|n| n == "from-speculative-prepared"));
     }
-
 
     #[test]
     fn inline_native_fast_path_serves_evidence_cache_and_hot_ram_slab() {

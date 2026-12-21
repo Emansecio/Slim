@@ -178,8 +178,9 @@ pub(super) async fn run_mcp_dispatch_with(
                 let outcome = match manager
                     .call_with_progress(server, tool, arguments, cancellation.clone(), progress)
                     .await
+                    .pass()
                 {
-                    McpRequestOutcome::Completed(Ok(value)) => McpRequestOutcome::Completed(Ok(
+                    Ok(value) => McpRequestOutcome::Completed(Ok(
                         render_call_tool_result_offloaded(
                             value,
                             server,
@@ -191,21 +192,7 @@ pub(super) async fn run_mcp_dispatch_with(
                         )
                         .await,
                     )),
-                    McpRequestOutcome::Completed(Err(err)) => McpRequestOutcome::Completed(Err(err)),
-                    McpRequestOutcome::InterruptedBeforeSend {
-                        interruption,
-                        cleanup,
-                    } => McpRequestOutcome::InterruptedBeforeSend {
-                        interruption,
-                        cleanup,
-                    },
-                    McpRequestOutcome::OutcomeUncertain {
-                        interruption,
-                        cleanup,
-                    } => McpRequestOutcome::OutcomeUncertain {
-                        interruption,
-                        cleanup,
-                    },
+                    Err(other) => other,
                 };
                 with_usage_hint(&manager, server, tool, outcome, cancellation).await
             }

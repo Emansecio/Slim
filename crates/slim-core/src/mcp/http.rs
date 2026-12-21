@@ -1412,9 +1412,7 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Policy functions
-    // -----------------------------------------------------------------------
 
     #[test]
     fn reconnect_delays_double_up_to_the_cap_and_a_server_retry_replaces_them() {
@@ -1476,9 +1474,7 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Scripted server for session and stream behavior
-    // -----------------------------------------------------------------------
 
     /// `(verb, JSON-RPC method, mcp-session-id)` of each request, in order.
     type Seen = Arc<Mutex<Vec<(String, String, Option<String>)>>>;

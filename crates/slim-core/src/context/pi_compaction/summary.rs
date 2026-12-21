@@ -135,11 +135,8 @@ fn max_output_tokens(reserve_tokens: u64, percent: u64) -> u64 {
     reserve_tokens.saturating_mul(percent) / 100
 }
 
-/// Request for the history summary: the first summary, or an update of
-/// `previous_summary` when there is one. Empty instructions or an empty
-/// previous summary count as absent, as in Pi.
-pub fn build_history_summary_request<'a>(
-    messages: impl IntoIterator<Item = &'a ProviderMessage>,
+fn build_conversation_summary_request(
+    conversation: &str,
     reserve_tokens: u64,
     custom_instructions: Option<&str>,
     previous_summary: Option<&str>,
@@ -156,7 +153,6 @@ pub fn build_history_summary_request<'a>(
         base_prompt = format!("{base_prompt}\n\nAdditional focus: {instructions}");
     }
 
-    let conversation = serialize_conversation_for_summary(messages);
     let conversation_start = "<conversation>\n".len();
     let conversation_range = conversation_start..conversation_start + conversation.len();
     let mut prompt = format!("<conversation>\n{conversation}\n</conversation>\n\n");
@@ -176,6 +172,24 @@ pub fn build_history_summary_request<'a>(
     }
 }
 
+/// Request for the history summary: the first summary, or an update of
+/// `previous_summary` when there is one. Empty instructions or an empty
+/// previous summary count as absent, as in Pi.
+pub fn build_history_summary_request<'a>(
+    messages: impl IntoIterator<Item = &'a ProviderMessage>,
+    reserve_tokens: u64,
+    custom_instructions: Option<&str>,
+    previous_summary: Option<&str>,
+) -> SummaryRequest {
+    let conversation = serialize_conversation_for_summary(messages);
+    build_conversation_summary_request(
+        &conversation,
+        reserve_tokens,
+        custom_instructions,
+        previous_summary,
+    )
+}
+
 /// Builds a fast Map-Reduce merge request that combines ordered chunk summaries
 /// (and any prior summary) into one canonical structured checkpoint.
 pub fn build_chunk_merge_summary_request(
@@ -184,17 +198,6 @@ pub fn build_chunk_merge_summary_request(
     custom_instructions: Option<&str>,
     previous_summary: Option<&str>,
 ) -> SummaryRequest {
-    let previous_summary = previous_summary
-        .map(super::file_ops::strip_file_operation_blocks)
-        .filter(|summary| !summary.is_empty());
-    let mut base_prompt = if previous_summary.is_some() {
-        UPDATE_SUMMARIZATION_PROMPT.to_owned()
-    } else {
-        SUMMARIZATION_PROMPT.to_owned()
-    };
-    if let Some(instructions) = custom_instructions.filter(|text| !text.is_empty()) {
-        base_prompt = format!("{base_prompt}\n\nAdditional focus: {instructions}");
-    }
     let total = chunk_summaries.len();
     let combined = chunk_summaries
         .iter()
@@ -202,23 +205,12 @@ pub fn build_chunk_merge_summary_request(
         .map(|(index, summary)| format!("### Chunk {}/{total}\n{summary}", index + 1))
         .collect::<Vec<_>>()
         .join("\n\n");
-    let conversation_start = "<conversation>\n".len();
-    let conversation_range = conversation_start..conversation_start + combined.len();
-    let mut prompt = format!("<conversation>\n{combined}\n</conversation>\n\n");
-    if let Some(summary) = previous_summary.as_deref() {
-        prompt.push_str(&format!(
-            "<previous-summary>\n{summary}\n</previous-summary>\n\n"
-        ));
-    }
-    prompt.push_str(&base_prompt);
-
-    SummaryRequest {
-        system_prompt: SUMMARIZATION_SYSTEM_PROMPT,
-        prompt,
-        max_output_tokens: max_output_tokens(reserve_tokens, 80)
-            .min(INITIAL_HISTORY_SUMMARY_MAX_TOKENS),
-        conversation: conversation_range,
-    }
+    build_conversation_summary_request(
+        &combined,
+        reserve_tokens,
+        custom_instructions,
+        previous_summary,
+    )
 }
 
 /// Request for the summary of a split turn's prefix. It gets half of the

@@ -94,7 +94,7 @@ pub(super) fn prompt_has_code_hint_signal(prompt: &str) -> bool {
     trimmed.split_whitespace().count() >= 6
 }
 
-fn dir_modified_time(root: &Path) -> Option<SystemTime> {
+pub(super) fn dir_modified_time(root: &Path) -> Option<SystemTime> {
     std::fs::metadata(root).ok().and_then(|meta| meta.modified().ok())
 }
 

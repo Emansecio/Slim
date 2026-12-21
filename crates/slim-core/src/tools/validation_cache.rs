@@ -497,32 +497,25 @@ pub(crate) fn record_success_in(
     redacted_output: &str,
     duration_ms: u64,
 ) {
-    if !validation_cache_enabled() {
-        return;
-    }
-    let Some(norm) = normalize_validation(command, args) else {
-        return;
-    };
     let Some(daemon) = daemon_for_cwd(canonical_cwd) else {
         return;
     };
+    let fs_epoch = daemon.fs_epoch();
     let Some(tree_digest) = daemon.workspace_tree_digest() else {
         return;
     };
-    let (bin, unsets) = parse_env_prefix(&norm.key, command);
-    let env_digest = compute_env_digest_with_unsets(bin, &unsets);
-    let key = make_receipt_key(canonical_cwd, &norm.key);
-    db.put_validation_receipt(
-        &key,
-        &canonical_cwd.to_string_lossy(),
-        &norm.display,
-        &tree_digest,
-        &env_digest,
-        0,
+    let pre = PreRunValidationSnapshot {
+        tree_digest,
+        fs_epoch,
+    };
+    record_success_if_unchanged_in(
+        db,
+        canonical_cwd,
+        command,
+        args,
         redacted_output,
-        "",
         duration_ms,
-        DEFAULT_VALIDATION_TTL_SECS,
+        &pre,
     );
 }
 

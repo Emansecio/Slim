@@ -78,9 +78,7 @@ pub fn step_up_scope(granted: Option<&str>, challenged: Option<&str>) -> Option<
     merge_scopes([granted, challenged])
 }
 
-// ---------------------------------------------------------------------------
 // Authorization request
-// ---------------------------------------------------------------------------
 
 pub(crate) struct AuthorizationParams<'a> {
     pub client_id: &'a str,
@@ -139,9 +137,7 @@ pub(crate) fn authorization_url(
     Ok(url.into())
 }
 
-// ---------------------------------------------------------------------------
 // Client authentication
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ClientAuth {
@@ -189,9 +185,7 @@ pub(crate) fn select_client_auth(client: &OAuthClient, supported: &[String]) -> 
     }
 }
 
-// ---------------------------------------------------------------------------
 // Token endpoint
-// ---------------------------------------------------------------------------
 
 /// A successful token response.
 #[derive(Clone)]
@@ -352,9 +346,7 @@ pub(crate) async fn refresh_grant(
     .await
 }
 
-// ---------------------------------------------------------------------------
 // Dynamic client registration (RFC 7591)
-// ---------------------------------------------------------------------------
 
 pub(crate) async fn register_client(
     http: &reqwest::Client,

@@ -19,8 +19,6 @@ use sha2::{Digest, Sha256};
 
 pub const TURN_CHECKPOINT_NAMESPACE: &str = "turn.checkpoint.v1";
 const CHECKPOINT_VERSION: u8 = 1;
-pub const DEFAULT_KEEP_LATEST: usize = 200;
-pub const DEFAULT_MAX_AGE_DAYS: u64 = 30;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(tag = "backend", rename_all = "snake_case")]
@@ -50,12 +48,6 @@ pub struct RestoreSummary {
     pub restored_files: Vec<String>,
     pub removed_files: Vec<String>,
     pub undo_checkpoint: Option<TurnCheckpoint>,
-}
-
-impl RestoreSummary {
-    pub fn total_touched(&self) -> usize {
-        self.restored_files.len() + self.removed_files.len()
-    }
 }
 
 pub(crate) fn is_unsafe_workspace_root(canonical_cwd: &Path) -> bool {

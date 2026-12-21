@@ -353,8 +353,8 @@ pub(super) async fn dispatch(
                     .resources_page_cancellable(&server, cursor.as_deref(), cancellation)
                     .await
             };
-            match page {
-                McpRequestOutcome::Completed(Ok(page)) => {
+            match page.pass() {
+                Ok(page) => {
                     let key = if templates {
                         "resourceTemplates"
                     } else {
@@ -365,29 +365,16 @@ pub(super) async fn dispatch(
                             .await,
                     ))
                 }
-                McpRequestOutcome::Completed(Err(err)) => McpRequestOutcome::Completed(Err(err)),
-                McpRequestOutcome::InterruptedBeforeSend {
-                    interruption,
-                    cleanup,
-                } => McpRequestOutcome::InterruptedBeforeSend {
-                    interruption,
-                    cleanup,
-                },
-                McpRequestOutcome::OutcomeUncertain {
-                    interruption,
-                    cleanup,
-                } => McpRequestOutcome::OutcomeUncertain {
-                    interruption,
-                    cleanup,
-                },
+                Err(other) => other,
             }
         }
         ResourceAction::Read { server, uri } => {
             match manager
                 .read_resource_cancellable(&server, &uri, cancellation)
                 .await
+                .pass()
             {
-                McpRequestOutcome::Completed(Ok(value)) => McpRequestOutcome::Completed(Ok(
+                Ok(value) => McpRequestOutcome::Completed(Ok(
                     render_read_resource_result_offloaded(
                         value,
                         &uri,
@@ -398,21 +385,7 @@ pub(super) async fn dispatch(
                     )
                     .await,
                 )),
-                McpRequestOutcome::Completed(Err(err)) => McpRequestOutcome::Completed(Err(err)),
-                McpRequestOutcome::InterruptedBeforeSend {
-                    interruption,
-                    cleanup,
-                } => McpRequestOutcome::InterruptedBeforeSend {
-                    interruption,
-                    cleanup,
-                },
-                McpRequestOutcome::OutcomeUncertain {
-                    interruption,
-                    cleanup,
-                } => McpRequestOutcome::OutcomeUncertain {
-                    interruption,
-                    cleanup,
-                },
+                Err(other) => other,
             }
         }
     }

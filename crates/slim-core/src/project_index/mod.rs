@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use ignore::WalkBuilder;
 use sha2::{Digest, Sha256};
 
+use crate::sync::{lock_mutex, read_lock, write_lock};
 use crate::tools::{is_macos_metadata_file, SKIP_DIR_NAMES};
 
 pub use graph::GraphSymbol;
@@ -100,44 +101,6 @@ pub struct ProjectIndexStats {
     pub slab_hits: u64,
     pub slab_misses: u64,
     pub watcher_active: bool,
-}
-
-const MAX_LOCAL_WRITE_LOG: usize = 4096;
-
-/// Bounded log of locally written paths, one generation per path.
-#[derive(Default)]
-struct LocalWriteLog {
-    next: u64,
-    /// Oldest generation still held; earlier ones were dropped.
-    floor: u64,
-    entries: std::collections::VecDeque<(u64, PathBuf)>,
-}
-
-impl LocalWriteLog {
-    fn record(&mut self, paths: &[PathBuf]) {
-        for path in paths {
-            self.entries.push_back((self.next, path.clone()));
-            self.next += 1;
-        }
-        while self.entries.len() > MAX_LOCAL_WRITE_LOG {
-            if let Some((generation, _)) = self.entries.pop_front() {
-                self.floor = generation + 1;
-            }
-        }
-    }
-
-    fn since(&self, generation: u64) -> Option<Vec<PathBuf>> {
-        if generation < self.floor || generation > self.next {
-            return None;
-        }
-        Some(
-            self.entries
-                .iter()
-                .filter(|(g, _)| *g >= generation)
-                .map(|(_, path)| path.clone())
-                .collect(),
-        )
-    }
 }
 
 static NEXT_DAEMON_ID: AtomicU64 = AtomicU64::new(1);
@@ -261,9 +224,6 @@ pub struct ProjectIndexDaemon {
     external_fs_epoch: AtomicU64,
     same_tick_write_epoch: AtomicU64,
     raw_dir_epoch: AtomicU64,
-    /// Paths written locally through the tool layer, so path-keyed caches
-    /// (Code Mode's session read cache) can drop just those entries.
-    local_writes: Mutex<LocalWriteLog>,
     git_dirty_epoch: AtomicU64,
     tree_dirty: AtomicBool,
     watcher_active: AtomicBool,
@@ -299,32 +259,23 @@ fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<ProjectIndexDaemon>>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    match m.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn read_or_recover<T>(rw: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    match rw.read() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn write_or_recover<T>(rw: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    match rw.write() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+fn collect_dir_child_metas(mut candidates: Vec<PathBuf>) -> Vec<(PathBuf, Option<fs::Metadata>)> {
+    candidates.sort();
+    candidates.dedup();
+    candidates
+        .into_iter()
+        .map(|p| {
+            let m = fs::metadata(&p).ok();
+            (p, m)
+        })
+        .collect()
 }
 
 /// Returns (or lazily spawns) the unique [`ProjectIndexDaemon`] for `root`.
 pub fn for_workspace(root: &Path) -> io::Result<Arc<ProjectIndexDaemon>> {
     let canonical = fs::canonicalize(root)?;
     {
-        let map = lock_or_recover(registry());
+        let map = lock_mutex(registry());
         if let Some(existing) = map.get(&canonical) {
             return Ok(Arc::clone(existing));
         }
@@ -332,7 +283,7 @@ pub fn for_workspace(root: &Path) -> io::Result<Arc<ProjectIndexDaemon>> {
 
     let daemon = ProjectIndexDaemon::create(canonical.clone());
     let evicted = {
-        let mut map = lock_or_recover(registry());
+        let mut map = lock_mutex(registry());
         if let Some(existing) = map.get(&canonical) {
             return Ok(Arc::clone(existing));
         }
@@ -356,14 +307,14 @@ pub fn for_workspace(root: &Path) -> io::Result<Arc<ProjectIndexDaemon>> {
 
 /// Returns an already-registered daemon for `canonical_root` without spawning one.
 pub fn existing_for_workspace(canonical_root: &Path) -> Option<Arc<ProjectIndexDaemon>> {
-    let map = lock_or_recover(registry());
+    let map = lock_mutex(registry());
     map.get(canonical_root).cloned()
 }
 
 /// Every already-registered daemon whose canonical root encloses `abs_path`
 /// (a workspace daemon and any nested ones), so local writes reach all of them.
 pub fn existing_all_for_path(abs_path: &Path) -> Vec<Arc<ProjectIndexDaemon>> {
-    let map = lock_or_recover(registry());
+    let map = lock_mutex(registry());
     map.iter()
         .filter(|(root, _)| abs_path.starts_with(root))
         .map(|(_, daemon)| Arc::clone(daemon))
@@ -372,7 +323,7 @@ pub fn existing_all_for_path(abs_path: &Path) -> Vec<Arc<ProjectIndexDaemon>> {
 
 /// Finds an already-registered daemon whose canonical root encloses `abs_path`.
 pub fn existing_for_path(abs_path: &Path) -> Option<Arc<ProjectIndexDaemon>> {
-    let map = lock_or_recover(registry());
+    let map = lock_mutex(registry());
     map.iter()
         .filter(|(root, _)| abs_path.starts_with(root))
         .max_by_key(|(root, _)| root.as_os_str().len())
@@ -390,7 +341,6 @@ impl ProjectIndexDaemon {
             external_fs_epoch: AtomicU64::new(1),
             same_tick_write_epoch: AtomicU64::new(0),
             raw_dir_epoch: AtomicU64::new(1),
-            local_writes: Mutex::new(LocalWriteLog::default()),
             git_dirty_epoch: AtomicU64::new(1),
             tree_dirty: AtomicBool::new(true),
             watcher_active: AtomicBool::new(false),
@@ -417,7 +367,7 @@ impl ProjectIndexDaemon {
         });
         if let Some(guard) = fsevents::start_watcher(&canonical_root, cb) {
             daemon.watcher_active.store(true, Ordering::Release);
-            *lock_or_recover(&daemon._watcher) = Some(guard);
+            *lock_mutex(&daemon._watcher) = Some(guard);
         }
 
         // Kick off background trigram warm-up so searches become sub-ms
@@ -475,8 +425,8 @@ impl ProjectIndexDaemon {
 
     fn invalidate_indexes_for_rescan(&self) {
         // Lock trigrams before graph to keep lock ordering consistent.
-        write_or_recover(&self.trigrams).mark_unready();
-        write_or_recover(&self.graph).mark_unready();
+        write_lock(&self.trigrams).mark_unready();
+        write_lock(&self.graph).mark_unready();
         self.trigger_background_warm();
     }
 
@@ -519,7 +469,7 @@ impl ProjectIndexDaemon {
     pub fn has_cached_canonical_file(&self, abs_path: &Path) -> bool {
         self.watcher_active()
             && abs_path.starts_with(&self.canonical_root)
-            && lock_or_recover(&self.slab).contains_verified(abs_path)
+            && lock_mutex(&self.slab).contains_verified(abs_path)
     }
 
     /// True when the watcher is active, the indexed tree is clean, and `abs_dir`
@@ -528,20 +478,20 @@ impl ProjectIndexDaemon {
         if !self.is_tree_clean() || !abs_dir.starts_with(&self.canonical_root) {
             return false;
         }
-        let tree = read_or_recover(&self.tree);
+        let tree = read_lock(&self.tree);
         tree.built_at.is_some()
             && (abs_dir == self.canonical_root || tree.dirs.contains_key(abs_dir))
     }
 
     pub fn stats(&self) -> ProjectIndexStats {
-        let indexed_files = read_or_recover(&self.tree).files.len();
-        let (slab_files, slab_bytes, slab_hits, slab_misses) = lock_or_recover(&self.slab).stats();
+        let indexed_files = read_lock(&self.tree).files.len();
+        let (slab_files, slab_bytes, slab_hits, slab_misses) = lock_mutex(&self.slab).stats();
         let (trigram_docs, trigram_ready) = {
-            let tri = read_or_recover(&self.trigrams);
+            let tri = read_lock(&self.trigrams);
             (tri.doc_count(), tri.is_ready())
         };
         let (graph_files, graph_symbols, graph_ready) = {
-            let g = read_or_recover(&self.graph);
+            let g = read_lock(&self.graph);
             (g.file_count(), g.symbol_count(), g.is_ready())
         };
         ProjectIndexStats {
@@ -578,7 +528,7 @@ impl ProjectIndexDaemon {
         if self.tree_needs_refresh() {
             return None;
         }
-        Some(Arc::clone(&read_or_recover(&self.tree)))
+        Some(Arc::clone(&read_lock(&self.tree)))
     }
 
     /// Non-blocking RAM-only peek of a raw directory listing when FSEvents is active.
@@ -586,7 +536,7 @@ impl ProjectIndexDaemon {
         if !self.watcher_active() {
             return None;
         }
-        lock_or_recover(&self.raw_dir_cache)
+        lock_mutex(&self.raw_dir_cache)
             .get(canonical_dir)
             .cloned()
     }
@@ -598,13 +548,13 @@ impl ProjectIndexDaemon {
     pub fn list_dir_raw_cached(&self, abs_dir: &Path) -> io::Result<Arc<RawDirListing>> {
         let watcher_active = self.watcher_active();
         if watcher_active {
-            if let Some(hit) = lock_or_recover(&self.raw_dir_cache).get(abs_dir).cloned() {
+            if let Some(hit) = lock_mutex(&self.raw_dir_cache).get(abs_dir).cloned() {
                 return Ok(hit);
             }
         }
         let canonical_dir = fs::canonicalize(abs_dir)?;
         if watcher_active && canonical_dir != abs_dir {
-            if let Some(hit) = lock_or_recover(&self.raw_dir_cache)
+            if let Some(hit) = lock_mutex(&self.raw_dir_cache)
                 .get(&canonical_dir)
                 .cloned()
             {
@@ -614,7 +564,7 @@ impl ProjectIndexDaemon {
         let raw_epoch_before = self.raw_dir_epoch.load(Ordering::Acquire);
         let listing = Arc::new(scan_raw_dir(&canonical_dir)?);
         if watcher_active && canonical_dir.starts_with(&self.canonical_root) {
-            let mut cache = lock_or_recover(&self.raw_dir_cache);
+            let mut cache = lock_mutex(&self.raw_dir_cache);
             if self.raw_dir_epoch.load(Ordering::Acquire) == raw_epoch_before {
                 if cache.len() >= MAX_RAW_DIR_CACHE_ENTRIES {
                     cache.clear();
@@ -638,16 +588,24 @@ impl ProjectIndexDaemon {
         }
         let epoch_before = self.fs_epoch();
         {
-            let mut slab = lock_or_recover(&self.slab);
+            let mut slab = lock_mutex(&self.slab);
             if let Some(hit) = slab.get_matching_meta(abs_path, meta) {
                 return Ok(Some(hit));
             }
             slab.record_miss();
         }
+        self.load_and_cache_slab_file(abs_path, epoch_before)
+    }
+
+    fn load_and_cache_slab_file(
+        &self,
+        abs_path: &Path,
+        epoch_before: u64,
+    ) -> io::Result<Option<Arc<CachedFile>>> {
         let loaded = slab::load_utf8_for_slab(abs_path)?;
         if let Some(file) = loaded {
             let arc = Arc::new(file);
-            let mut slab = lock_or_recover(&self.slab);
+            let mut slab = lock_mutex(&self.slab);
             if self.fs_epoch() == epoch_before {
                 slab.insert(Arc::clone(&arc));
             }
@@ -663,7 +621,7 @@ impl ProjectIndexDaemon {
         if !self.watcher_active() {
             return None;
         }
-        lock_or_recover(&self.slab).get_if_valid(abs_path, true)
+        lock_mutex(&self.slab).get_if_valid(abs_path, true)
     }
 
     /// Reads a UTF-8 file from the shared RAM slab, populating on miss.
@@ -672,7 +630,7 @@ impl ProjectIndexDaemon {
         let epoch_before = self.fs_epoch();
         let trust = self.watcher_active();
         let need_stat = {
-            let mut slab = lock_or_recover(&self.slab);
+            let mut slab = lock_mutex(&self.slab);
             if trust {
                 if let Some(hit) = slab.get_if_valid(abs_path, true) {
                     return Ok(Some(hit));
@@ -683,7 +641,7 @@ impl ProjectIndexDaemon {
         if need_stat {
             match fs::metadata(abs_path) {
                 Ok(meta) => {
-                    let mut slab = lock_or_recover(&self.slab);
+                    let mut slab = lock_mutex(&self.slab);
                     if self.fs_epoch() == epoch_before {
                         if let Some(hit) = slab.get_matching_meta(abs_path, &meta) {
                             return Ok(Some(hit));
@@ -692,31 +650,22 @@ impl ProjectIndexDaemon {
                     slab.record_miss();
                 }
                 Err(_) => {
-                    let mut slab = lock_or_recover(&self.slab);
+                    let mut slab = lock_mutex(&self.slab);
                     slab.remove(abs_path);
                     slab.record_miss();
                 }
             }
         } else {
-            lock_or_recover(&self.slab).record_miss();
+            lock_mutex(&self.slab).record_miss();
         }
-        let loaded = slab::load_utf8_for_slab(abs_path)?;
-        if let Some(file) = loaded {
-            let arc = Arc::new(file);
-            let mut slab = lock_or_recover(&self.slab);
-            if self.fs_epoch() == epoch_before {
-                slab.insert(Arc::clone(&arc));
-            }
-            return Ok(Some(arc));
-        }
-        Ok(None)
+        self.load_and_cache_slab_file(abs_path, epoch_before)
     }
 
     /// Returns candidate file paths for a literal or case-insensitive search
     /// needle using the in-memory trigram index. Returns `None` if the index is
     /// still warming up or `needle.len() < 3`.
     pub fn search_candidates(&self, needle: &str) -> Option<Vec<PathBuf>> {
-        let tri = read_or_recover(&self.trigrams);
+        let tri = read_lock(&self.trigrams);
         tri.query_candidates(needle)
     }
 
@@ -739,12 +688,12 @@ impl ProjectIndexDaemon {
             return None;
         }
         {
-            let tree = read_or_recover(&self.tree);
+            let tree = read_lock(&self.tree);
             if tree.built_at.is_none() || tree.truncated {
                 return None;
             }
         }
-        let tri = read_or_recover(&self.trigrams);
+        let tri = read_lock(&self.trigrams);
         if !tri.is_ready() {
             return None;
         }
@@ -768,7 +717,7 @@ impl ProjectIndexDaemon {
     }
 
     pub fn binary_paths_under(&self, canonical_subtree: &Path) -> Vec<PathBuf> {
-        read_or_recover(&self.trigrams)
+        read_lock(&self.trigrams)
             .binary_paths()
             .filter(|path| path.starts_with(canonical_subtree))
             .cloned()
@@ -779,13 +728,13 @@ impl ProjectIndexDaemon {
     /// index as a live clean UTF-8 document (so absence from `search_candidates`
     /// proves the file cannot contain the needle).
     pub fn trigram_tracks_clean_file(&self, abs_path: &Path) -> bool {
-        read_or_recover(&self.trigrams).tracks_clean_file(abs_path)
+        read_lock(&self.trigrams).tracks_clean_file(abs_path)
     }
 
     pub fn query_context_hint(&self, prompt: &str, max_bytes: usize) -> Option<String> {
         let terms = graph::extract_query_terms(prompt);
         let tri_candidates: Vec<(String, Option<Vec<PathBuf>>)> = {
-            let tri = read_or_recover(&self.trigrams);
+            let tri = read_lock(&self.trigrams);
             if !tri.is_ready() {
                 Vec::new()
             } else {
@@ -798,7 +747,7 @@ impl ProjectIndexDaemon {
                     .collect()
             }
         };
-        let graph = read_or_recover(&self.graph);
+        let graph = read_lock(&self.graph);
         graph.query_context_hint(
             prompt,
             |needle| {
@@ -834,11 +783,6 @@ impl ProjectIndexDaemon {
         new_bytes: Option<&[u8]>,
         precomputed_sha256: Option<[u8; 32]>,
     ) {
-        // Record the path in `local_writes` BEFORE advancing `fs_epoch` so
-        // incremental consumers never
-        // observe the new `fs_epoch` without seeing this path in
-        // `local_writes_since(...)`.
-        self.record_local_writes(&[abs_path.to_path_buf()]);
         self.fs_epoch.fetch_add(1, Ordering::AcqRel);
         self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
         self.invalidate_raw_dir_for_path(abs_path);
@@ -877,14 +821,14 @@ impl ProjectIndexDaemon {
         // and avoid an O(workspace) WalkBuilder rescan on every patch.
         let existing_in_tree = full_meta.is_some()
             && rel_str_opt.as_deref().is_some_and(|rel| {
-                let tree = read_or_recover(&self.tree);
+                let tree = read_lock(&self.tree);
                 tree.built_at.is_some() && tree.file_set.contains(rel)
             });
         if !existing_in_tree {
             self.tree_dirty.store(true, Ordering::Release);
-            *lock_or_recover(&self.tree_digest_cache) = None;
+            *lock_mutex(&self.tree_digest_cache) = None;
         } else if let (Some(m), Some(rel)) = (&full_meta, &rel_str_opt) {
-            let mut guard = lock_or_recover(&self.tree_digest_cache);
+            let mut guard = lock_mutex(&self.tree_digest_cache);
             if let Some(inc) = guard.as_mut() {
                 if inc.upsert_meta(rel.clone(), m, true) {
                     self.same_tick_write_epoch.fetch_add(1, Ordering::AcqRel);
@@ -923,9 +867,9 @@ impl ProjectIndexDaemon {
                     ),
                     None => CachedFile::from_utf8(abs_path.to_path_buf(), version, text.to_owned()),
                 });
-                lock_or_recover(&self.slab).insert_local_write(cached);
+                lock_mutex(&self.slab).insert_local_write(cached);
             }
-            _ => lock_or_recover(&self.slab).remove(abs_path),
+            _ => lock_mutex(&self.slab).remove(abs_path),
         }
 
         // Incrementally update trigram and graph indexes if ready.
@@ -941,7 +885,7 @@ impl ProjectIndexDaemon {
                 None
             };
             {
-                let mut tri = write_or_recover(&self.trigrams);
+                let mut tri = write_lock(&self.trigrams);
                 if tri.is_ready() {
                     if let Some((bytes, len, secs, nanos)) = indexed {
                         tri.upsert_bytes(
@@ -967,7 +911,7 @@ impl ProjectIndexDaemon {
                 }
             }
             {
-                let mut g = write_or_recover(&self.graph);
+                let mut g = write_lock(&self.graph);
                 if g.is_ready() {
                     if let Some((bytes, len, secs, nanos)) = indexed {
                         g.upsert_bytes(&rel_str, len, secs, nanos, bytes);
@@ -977,25 +921,6 @@ impl ProjectIndexDaemon {
                 }
             }
         }
-    }
-
-    pub fn notify_local_delete(&self, abs_path: &Path) {
-        self.fs_epoch.fetch_add(1, Ordering::AcqRel);
-        self.external_fs_epoch.fetch_add(1, Ordering::AcqRel);
-        self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
-        self.tree_dirty.store(true, Ordering::Release);
-        self.invalidate_raw_dir_for_path(abs_path);
-        if let Ok(rel) = abs_path.strip_prefix(&self.canonical_root) {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if let Some(inc) = lock_or_recover(&self.tree_digest_cache).as_mut() {
-                inc.remove(&rel_str);
-            }
-            write_or_recover(&self.graph).remove_rel(&rel_str);
-        } else {
-            *lock_or_recover(&self.tree_digest_cache) = None;
-        }
-        lock_or_recover(&self.slab).remove(abs_path);
-        write_or_recover(&self.trigrams).remove_path(abs_path);
     }
 
     /// Epoch bumped on external FSEvents, deletes, opaque workspace
@@ -1012,27 +937,9 @@ impl ProjectIndexDaemon {
         self.external_fs_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Records paths written locally (tool `write`/`patch`, rollbacks), already
-    /// applied through [`Self::notify_local_write`]. Path-keyed consumers read
-    /// them with [`Self::local_writes_since`] instead of a whole-epoch bump.
-    pub fn record_local_writes(&self, paths: &[PathBuf]) {
-        if paths.is_empty() {
-            return;
-        }
-        lock_or_recover(&self.local_writes).record(paths);
-    }
-
-    /// Paths recorded at or after `generation` (`None` when older entries were
-    /// dropped from the bounded log: the caller must then invalidate everything
-    /// it keyed on paths) and the new cursor, read under one lock.
-    pub fn local_writes_since(&self, generation: u64) -> (Option<Vec<PathBuf>>, u64) {
-        let log = lock_or_recover(&self.local_writes);
-        (log.since(generation), log.next)
-    }
-
     fn invalidate_raw_dir_for_path(&self, abs_path: &Path) {
         self.raw_dir_epoch.fetch_add(1, Ordering::AcqRel);
-        let mut cache = lock_or_recover(&self.raw_dir_cache);
+        let mut cache = lock_mutex(&self.raw_dir_cache);
         if cache.is_empty() {
             return;
         }
@@ -1050,9 +957,9 @@ impl ProjectIndexDaemon {
         self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
         self.raw_dir_epoch.fetch_add(1, Ordering::AcqRel);
         self.tree_dirty.store(true, Ordering::Release);
-        *lock_or_recover(&self.tree_digest_cache) = None;
-        lock_or_recover(&self.raw_dir_cache).clear();
-        lock_or_recover(&self.slab).invalidate_unstat();
+        *lock_mutex(&self.tree_digest_cache) = None;
+        lock_mutex(&self.raw_dir_cache).clear();
+        lock_mutex(&self.slab).invalidate_unstat();
         self.invalidate_indexes_for_rescan();
     }
 
@@ -1064,7 +971,7 @@ impl ProjectIndexDaemon {
     /// Returns `None` if the workspace is truncated (`> TREE_WALK_MAX_FILES`).
     pub fn workspace_tree_digest(&self) -> Option<[u8; 32]> {
         if self.watcher_active() {
-            let guard = lock_or_recover(&self.tree_digest_cache);
+            let guard = lock_mutex(&self.tree_digest_cache);
             if !self.tree_dirty.load(Ordering::Acquire) {
                 if let Some(inc) = guard.as_ref() {
                     let write_epoch = self.same_tick_write_epoch.load(Ordering::Acquire);
@@ -1088,7 +995,7 @@ impl ProjectIndexDaemon {
             inc.upsert_meta(rel.clone(), &meta, false);
         }
         let digest = inc.finalize_with_git(&self.canonical_root, write_epoch);
-        let mut guard = lock_or_recover(&self.tree_digest_cache);
+        let mut guard = lock_mutex(&self.tree_digest_cache);
         if self.fs_epoch() == epoch && !self.tree_dirty.load(Ordering::Acquire) {
             *guard = Some(inc);
         }
@@ -1100,24 +1007,24 @@ impl ProjectIndexDaemon {
             return true;
         }
         if !self.watcher_active() {
-            let tree = read_or_recover(&self.tree);
+            let tree = read_lock(&self.tree);
             return tree
                 .built_at
                 .is_none_or(|t| t.elapsed() >= FALLBACK_TREE_TTL);
         }
-        let tree = read_or_recover(&self.tree);
+        let tree = read_lock(&self.tree);
         tree.built_at.is_none()
     }
 
     fn ensure_tree(&self) -> Arc<IndexedFileTree> {
         if !self.tree_needs_refresh() {
-            return Arc::clone(&read_or_recover(&self.tree));
+            return Arc::clone(&read_lock(&self.tree));
         }
         let epoch_before = self.fs_epoch();
         let mut raw_tree = build_indexed_tree(&self.canonical_root);
         raw_tree.built_epoch = epoch_before;
         let rebuilt = Arc::new(raw_tree);
-        let mut guard = write_or_recover(&self.tree);
+        let mut guard = write_lock(&self.tree);
         if guard.built_at.is_some() && guard.built_epoch > epoch_before {
             return Arc::clone(&*guard);
         }
@@ -1133,14 +1040,14 @@ impl ProjectIndexDaemon {
             // Kernel/user event drop or root change: drop all cached file bytes
             // so we never serve stale RAM content, and mark tree/digests/indexes dirty.
             self.raw_dir_epoch.fetch_add(1, Ordering::AcqRel);
-            lock_or_recover(&self.raw_dir_cache).clear();
-            lock_or_recover(&self.slab).clear();
+            lock_mutex(&self.raw_dir_cache).clear();
+            lock_mutex(&self.slab).clear();
             self.fs_epoch.fetch_add(1, Ordering::AcqRel);
             self.any_fsevent_epoch.fetch_add(1, Ordering::AcqRel);
             self.external_fs_epoch.fetch_add(1, Ordering::AcqRel);
             self.git_dirty_epoch.fetch_add(1, Ordering::AcqRel);
             self.tree_dirty.store(true, Ordering::Release);
-            *lock_or_recover(&self.tree_digest_cache) = None;
+            *lock_mutex(&self.tree_digest_cache) = None;
             self.invalidate_indexes_for_rescan();
         }
         // Invalidate raw directory listings BEFORE `is_ignored_fsevent_rel`
@@ -1148,7 +1055,7 @@ impl ProjectIndexDaemon {
         // because `list_dir_raw_cached` preserves raw `read_dir` semantics.
         if !paths.is_empty() {
             self.raw_dir_epoch.fetch_add(1, Ordering::AcqRel);
-            let mut raw_dirs = lock_or_recover(&self.raw_dir_cache);
+            let mut raw_dirs = lock_mutex(&self.raw_dir_cache);
             if !raw_dirs.is_empty() {
                 raw_dirs.retain(|k, _| {
                     !paths.iter().any(|raw| {
@@ -1184,7 +1091,7 @@ impl ProjectIndexDaemon {
             // `matches_local_write_meta` echo check) BEFORE skipping ignored folders
             // (`node_modules`, `dist`, `target`, `.git`, `.slim`) (`GAP-A3-2`).
             let candidate_ignored: Vec<PathBuf> = {
-                let slab = lock_or_recover(&self.slab);
+                let slab = lock_mutex(&self.slab);
                 if slab.stats().0 == 0 {
                     Vec::new()
                 } else {
@@ -1204,7 +1111,7 @@ impl ProjectIndexDaemon {
                     .collect();
                 let mut ignored_dir_candidates: Vec<PathBuf> = Vec::new();
                 {
-                    let mut slab = lock_or_recover(&self.slab);
+                    let mut slab = lock_mutex(&self.slab);
                     for (path, meta) in &ignored_metas {
                         let echoed_local = meta
                             .as_ref()
@@ -1228,17 +1135,8 @@ impl ProjectIndexDaemon {
                     }
                 }
                 if !ignored_dir_candidates.is_empty() {
-                    ignored_dir_candidates.sort();
-                    ignored_dir_candidates.dedup();
-                    let dir_child_metas: Vec<(PathBuf, Option<fs::Metadata>)> =
-                        ignored_dir_candidates
-                            .into_iter()
-                            .map(|p| {
-                                let m = fs::metadata(&p).ok();
-                                (p, m)
-                            })
-                            .collect();
-                    let mut slab = lock_or_recover(&self.slab);
+                    let dir_child_metas = collect_dir_child_metas(ignored_dir_candidates);
+                    let mut slab = lock_mutex(&self.slab);
                     for (child_path, child_meta) in dir_child_metas {
                         let echoed_local = child_meta
                             .as_ref()
@@ -1273,7 +1171,7 @@ impl ProjectIndexDaemon {
             let mut live_dir_candidates: Vec<PathBuf> = Vec::new();
             let mut slab_removed_descendant = false;
             {
-                let mut slab = lock_or_recover(&self.slab);
+                let mut slab = lock_mutex(&self.slab);
                 for (path, rel, meta) in &path_metas {
                     let echoed_local = meta
                         .as_ref()
@@ -1306,16 +1204,8 @@ impl ProjectIndexDaemon {
                 }
             }
             if !live_dir_candidates.is_empty() {
-                live_dir_candidates.sort();
-                live_dir_candidates.dedup();
-                let dir_child_metas: Vec<(PathBuf, Option<fs::Metadata>)> = live_dir_candidates
-                    .into_iter()
-                    .map(|p| {
-                        let m = fs::metadata(&p).ok();
-                        (p, m)
-                    })
-                    .collect();
-                let mut slab = lock_or_recover(&self.slab);
+                let dir_child_metas = collect_dir_child_metas(live_dir_candidates);
+                let mut slab = lock_mutex(&self.slab);
                 for (child_path, child_meta) in dir_child_metas {
                     let still_fresh = child_meta.as_ref().is_some_and(|m| {
                         m.is_file() && slab.get_matching_meta(&child_path, m).is_some()
@@ -1335,7 +1225,7 @@ impl ProjectIndexDaemon {
             // Snapshot tracked membership from `self.tree` briefly, then release `self.tree`
             // BEFORE performing any disk reads, `.gitignore` checks, or parsing (`PI-B1`, `PI-7`).
             let (tree_ready, membership_hits, dir_hits): (bool, Vec<bool>, bool) = {
-                let tree = read_or_recover(&self.tree);
+                let tree = read_lock(&self.tree);
                 let tree_ready = tree.built_at.is_some();
                 let hits = external_paths
                     .iter()
@@ -1432,9 +1322,9 @@ impl ProjectIndexDaemon {
             }
             if tree_membership_changed {
                 self.tree_dirty.store(true, Ordering::Release);
-                *lock_or_recover(&self.tree_digest_cache) = None;
+                *lock_mutex(&self.tree_digest_cache) = None;
             } else if !fs_payloads.is_empty() {
-                let mut guard = lock_or_recover(&self.tree_digest_cache);
+                let mut guard = lock_mutex(&self.tree_digest_cache);
                 if let Some(inc) = guard.as_mut() {
                     for item in &fs_payloads {
                         if let Some(m) = &item.live_meta {
@@ -1450,7 +1340,7 @@ impl ProjectIndexDaemon {
                 }
             }
             let tri_snapshot_bytes = {
-                let mut tri = write_or_recover(&self.trigrams);
+                let mut tri = write_lock(&self.trigrams);
                 if tri.is_ready() {
                     for item in &fs_payloads {
                         if let Some(snap) = &item.snapshot {
@@ -1493,7 +1383,7 @@ impl ProjectIndexDaemon {
                 }
             };
             let graph_snapshot_nodes = {
-                let mut g = write_or_recover(&self.graph);
+                let mut g = write_lock(&self.graph);
                 if g.is_ready() {
                     for item in &fs_payloads {
                         if let Some(snap) = &item.snapshot {
@@ -1755,7 +1645,7 @@ impl ProjectIndexDaemon {
         }
 
         #[cfg(test)]
-        if let Some(hook) = lock_or_recover(&self.warm_test_hook).clone() {
+        if let Some(hook) = lock_mutex(&self.warm_test_hook).clone() {
             hook(self);
         }
 
@@ -1764,7 +1654,7 @@ impl ProjectIndexDaemon {
             return;
         }
         if !slab_seeds.is_empty() {
-            let mut slab = lock_or_recover(&self.slab);
+            let mut slab = lock_mutex(&self.slab);
             if self.fs_epoch() == epoch_before {
                 for file in slab_seeds {
                     slab.seed_if_absent(file);
@@ -1781,8 +1671,8 @@ impl ProjectIndexDaemon {
             .flatten();
         // Always lock trigrams before graph to keep lock ordering consistent.
         {
-            let mut tri_guard = write_or_recover(&self.trigrams);
-            let mut graph_guard = write_or_recover(&self.graph);
+            let mut tri_guard = write_lock(&self.trigrams);
+            let mut graph_guard = write_lock(&self.graph);
             if self.fs_epoch() != epoch_before
                 || self.trigram_warm_requested.load(Ordering::Acquire)
             {
@@ -1949,7 +1839,7 @@ fn build_indexed_tree(canonical_root: &Path) -> IndexedFileTree {
     impl Drop for ThreadShard<'_> {
         fn drop(&mut self) {
             if !self.ranked.is_empty() || !self.dirs.is_empty() {
-                lock_or_recover(self.sink).push((
+                lock_mutex(self.sink).push((
                     std::mem::take(&mut self.ranked),
                     std::mem::take(&mut self.dirs),
                 ));
@@ -2007,7 +1897,7 @@ fn build_indexed_tree(canonical_root: &Path) -> IndexedFileTree {
 
     let mut ranked: Vec<(usize, String)> = Vec::new();
     let mut dirs_map: HashMap<PathBuf, BTreeMap<String, DirChild>> = HashMap::new();
-    for (local_ranked, local_dirs) in lock_or_recover(&shards).drain(..) {
+    for (local_ranked, local_dirs) in lock_mutex(&shards).drain(..) {
         ranked.extend(local_ranked);
         for (parent, child) in local_dirs {
             dirs_map
@@ -2334,8 +2224,8 @@ mod tests {
             misses_before,
             "small UTF-8 files read during warm_trigram_index should be served from slab"
         );
-        assert!(!lock_or_recover(&daemon.slab).contains_key(&canon_big));
-        assert!(!lock_or_recover(&daemon.slab).contains_key(&canon_bin));
+        assert!(!lock_mutex(&daemon.slab).contains_key(&canon_big));
+        assert!(!lock_mutex(&daemon.slab).contains_key(&canon_bin));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2445,12 +2335,12 @@ mod tests {
         let _ = daemon.read_file_cached(&canon_inside).unwrap();
         // Inject an external path directly to verify containment enforcement.
         if let Ok(Some(file)) = slab::load_utf8_for_slab(&canon_outside) {
-            lock_or_recover(&daemon.slab).insert(Arc::new(file));
+            lock_mutex(&daemon.slab).insert(Arc::new(file));
         }
         assert!(!daemon.has_cached_canonical_file(&canon_outside));
         if daemon.watcher_active() {
             assert!(daemon.has_cached_canonical_file(&canon_inside));
-            lock_or_recover(&daemon.slab).invalidate_unstat();
+            lock_mutex(&daemon.slab).invalidate_unstat();
             assert!(!daemon.has_cached_canonical_file(&canon_inside));
         }
 
@@ -2511,13 +2401,13 @@ mod tests {
         let canon_old_dir = daemon.canonical_root().join("old_pkg");
         let canon_old_file = canon_old_dir.join("mod.rs");
         let _ = daemon.read_file_cached(&canon_old_file).unwrap();
-        assert!(lock_or_recover(&daemon.slab).contains_key(&canon_old_file));
+        assert!(lock_mutex(&daemon.slab).contains_key(&canon_old_file));
 
         let canon_new_dir = daemon.canonical_root().join("new_pkg");
         fs::rename(&canon_old_dir, &canon_new_dir).unwrap();
         daemon.handle_fs_events(&[canon_old_dir.clone(), canon_new_dir.clone()], false);
 
-        assert!(!lock_or_recover(&daemon.slab).contains_key(&canon_old_file));
+        assert!(!lock_mutex(&daemon.slab).contains_key(&canon_old_file));
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Some(hint) = daemon.query_context_hint("renamed_token_xyz", 1024) {
@@ -2549,11 +2439,11 @@ mod tests {
         assert!(daemon.stats().trigram_ready);
 
         // Reset trigram index and trigger a concurrent `fs_epoch` bump mid-warm.
-        *write_or_recover(&daemon.trigrams) = trigram::TrigramIndex::default();
+        *write_lock(&daemon.trigrams) = trigram::TrigramIndex::default();
         daemon
             .trigram_warm_requested
             .store(false, Ordering::Release);
-        *lock_or_recover(&daemon.warm_test_hook) = Some(Arc::new(|d| {
+        *lock_mutex(&daemon.warm_test_hook) = Some(Arc::new(|d| {
             d.fs_epoch.fetch_add(1, Ordering::AcqRel);
         }));
 
@@ -2568,7 +2458,7 @@ mod tests {
         );
 
         // Clear hook and re-run warm cleanly.
-        *lock_or_recover(&daemon.warm_test_hook) = None;
+        *lock_mutex(&daemon.warm_test_hook) = None;
         daemon
             .trigram_warm_requested
             .store(false, Ordering::Release);
@@ -2602,7 +2492,7 @@ mod tests {
             .unwrap()
             .expect("cached dist file");
         assert_eq!(&*first.text, "console.log('v1');");
-        assert!(lock_or_recover(&daemon.slab).contains_key(&canon_dist));
+        assert!(lock_mutex(&daemon.slab).contains_key(&canon_dist));
 
         // `.slim` events must NOT bump `any_fsevent_epoch`.
         let any_before_slim = daemon.any_fsevent_epoch();
@@ -2618,7 +2508,7 @@ mod tests {
         assert_eq!(daemon.fs_epoch(), fs_before);
         assert!(daemon.any_fsevent_epoch() > any_before);
         assert!(
-            !lock_or_recover(&daemon.slab).contains_key(&canon_dist),
+            !lock_mutex(&daemon.slab).contains_key(&canon_dist),
             "stale dist/ entry must be evicted from slab"
         );
         let refreshed = daemon
@@ -2631,7 +2521,7 @@ mod tests {
         fs::write(&canon_dist, "console.log('v3');").unwrap();
         daemon.notify_local_write(&canon_dist, Some(b"console.log('v3');"));
         daemon.handle_fs_events(std::slice::from_ref(&canon_dist), false);
-        assert!(lock_or_recover(&daemon.slab).contains_key(&canon_dist));
+        assert!(lock_mutex(&daemon.slab).contains_key(&canon_dist));
         let warm = daemon
             .read_file_cached(&canon_dist)
             .unwrap()
