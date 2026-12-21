@@ -13,7 +13,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Mutex, OnceLock};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -27,14 +27,14 @@ pub use credentials::{
 pub use host::{prewarm_antigravity_host_with_tools, probe_antigravity_models};
 pub use mcp_bridge::McpToolDefinition;
 
-use super::acp::{
-    acp_message_fingerprint, add_acp_component_bytes, build_cached_acp_message,
-    serialize_acp_messages, CachedAcpMessage, PendingAcpPayload, SessionLease,
-};
-use super::{
-    acp, HttpRequest, PreparedProviderRequest, ProviderAdapter, ProviderCapabilities,
-    ProviderConfig, ProviderError, ProviderEvent, ProviderKind, ProviderMessage, StreamWire,
-};
+use super::acp::{AcpAdapter, AcpFlavor, GlobalAcpToolsEntry, SessionLease};
+#[cfg(test)]
+use super::acp::{PendingAcpPayload, MAX_PENDING_REQUESTS};
+#[cfg(test)]
+use super::{ProviderAdapter, ProviderMessage};
+#[cfg(test)]
+use std::sync::Arc;
+use super::{acp, ProviderConfig, ProviderError, ProviderEvent, ProviderKind};
 
 pub const ANTIGRAVITY_DEFAULT_BASE_URL: &str = "acp://antigravity-cli";
 pub const ANTIGRAVITY_DEFAULT_MODEL: &str = "gemini-4-carbon";
@@ -110,238 +110,102 @@ pub fn is_antigravity_model_id(id: &str) -> bool {
 static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Prepared requests kept until streamed; one that never streams (a response
-/// cache hit) is evicted by later ones.
-const MAX_PENDING_REQUESTS: usize = 8;
-
-pub struct AntigravityCliAdapter {
-    config: ProviderConfig,
+#[derive(Clone)]
+pub struct AntigravityAuth {
     credential: AgyCredential,
     cwd: PathBuf,
-    session: SessionLease,
-    default_ephemeral: bool,
-    /// Prepared payloads keyed by `connect_request_id`, so the turn and a
-    /// compaction prepared side by side never take each other's.
-    pending: Mutex<HashMap<u64, PendingAcpPayload<McpToolDefinition>>>,
-    tools_cache: Mutex<Option<(u64, String, Arc<Vec<McpToolDefinition>>)>>,
-    wire_prefix_cache: Mutex<Vec<Arc<CachedAcpMessage>>>,
 }
+
+pub enum AntigravityFlavor {}
+
+impl AcpFlavor for AntigravityFlavor {
+    type Auth = AntigravityAuth;
+    type Tool = McpToolDefinition;
+
+    const KIND: ProviderKind = ProviderKind::AntigravityCli;
+    const BASE_URL: &'static str = ANTIGRAVITY_DEFAULT_BASE_URL;
+    const WIRE_PREFIX: &'static str = "agy";
+    const LABEL: &'static str = "Antigravity";
+    const ACCEPTS_TOOL_RESULT_IMAGES: bool = true;
+
+    fn next_request_id() -> u64 {
+        NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn new_session(auth: &Self::Auth) -> SessionLease {
+        let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        SessionLease::new(
+            agy_credential_key(&auth.credential),
+            format!("slim-{}-{seq}", std::process::id()),
+            host::release_conversation,
+        )
+    }
+
+    fn global_tools_cache(
+    ) -> &'static OnceLock<Mutex<HashMap<u64, GlobalAcpToolsEntry<Self::Tool>>>> {
+        static GLOBAL_TOOLS_CACHE: OnceLock<
+            Mutex<HashMap<u64, GlobalAcpToolsEntry<McpToolDefinition>>>,
+        > = OnceLock::new();
+        &GLOBAL_TOOLS_CACHE
+    }
+
+    fn parse_tools(tools: &[Value]) -> Vec<Self::Tool> {
+        parse_antigravity_tool_definitions(tools)
+    }
+
+    fn fingerprint_tools(tools: &[Self::Tool]) -> String {
+        host::tools_fingerprint(tools)
+    }
+
+    fn skips_adaptive_effort(model: &str) -> bool {
+        // Changing thought_level mid-session on Claude-via-Antigravity invalidates
+        // Anthropic's prompt KV-cache just like on direct Anthropic wire.
+        model.to_ascii_lowercase().contains("claude")
+    }
+
+    fn fast_compaction_model(model: &str) -> Option<(&'static str, u64)> {
+        let lower = model.to_ascii_lowercase();
+        if lower.contains("flash")
+            || lower.contains("haiku")
+            || lower.split(['-', '_', '.', '/']).any(|part| part == "mini")
+        {
+            return None;
+        }
+        Some(("gemini-3.8-flash", 1_000_000))
+    }
+
+    fn run_step<'a>(
+        client: &'a Client,
+        auth: &'a Self::Auth,
+        session: &'a SessionLease,
+        payload: acp::PendingAcpPayload<Self::Tool>,
+        events_tx: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, ProviderError>> + Send + 'a>> {
+        Box::pin(async move {
+            let step = host::AcpStepInput {
+                model: payload.model,
+                effort: payload.effort,
+                system_prompt: payload.system_prompt,
+                messages: payload.messages,
+                precomputed_message_ids: payload.message_ids,
+                tools: payload.tools,
+                tools_key: payload.tools_key,
+                credential: auth.credential.clone(),
+                cwd: auth.cwd.clone(),
+                session_key: session.session_key.clone(),
+                ephemeral: payload.ephemeral,
+                persist_session: !session.owned && !payload.ephemeral,
+            };
+            host::run_acp_step(client, step, events_tx).await
+        })
+    }
+}
+
+pub type AntigravityCliAdapter = AcpAdapter<AntigravityFlavor>;
 
 impl AntigravityCliAdapter {
     pub fn new(config: ProviderConfig, credential: AgyCredential, cwd: PathBuf) -> Self {
-        let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-        let session = SessionLease::new(
-            agy_credential_key(&credential),
-            format!("slim-{}-{seq}", std::process::id()),
-            host::release_conversation,
-        );
-        Self {
-            config,
-            credential,
-            cwd,
-            session,
-            default_ephemeral: false,
-            pending: Mutex::new(HashMap::new()),
-            tools_cache: Mutex::new(None),
-            wire_prefix_cache: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Marks requests on this adapter as ephemeral (throwaway ACP session,
-    /// never stealing a warm spare conversation).
-    pub fn with_ephemeral(mut self, ephemeral: bool) -> Self {
-        self.default_ephemeral = ephemeral;
-        self
-    }
-
-    fn system_prompt(&self) -> &str {
-        self.config
-            .system_prompt_override
-            .as_deref()
-            .unwrap_or(super::NATIVE_SYSTEM_PROMPT)
-    }
-
-    /// Stores the payload `stream_acp` will run and returns the request that names it.
-    fn prepare(
-        &self,
-        messages: &[ProviderMessage],
-        tools: &[Value],
-        system_prompt: &str,
-        ephemeral: bool,
-    ) -> PreparedProviderRequest {
-        self.prepare_with_effort(
-            messages,
-            tools,
-            system_prompt,
-            ephemeral,
-            self.config.reasoning_effort.as_deref(),
-        )
-    }
-
-    fn prepare_with_effort(
-        &self,
-        messages: &[ProviderMessage],
-        tools: &[Value],
-        system_prompt: &str,
-        ephemeral: bool,
-        effort: Option<&str>,
-    ) -> PreparedProviderRequest {
-        let mut components = super::ProviderRequestComponents {
-            system_bytes: system_prompt.len() as u64,
-            tool_schema_bytes: 0,
-            history_bytes: 0,
-            tool_result_bytes: 0,
-        };
-        let mut serialized_chars =
-            crate::context::estimate_system_and_tools_chars(system_prompt, tools);
-        let mut input_item_hashes = Vec::with_capacity(messages.len());
-        let (serialized_messages, precomputed_message_ids) = if ephemeral {
-            let mut out = Vec::with_capacity(messages.len());
-            let mut ids = Vec::with_capacity(messages.len());
-            for m in messages {
-                serialized_chars = serialized_chars
-                    .saturating_add(crate::context::estimate_message_request_chars(m));
-                let cached = build_cached_acp_message(m, acp_message_fingerprint(m));
-                input_item_hashes.push(cached.fp);
-                add_acp_component_bytes(&mut components, cached.bucket, cached.estimated_bytes);
-                ids.push(cached.msg_id);
-                out.push(cached.value);
-            }
-            (out, ids)
-        } else {
-            let fps: Vec<u64> = messages.iter().map(acp_message_fingerprint).collect();
-            let snapshot = super::sync_prefix_cache(
-                &self.wire_prefix_cache,
-                &fps,
-                |entry| entry.fp,
-                |idx, fp| build_cached_acp_message(&messages[idx], fp),
-            );
-            let mut out = Vec::with_capacity(snapshot.len());
-            let mut ids = Vec::with_capacity(snapshot.len());
-            for (m, entry) in messages.iter().zip(snapshot.iter()) {
-                serialized_chars = serialized_chars
-                    .saturating_add(crate::context::estimate_message_request_chars(m));
-                input_item_hashes.push(entry.fp);
-                add_acp_component_bytes(&mut components, entry.bucket, entry.estimated_bytes);
-                ids.push(entry.msg_id);
-                out.push(Arc::clone(&entry.value));
-            }
-            (out, ids)
-        };
-        let (tools_key, parsed_tools) = self.cached_tools_with_key(tools);
-        let stable_prefixes = super::ProviderRequestFingerprints {
-            system: super::fnv1a64(system_prompt.as_bytes()),
-            tools: if tools_key.is_empty() {
-                0
-            } else {
-                super::fnv1a64(tools_key.as_bytes())
-            },
-        };
-        let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-        let prepared = PreparedProviderRequest::from_parts_precomputed(
-            ANTIGRAVITY_DEFAULT_BASE_URL.into(),
-            Vec::new(),
-            unique_wire_body(request_id),
-            components,
-            stable_prefixes,
-            input_item_hashes,
-            serialized_chars,
-            None,
-            effort.is_some(),
-            None,
-            self,
-        )
-        .with_reasoning_effort(effort.map(str::to_owned))
-        .with_connect_request_id(request_id);
-        if let Ok(mut pending) = self.pending.lock() {
-            if pending.len() >= MAX_PENDING_REQUESTS {
-                if let Some(oldest) = pending.keys().min().copied() {
-                    pending.remove(&oldest);
-                }
-            }
-            pending.insert(
-                request_id,
-                PendingAcpPayload {
-                    model: self.config.model.clone(),
-                    effort: effort.map(str::to_owned),
-                    system_prompt: system_prompt.to_owned(),
-                    messages: serialized_messages,
-                    message_ids: precomputed_message_ids,
-                    tools: parsed_tools,
-                    tools_key,
-                    ephemeral: ephemeral || self.default_ephemeral,
-                },
-            );
-        }
-        prepared
-    }
-
-    /// Process-global memo of parsed `McpToolDefinition`s and wire fingerprints
-    /// so fresh adapters created per turn reuse the same `Arc` without cloning
-    /// or re-serializing every tool's JSON schema.
-    fn cached_tools_with_key(&self, tools: &[Value]) -> (String, Arc<Vec<McpToolDefinition>>) {
-        type GlobalToolsEntry = (usize, String, Arc<Vec<McpToolDefinition>>);
-        static GLOBAL_TOOLS_CACHE: std::sync::OnceLock<Mutex<HashMap<u64, GlobalToolsEntry>>> =
-            std::sync::OnceLock::new();
-        let fp = super::tools_value_fingerprint(tools);
-        if let Ok(guard) = self.tools_cache.lock() {
-            if let Some((cached_fp, cached_key, cached)) = guard.as_ref() {
-                if *cached_fp == fp && cached.len() == tools.len() {
-                    return (cached_key.clone(), Arc::clone(cached));
-                }
-            }
-        }
-        {
-            let global = GLOBAL_TOOLS_CACHE
-                .get_or_init(|| Mutex::new(HashMap::new()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some((len, cached_key, cached)) = global.get(&fp) {
-                if *len == tools.len() {
-                    if let Ok(mut local) = self.tools_cache.lock() {
-                        *local = Some((fp, cached_key.clone(), Arc::clone(cached)));
-                    }
-                    return (cached_key.clone(), Arc::clone(cached));
-                }
-            }
-        }
-        let parsed = Arc::new(parse_antigravity_tool_definitions(tools));
-        let key = host::tools_fingerprint(&parsed);
-        {
-            let mut global = GLOBAL_TOOLS_CACHE
-                .get_or_init(|| Mutex::new(HashMap::new()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if global.len() >= 16 {
-                global.clear();
-            }
-            global.insert(fp, (tools.len(), key.clone(), Arc::clone(&parsed)));
-        }
-        if let Ok(mut guard) = self.tools_cache.lock() {
-            *guard = Some((fp, key.clone(), Arc::clone(&parsed)));
-        }
-        (key, parsed)
-    }
-
-    #[cfg(test)]
-    fn cached_tools(&self, tools: &[Value]) -> Arc<Vec<McpToolDefinition>> {
-        self.cached_tools_with_key(tools).1
-    }
-
-    /// Binds this adapter to a persistent Slim session ID: later adapters of
-    /// the same session continue its live ACP session.
-    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
-        self.session.bind_shared(session_id.into());
-        self
-    }
-
-    pub fn session_key(&self) -> &str {
-        &self.session.session_key
-    }
-
-    pub fn with_response_cache_scope_id(mut self, scope_id: u64) -> Self {
-        self.config = self.config.with_response_cache_scope_id(scope_id);
-        self
+        Self::from_parts(config, AntigravityAuth { credential, cwd })
     }
 
     /// Parses a structured JSON `api_key` carrying `AgyCredential` (or falls
@@ -365,219 +229,18 @@ impl AntigravityCliAdapter {
     }
 }
 
-impl ProviderAdapter for AntigravityCliAdapter {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::AntigravityCli
-    }
-
-    fn wire_kind(&self) -> ProviderKind {
-        ProviderKind::OpenAiCompatible
-    }
-
-    fn stream_wire(&self) -> StreamWire {
-        StreamWire::Acp
-    }
-
-    fn capabilities(&self) -> ProviderCapabilities {
-        ProviderCapabilities {
-            reports_cache_read_tokens: true,
-            reports_cache_write_tokens: true,
-            ..ProviderCapabilities::default()
-        }
-    }
-
-    fn accepts_tool_result_images(&self) -> bool {
-        true
-    }
-
-    fn model(&self) -> &str {
-        &self.config.model
-    }
-
-    fn system_prompt_for_budget(&self) -> Option<&str> {
-        Some(self.system_prompt())
-    }
-
-    fn request_envelope_upper_bound_chars(&self) -> Option<u64> {
-        Some(2_048)
-    }
-
-    fn compaction_low_effort(&self) -> Option<&'static str> {
-        Some("low")
-    }
-
-    fn with_model_override(
-        &self,
-        request: PreparedProviderRequest,
-        model: &str,
-    ) -> PreparedProviderRequest {
-        acp::apply_model_override(&self.pending, request, &self.config.model, model)
-    }
-
-    fn with_adaptive_reasoning_effort(
-        &self,
-        request: PreparedProviderRequest,
-        effort: &str,
-    ) -> PreparedProviderRequest {
-        // Changing thought_level mid-session on Claude-via-Antigravity invalidates
-        // Anthropic's prompt KV-cache just like on direct Anthropic wire.
-        if self.config.model.to_ascii_lowercase().contains("claude") {
-            return request;
-        }
-        acp::apply_adaptive_reasoning_effort(&self.pending, request, effort)
-    }
-
-    /// A subagent runs in its own ACP session of the same `agy` process,
-    /// instead of taking turns with the parent on one session.
-    fn fork_conversation(&self) -> Option<Self> {
-        Some(Self::new(
-            self.config.clone(),
-            self.credential.clone(),
-            self.cwd.clone(),
-        ))
-    }
-
-    fn fast_compaction_model(&self) -> Option<(&'static str, u64)> {
-        let lower = self.config.model.to_ascii_lowercase();
-        if lower.contains("flash")
-            || lower.contains("haiku")
-            || lower.split(['-', '_', '.', '/']).any(|part| part == "mini")
-        {
-            return None;
-        }
-        Some(("gemini-3.8-flash", 1_000_000))
-    }
-
-    fn parse_event(&self, _value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
-        Ok(Vec::new())
-    }
-
-    fn build_request(&self, prompt: &str) -> HttpRequest {
-        self.build_messages_request_with_tools(&[ProviderMessage::user(prompt)], &[])
-    }
-
-    fn build_messages_request(&self, messages: &[ProviderMessage]) -> HttpRequest {
-        self.build_messages_request_with_tools(messages, &[])
-    }
-
-    fn prepare_messages_request_with_tools_checked(
-        &self,
-        messages: &[ProviderMessage],
-        tools: &[Value],
-    ) -> Result<PreparedProviderRequest, ProviderError> {
-        super::normalize_messages(messages)?;
-        Ok(self.prepare(messages, tools, self.system_prompt(), false))
-    }
-
-    /// A summary runs in a throwaway session with no tools and low effort, so
-    /// it neither disturbs the live conversation nor wastes thinking budget.
-    fn prepare_compaction_request_checked(
-        &self,
-        messages: &[ProviderMessage],
-    ) -> Result<PreparedProviderRequest, ProviderError> {
-        super::normalize_messages(messages)?;
-        Ok(self.prepare_with_effort(
-            messages,
-            &[],
-            crate::context::SUMMARIZATION_SYSTEM_PROMPT,
-            true,
-            Some("low"),
-        ))
-    }
-
-    fn build_messages_request_with_tools(
-        &self,
-        messages: &[ProviderMessage],
-        tools: &[Value],
-    ) -> HttpRequest {
-        let body = json!({
-            "model": self.config.model,
-            "reasoning_effort": self.config.reasoning_effort,
-            "system": self.system_prompt(),
-            "messages": serialize_acp_messages(messages),
-            "tools": tools,
-        });
-        HttpRequest {
-            url: ANTIGRAVITY_DEFAULT_BASE_URL.into(),
-            headers: Vec::new(),
-            body: body.to_string(),
-        }
-    }
-
-    fn stream_acp<'a>(
-        &'a self,
-        client: &'a Client,
-        request: PreparedProviderRequest,
-        events_tx: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, ProviderError>> + Send + 'a>> {
-        Box::pin(async move {
-            let pending = request
-                .connect_request_id
-                .and_then(|id| self.pending.lock().ok()?.get(&id).cloned());
-            let payload = match pending {
-                Some(payload) => payload,
-                // A request built as plain JSON (`build_messages_request_with_tools`).
-                None => parse_acp_body(&request.body, &self.config.model)?,
-            };
-            let step = host::AcpStepInput {
-                model: payload.model,
-                effort: payload.effort,
-                system_prompt: payload.system_prompt,
-                messages: payload.messages,
-                precomputed_message_ids: payload.message_ids,
-                tools: payload.tools,
-                tools_key: payload.tools_key,
-                credential: self.credential.clone(),
-                cwd: self.cwd.clone(),
-                session_key: self.session.session_key.clone(),
-                ephemeral: payload.ephemeral,
-                persist_session: !self.session.owned && !payload.ephemeral,
-            };
-            let result = host::run_acp_step(client, step, events_tx).await;
-            let keep_for_retry = acp::keep_pending_for_retry(&result);
-            if !keep_for_retry {
-                if let Some(id) = request.connect_request_id {
-                    if let Ok(mut map) = self.pending.lock() {
-                        map.remove(&id);
-                    }
-                }
-            }
-            result
-        })
-    }
-}
-
-/// A wire body no other request has, in this run or an earlier one. The
-/// response cache keys on it, and a reply of `agy` belongs to one live ACP
-/// session: replayed for another request it would answer from a different
-/// conversation and leave this one's session waiting on its tool results.
-fn unique_wire_body(request_id: u64) -> Vec<u8> {
-    acp::unique_wire_body("agy", request_id)
-}
-
+#[cfg(test)]
 fn parse_acp_body(
     body: &[u8],
     default_model: &str,
 ) -> Result<PendingAcpPayload<McpToolDefinition>, ProviderError> {
-    let body: Value = serde_json::from_slice(body)
-        .map_err(|_| ProviderError::invalid("Antigravity ACP request body is invalid JSON"))?;
-    let text = |field: &str| body.get(field).and_then(Value::as_str);
-    let list = |field: &str| body.get(field).and_then(Value::as_array);
-    let parsed_tools =
-        list("tools").map_or_else(Vec::new, |tools| parse_antigravity_tool_definitions(tools));
-    let tools_key = host::tools_fingerprint(&parsed_tools);
-    Ok(PendingAcpPayload {
-        model: text("model").unwrap_or(default_model).to_owned(),
-        effort: text("reasoning_effort").map(str::to_owned),
-        system_prompt: text("system").unwrap_or("").to_owned(),
-        messages: list("messages")
-            .map(|items| items.iter().cloned().map(Arc::new).collect())
-            .unwrap_or_default(),
-        message_ids: Vec::new(),
-        tools: Arc::new(parsed_tools),
-        tools_key,
-        ephemeral: false,
-    })
+    acp::parse_acp_payload(
+        body,
+        default_model,
+        "Antigravity",
+        parse_antigravity_tool_definitions,
+        host::tools_fingerprint,
+    )
 }
 
 pub fn parse_antigravity_tool_definitions(tools: &[Value]) -> Vec<McpToolDefinition> {
@@ -1218,7 +881,7 @@ mod tests {
                 super::super::ProviderContentBlock::image("image/png", "BAUG"),
             ]),
         ];
-        let serialized = serialize_acp_messages(&msgs);
+        let serialized = acp::serialize_acp_messages(&msgs);
         assert_eq!(
             acp::extract_message_images(&serialized[0]),
             vec![("image/png".into(), "AQID".into())]

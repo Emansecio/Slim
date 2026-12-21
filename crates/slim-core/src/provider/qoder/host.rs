@@ -18,9 +18,9 @@ use super::binary::{resolve_qoder_cli_binary, sanitize_qoder_env, QODER_LOCAL_CL
 use super::mcp_http::QoderMcpBridge;
 use super::QoderCatalogEntry;
 use crate::provider::acp::{
-    self, append_stderr_tail, classify_acp_setup_error, collect_trailing_developer_notes,
-    contains_status_code, deliver_parked_results, elapsed_ms, extends,
-    extract_config_current_value, extract_config_option_values, has_parked_results,
+    self, append_stderr_tail, cancel_and_wait_prompt, classify_acp_setup_error,
+    collect_trailing_developer_notes, contains_status_code, deliver_parked_results, elapsed_ms,
+    extends, extract_config_current_value, extract_config_option_values, has_parked_results,
     is_auth_error_message, map_acp_stop_reason, message_ids, skip_parked_calls, spawn_stderr_tail,
     transport_error, CancelOnDrop, PrewarmCooldownMap,
 };
@@ -594,16 +594,12 @@ impl QoderConversation {
         self.prompt_steps = 0;
         self.prompt_usage_updates = 0;
         self.skip_parked_calls();
-        let settled = !matches!(
-            response.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        );
-        if !settled {
+        if !cancel_and_wait_prompt(&mut response, ABANDON_TIMEOUT, || {
             self.server.cancel_session(&self.session_id);
-            let waited = tokio::time::timeout(ABANDON_TIMEOUT, &mut response).await;
-            if waited.is_err() {
-                return false;
-            }
+        })
+        .await
+        {
+            return false;
         }
         while self.updates.try_recv().is_ok() {}
         if let Some(calls) = self.calls.as_mut() {

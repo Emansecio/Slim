@@ -28,10 +28,11 @@ use super::server::{
 };
 use super::{AntigravityCatalogEntry, AntigravityModel};
 use crate::provider::acp::{
-    append_stderr_tail, classify_acp_setup_error, collect_trailing_developer_notes,
-    deliver_parked_results, elapsed_ms, extends, extract_config_current_value,
-    extract_config_option_values, has_parked_results, hex_lower, map_acp_stop_reason, message_ids,
-    skip_parked_calls, transport_error, CancelOnDrop, PrewarmCooldownMap,
+    append_stderr_tail, cancel_and_wait_prompt, classify_acp_setup_error,
+    collect_trailing_developer_notes, deliver_parked_results, elapsed_ms, extends,
+    extract_config_current_value, extract_config_option_values, has_parked_results, hex_lower,
+    map_acp_stop_reason, message_ids, skip_parked_calls, transport_error, CancelOnDrop,
+    PrewarmCooldownMap,
 };
 use crate::provider::{ProviderError, ProviderEvent, ProviderPhase, UsageBreakdown};
 
@@ -331,17 +332,11 @@ impl Conversation {
         self.prompt_steps = 0;
         self.prompt_usage_updates = 0;
         self.skip_parked_calls();
-        let mut settled = !matches!(
-            response.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        );
-        if !settled {
+        let settled = cancel_and_wait_prompt(&mut response, PROMPT_CANCEL_TIMEOUT, || {
             self.server
                 .notify("session/cancel", json!({ "sessionId": self.session_id }));
-            settled = tokio::time::timeout(PROMPT_CANCEL_TIMEOUT, response)
-                .await
-                .is_ok();
-        }
+        })
+        .await;
         // Whatever the abandoned turn still emitted belongs to no step.
         while self.streams.updates.try_recv().is_ok() {}
         while self.streams.calls.try_recv().is_ok() {}

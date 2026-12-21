@@ -3,25 +3,33 @@
 use std::borrow::Borrow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use reqwest::Client;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    normalized_blocks_for_request, NormalizedContentBlock, PreparedProviderRequest,
-    ProviderContentBlock, ProviderError, ProviderMessage, ProviderRequestComponents,
+    fnv1a64, normalized_blocks_for_request, sync_prefix_cache, tools_value_fingerprint,
+    HttpRequest, NormalizedContentBlock, PreparedProviderRequest, ProviderAdapter,
+    ProviderCapabilities, ProviderConfig, ProviderContentBlock, ProviderError, ProviderEvent,
+    ProviderKind, ProviderMessage, ProviderRequestComponents, ProviderRequestFingerprints,
+    StreamWire,
 };
 
 pub(super) const STDERR_TAIL_CAP: usize = 4 * 1024;
 
+#[doc(hidden)]
 #[derive(Clone)]
-pub(crate) struct PendingAcpPayload<T> {
+pub struct PendingAcpPayload<T> {
     pub(crate) model: String,
     pub(crate) effort: Option<String>,
     pub(crate) system_prompt: String,
@@ -42,7 +50,8 @@ pub(crate) struct CachedAcpMessage {
 }
 
 /// The adapter's key into its backend's live ACP session pool.
-pub(super) struct SessionLease {
+#[doc(hidden)]
+pub struct SessionLease {
     pub(super) account_key: String,
     pub(super) session_key: String,
     /// Whether the key is this adapter's alone, so its ACP session ends with it.
@@ -847,5 +856,576 @@ pub(super) fn apply_adaptive_reasoning_effort<T>(
         request.with_reasoning_effort(Some(effort.to_owned()))
     } else {
         request
+    }
+}
+
+pub(super) fn next_acp_call_id(prefix: &str, suffix: Option<&str>) -> String {
+    static GLOBAL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+    static PROCESS_NONCE: OnceLock<u64> = OnceLock::new();
+    let nonce = *PROCESS_NONCE.get_or_init(|| {
+        let pid = u64::from(std::process::id());
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_nanos() as u64);
+        (pid << 32) ^ nanos
+    });
+    let seq = GLOBAL_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+    match suffix {
+        Some(suffix) => format!("{prefix}_{nonce:x}_{seq}_{suffix}"),
+        None => format!("{prefix}_{nonce:x}_{seq}"),
+    }
+}
+
+pub(super) async fn cancel_and_wait_prompt<T>(
+    response: &mut oneshot::Receiver<T>,
+    timeout: Duration,
+    cancel: impl FnOnce(),
+) -> bool {
+    if !matches!(
+        response.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ) {
+        return true;
+    }
+    cancel();
+    tokio::time::timeout(timeout, response).await.is_ok()
+}
+
+#[doc(hidden)]
+pub type GlobalAcpToolsEntry<T> = (usize, String, Arc<Vec<T>>);
+
+pub(super) fn cached_acp_tools_with_key<T>(
+    tools_cache: &Mutex<Option<(u64, String, Arc<Vec<T>>)>>,
+    global_cache: &OnceLock<Mutex<HashMap<u64, GlobalAcpToolsEntry<T>>>>,
+    tools: &[Value],
+    parse_tools: impl FnOnce(&[Value]) -> Vec<T>,
+    fingerprint_tools: impl FnOnce(&[T]) -> String,
+) -> (String, Arc<Vec<T>>) {
+    let fp = tools_value_fingerprint(tools);
+    if let Ok(guard) = tools_cache.lock() {
+        if let Some((cached_fp, cached_key, cached)) = guard.as_ref() {
+            if *cached_fp == fp && cached.len() == tools.len() {
+                return (cached_key.clone(), Arc::clone(cached));
+            }
+        }
+    }
+    {
+        let global = global_cache
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((len, cached_key, cached)) = global.get(&fp) {
+            if *len == tools.len() {
+                if let Ok(mut local) = tools_cache.lock() {
+                    *local = Some((fp, cached_key.clone(), Arc::clone(cached)));
+                }
+                return (cached_key.clone(), Arc::clone(cached));
+            }
+        }
+    }
+    let parsed = Arc::new(parse_tools(tools));
+    let key = fingerprint_tools(&parsed);
+    {
+        let mut global = global_cache
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if global.len() >= 16 {
+            global.clear();
+        }
+        global.insert(fp, (tools.len(), key.clone(), Arc::clone(&parsed)));
+    }
+    if let Ok(mut guard) = tools_cache.lock() {
+        *guard = Some((fp, key.clone(), Arc::clone(&parsed)));
+    }
+    (key, parsed)
+}
+
+pub(super) struct AcpPrepareTarget<'a, T> {
+    pub(super) base_url: &'a str,
+    pub(super) wire_prefix: &'a str,
+    pub(super) request_id: u64,
+    pub(super) model: &'a str,
+    pub(super) effort: Option<&'a str>,
+    pub(super) system_prompt: &'a str,
+    pub(super) ephemeral: bool,
+    pub(super) default_ephemeral: bool,
+    pub(super) max_pending: usize,
+    pub(super) pending: &'a Mutex<HashMap<u64, PendingAcpPayload<T>>>,
+    pub(super) wire_prefix_cache: &'a Mutex<Vec<Arc<CachedAcpMessage>>>,
+}
+
+pub(super) fn prepare_acp_request<T, A: ProviderAdapter>(
+    adapter: &A,
+    target: AcpPrepareTarget<'_, T>,
+    messages: &[ProviderMessage],
+    tools: &[Value],
+    tools_with_key: (String, Arc<Vec<T>>),
+) -> PreparedProviderRequest {
+    let mut components = ProviderRequestComponents {
+        system_bytes: target.system_prompt.len() as u64,
+        tool_schema_bytes: 0,
+        history_bytes: 0,
+        tool_result_bytes: 0,
+    };
+    let mut serialized_chars =
+        crate::context::estimate_system_and_tools_chars(target.system_prompt, tools);
+    let mut input_item_hashes = Vec::with_capacity(messages.len());
+    let (serialized_messages, precomputed_message_ids) = if target.ephemeral {
+        let mut out = Vec::with_capacity(messages.len());
+        let mut ids = Vec::with_capacity(messages.len());
+        for m in messages {
+            serialized_chars = serialized_chars
+                .saturating_add(crate::context::estimate_message_request_chars(m));
+            let cached = build_cached_acp_message(m, acp_message_fingerprint(m));
+            input_item_hashes.push(cached.fp);
+            add_acp_component_bytes(&mut components, cached.bucket, cached.estimated_bytes);
+            ids.push(cached.msg_id);
+            out.push(cached.value);
+        }
+        (out, ids)
+    } else {
+        let fps: Vec<u64> = messages.iter().map(acp_message_fingerprint).collect();
+        let snapshot = sync_prefix_cache(
+            target.wire_prefix_cache,
+            &fps,
+            |entry| entry.fp,
+            |idx, fp| build_cached_acp_message(&messages[idx], fp),
+        );
+        let mut out = Vec::with_capacity(snapshot.len());
+        let mut ids = Vec::with_capacity(snapshot.len());
+        for (m, entry) in messages.iter().zip(snapshot.iter()) {
+            serialized_chars = serialized_chars
+                .saturating_add(crate::context::estimate_message_request_chars(m));
+            input_item_hashes.push(entry.fp);
+            add_acp_component_bytes(&mut components, entry.bucket, entry.estimated_bytes);
+            ids.push(entry.msg_id);
+            out.push(Arc::clone(&entry.value));
+        }
+        (out, ids)
+    };
+    let (tools_key, parsed_tools) = tools_with_key;
+    let stable_prefixes = ProviderRequestFingerprints {
+        system: fnv1a64(target.system_prompt.as_bytes()),
+        tools: if tools_key.is_empty() {
+            0
+        } else {
+            fnv1a64(tools_key.as_bytes())
+        },
+    };
+    let prepared = PreparedProviderRequest::from_parts_precomputed(
+        target.base_url.into(),
+        Vec::new(),
+        unique_wire_body(target.wire_prefix, target.request_id),
+        components,
+        stable_prefixes,
+        input_item_hashes,
+        serialized_chars,
+        None,
+        target.effort.is_some(),
+        None,
+        adapter,
+    )
+    .with_reasoning_effort(target.effort.map(str::to_owned))
+    .with_connect_request_id(target.request_id);
+    if let Ok(mut pending) = target.pending.lock() {
+        if pending.len() >= target.max_pending {
+            if let Some(oldest) = pending.keys().min().copied() {
+                pending.remove(&oldest);
+            }
+        }
+        pending.insert(
+            target.request_id,
+            PendingAcpPayload {
+                model: target.model.to_owned(),
+                effort: target.effort.map(str::to_owned),
+                system_prompt: target.system_prompt.to_owned(),
+                messages: serialized_messages,
+                message_ids: precomputed_message_ids,
+                tools: parsed_tools,
+                tools_key,
+                ephemeral: target.ephemeral || target.default_ephemeral,
+            },
+        );
+    }
+    prepared
+}
+
+pub(super) fn build_acp_http_request(
+    url: &str,
+    model: &str,
+    reasoning_effort: Option<&str>,
+    system_prompt: &str,
+    messages: &[ProviderMessage],
+    tools: &[Value],
+) -> HttpRequest {
+    let body = json!({
+        "model": model,
+        "reasoning_effort": reasoning_effort,
+        "system": system_prompt,
+        "messages": serialize_acp_messages(messages),
+        "tools": tools,
+    });
+    HttpRequest {
+        url: url.into(),
+        headers: Vec::new(),
+        body: body.to_string(),
+    }
+}
+
+pub(super) fn parse_acp_payload<T>(
+    body: &[u8],
+    default_model: &str,
+    label: &str,
+    parse_tools: impl FnOnce(&[Value]) -> Vec<T>,
+    fingerprint_tools: impl FnOnce(&[T]) -> String,
+) -> Result<PendingAcpPayload<T>, ProviderError> {
+    let body: Value = serde_json::from_slice(body)
+        .map_err(|_| ProviderError::invalid(format!("{label} ACP request body is invalid JSON")))?;
+    let text = |field: &str| body.get(field).and_then(Value::as_str);
+    let list = |field: &str| body.get(field).and_then(Value::as_array);
+    let parsed_tools = list("tools").map_or_else(Vec::new, |tools| parse_tools(tools));
+    let tools_key = fingerprint_tools(&parsed_tools);
+    Ok(PendingAcpPayload {
+        model: text("model").unwrap_or(default_model).to_owned(),
+        effort: text("reasoning_effort").map(str::to_owned),
+        system_prompt: text("system").unwrap_or("").to_owned(),
+        messages: list("messages")
+            .map(|items| items.iter().cloned().map(Arc::new).collect())
+            .unwrap_or_default(),
+        message_ids: Vec::new(),
+        tools: Arc::new(parsed_tools),
+        tools_key,
+        ephemeral: false,
+    })
+}
+
+pub(super) fn take_pending_or_parse<T: Clone>(
+    pending: &Mutex<HashMap<u64, PendingAcpPayload<T>>>,
+    request: &PreparedProviderRequest,
+    default_model: &str,
+    label: &str,
+    parse_tools: impl FnOnce(&[Value]) -> Vec<T>,
+    fingerprint_tools: impl FnOnce(&[T]) -> String,
+) -> Result<PendingAcpPayload<T>, ProviderError> {
+    let found = request
+        .connect_request_id
+        .and_then(|id| pending.lock().ok()?.get(&id).cloned());
+    match found {
+        Some(payload) => Ok(payload),
+        None => parse_acp_payload(&request.body, default_model, label, parse_tools, fingerprint_tools),
+    }
+}
+
+pub(super) fn finish_pending_request<T>(
+    pending: &Mutex<HashMap<u64, PendingAcpPayload<T>>>,
+    request_id: Option<u64>,
+    result: &Result<bool, ProviderError>,
+) {
+    if !keep_pending_for_retry(result) {
+        if let Some(id) = request_id {
+            if let Ok(mut map) = pending.lock() {
+                map.remove(&id);
+            }
+        }
+    }
+}
+
+/// Prepared requests kept until streamed; one that never streams (a response
+/// cache hit) is evicted by later ones.
+pub(super) const MAX_PENDING_REQUESTS: usize = 8;
+
+/// Backend-specific hooks for [`AcpAdapter`], shared between `agy acp` and
+/// `qodercli --acp` (same shape as `HostedChatFlavor`).
+pub trait AcpFlavor: 'static {
+    type Auth: Clone + Send + Sync + 'static;
+    type Tool: Clone + Send + Sync + 'static;
+
+    const KIND: ProviderKind;
+    const BASE_URL: &'static str;
+    const WIRE_PREFIX: &'static str;
+    const LABEL: &'static str;
+    const ACCEPTS_TOOL_RESULT_IMAGES: bool;
+
+    fn next_request_id() -> u64;
+    fn new_session(auth: &Self::Auth) -> SessionLease;
+    fn global_tools_cache(
+    ) -> &'static OnceLock<Mutex<HashMap<u64, GlobalAcpToolsEntry<Self::Tool>>>>;
+    fn parse_tools(tools: &[Value]) -> Vec<Self::Tool>;
+    fn fingerprint_tools(tools: &[Self::Tool]) -> String;
+    fn fast_compaction_model(model: &str) -> Option<(&'static str, u64)>;
+
+    /// Override to skip adaptive effort lowering on models whose KV-cache breaks
+    /// when thought level changes mid-session.
+    fn skips_adaptive_effort(_model: &str) -> bool {
+        false
+    }
+
+    fn run_step<'a>(
+        client: &'a Client,
+        auth: &'a Self::Auth,
+        session: &'a SessionLease,
+        payload: PendingAcpPayload<Self::Tool>,
+        events_tx: mpsc::UnboundedSender<ProviderEvent>,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, ProviderError>> + Send + 'a>>;
+}
+
+/// Shared `ProviderAdapter` implementation for ACP subprocess providers.
+pub struct AcpAdapter<F: AcpFlavor> {
+    pub(super) config: ProviderConfig,
+    pub(super) auth: F::Auth,
+    pub(super) session: SessionLease,
+    pub(super) default_ephemeral: bool,
+    /// Prepared payloads keyed by `connect_request_id`, so the turn and a
+    /// compaction prepared side by side never take each other's.
+    pub(super) pending: Mutex<HashMap<u64, PendingAcpPayload<F::Tool>>>,
+    tools_cache: Mutex<Option<(u64, String, Arc<Vec<F::Tool>>)>>,
+    wire_prefix_cache: Mutex<Vec<Arc<CachedAcpMessage>>>,
+}
+
+impl<F: AcpFlavor> AcpAdapter<F> {
+    pub(super) fn from_parts(config: ProviderConfig, auth: F::Auth) -> Self {
+        let session = F::new_session(&auth);
+        Self {
+            config,
+            auth,
+            session,
+            default_ephemeral: false,
+            pending: Mutex::new(HashMap::new()),
+            tools_cache: Mutex::new(None),
+            wire_prefix_cache: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Marks requests on this adapter as ephemeral (throwaway ACP session,
+    /// never stealing a warm spare conversation).
+    pub fn with_ephemeral(mut self, ephemeral: bool) -> Self {
+        self.default_ephemeral = ephemeral;
+        self
+    }
+
+    /// Binds this adapter to a persistent Slim session ID: later adapters of
+    /// the same session continue its live ACP session.
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session.bind_shared(session_id.into());
+        self
+    }
+
+    pub fn session_key(&self) -> &str {
+        &self.session.session_key
+    }
+
+    pub fn with_response_cache_scope_id(mut self, scope_id: u64) -> Self {
+        self.config = self.config.with_response_cache_scope_id(scope_id);
+        self
+    }
+
+    pub(super) fn system_prompt(&self) -> &str {
+        self.config
+            .system_prompt_override
+            .as_deref()
+            .unwrap_or(super::NATIVE_SYSTEM_PROMPT)
+    }
+
+    fn prepare(
+        &self,
+        messages: &[ProviderMessage],
+        tools: &[Value],
+        system_prompt: &str,
+        ephemeral: bool,
+    ) -> PreparedProviderRequest {
+        self.prepare_with_effort(
+            messages,
+            tools,
+            system_prompt,
+            ephemeral,
+            self.config.reasoning_effort.as_deref(),
+        )
+    }
+
+    fn prepare_with_effort(
+        &self,
+        messages: &[ProviderMessage],
+        tools: &[Value],
+        system_prompt: &str,
+        ephemeral: bool,
+        effort: Option<&str>,
+    ) -> PreparedProviderRequest {
+        let tools_with_key = self.cached_tools_with_key(tools);
+        let request_id = F::next_request_id();
+        prepare_acp_request(
+            self,
+            AcpPrepareTarget {
+                base_url: F::BASE_URL,
+                wire_prefix: F::WIRE_PREFIX,
+                request_id,
+                model: &self.config.model,
+                effort,
+                system_prompt,
+                ephemeral,
+                default_ephemeral: self.default_ephemeral,
+                max_pending: MAX_PENDING_REQUESTS,
+                pending: &self.pending,
+                wire_prefix_cache: &self.wire_prefix_cache,
+            },
+            messages,
+            tools,
+            tools_with_key,
+        )
+    }
+
+    fn cached_tools_with_key(&self, tools: &[Value]) -> (String, Arc<Vec<F::Tool>>) {
+        cached_acp_tools_with_key(
+            &self.tools_cache,
+            F::global_tools_cache(),
+            tools,
+            F::parse_tools,
+            F::fingerprint_tools,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_tools(&self, tools: &[Value]) -> Arc<Vec<F::Tool>> {
+        self.cached_tools_with_key(tools).1
+    }
+}
+
+impl<F: AcpFlavor> ProviderAdapter for AcpAdapter<F> {
+    fn kind(&self) -> ProviderKind {
+        F::KIND
+    }
+
+    fn wire_kind(&self) -> ProviderKind {
+        ProviderKind::OpenAiCompatible
+    }
+
+    fn stream_wire(&self) -> StreamWire {
+        StreamWire::Acp
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            reports_cache_read_tokens: true,
+            reports_cache_write_tokens: true,
+            ..ProviderCapabilities::default()
+        }
+    }
+
+    fn accepts_tool_result_images(&self) -> bool {
+        F::ACCEPTS_TOOL_RESULT_IMAGES
+    }
+
+    fn model(&self) -> &str {
+        &self.config.model
+    }
+
+    fn system_prompt_for_budget(&self) -> Option<&str> {
+        Some(self.system_prompt())
+    }
+
+    fn request_envelope_upper_bound_chars(&self) -> Option<u64> {
+        Some(2_048)
+    }
+
+    fn compaction_low_effort(&self) -> Option<&'static str> {
+        Some("low")
+    }
+
+    fn with_model_override(
+        &self,
+        request: PreparedProviderRequest,
+        model: &str,
+    ) -> PreparedProviderRequest {
+        apply_model_override(&self.pending, request, &self.config.model, model)
+    }
+
+    fn with_adaptive_reasoning_effort(
+        &self,
+        request: PreparedProviderRequest,
+        effort: &str,
+    ) -> PreparedProviderRequest {
+        if F::skips_adaptive_effort(&self.config.model) {
+            return request;
+        }
+        apply_adaptive_reasoning_effort(&self.pending, request, effort)
+    }
+
+    fn fork_conversation(&self) -> Option<Self> {
+        Some(Self::from_parts(self.config.clone(), self.auth.clone()))
+    }
+
+    fn fast_compaction_model(&self) -> Option<(&'static str, u64)> {
+        F::fast_compaction_model(&self.config.model)
+    }
+
+    fn parse_event(&self, _value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
+        Ok(Vec::new())
+    }
+
+    fn build_request(&self, prompt: &str) -> HttpRequest {
+        self.build_messages_request_with_tools(&[ProviderMessage::user(prompt)], &[])
+    }
+
+    fn build_messages_request(&self, messages: &[ProviderMessage]) -> HttpRequest {
+        self.build_messages_request_with_tools(messages, &[])
+    }
+
+    fn prepare_messages_request_with_tools_checked(
+        &self,
+        messages: &[ProviderMessage],
+        tools: &[Value],
+    ) -> Result<PreparedProviderRequest, ProviderError> {
+        super::normalize_messages(messages)?;
+        Ok(self.prepare(messages, tools, self.system_prompt(), false))
+    }
+
+    fn prepare_compaction_request_checked(
+        &self,
+        messages: &[ProviderMessage],
+    ) -> Result<PreparedProviderRequest, ProviderError> {
+        super::normalize_messages(messages)?;
+        Ok(self.prepare_with_effort(
+            messages,
+            &[],
+            crate::context::SUMMARIZATION_SYSTEM_PROMPT,
+            true,
+            Some("low"),
+        ))
+    }
+
+    fn build_messages_request_with_tools(
+        &self,
+        messages: &[ProviderMessage],
+        tools: &[Value],
+    ) -> HttpRequest {
+        build_acp_http_request(
+            F::BASE_URL,
+            &self.config.model,
+            self.config.reasoning_effort.as_deref(),
+            self.system_prompt(),
+            messages,
+            tools,
+        )
+    }
+
+    fn stream_acp<'a>(
+        &'a self,
+        client: &'a Client,
+        request: PreparedProviderRequest,
+        events_tx: mpsc::UnboundedSender<ProviderEvent>,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, ProviderError>> + Send + 'a>> {
+        Box::pin(async move {
+            let payload = take_pending_or_parse(
+                &self.pending,
+                &request,
+                &self.config.model,
+                F::LABEL,
+                F::parse_tools,
+                F::fingerprint_tools,
+            )?;
+            let result = F::run_step(client, &self.auth, &self.session, payload, events_tx).await;
+            finish_pending_request(&self.pending, request.connect_request_id, &result);
+            result
+        })
     }
 }

@@ -10,11 +10,11 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 pub use binary::{probe_qoder_cli_status_cached, QoderCliStatus, QODER_LOCAL_CLI_SENTINEL};
 #[cfg(test)]
@@ -27,15 +27,10 @@ use crate::provider::antigravity::host::tools_fingerprint;
 use crate::provider::antigravity::mcp_bridge::McpToolDefinition;
 use crate::provider::antigravity::parse_antigravity_tool_definitions;
 
-use super::acp::{
-    acp_message_fingerprint, add_acp_component_bytes, build_cached_acp_message,
-    serialize_acp_messages, CachedAcpMessage, PendingAcpPayload, SessionLease,
-};
-use super::{
-    acp, tools_value_fingerprint, HttpRequest, PreparedProviderRequest, ProviderAdapter,
-    ProviderCapabilities, ProviderConfig, ProviderError, ProviderEvent, ProviderKind,
-    ProviderMessage, StreamWire,
-};
+use super::acp::{AcpAdapter, AcpFlavor, GlobalAcpToolsEntry, PendingAcpPayload, SessionLease};
+#[cfg(test)]
+use super::{ProviderAdapter, ProviderMessage};
+use super::{ProviderConfig, ProviderError, ProviderEvent, ProviderKind};
 
 pub const QODER_DEFAULT_BASE_URL: &str = "acp://qoder-cli";
 pub const QODER_DEFAULT_MODEL: &str = "auto";
@@ -220,285 +215,50 @@ pub fn is_qoder_model_id(id: &str) -> bool {
 
 static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
-const MAX_PENDING_REQUESTS: usize = 8;
 
-pub struct QoderCliAdapter {
-    config: ProviderConfig,
-    pat_token: Option<String>,
-    session: SessionLease,
-    default_ephemeral: bool,
-    pending: Mutex<HashMap<u64, PendingAcpPayload<McpToolDefinition>>>,
-    tools_cache: Mutex<Option<(u64, String, Arc<Vec<McpToolDefinition>>)>>,
-    wire_prefix_cache: Mutex<Vec<Arc<CachedAcpMessage>>>,
-}
+pub enum QoderFlavor {}
 
-impl QoderCliAdapter {
-    pub fn new(config: ProviderConfig, pat_token: Option<String>) -> Self {
-        let pat_token = pat_token
-            .map(|t| t.trim().to_owned())
-            .filter(|t| !t.is_empty() && t != QODER_LOCAL_CLI_SENTINEL);
+impl AcpFlavor for QoderFlavor {
+    type Auth = Option<String>;
+    type Tool = McpToolDefinition;
+
+    const KIND: ProviderKind = ProviderKind::QoderCli;
+    const BASE_URL: &'static str = QODER_DEFAULT_BASE_URL;
+    const WIRE_PREFIX: &'static str = "qoder";
+    const LABEL: &'static str = "Qoder";
+    const ACCEPTS_TOOL_RESULT_IMAGES: bool = false;
+
+    fn next_request_id() -> u64 {
+        NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn new_session(auth: &Self::Auth) -> SessionLease {
         let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-        let session = SessionLease::new(
-            host::account_key_for_pat(pat_token.as_deref()),
+        SessionLease::new(
+            host::account_key_for_pat(auth.as_deref()),
             format!("slim-qoder-{}-{seq}", std::process::id()),
             host::release_conversation,
-        );
-        Self {
-            config,
-            pat_token,
-            session,
-            default_ephemeral: false,
-            pending: Mutex::new(HashMap::new()),
-            tools_cache: Mutex::new(None),
-            wire_prefix_cache: Mutex::new(Vec::new()),
-        }
-    }
-
-    pub fn with_ephemeral(mut self, ephemeral: bool) -> Self {
-        self.default_ephemeral = ephemeral;
-        self
-    }
-
-    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
-        self.session.bind_shared(session_id.into());
-        self
-    }
-
-    pub fn with_response_cache_scope_id(mut self, scope_id: u64) -> Self {
-        self.config = self.config.with_response_cache_scope_id(scope_id);
-        self
-    }
-
-    fn system_prompt(&self) -> &str {
-        self.config
-            .system_prompt_override
-            .as_deref()
-            .unwrap_or(super::NATIVE_SYSTEM_PROMPT)
-    }
-
-    fn prepare(
-        &self,
-        messages: &[ProviderMessage],
-        tools: &[Value],
-        system_prompt: &str,
-        ephemeral: bool,
-    ) -> PreparedProviderRequest {
-        self.prepare_with_effort(
-            messages,
-            tools,
-            system_prompt,
-            ephemeral,
-            self.config.reasoning_effort.as_deref(),
         )
     }
 
-    fn prepare_with_effort(
-        &self,
-        messages: &[ProviderMessage],
-        tools: &[Value],
-        system_prompt: &str,
-        ephemeral: bool,
-        effort: Option<&str>,
-    ) -> PreparedProviderRequest {
-        let mut components = super::ProviderRequestComponents {
-            system_bytes: system_prompt.len() as u64,
-            tool_schema_bytes: 0,
-            history_bytes: 0,
-            tool_result_bytes: 0,
-        };
-        let mut serialized_chars =
-            crate::context::estimate_system_and_tools_chars(system_prompt, tools);
-        let mut input_item_hashes = Vec::with_capacity(messages.len());
-        let (serialized_messages, precomputed_message_ids) = if ephemeral {
-            let mut out = Vec::with_capacity(messages.len());
-            let mut ids = Vec::with_capacity(messages.len());
-            for m in messages {
-                serialized_chars = serialized_chars
-                    .saturating_add(crate::context::estimate_message_request_chars(m));
-                let cached = build_cached_acp_message(m, acp_message_fingerprint(m));
-                input_item_hashes.push(cached.fp);
-                add_acp_component_bytes(&mut components, cached.bucket, cached.estimated_bytes);
-                ids.push(cached.msg_id);
-                out.push(cached.value);
-            }
-            (out, ids)
-        } else {
-            let fps: Vec<u64> = messages.iter().map(acp_message_fingerprint).collect();
-            let snapshot = super::sync_prefix_cache(
-                &self.wire_prefix_cache,
-                &fps,
-                |entry| entry.fp,
-                |idx, fp| build_cached_acp_message(&messages[idx], fp),
-            );
-            let mut out = Vec::with_capacity(snapshot.len());
-            let mut ids = Vec::with_capacity(snapshot.len());
-            for (m, entry) in messages.iter().zip(snapshot.iter()) {
-                serialized_chars = serialized_chars
-                    .saturating_add(crate::context::estimate_message_request_chars(m));
-                input_item_hashes.push(entry.fp);
-                add_acp_component_bytes(&mut components, entry.bucket, entry.estimated_bytes);
-                ids.push(entry.msg_id);
-                out.push(Arc::clone(&entry.value));
-            }
-            (out, ids)
-        };
-        let (tools_key, parsed_tools) = self.cached_tools_with_key(tools);
-        let stable_prefixes = super::ProviderRequestFingerprints {
-            system: super::fnv1a64(system_prompt.as_bytes()),
-            tools: if tools_key.is_empty() {
-                0
-            } else {
-                super::fnv1a64(tools_key.as_bytes())
-            },
-        };
-        let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-        let prepared = PreparedProviderRequest::from_parts_precomputed(
-            QODER_DEFAULT_BASE_URL.into(),
-            Vec::new(),
-            unique_wire_body(request_id),
-            components,
-            stable_prefixes,
-            input_item_hashes,
-            serialized_chars,
-            None,
-            effort.is_some(),
-            None,
-            self,
-        )
-        .with_reasoning_effort(effort.map(str::to_owned))
-        .with_connect_request_id(request_id);
-
-        if let Ok(mut pending) = self.pending.lock() {
-            if pending.len() >= MAX_PENDING_REQUESTS {
-                if let Some(oldest) = pending.keys().min().copied() {
-                    pending.remove(&oldest);
-                }
-            }
-            pending.insert(
-                request_id,
-                PendingAcpPayload {
-                    model: self.config.model.clone(),
-                    effort: effort.map(str::to_owned),
-                    system_prompt: system_prompt.to_owned(),
-                    messages: serialized_messages,
-                    message_ids: precomputed_message_ids,
-                    tools: parsed_tools,
-                    tools_key,
-                    ephemeral: ephemeral || self.default_ephemeral,
-                },
-            );
-        }
-        prepared
+    fn global_tools_cache(
+    ) -> &'static OnceLock<Mutex<HashMap<u64, GlobalAcpToolsEntry<Self::Tool>>>> {
+        static GLOBAL_TOOLS_CACHE: OnceLock<
+            Mutex<HashMap<u64, GlobalAcpToolsEntry<McpToolDefinition>>>,
+        > = OnceLock::new();
+        &GLOBAL_TOOLS_CACHE
     }
 
-    fn cached_tools_with_key(&self, tools: &[Value]) -> (String, Arc<Vec<McpToolDefinition>>) {
-        type GlobalToolsEntry = (usize, String, Arc<Vec<McpToolDefinition>>);
-        static GLOBAL_TOOLS_CACHE: OnceLock<Mutex<HashMap<u64, GlobalToolsEntry>>> =
-            OnceLock::new();
-        let fp = tools_value_fingerprint(tools);
-        if let Ok(guard) = self.tools_cache.lock() {
-            if let Some((cached_fp, cached_key, cached)) = guard.as_ref() {
-                if *cached_fp == fp && cached.len() == tools.len() {
-                    return (cached_key.clone(), Arc::clone(cached));
-                }
-            }
-        }
-        {
-            let global = GLOBAL_TOOLS_CACHE
-                .get_or_init(|| Mutex::new(HashMap::new()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some((len, cached_key, cached)) = global.get(&fp) {
-                if *len == tools.len() {
-                    if let Ok(mut local) = self.tools_cache.lock() {
-                        *local = Some((fp, cached_key.clone(), Arc::clone(cached)));
-                    }
-                    return (cached_key.clone(), Arc::clone(cached));
-                }
-            }
-        }
-        let parsed = Arc::new(parse_antigravity_tool_definitions(tools));
-        let key = tools_fingerprint(&parsed);
-        {
-            let mut global = GLOBAL_TOOLS_CACHE
-                .get_or_init(|| Mutex::new(HashMap::new()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if global.len() >= 16 {
-                global.clear();
-            }
-            global.insert(fp, (tools.len(), key.clone(), Arc::clone(&parsed)));
-        }
-        if let Ok(mut guard) = self.tools_cache.lock() {
-            *guard = Some((fp, key.clone(), Arc::clone(&parsed)));
-        }
-        (key, parsed)
-    }
-}
-
-impl ProviderAdapter for QoderCliAdapter {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::QoderCli
+    fn parse_tools(tools: &[Value]) -> Vec<Self::Tool> {
+        parse_antigravity_tool_definitions(tools)
     }
 
-    fn wire_kind(&self) -> ProviderKind {
-        ProviderKind::OpenAiCompatible
+    fn fingerprint_tools(tools: &[Self::Tool]) -> String {
+        tools_fingerprint(tools)
     }
 
-    fn stream_wire(&self) -> StreamWire {
-        StreamWire::Acp
-    }
-
-    fn capabilities(&self) -> ProviderCapabilities {
-        ProviderCapabilities {
-            reports_cache_read_tokens: true,
-            reports_cache_write_tokens: true,
-            ..ProviderCapabilities::default()
-        }
-    }
-
-    fn accepts_tool_result_images(&self) -> bool {
-        false
-    }
-
-    fn model(&self) -> &str {
-        &self.config.model
-    }
-
-    fn system_prompt_for_budget(&self) -> Option<&str> {
-        Some(self.system_prompt())
-    }
-
-    fn request_envelope_upper_bound_chars(&self) -> Option<u64> {
-        Some(2_048)
-    }
-
-    fn compaction_low_effort(&self) -> Option<&'static str> {
-        Some("low")
-    }
-
-    fn with_model_override(
-        &self,
-        request: PreparedProviderRequest,
-        model: &str,
-    ) -> PreparedProviderRequest {
-        acp::apply_model_override(&self.pending, request, &self.config.model, model)
-    }
-
-    fn with_adaptive_reasoning_effort(
-        &self,
-        request: PreparedProviderRequest,
-        effort: &str,
-    ) -> PreparedProviderRequest {
-        acp::apply_adaptive_reasoning_effort(&self.pending, request, effort)
-    }
-
-    fn fork_conversation(&self) -> Option<Self> {
-        Some(Self::new(self.config.clone(), self.pat_token.clone()))
-    }
-
-    fn fast_compaction_model(&self) -> Option<(&'static str, u64)> {
-        let lower = self.config.model.to_ascii_lowercase();
+    fn fast_compaction_model(model: &str) -> Option<(&'static str, u64)> {
+        let lower = model.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
             "fast" | "efficient" | "qfmodel" | "gfmodel" | "dfmodel" | "mmodel"
@@ -509,74 +269,14 @@ impl ProviderAdapter for QoderCliAdapter {
         Some(("fast", 200_000))
     }
 
-    fn parse_event(&self, _value: &Value) -> Result<Vec<ProviderEvent>, ProviderError> {
-        Ok(Vec::new())
-    }
-
-    fn build_request(&self, prompt: &str) -> HttpRequest {
-        self.build_messages_request_with_tools(&[ProviderMessage::user(prompt)], &[])
-    }
-
-    fn build_messages_request(&self, messages: &[ProviderMessage]) -> HttpRequest {
-        self.build_messages_request_with_tools(messages, &[])
-    }
-
-    fn prepare_messages_request_with_tools_checked(
-        &self,
-        messages: &[ProviderMessage],
-        tools: &[Value],
-    ) -> Result<PreparedProviderRequest, ProviderError> {
-        super::normalize_messages(messages)?;
-        Ok(self.prepare(messages, tools, self.system_prompt(), false))
-    }
-
-    fn prepare_compaction_request_checked(
-        &self,
-        messages: &[ProviderMessage],
-    ) -> Result<PreparedProviderRequest, ProviderError> {
-        super::normalize_messages(messages)?;
-        Ok(self.prepare_with_effort(
-            messages,
-            &[],
-            crate::context::SUMMARIZATION_SYSTEM_PROMPT,
-            true,
-            Some("low"),
-        ))
-    }
-
-    fn build_messages_request_with_tools(
-        &self,
-        messages: &[ProviderMessage],
-        tools: &[Value],
-    ) -> HttpRequest {
-        let body = json!({
-            "model": self.config.model,
-            "reasoning_effort": self.config.reasoning_effort,
-            "system": self.system_prompt(),
-            "messages": serialize_acp_messages(messages),
-            "tools": tools,
-        });
-        HttpRequest {
-            url: QODER_DEFAULT_BASE_URL.into(),
-            headers: Vec::new(),
-            body: body.to_string(),
-        }
-    }
-
-    fn stream_acp<'a>(
-        &'a self,
+    fn run_step<'a>(
         _client: &'a Client,
-        request: PreparedProviderRequest,
+        auth: &'a Self::Auth,
+        session: &'a SessionLease,
+        payload: PendingAcpPayload<Self::Tool>,
         events_tx: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
     ) -> Pin<Box<dyn Future<Output = Result<bool, ProviderError>> + Send + 'a>> {
         Box::pin(async move {
-            let pending = request
-                .connect_request_id
-                .and_then(|id| self.pending.lock().ok()?.get(&id).cloned());
-            let payload = match pending {
-                Some(payload) => payload,
-                None => parse_qoder_acp_body(&request.body, &self.config.model)?,
-            };
             let step = host::QoderStepInput {
                 model: payload.model,
                 effort: payload.effort,
@@ -585,57 +285,31 @@ impl ProviderAdapter for QoderCliAdapter {
                 precomputed_message_ids: payload.message_ids,
                 tools: payload.tools,
                 tools_key: payload.tools_key,
-                pat_token: self.pat_token.clone(),
-                session_key: self.session.session_key.clone(),
+                pat_token: auth.clone(),
+                session_key: session.session_key.clone(),
                 ephemeral: payload.ephemeral,
             };
-            let result = host::run_qoder_acp_step(step, events_tx).await;
-            let keep_for_retry = acp::keep_pending_for_retry(&result);
-            if !keep_for_retry {
-                if let Some(id) = request.connect_request_id {
-                    if let Ok(mut map) = self.pending.lock() {
-                        map.remove(&id);
-                    }
-                }
-            }
-            result
+            host::run_qoder_acp_step(step, events_tx).await
         })
     }
 }
 
-fn unique_wire_body(request_id: u64) -> Vec<u8> {
-    acp::unique_wire_body("qoder", request_id)
-}
+pub type QoderCliAdapter = AcpAdapter<QoderFlavor>;
 
-fn parse_qoder_acp_body(
-    body: &[u8],
-    default_model: &str,
-) -> Result<PendingAcpPayload<McpToolDefinition>, ProviderError> {
-    let body: Value = serde_json::from_slice(body)
-        .map_err(|_| ProviderError::invalid("Qoder ACP request body is invalid JSON"))?;
-    let text = |field: &str| body.get(field).and_then(Value::as_str);
-    let list = |field: &str| body.get(field).and_then(Value::as_array);
-    let parsed_tools =
-        list("tools").map_or_else(Vec::new, |tools| parse_antigravity_tool_definitions(tools));
-    let tools_key = tools_fingerprint(&parsed_tools);
-    Ok(PendingAcpPayload {
-        model: text("model").unwrap_or(default_model).to_owned(),
-        effort: text("reasoning_effort").map(str::to_owned),
-        system_prompt: text("system").unwrap_or("").to_owned(),
-        messages: list("messages")
-            .map(|items| items.iter().cloned().map(Arc::new).collect())
-            .unwrap_or_default(),
-        message_ids: Vec::new(),
-        tools: Arc::new(parsed_tools),
-        tools_key,
-        ephemeral: false,
-    })
+impl QoderCliAdapter {
+    pub fn new(config: ProviderConfig, pat_token: Option<String>) -> Self {
+        let pat_token = pat_token
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty() && t != QODER_LOCAL_CLI_SENTINEL);
+        Self::from_parts(config, pat_token)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::provider::HttpProviderClient;
+    use serde_json::json;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -863,10 +537,9 @@ for line in sys.stdin:
         while let Ok(ev) = rx2.try_recv() {
             match ev {
                 ProviderEvent::TextDelta(t) => text.push_str(&t),
-                ProviderEvent::Usage {
-                    input_tokens,
-                    output_tokens,
-                } => usage = Some((input_tokens, output_tokens)),
+                ProviderEvent::CumulativeUsage { usage: u } => {
+                    usage = Some((u.total_input_tokens(), u.output_tokens));
+                }
                 _ => {}
             }
         }

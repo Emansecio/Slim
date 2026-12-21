@@ -6,8 +6,8 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -24,17 +24,7 @@ fn lock_std<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn next_call_id(id: &Value) -> String {
-    static GLOBAL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
-    static PROCESS_NONCE: OnceLock<u64> = OnceLock::new();
-    let nonce = *PROCESS_NONCE.get_or_init(|| {
-        let pid = u64::from(std::process::id());
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0u64, |d| d.as_nanos() as u64);
-        (pid << 32) ^ nanos
-    });
-    let seq = GLOBAL_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("agy_call_{nonce:x}_{seq}_{}", id_fragment(id))
+    crate::provider::acp::next_acp_call_id("agy_call", Some(&id_fragment(id)))
 }
 
 #[derive(Clone, Debug)]

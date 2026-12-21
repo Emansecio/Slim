@@ -24,17 +24,7 @@ const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const HTTP_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn next_qoder_call_id() -> String {
-    static GLOBAL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
-    static PROCESS_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let nonce = *PROCESS_NONCE.get_or_init(|| {
-        let pid = u64::from(std::process::id());
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0u64, |d| d.as_nanos() as u64);
-        (pid << 32) ^ nanos
-    });
-    let seq = GLOBAL_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("qoder_call_{nonce:x}_{seq}")
+    crate::provider::acp::next_acp_call_id("qoder_call", None)
 }
 
 pub struct QoderMcpBridge {
@@ -101,7 +91,6 @@ impl QoderMcpBridge {
             ],
         })
     }
-
 
     pub async fn close_calls(&self) {
         self.calls_tx.lock().await.take();
@@ -196,33 +185,13 @@ async fn handle_http_connection(bridge: Arc<QoderMcpBridge>, mut stream: TcpStre
 
         let keep_alive = !parsed.close_requested;
         if parsed.path != "/mcp" {
-            if write_http_response(
-                &mut stream,
-                "404 Not Found",
-                b"not found",
-                "text/plain",
-                keep_alive,
-            )
-            .await
-            .is_err()
-                || !keep_alive
-            {
+            if !send_response(&mut stream, "404 Not Found", b"not found", "text/plain", keep_alive).await {
                 return;
             }
             continue;
         }
         if parsed.method != "POST" {
-            if write_http_response(
-                &mut stream,
-                "405 Method Not Allowed",
-                b"",
-                "text/plain",
-                keep_alive,
-            )
-            .await
-            .is_err()
-                || !keep_alive
-            {
+            if !send_response(&mut stream, "405 Method Not Allowed", b"", "text/plain", keep_alive).await {
                 return;
             }
             continue;
@@ -258,7 +227,7 @@ async fn handle_http_connection(bridge: Arc<QoderMcpBridge>, mut stream: TcpStre
                 "error": { "code": -32700, "message": "Invalid JSON-RPC payload" },
             })
             .to_string();
-            if write_http_response(
+            if !send_response(
                 &mut stream,
                 "400 Bad Request",
                 body.as_bytes(),
@@ -266,8 +235,6 @@ async fn handle_http_connection(bridge: Arc<QoderMcpBridge>, mut stream: TcpStre
                 keep_alive,
             )
             .await
-            .is_err()
-                || !keep_alive
             {
                 return;
             }
@@ -277,7 +244,7 @@ async fn handle_http_connection(bridge: Arc<QoderMcpBridge>, mut stream: TcpStre
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let id = req.get("id").cloned();
         if id.is_none() || method == "notifications/initialized" {
-            if write_http_response(
+            if !send_response(
                 &mut stream,
                 "202 Accepted",
                 b"",
@@ -285,8 +252,6 @@ async fn handle_http_connection(bridge: Arc<QoderMcpBridge>, mut stream: TcpStre
                 keep_alive,
             )
             .await
-            .is_err()
-                || !keep_alive
             {
                 return;
             }
@@ -316,7 +281,7 @@ async fn handle_http_connection(bridge: Arc<QoderMcpBridge>, mut stream: TcpStre
                 let body = format!(
                     r#"{{"jsonrpc":"2.0","id":{id_json},"result":{{"tools":{listed_json}}}}}"#
                 );
-                if write_http_response(
+                if !send_response(
                     &mut stream,
                     "200 OK",
                     body.as_bytes(),
@@ -324,8 +289,6 @@ async fn handle_http_connection(bridge: Arc<QoderMcpBridge>, mut stream: TcpStre
                     keep_alive,
                 )
                 .await
-                .is_err()
-                    || !keep_alive
                 {
                     return;
                 }
@@ -403,7 +366,7 @@ async fn handle_http_connection(bridge: Arc<QoderMcpBridge>, mut stream: TcpStre
         };
 
         let body = reply.to_string();
-        if write_http_response(
+        if !send_response(
             &mut stream,
             "200 OK",
             body.as_bytes(),
@@ -411,12 +374,23 @@ async fn handle_http_connection(bridge: Arc<QoderMcpBridge>, mut stream: TcpStre
             keep_alive,
         )
         .await
-        .is_err()
-            || !keep_alive
         {
             return;
         }
     }
+}
+
+async fn send_response(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &[u8],
+    content_type: &str,
+    keep_alive: bool,
+) -> bool {
+    write_http_response(stream, status, body, content_type, keep_alive)
+        .await
+        .is_ok()
+        && keep_alive
 }
 
 fn format_tool_output(out: &McpToolOutput) -> Value {
