@@ -94,8 +94,6 @@ fn devin_os() -> &'static str {
     }
 }
 
-// ---------- minimal protobuf codec (only what the Cascade surface needs) ----
-
 const WIRE_VARINT: u8 = 0;
 const WIRE_64BIT: u8 = 1;
 const WIRE_LENGTH: u8 = 2;
@@ -285,8 +283,6 @@ impl ProtoField<'_> {
     }
 }
 
-// ---------- Cascade message encoders ----------
-
 /// `Metadata` for released-CLI calls (GetUserJwt, AssignModel, GetChatMessage).
 fn encode_cli_metadata(api_key: &str, user_jwt: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(160);
@@ -315,7 +311,6 @@ fn encode_discovery_metadata(api_key: &str) -> Vec<u8> {
     proto_packed_varints(&mut out, 30, &DEVIN_SUPPORTED_MODEL_DISPLAYS);
     out
 }
-
 
 /// Message ids are `cascadeId\0index\0role` hashed, like the native client:
 /// ids stay stable across content edits/history rebuilds.
@@ -1346,8 +1341,6 @@ fn compactable_history_bytes(messages: &[ProviderMessage], prompts: &[ChatPrompt
         .sum()
 }
 
-// ---------- catalog ----------
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DevinModel {
     pub id: &'static str,
@@ -1859,8 +1852,6 @@ pub async fn fetch_devin_model_configs(
     Ok(entries)
 }
 
-// ---------- response decoding ----------
-
 #[derive(Default)]
 struct ChatDelta {
     delta_text: String,
@@ -1987,8 +1978,6 @@ fn decode_unary<T>(
     None
 }
 
-// ---------- stream state ----------
-
 #[derive(Default)]
 struct DevinStreamState {
     reasoning_open: bool,
@@ -2013,8 +2002,6 @@ struct DevinStreamState {
     signature: String,
     saw_output: bool,
 }
-
-// ---------- adapter ----------
 
 pub struct DevinAdapter {
     endpoint: String,
@@ -4431,54 +4418,12 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        // base64url({"exp": now + 600})
-        let header = "eyJhbGciOiJub25lIn0";
-        let payload_json = serde_json::json!({ "exp": now + 600 }).to_string();
-        let encoded_payload = {
-            const TABLE: &[u8; 64] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-            let bytes = payload_json.as_bytes();
-            let mut out = String::new();
-            for chunk in bytes.chunks(3) {
-                let b0 = chunk[0] as usize;
-                let b1 = *chunk.get(1).unwrap_or(&0) as usize;
-                let b2 = *chunk.get(2).unwrap_or(&0) as usize;
-                out.push(TABLE[(b0 >> 2) & 0x3f] as char);
-                out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
-                if chunk.len() > 1 {
-                    out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
-                }
-                if chunk.len() > 2 {
-                    out.push(TABLE[b2 & 0x3f] as char);
-                }
-            }
-            out
-        };
-        let jwt = format!("{header}.{encoded_payload}.sig");
+        let jwt = test_jwt(serde_json::json!({ "exp": now + 600 }));
         let ttl = jwt_cache_ttl(&jwt);
         assert!(ttl >= Duration::from_secs(500) && ttl <= Duration::from_secs(545));
 
         // Near-expiry token (<= 60s) must not be cached.
-        let near = {
-            let s = serde_json::json!({ "exp": now + 30 }).to_string();
-            let mut out = String::new();
-            const TABLE: &[u8; 64] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-            for chunk in s.as_bytes().chunks(3) {
-                let b0 = chunk[0] as usize;
-                let b1 = *chunk.get(1).unwrap_or(&0) as usize;
-                let b2 = *chunk.get(2).unwrap_or(&0) as usize;
-                out.push(TABLE[(b0 >> 2) & 0x3f] as char);
-                out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
-                if chunk.len() > 1 {
-                    out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
-                }
-                if chunk.len() > 2 {
-                    out.push(TABLE[b2 & 0x3f] as char);
-                }
-            }
-            format!("{header}.{out}.sig")
-        };
+        let near = test_jwt(serde_json::json!({ "exp": now + 30 }));
         assert_eq!(jwt_cache_ttl(&near), Duration::ZERO);
     }
 

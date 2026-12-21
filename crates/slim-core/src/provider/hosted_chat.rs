@@ -140,9 +140,7 @@ impl<F: HostedChatFlavor> ProviderAdapter for HostedChatAdapter<F> {
     super::wire::delegate_wire_adapter!(inner);
 
     fn compaction_low_effort(&self) -> Option<&'static str> {
-        super::gateway_reasoning_levels(F::KIND, &self.model_id)
-            .contains(&"low")
-            .then_some("low")
+        super::gateway_compaction_low_effort(F::KIND, &self.model_id)
     }
 
     fn with_adaptive_reasoning_effort(
@@ -154,11 +152,7 @@ impl<F: HostedChatFlavor> ProviderAdapter for HostedChatAdapter<F> {
         if claude && F::SKIPS_ADAPTIVE_FOR_CLAUDE {
             return request;
         }
-        if super::gateway_reasoning_levels(F::KIND, &self.model_id).contains(&effort) {
-            super::lower_request_reasoning_effort(self, request, effort)
-        } else {
-            request
-        }
+        super::lower_effort_if_gateway_supports(self, request, F::KIND, &self.model_id, effort)
     }
 
     fn fast_compaction_model(&self) -> Option<(&'static str, u64)> {

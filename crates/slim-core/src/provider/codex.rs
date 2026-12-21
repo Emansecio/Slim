@@ -4,13 +4,13 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::{
-    canonical_json_hash,
+    build_usage_breakdown, cached_tool_definitions_with,
     catalog_fetch::{validate_model_id, MAX_CATALOG_BYTES, MAX_CATALOG_ENTRIES, MAX_MODEL_ID_BYTES},
-    endpoint::protocol_url_with, endpoint_sensitive_values, harden_compaction_body,
-    materialize_native_prompt_cache_key, normalize_messages, sync_prefix_cache, Fnv1a64,
-    HttpRequest, PreparedProviderRequest, ProviderAdapter, ProviderAuth, ProviderCapabilities,
-    ProviderConfig, ProviderContentBlock, ProviderError, ProviderEvent, ProviderKind,
-    ProviderMessage, ProviderRequestFingerprints, ResponsesReasoning, UsageBreakdown,
+    endpoint::protocol_url_with, endpoint_sensitive_values, finalize_compaction_request,
+    materialize_native_prompt_cache_key, normalize_messages, reasoning_input_fingerprint,
+    sync_prefix_cache, HttpRequest, PreparedProviderRequest, ProviderAdapter, ProviderAuth,
+    ProviderCapabilities, ProviderConfig, ProviderContentBlock, ProviderError, ProviderEvent,
+    ProviderKind, ProviderMessage, ProviderRequestFingerprints, ResponsesReasoning,
 };
 
 struct CachedCodexInput {
@@ -23,25 +23,9 @@ fn codex_input_fingerprint(
     is_first: bool,
     message: &ProviderMessage,
 ) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    u8::from(is_first).hash(&mut h);
-    crate::provider::hash_message_identity(&mut h, message);
-    if message.role == "assistant" {
-        let mut count = 0u64;
-        for state in message
-            .responses_reasoning
-            .iter()
-            .filter(|state| state.binding.is_none() && state.belongs_to(adapter))
-        {
-            count += 1;
-            let mut jh = Fnv1a64::new();
-            canonical_json_hash(&state.item, &mut jh);
-            jh.finish().hash(&mut h);
-        }
-        count.hash(&mut h);
-    }
-    h.finish()
+    reasoning_input_fingerprint(Some(is_first), message, adapter, false, |state| {
+        state.binding.is_none()
+    })
 }
 
 pub struct OpenAiCodexAdapter {
@@ -307,30 +291,22 @@ impl OpenAiCodexAdapter {
             return Vec::new();
         }
         let fp = super::anthropic_tools_fingerprint(tools, false);
-        {
-            let guard = self.tools_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_fp, cached_defs)) = guard.as_ref() {
-                if *cached_fp == fp && cached_defs.len() == tools.len() {
-                    return cached_defs.clone();
-                }
-            }
-        }
-        let defs = tools
-            .iter()
-            .map(|tool| {
-                json!({
-                    "type": "function",
-                    "name": tool.get("name").cloned().unwrap_or(Value::Null),
-                    "description": tool.get("description").cloned().unwrap_or(Value::Null),
-                    "parameters": tool.get("input_schema").cloned().unwrap_or_else(|| json!({"type":"object"})),
-                    // Keep native optional arguments optional. Responses may
-                    // otherwise normalize them into required schema fields.
-                    "strict": false,
+        cached_tool_definitions_with(&self.tools_cache, tools, fp, || {
+            tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "type": "function",
+                        "name": tool.get("name").cloned().unwrap_or(Value::Null),
+                        "description": tool.get("description").cloned().unwrap_or(Value::Null),
+                        "parameters": tool.get("input_schema").cloned().unwrap_or_else(|| json!({"type":"object"})),
+                        // Keep native optional arguments optional. Responses may
+                        // otherwise normalize them into required schema fields.
+                        "strict": false,
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
-        *self.tools_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((fp, defs.clone()));
-        defs
+                .collect()
+        })
     }
 }
 
@@ -548,16 +524,13 @@ impl ProviderAdapter for OpenAiCodexAdapter {
         messages: &[ProviderMessage],
     ) -> Result<PreparedProviderRequest, ProviderError> {
         normalize_messages(messages)?;
-        let (mut body, _) = self.request_body_with_prefixes_uncached(messages, &[]);
-        harden_compaction_body(&mut body, false)?;
-        let stable_prefixes = materialize_native_prompt_cache_key(self, &mut body);
-        self.scope_prompt_cache_key(&mut body);
-        PreparedProviderRequest::from_http_body_with_prefixes(
-            codex_url(&self.config.endpoint),
-            self.headers_for(&body),
-            body,
+        let (body, _) = self.request_body_with_prefixes_uncached(messages, &[]);
+        finalize_compaction_request(
             self,
-            stable_prefixes,
+            body,
+            codex_url(&self.config.endpoint),
+            |body| self.scope_prompt_cache_key(body),
+            |body| self.headers_for(body),
         )
     }
 
@@ -725,36 +698,15 @@ impl ProviderAdapter for OpenAiCodexAdapter {
                         .pointer("/output_tokens_details/reasoning_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    if input_tokens.is_some()
-                        || output_tokens.is_some()
-                        || cache_read_tokens > 0
-                        || cache_write_tokens > 0
-                    {
-                        let cached_input_tokens = cache_read_tokens
-                            .checked_add(cache_write_tokens)
-                            .ok_or_else(|| {
-                                ProviderError::invalid("Responses cached input overflowed u64")
-                            })?;
-                        let uncached_input_tokens = input_tokens
-                            .map(|tokens| {
-                                tokens.checked_sub(cached_input_tokens).ok_or_else(|| {
-                                    ProviderError::invalid(
-                                        "Responses cached input exceeded total input",
-                                    )
-                                })
-                            })
-                            .transpose()?
-                            .unwrap_or(0);
-                        events.push(ProviderEvent::UsageBreakdown {
-                            usage: UsageBreakdown {
-                                uncached_input_tokens,
-                                cache_write_tokens,
-                                cache_read_tokens,
-                                output_tokens: output_tokens.unwrap_or(0),
-                                reasoning_tokens,
-                                usage_unknown: input_tokens.is_none() || output_tokens.is_none(),
-                            },
-                        });
+                    if let Some(usage) = build_usage_breakdown(
+                        "Responses",
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        reasoning_tokens,
+                    )? {
+                        events.push(ProviderEvent::UsageBreakdown { usage });
                     }
                     match (input_tokens, output_tokens) {
                         (Some(input_tokens), Some(output_tokens)) => {
@@ -915,7 +867,6 @@ pub fn normalize_codex_model_id(id: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-
 
 pub fn codex_model(id: &str) -> Option<&'static CodexModel> {
     let slug = normalize_codex_model_id(id)?;

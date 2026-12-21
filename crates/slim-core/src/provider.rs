@@ -22,6 +22,7 @@ mod codex;
 mod command_code;
 mod devin;
 mod endpoint;
+mod gemini_web2api;
 mod hosted_chat;
 pub(crate) mod image_limits;
 mod open_design;
@@ -67,6 +68,12 @@ pub use devin::{
     devin_model, devin_models, fetch_devin_model_configs, is_devin_model_id,
     is_fusion_devin_model_id, prewarm_devin_auth, DevinAdapter, DevinCatalogEntry, DevinModel,
     DEVIN_DEFAULT_BASE_URL, DEVIN_DEFAULT_MODEL,
+};
+pub use gemini_web2api::{
+    fetch_gemini_web2api_catalog, gemini_web2api_model, gemini_web2api_models,
+    gemini_web2api_models_url, is_gemini_web2api_model_id, parse_gemini_web2api_catalog,
+    GeminiWeb2ApiAdapter, GeminiWeb2ApiCatalogEntry, GeminiWeb2ApiModel, GEMINI_WEB2API_BASE_URL,
+    GEMINI_WEB2API_DEFAULT_MODEL, GEMINI_WEB2API_MODELS_URL,
 };
 pub use open_design::{
     fetch_open_design_catalog, is_open_design_model_id, open_design_model, open_design_models,
@@ -219,7 +226,37 @@ pub fn gateway_reasoning_levels(kind: ProviderKind, model: &str) -> &'static [&'
                 _ => &[],
             }
         }
+        ProviderKind::GeminiWeb2Api => gemini_web2api_model(model).map_or_else(
+            || {
+                if is_gemini_web2api_model_id(model) {
+                    &["low", "medium", "high"] as &[&str]
+                } else {
+                    &[]
+                }
+            },
+            |model| model.reasoning_levels,
+        ),
         _ => &[],
+    }
+}
+
+pub(super) fn gateway_compaction_low_effort(kind: ProviderKind, model: &str) -> Option<&'static str> {
+    gateway_reasoning_levels(kind, model)
+        .contains(&"low")
+        .then_some("low")
+}
+
+pub(super) fn lower_effort_if_gateway_supports<A: ProviderAdapter + ?Sized>(
+    adapter: &A,
+    request: PreparedProviderRequest,
+    kind: ProviderKind,
+    model: &str,
+    effort: &str,
+) -> PreparedProviderRequest {
+    if gateway_reasoning_levels(kind, model).contains(&effort) {
+        lower_request_reasoning_effort(adapter, request, effort)
+    } else {
+        request
     }
 }
 
@@ -1224,6 +1261,7 @@ pub enum ProviderKind {
     AntigravityCli,
     QoderCli,
     GoogleVertex,
+    GeminiWeb2Api,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1269,23 +1307,29 @@ pub struct ChatReasoning {
     pub(crate) details: Vec<Value>,
 }
 
+fn reasoning_provenance_matches(
+    scope_id: Option<u64>,
+    model: &str,
+    provenance: u64,
+    adapter: &(impl ProviderAdapter + ?Sized),
+) -> bool {
+    let adapter_provenance = adapter.reasoning_scope_fingerprint();
+    adapter_provenance != 0
+        && scope_id.is_none_or(|id| adapter.response_cache_scope_id() == Some(id))
+        && adapter.model() == model
+        && (provenance == 0 || adapter_provenance == provenance)
+}
+
 impl ChatReasoning {
     pub(crate) fn belongs_to(&self, adapter: &(impl ProviderAdapter + ?Sized)) -> bool {
-        let adapter_provenance = adapter.reasoning_scope_fingerprint();
-        adapter_provenance != 0
-            && adapter.response_cache_scope_id() == Some(self.scope_id)
-            && adapter.model() == self.model
-            && (self.provenance == 0 || adapter_provenance == self.provenance)
+        reasoning_provenance_matches(Some(self.scope_id), &self.model, self.provenance, adapter)
     }
 
     pub(crate) fn matches_adapter_provenance(
         &self,
         adapter: &(impl ProviderAdapter + ?Sized),
     ) -> bool {
-        let adapter_provenance = adapter.reasoning_scope_fingerprint();
-        adapter_provenance != 0
-            && adapter.model() == self.model
-            && (self.provenance == 0 || self.provenance == adapter_provenance)
+        reasoning_provenance_matches(None, &self.model, self.provenance, adapter)
     }
 }
 
@@ -1324,21 +1368,14 @@ pub struct ResponsesReasoning {
 
 impl ResponsesReasoning {
     pub(crate) fn belongs_to(&self, adapter: &(impl ProviderAdapter + ?Sized)) -> bool {
-        let adapter_provenance = adapter.reasoning_scope_fingerprint();
-        adapter_provenance != 0
-            && adapter.response_cache_scope_id() == Some(self.scope_id)
-            && adapter.model() == self.model
-            && (self.provenance == 0 || adapter_provenance == self.provenance)
+        reasoning_provenance_matches(Some(self.scope_id), &self.model, self.provenance, adapter)
     }
 
     pub(crate) fn matches_adapter_provenance(
         &self,
         adapter: &(impl ProviderAdapter + ?Sized),
     ) -> bool {
-        let adapter_provenance = adapter.reasoning_scope_fingerprint();
-        adapter_provenance != 0
-            && adapter.model() == self.model
-            && (self.provenance == 0 || self.provenance == adapter_provenance)
+        reasoning_provenance_matches(None, &self.model, self.provenance, adapter)
     }
 
     pub(crate) fn with_provenance(mut self, provenance: u64) -> Self {
@@ -1474,52 +1511,13 @@ impl ProviderPricing {
             .ok()
     }
 
-    /// Cache-aware cost in micro-USD: bills uncached input at base rate, cache
-    /// reads at `cache_read_micros_per_million` (e.g. 0.1x), and cache writes
-    /// at `cache_write_micros_per_million` (e.g. 1.25x for 5m or 2.0x for 1h).
-    pub fn cost_micros_with_cache(
-        self,
-        uncached_input_tokens: u64,
-        cache_read_tokens: u64,
-        cache_write_tokens: u64,
-        output_tokens: u64,
-        cache_read_micros_per_million: u64,
-        cache_write_micros_per_million: u64,
-    ) -> Option<u64> {
-        let uncached =
-            u128::from(uncached_input_tokens) * u128::from(self.input_micros_per_million);
-        let reads = u128::from(cache_read_tokens) * u128::from(cache_read_micros_per_million);
-        let writes = u128::from(cache_write_tokens) * u128::from(cache_write_micros_per_million);
-        let output = u128::from(output_tokens) * u128::from(self.output_micros_per_million);
-        uncached
-            .checked_add(reads)?
-            .checked_add(writes)?
-            .checked_add(output)?
-            .checked_div(1_000_000_u128)?
-            .try_into()
-            .ok()
-    }
-
-    /// Estimated micro-USD saved by prompt caching compared to billing all
-    /// cache-read tokens at full uncached input price.
-    pub fn estimated_cache_savings_micros(
-        self,
-        cache_read_tokens: u64,
-        cache_read_micros_per_million: u64,
-    ) -> u64 {
-        let discount = self
-            .input_micros_per_million
-            .saturating_sub(cache_read_micros_per_million);
-        let saved = u128::from(cache_read_tokens) * u128::from(discount) / 1_000_000_u128;
-        u64::try_from(saved).unwrap_or(u64::MAX)
-    }
 }
 
 impl ProviderMessage {
-    pub fn user(content: impl Into<String>) -> Self {
+    fn with_role(role: &str, content: String) -> Self {
         Self {
-            role: "user".into(),
-            content: content.into(),
+            role: role.into(),
+            content,
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
@@ -1533,20 +1531,14 @@ impl ProviderMessage {
         }
     }
 
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::with_role("user", content.into())
+    }
+
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ProviderToolCall>) -> Self {
         Self {
-            role: "assistant".into(),
-            content: content.into(),
-            name: None,
-            tool_call_id: None,
             tool_calls,
-            content_blocks: Vec::new(),
-            responses_reasoning: Vec::new(),
-            chat_reasoning: None,
-            is_error: false,
-            recorded_content: None,
-            recorded_content_blocks: None,
-            recorded_tool_arguments: None,
+            ..Self::with_role("assistant", content.into())
         }
     }
 
@@ -1556,18 +1548,9 @@ impl ProviderMessage {
         content: impl Into<String>,
     ) -> Self {
         Self {
-            role: "tool".into(),
-            content: content.into(),
             name: Some(name.into()),
             tool_call_id: Some(tool_call_id.into()),
-            tool_calls: Vec::new(),
-            content_blocks: Vec::new(),
-            responses_reasoning: Vec::new(),
-            chat_reasoning: None,
-            is_error: false,
-            recorded_content: None,
-            recorded_content_blocks: None,
-            recorded_tool_arguments: None,
+            ..Self::with_role("tool", content.into())
         }
     }
 
@@ -2763,19 +2746,8 @@ impl PreparedProviderRequest {
                 .map(provider_request_fingerprints)
                 .unwrap_or_default()
         });
-        let response_cache_scope_id = adapter.response_cache_scope_id().map_or_else(
-            || credential_scope_identity_for_parts(&url, &headers),
-            u128::from,
-        );
-        let prompt_cache_routing_key = prompt_cache_routing_key(
-            adapter.kind(),
-            adapter.wire_kind(),
-            adapter.model(),
-            &url,
-            &headers,
-            response_cache_scope_id,
-            stable_prefixes,
-        );
+        let (response_cache_scope_id, prompt_cache_routing_key) =
+            adapter_prompt_cache_routing_key(adapter, &url, &headers, stable_prefixes);
         let serialized_chars = layout
             .as_ref()
             .map_or_else(|| utf8_char_count(&body), |layout| layout.chars);
@@ -3660,8 +3632,8 @@ fn harden_compaction_request<A: ProviderAdapter + ?Sized>(
 /// the request, so a turn of many parallel tool calls (its `tool_use` and
 /// `tool_result` blocks) would push the previous request's cache write out of
 /// reach and the whole history would be written to the cache again.
-fn mark_message_tail_block(tail: &mut Value, marker: Value) {
-    if let Some(text) = tail
+fn mark_last_cacheable_block(message: &mut Value, marker: Value) {
+    if let Some(text) = message
         .get("content")
         .and_then(Value::as_str)
         .map(str::to_owned)
@@ -3669,9 +3641,9 @@ fn mark_message_tail_block(tail: &mut Value, marker: Value) {
         if text.is_empty() {
             return;
         }
-        tail["content"] = json!([{"type": "text", "text": text}]);
+        message["content"] = json!([{"type": "text", "text": text}]);
     }
-    if let Some(block) = tail
+    if let Some(block) = message
         .get_mut("content")
         .and_then(Value::as_array_mut)
         .and_then(|blocks| {
@@ -3688,6 +3660,10 @@ fn mark_message_tail_block(tail: &mut Value, marker: Value) {
     {
         block.entry("cache_control").or_insert(marker);
     }
+}
+
+fn mark_message_tail_block(tail: &mut Value, marker: Value) {
+    mark_last_cacheable_block(tail, marker);
 }
 
 struct PromotedAnthropicBody {
@@ -3957,33 +3933,7 @@ fn mark_shared_prefix_anchor(body: &mut Value, root_marker: Value, mid_marker: V
     let Some(anchor) = messages.get_mut(anchor_idx) else {
         return;
     };
-    if let Some(text) = anchor
-        .get("content")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-    {
-        if text.is_empty() {
-            return;
-        }
-        anchor["content"] = json!([{"type": "text", "text": text}]);
-    }
-    if let Some(block) = anchor
-        .get_mut("content")
-        .and_then(Value::as_array_mut)
-        .and_then(|blocks| {
-            blocks.iter_mut().rev().find(|block| {
-                !is_thinking_block(block)
-                    && !(block.get("type").and_then(Value::as_str) == Some("text")
-                        && block
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .is_some_and(str::is_empty))
-            })
-        })
-        .and_then(Value::as_object_mut)
-    {
-        block.entry("cache_control").or_insert(marker);
-    }
+    mark_last_cacheable_block(anchor, marker);
 }
 
 fn message_has_cacheable_block(message: &Value) -> bool {
@@ -4732,19 +4682,8 @@ impl PreparedProviderRequest {
         let mut sensitive_values = adapter.sensitive_values();
         collect_request_sensitive_values(&url, &headers, &mut sensitive_values);
         normalize_sensitive_values(&mut sensitive_values);
-        let response_cache_scope_id = adapter.response_cache_scope_id().map_or_else(
-            || credential_scope_identity_for_parts(&url, &headers),
-            u128::from,
-        );
-        let prompt_cache_routing_key = prompt_cache_routing_key(
-            adapter.kind(),
-            adapter.wire_kind(),
-            adapter.model(),
-            &url,
-            &headers,
-            response_cache_scope_id,
-            self.stable_prefixes,
-        );
+        let (response_cache_scope_id, prompt_cache_routing_key) =
+            adapter_prompt_cache_routing_key(adapter, &url, &headers, self.stable_prefixes);
         Some(Self {
             url,
             headers,
@@ -4960,6 +4899,27 @@ fn prompt_cache_routing_key(
         prefixes.system,
         prefixes.tools,
     )
+}
+
+fn adapter_prompt_cache_routing_key(
+    adapter: &(impl ProviderAdapter + ?Sized),
+    url: &str,
+    headers: &[(String, String)],
+    prefixes: ProviderRequestFingerprints,
+) -> (u128, String) {
+    let response_cache_scope_id = adapter
+        .response_cache_scope_id()
+        .map_or_else(|| credential_scope_identity_for_parts(url, headers), u128::from);
+    let key = prompt_cache_routing_key(
+        adapter.kind(),
+        adapter.wire_kind(),
+        adapter.model(),
+        url,
+        headers,
+        response_cache_scope_id,
+        prefixes,
+    );
+    (response_cache_scope_id, key)
 }
 
 struct Fnv1aWriter(Fnv1a64);
@@ -6668,6 +6628,9 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
             }
             ProviderKind::QoderCli => qoder::qoder_model(model).map(|m| m.max_output_tokens),
             ProviderKind::GoogleVertex => vertex::vertex_model(model).map(|m| m.max_output_tokens),
+            ProviderKind::GeminiWeb2Api => {
+                gemini_web2api_model(model).map(|m| m.max_output_tokens)
+            }
         }
         .map(u64::from)
     }
@@ -7057,6 +7020,7 @@ impl<A: ProviderAdapter> HttpProviderClient<A> {
                 | ProviderKind::CommandCode
                 | ProviderKind::OpenDesign
                 | ProviderKind::ClinePass
+                | ProviderKind::GeminiWeb2Api
         ) && self.adapter.wire_kind()
             == ProviderKind::OpenAiCompatible)
             || self.adapter.wire_kind() == ProviderKind::Anthropic;
@@ -8894,6 +8858,7 @@ pub fn provider_kind_name(kind: ProviderKind) -> &'static str {
         ProviderKind::AntigravityCli => "antigravity-cli",
         ProviderKind::QoderCli => "qoder-cli",
         ProviderKind::GoogleVertex => "google-vertex",
+        ProviderKind::GeminiWeb2Api => "gemini-web2api",
     }
 }
 
@@ -9348,28 +9313,32 @@ fn canonical_messages(messages: &[ProviderMessage]) -> String {
     output
 }
 
-fn canonical_json(value: &Value, output: &mut String) {
+fn canonical_json_walk(value: &Value, push: &mut dyn FnMut(&str)) {
     match value {
-        Value::Null => canonical_push(output, "null"),
-        Value::Bool(value) => canonical_push(output, if *value { "true" } else { "false" }),
-        Value::Number(value) => canonical_push(output, &value.to_string()),
-        Value::String(value) => canonical_push(output, value),
+        Value::Null => push("null"),
+        Value::Bool(value) => push(if *value { "true" } else { "false" }),
+        Value::Number(value) => push(&value.to_string()),
+        Value::String(value) => push(value),
         Value::Array(values) => {
-            canonical_push(output, "[");
+            push("[");
             for value in values {
-                canonical_json(value, output);
+                canonical_json_walk(value, push);
             }
-            canonical_push(output, "]");
+            push("]");
         }
         Value::Object(values) => {
-            canonical_push(output, "{");
+            push("{");
             for (key, value) in values {
-                canonical_push(output, key);
-                canonical_json(value, output);
+                push(key);
+                canonical_json_walk(value, push);
             }
-            canonical_push(output, "}");
+            push("}");
         }
     }
+}
+
+fn canonical_json(value: &Value, output: &mut String) {
+    canonical_json_walk(value, &mut |part| canonical_push(output, part));
 }
 
 fn canonical_value_frame_len(value_len: usize) -> usize {
@@ -9428,27 +9397,7 @@ fn canonical_hash_push(hash: &mut Fnv1a64, value: &str) {
 }
 
 fn canonical_json_hash(value: &Value, hash: &mut Fnv1a64) {
-    match value {
-        Value::Null => canonical_hash_push(hash, "null"),
-        Value::Bool(value) => canonical_hash_push(hash, if *value { "true" } else { "false" }),
-        Value::Number(value) => canonical_hash_push(hash, &value.to_string()),
-        Value::String(value) => canonical_hash_push(hash, value),
-        Value::Array(values) => {
-            canonical_hash_push(hash, "[");
-            for value in values {
-                canonical_json_hash(value, hash);
-            }
-            canonical_hash_push(hash, "]");
-        }
-        Value::Object(values) => {
-            canonical_hash_push(hash, "{");
-            for (key, value) in values {
-                canonical_hash_push(hash, key);
-                canonical_json_hash(value, hash);
-            }
-            canonical_hash_push(hash, "}");
-        }
-    }
+    canonical_json_walk(value, &mut |part| canonical_hash_push(hash, part));
 }
 
 fn cache_key_for_parts(
@@ -9655,54 +9604,8 @@ fn flush_pending_tool_images(payload: &mut Vec<Value>, pending: &mut Vec<(String
     }));
 }
 
-fn openai_message_content(message: &ProviderMessage) -> Value {
-    if message.role == "user" {
-        if let Some((snapshot, user_and_dynamic)) =
-            split_shared_workspace_snapshot(&message.content)
-        {
-            let mut content = vec![
-                json!({"type": "text", "text": snapshot}),
-                json!({"type": "text", "text": user_and_dynamic}),
-            ];
-            for block in normalized_blocks_for_request(&message.content_blocks) {
-                match block {
-                    NormalizedContentBlock::Text(text) => {
-                        content.push(json!({"type": "text", "text": text}))
-                    }
-                    NormalizedContentBlock::Image { media_type, data } => content.push(json!({
-                        "type": "image_url",
-                        "image_url": {"url": format!("data:{media_type};base64,{data}")}
-                    })),
-                    NormalizedContentBlock::Audio { media_type, data } => content.push(json!({
-                        "type": "input_audio",
-                        "input_audio": {
-                            "format": media_type.rsplit('/').next().unwrap_or("bin"),
-                            "data": data
-                        }
-                    })),
-                    NormalizedContentBlock::File { media_type, data } => {
-                        content.push(openai_file_placeholder(&media_type, &data))
-                    }
-                    NormalizedContentBlock::Placeholder { kind } => content.push(json!({
-                        "type": "text",
-                        "text": format!("[{kind} content unavailable offline]")
-                    })),
-                }
-            }
-            return Value::Array(content);
-        }
-    }
-    if message.content_blocks.is_empty() {
-        return Value::String(message.content.clone());
-    }
-    if message.role == "tool" {
-        return Value::String(openai_tool_text(message));
-    }
-    let mut content = Vec::new();
-    if !message.content.is_empty() {
-        content.push(json!({"type": "text", "text": message.content}));
-    }
-    for block in normalized_blocks_for_request(&message.content_blocks) {
+fn push_openai_content_blocks(content: &mut Vec<Value>, blocks: &[ProviderContentBlock]) {
+    for block in normalized_blocks_for_request(blocks) {
         match block {
             NormalizedContentBlock::Text(text) => {
                 content.push(json!({"type": "text", "text": text}))
@@ -9727,6 +9630,68 @@ fn openai_message_content(message: &ProviderMessage) -> Value {
             })),
         }
     }
+}
+
+fn push_anthropic_content_blocks(
+    content: &mut Vec<Value>,
+    blocks: &[ProviderContentBlock],
+    inline_file_documents: bool,
+) {
+    for block in normalized_blocks_for_request(blocks) {
+        match block {
+            NormalizedContentBlock::Text(text) => {
+                content.push(json!({"type": "text", "text": text}))
+            }
+            NormalizedContentBlock::Image { media_type, data } => content.push(json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": media_type, "data": data}
+            })),
+            NormalizedContentBlock::Audio { media_type, .. } => content.push(json!({
+                "type": "text",
+                "text": format!("[audio {media_type} unavailable offline]")
+            })),
+            NormalizedContentBlock::File { media_type, data } if inline_file_documents => {
+                content.push(json!({
+                    "type": "document",
+                    "source": {"type": "base64", "media_type": media_type, "data": data}
+                }))
+            }
+            NormalizedContentBlock::File { media_type, data } => content.push(json!({
+                "type": "text",
+                "text": format!("[file content omitted: {media_type}; base64-bytes={}]", data.len())
+            })),
+            NormalizedContentBlock::Placeholder { kind } => content.push(json!({
+                "type": "text",
+                "text": format!("[{kind} content unavailable offline]")
+            })),
+        }
+    }
+}
+
+fn openai_message_content(message: &ProviderMessage) -> Value {
+    if message.role == "user" {
+        if let Some((snapshot, user_and_dynamic)) =
+            split_shared_workspace_snapshot(&message.content)
+        {
+            let mut content = vec![
+                json!({"type": "text", "text": snapshot}),
+                json!({"type": "text", "text": user_and_dynamic}),
+            ];
+            push_openai_content_blocks(&mut content, &message.content_blocks);
+            return Value::Array(content);
+        }
+    }
+    if message.content_blocks.is_empty() {
+        return Value::String(message.content.clone());
+    }
+    if message.role == "tool" {
+        return Value::String(openai_tool_text(message));
+    }
+    let mut content = Vec::new();
+    if !message.content.is_empty() {
+        content.push(json!({"type": "text", "text": message.content}));
+    }
+    push_openai_content_blocks(&mut content, &message.content_blocks);
     Value::Array(content)
 }
 
@@ -9741,29 +9706,7 @@ fn anthropic_content_values(message: &ProviderMessage) -> Vec<Value> {
     if !message.content.is_empty() {
         content.push(json!({"type": "text", "text": message.content}));
     }
-    for block in normalized_blocks_for_request(&message.content_blocks) {
-        match block {
-            NormalizedContentBlock::Text(text) => {
-                content.push(json!({"type": "text", "text": text}))
-            }
-            NormalizedContentBlock::Image { media_type, data } => content.push(json!({
-                "type": "image",
-                "source": {"type": "base64", "media_type": media_type, "data": data}
-            })),
-            NormalizedContentBlock::Audio { media_type, .. } => content.push(json!({
-                "type": "text",
-                "text": format!("[audio {media_type} unavailable offline]")
-            })),
-            NormalizedContentBlock::File { media_type, data } => content.push(json!({
-                "type": "text",
-                "text": format!("[file content omitted: {media_type}; base64-bytes={}]", data.len())
-            })),
-            NormalizedContentBlock::Placeholder { kind } => content.push(json!({
-                "type": "text",
-                "text": format!("[{kind} content unavailable offline]")
-            })),
-        }
-    }
+    push_anthropic_content_blocks(&mut content, &message.content_blocks, false);
     content
 }
 
@@ -9840,29 +9783,7 @@ fn anthropic_message_content(message: &ProviderMessage) -> Value {
                 json!({"type": "text", "text": snapshot}),
                 json!({"type": "text", "text": user_and_dynamic}),
             ];
-            for block in normalized_blocks_for_request(&message.content_blocks) {
-                match block {
-                    NormalizedContentBlock::Text(text) => {
-                        content.push(json!({"type": "text", "text": text}))
-                    }
-                    NormalizedContentBlock::Image { media_type, data } => content.push(json!({
-                        "type": "image",
-                        "source": {"type": "base64", "media_type": media_type, "data": data}
-                    })),
-                    NormalizedContentBlock::Audio { media_type, .. } => content.push(json!({
-                        "type": "text",
-                        "text": format!("[audio {media_type} unavailable offline]")
-                    })),
-                    NormalizedContentBlock::File { media_type, data } => content.push(json!({
-                        "type": "document",
-                        "source": {"type": "base64", "media_type": media_type, "data": data}
-                    })),
-                    NormalizedContentBlock::Placeholder { kind } => content.push(json!({
-                        "type": "text",
-                        "text": format!("[{kind} content unavailable offline]")
-                    })),
-                }
-            }
+            push_anthropic_content_blocks(&mut content, &message.content_blocks, true);
             return Value::Array(content);
         }
     }
@@ -10898,33 +10819,31 @@ fn anthropic_headers(config: &ProviderConfig) -> Vec<(String, String)> {
         ("anthropic-version".into(), "2023-06-01".into()),
         ("Content-Type".into(), "application/json".into()),
     ]);
-    if !config
-        .extra_headers
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
-    {
-        headers.push(("Accept".into(), "text/event-stream".into()));
-    }
-    headers.extend(config.extra_headers.iter().cloned());
-    headers
+    finish_stream_headers(headers, &config.extra_headers)
 }
 
 fn openai_headers(config: &ProviderConfig) -> Vec<(String, String)> {
-    let mut headers = vec![
+    let headers = vec![
         (
             "Authorization".into(),
             format!("Bearer {}", config.auth.secret()),
         ),
         ("Content-Type".into(), "application/json".into()),
     ];
-    if !config
-        .extra_headers
+    finish_stream_headers(headers, &config.extra_headers)
+}
+
+fn finish_stream_headers(
+    mut headers: Vec<(String, String)>,
+    extra_headers: &[(String, String)],
+) -> Vec<(String, String)> {
+    if !extra_headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
     {
         headers.push(("Accept".into(), "text/event-stream".into()));
     }
-    headers.extend(config.extra_headers.iter().cloned());
+    headers.extend(extra_headers.iter().cloned());
     headers
 }
 
@@ -11248,29 +11167,21 @@ impl OpenAiCompatibleAdapter {
 
     fn cached_tool_definitions(&self, tools: &[Value]) -> Vec<Value> {
         let fp = anthropic_tools_fingerprint(tools, false);
-        {
-            let guard = self.tools_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_fp, cached_defs)) = guard.as_ref() {
-                if *cached_fp == fp && cached_defs.len() == tools.len() {
-                    return cached_defs.clone();
-                }
-            }
-        }
-        let defs = tools
-            .iter()
-            .map(|tool| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.get("name").cloned().unwrap_or(Value::Null),
-                        "description": tool.get("description").cloned().unwrap_or(Value::Null),
-                        "parameters": chat_tool_parameters(tool, &self.config.model)
-                    }
+        cached_tool_definitions_with(&self.tools_cache, tools, fp, || {
+            tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": tool.get("name").cloned().unwrap_or(Value::Null),
+                            "description": tool.get("description").cloned().unwrap_or(Value::Null),
+                            "parameters": chat_tool_parameters(tool, &self.config.model)
+                        }
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
-        *self.tools_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((fp, defs.clone()));
-        defs
+                .collect()
+        })
     }
 
     /// Enables forwarding images from `role: "tool"` messages via a synthetic
@@ -11697,16 +11608,13 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
         messages: &[ProviderMessage],
     ) -> Result<PreparedProviderRequest, ProviderError> {
         normalize_messages(messages)?;
-        let (mut body, _) = self.messages_body_with_prefixes_inner(messages, &[], false, false);
-        harden_compaction_body(&mut body, false)?;
-        let stable_prefixes = materialize_native_prompt_cache_key(self, &mut body);
-        self.scope_prompt_cache_key(&mut body);
-        PreparedProviderRequest::from_http_body_with_prefixes(
-            self.config.endpoint.clone(),
-            openai_headers(&self.config),
-            body,
+        let (body, _) = self.messages_body_with_prefixes_inner(messages, &[], false, false);
+        finalize_compaction_request(
             self,
-            stable_prefixes,
+            body,
+            self.config.endpoint.clone(),
+            |body| self.scope_prompt_cache_key(body),
+            |_| openai_headers(&self.config),
         )
     }
 
@@ -11995,32 +11903,15 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
                 .pointer("/completion_tokens_details/reasoning_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            if input_tokens.is_some()
-                || output_tokens.is_some()
-                || cache_read_tokens > 0
-                || cache_write_tokens > 0
-            {
-                let cached_input_tokens = cache_read_tokens
-                    .checked_add(cache_write_tokens)
-                    .ok_or_else(|| ProviderError::invalid("OpenAI cached input overflowed u64"))?;
-                let uncached_input_tokens = input_tokens
-                    .map(|tokens| {
-                        tokens.checked_sub(cached_input_tokens).ok_or_else(|| {
-                            ProviderError::invalid("OpenAI cached input exceeded total input")
-                        })
-                    })
-                    .transpose()?
-                    .unwrap_or(0);
-                events.push(ProviderEvent::UsageBreakdown {
-                    usage: UsageBreakdown {
-                        uncached_input_tokens,
-                        cache_write_tokens,
-                        cache_read_tokens,
-                        output_tokens: output_tokens.unwrap_or(0),
-                        reasoning_tokens,
-                        usage_unknown: input_tokens.is_none() || output_tokens.is_none(),
-                    },
-                });
+            if let Some(usage) = build_usage_breakdown(
+                "OpenAI",
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                reasoning_tokens,
+            )? {
+                events.push(ProviderEvent::UsageBreakdown { usage });
             }
             match (input_tokens, output_tokens) {
                 (Some(input_tokens), Some(output_tokens)) => events.push(ProviderEvent::Usage {
@@ -12105,19 +11996,105 @@ fn anthropic_tools_fingerprint(tools: &[Value], eager_streaming: bool) -> u64 {
     hash.finish()
 }
 
-fn anthropic_input_fingerprint(adapter: &AnthropicAdapter, message: &ProviderMessage) -> u64 {
+pub(super) fn cached_tool_definitions_with(
+    cache: &Mutex<Option<(u64, Vec<Value>)>>,
+    tools: &[Value],
+    fp: u64,
+    build: impl FnOnce() -> Vec<Value>,
+) -> Vec<Value> {
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_fp, cached_defs)) = guard.as_ref() {
+            if *cached_fp == fp && cached_defs.len() == tools.len() {
+                return cached_defs.clone();
+            }
+        }
+    }
+    let defs = build();
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((fp, defs.clone()));
+    defs
+}
+
+pub(super) fn finalize_compaction_request<A: ProviderAdapter>(
+    adapter: &A,
+    mut body: Value,
+    url: String,
+    scope_key: impl FnOnce(&mut Value),
+    headers: impl FnOnce(&Value) -> Vec<(String, String)>,
+) -> Result<PreparedProviderRequest, ProviderError> {
+    harden_compaction_body(&mut body, false)?;
+    let stable_prefixes = materialize_native_prompt_cache_key(adapter, &mut body);
+    scope_key(&mut body);
+    let headers = headers(&body);
+    PreparedProviderRequest::from_http_body_with_prefixes(
+        url,
+        headers,
+        body,
+        adapter,
+        stable_prefixes,
+    )
+}
+
+pub(super) fn build_usage_breakdown(
+    label: &str,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    reasoning_tokens: u64,
+) -> Result<Option<UsageBreakdown>, ProviderError> {
+    if input_tokens.is_none()
+        && output_tokens.is_none()
+        && cache_read_tokens == 0
+        && cache_write_tokens == 0
+    {
+        return Ok(None);
+    }
+    let cached_input_tokens = cache_read_tokens
+        .checked_add(cache_write_tokens)
+        .ok_or_else(|| ProviderError::invalid(format!("{label} cached input overflowed u64")))?;
+    let uncached_input_tokens = input_tokens
+        .map(|tokens| {
+            tokens.checked_sub(cached_input_tokens).ok_or_else(|| {
+                ProviderError::invalid(format!("{label} cached input exceeded total input"))
+            })
+        })
+        .transpose()?
+        .unwrap_or(0);
+    Ok(Some(UsageBreakdown {
+        uncached_input_tokens,
+        cache_write_tokens,
+        cache_read_tokens,
+        output_tokens: output_tokens.unwrap_or(0),
+        reasoning_tokens,
+        usage_unknown: input_tokens.is_none() || output_tokens.is_none(),
+    }))
+}
+
+pub(super) fn reasoning_input_fingerprint(
+    is_first: Option<bool>,
+    message: &ProviderMessage,
+    adapter: &(impl ProviderAdapter + ?Sized),
+    include_binding: bool,
+    include_state: impl Fn(&ResponsesReasoning) -> bool,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(is_first) = is_first {
+        u8::from(is_first).hash(&mut h);
+    }
     hash_message_identity(&mut h, message);
     if message.role == "assistant" {
         let mut count = 0u64;
         for state in message
             .responses_reasoning
             .iter()
-            .filter(|state| state.is_anthropic_thinking() && state.belongs_to(adapter))
+            .filter(|state| include_state(state) && state.belongs_to(adapter))
         {
             count += 1;
-            state.binding.unwrap_or(0).hash(&mut h);
+            if include_binding {
+                state.binding.unwrap_or(0).hash(&mut h);
+            }
             let mut jh = Fnv1a64::new();
             canonical_json_hash(&state.item, &mut jh);
             jh.finish().hash(&mut h);
@@ -12125,6 +12102,12 @@ fn anthropic_input_fingerprint(adapter: &AnthropicAdapter, message: &ProviderMes
         count.hash(&mut h);
     }
     h.finish()
+}
+
+fn anthropic_input_fingerprint(adapter: &AnthropicAdapter, message: &ProviderMessage) -> u64 {
+    reasoning_input_fingerprint(None, message, adapter, true, |state| {
+        state.is_anthropic_thinking()
+    })
 }
 
 pub struct AnthropicAdapter {
@@ -12200,6 +12183,14 @@ impl AnthropicAdapter {
 
     fn cache_control() -> Value {
         json!({"type": "ephemeral"})
+    }
+
+    fn cache_control_marker(ttl_1h: bool) -> Value {
+        let mut marker = Self::cache_control();
+        if ttl_1h {
+            marker["ttl"] = json!("1h");
+        }
+        marker
     }
 
     fn requires_claude_code_identity(&self) -> bool {
@@ -12725,10 +12716,7 @@ impl ProviderAdapter for AnthropicAdapter {
             .and_then(Value::as_str)
             .map(str::to_owned)
         {
-            let mut marker = Self::cache_control();
-            if official {
-                marker["ttl"] = json!("1h");
-            }
+            let marker = Self::cache_control_marker(official);
             body["system"] = json!([{
                 "type": "text",
                 "text": system,
@@ -12745,20 +12733,13 @@ impl ProviderAdapter for AnthropicAdapter {
                 .and_then(|tools| tools.last_mut())
                 .and_then(Value::as_object_mut)
             {
-                let mut marker = Self::cache_control();
-                if official {
-                    marker["ttl"] = json!("1h");
-                }
-                last_tool.insert("cache_control".into(), marker);
+                last_tool.insert("cache_control".into(), Self::cache_control_marker(official));
             }
         }
         // First-party Anthropic: anchor the shared initial bundle at 1h TTL and
         // keep mid-history / tail delta breakpoints at 5m during active loops
         // (preserving strict `1h` before `5m` ordering).
-        let mut root_marker = Self::cache_control();
-        if official {
-            root_marker["ttl"] = json!("1h");
-        }
+        let root_marker = Self::cache_control_marker(official);
         let mid_marker = Self::cache_control();
         mark_shared_prefix_anchor(body, root_marker, mid_marker);
         let tail_marker = Self::cache_control();

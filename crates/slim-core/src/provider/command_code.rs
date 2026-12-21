@@ -1,8 +1,7 @@
-use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    catalog_fetch::{parse_catalog_list, validate_model_id, MAX_CATALOG_ENTRIES},
+    catalog_fetch::{parse_normalized_catalog, validate_model_id},
     endpoint::protocol_url, wire::WireAdapter, AnthropicAdapter, HttpRequest,
     OpenAiCompatibleAdapter, PreparedProviderRequest, ProviderAdapter, ProviderCapabilities,
     ProviderConfig, ProviderError, ProviderEvent, ProviderKind, ProviderMessage,
@@ -185,49 +184,34 @@ pub fn is_command_code_model_id(id: &str) -> bool {
     validate_model_id(id, true)
 }
 
-#[derive(Deserialize)]
-struct CatalogEntry {
-    id: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    context_length: Option<u64>,
-}
-
 pub fn parse_command_code_catalog(
     bytes: &[u8],
 ) -> Result<Vec<CommandCodeCatalogEntry>, ProviderError> {
-    let entries: Vec<CatalogEntry> = parse_catalog_list(bytes, "Command Code", true)?;
-    if entries.len() > MAX_CATALOG_ENTRIES {
-        return Err(ProviderError::invalid(
-            "Command Code catalog schema is invalid",
-        ));
-    }
-    let mut models = Vec::with_capacity(entries.len());
-    let mut seen = std::collections::HashSet::new();
-    for entry in entries {
-        if !validate_model_id(&entry.id, true) {
-            return Err(ProviderError::invalid("Command Code model id is invalid"));
-        }
-        if !seen.insert(entry.id.clone()) {
-            return Err(ProviderError::invalid(
-                "Command Code catalog contains a duplicate model id",
-            ));
-        }
-        let name = entry
-            .name
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| entry.id.clone());
-        models.push(CommandCodeCatalogEntry {
-            id: entry.id,
-            name,
-            context_window: entry.context_length.unwrap_or(128_000).max(1),
-        });
-    }
-    if models.is_empty() {
-        return Err(ProviderError::invalid("Command Code catalog has no models"));
-    }
-    Ok(models)
+    parse_normalized_catalog(
+        bytes,
+        "Command Code",
+        true,
+        true,
+        128_000,
+        |id| {
+            if validate_model_id(id, true) {
+                Ok(true)
+            } else {
+                Err(ProviderError::invalid("Command Code model id is invalid"))
+            }
+        },
+        str::to_owned,
+    )
+    .map(|entries| {
+        entries
+            .into_iter()
+            .map(|entry| CommandCodeCatalogEntry {
+                id: entry.id,
+                name: entry.name,
+                context_window: entry.context_window,
+            })
+            .collect()
+    })
 }
 
 pub struct CommandCodeAdapter {
@@ -363,9 +347,7 @@ impl ProviderAdapter for CommandCodeAdapter {
     super::wire::delegate_wire_adapter!(wire);
 
     fn compaction_low_effort(&self) -> Option<&'static str> {
-        super::gateway_reasoning_levels(self.kind(), &self.model_id)
-            .contains(&"low")
-            .then_some("low")
+        super::gateway_compaction_low_effort(self.kind(), &self.model_id)
     }
 
     fn with_adaptive_reasoning_effort(
@@ -376,11 +358,7 @@ impl ProviderAdapter for CommandCodeAdapter {
         if self.wire_kind() == ProviderKind::Anthropic {
             return request;
         }
-        if super::gateway_reasoning_levels(self.kind(), &self.model_id).contains(&effort) {
-            super::lower_request_reasoning_effort(self, request, effort)
-        } else {
-            request
-        }
+        super::lower_effort_if_gateway_supports(self, request, self.kind(), &self.model_id, effort)
     }
 
     fn supports_serialized_thinking_disable(&self) -> bool {

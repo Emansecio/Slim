@@ -1,12 +1,10 @@
-use serde::Deserialize;
-
 use super::hosted_chat::{HostedChatAdapter, HostedChatFlavor, HostedModel};
 use super::{ProviderError, ProviderKind};
 
 pub const CLINEPASS_BASE_URL: &str = "https://api.cline.bot/api/v1/chat/completions";
 pub const CLINEPASS_DEFAULT_MODEL: &str = "cline-pass/qwen3.7-max";
 
-use super::catalog_fetch::{parse_catalog_list, validate_model_id, MAX_CATALOG_ENTRIES};
+use super::catalog_fetch::{parse_normalized_catalog, validate_model_id};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClinePassModel {
@@ -128,51 +126,32 @@ pub struct ClinePassCatalogEntry {
     pub context_window: u64,
 }
 
-#[derive(Deserialize)]
-struct CatalogEntry {
-    id: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    context_length: Option<u64>,
-}
-
 pub fn parse_clinepass_catalog(bytes: &[u8]) -> Result<Vec<ClinePassCatalogEntry>, ProviderError> {
-    let entries: Vec<CatalogEntry> = parse_catalog_list(bytes, "ClinePass", false)?;
-    let mut models = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for entry in entries {
-        if !is_clinepass_model_id(&entry.id) {
-            continue;
+    parse_normalized_catalog(
+        bytes,
+        "ClinePass",
+        false,
+        false,
+        1_000_000,
+        |id| Ok(is_clinepass_model_id(id)),
+        |id| id.strip_prefix("cline-pass/").unwrap_or(id).to_owned(),
+    )
+    .map_err(|err| match err {
+        ProviderError::InvalidResponse { message } if message == "ClinePass catalog has no models" => {
+            ProviderError::invalid("ClinePass catalog has no cline-pass models")
         }
-        // The endpoint also lists the general Cline catalog; bound the
-        // eligible ClinePass subset, while MAX_CATALOG_BYTES bounds the input.
-        if models.len() >= MAX_CATALOG_ENTRIES {
-            return Err(ProviderError::invalid("ClinePass catalog exceeds its model bound"));
-        }
-        if !seen.insert(entry.id.clone()) {
-            return Err(ProviderError::invalid("ClinePass catalog contains a duplicate model id"));
-        }
-        let name = entry
-            .name
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| {
-                entry
-                    .id
-                    .strip_prefix("cline-pass/")
-                    .unwrap_or(&entry.id)
-                    .to_owned()
-            });
-        models.push(ClinePassCatalogEntry {
-            id: entry.id,
-            name,
-            context_window: entry.context_length.unwrap_or(1_000_000).max(1),
-        });
-    }
-    if models.is_empty() {
-        return Err(ProviderError::invalid("ClinePass catalog has no cline-pass models"));
-    }
-    Ok(models)
+        other => other,
+    })
+    .map(|entries| {
+        entries
+            .into_iter()
+            .map(|entry| ClinePassCatalogEntry {
+                id: entry.id,
+                name: entry.name,
+                context_window: entry.context_window,
+            })
+            .collect()
+    })
 }
 
 pub async fn fetch_clinepass_catalog(

@@ -53,6 +53,72 @@ pub(super) fn parse_catalog_list<T: DeserializeOwned>(
     Ok(document.data)
 }
 
+#[derive(Deserialize)]
+struct RawCatalogEntry {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    context_length: Option<u64>,
+}
+
+pub(super) struct ParsedCatalogEntry {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) context_window: u64,
+}
+
+pub(super) fn parse_normalized_catalog(
+    bytes: &[u8],
+    label: &str,
+    require_object_list: bool,
+    bound_raw_len: bool,
+    default_context_window: u64,
+    accept_id: impl Fn(&str) -> Result<bool, ProviderError>,
+    default_name: impl Fn(&str) -> String,
+) -> Result<Vec<ParsedCatalogEntry>, ProviderError> {
+    let entries: Vec<RawCatalogEntry> = parse_catalog_list(bytes, label, require_object_list)?;
+    if bound_raw_len && entries.len() > MAX_CATALOG_ENTRIES {
+        return Err(ProviderError::invalid(format!(
+            "{label} catalog schema is invalid"
+        )));
+    }
+    let mut models = Vec::with_capacity(entries.len().min(MAX_CATALOG_ENTRIES));
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries {
+        if !accept_id(&entry.id)? {
+            continue;
+        }
+        // When `bound_raw_len` is false, the endpoint may include ineligible
+        // rows; bound the eligible subset while MAX_CATALOG_BYTES bounds input.
+        if !bound_raw_len && models.len() >= MAX_CATALOG_ENTRIES {
+            return Err(ProviderError::invalid(format!(
+                "{label} catalog exceeds its model bound"
+            )));
+        }
+        if !seen.insert(entry.id.clone()) {
+            return Err(ProviderError::invalid(format!(
+                "{label} catalog contains a duplicate model id"
+            )));
+        }
+        let name = entry
+            .name
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| default_name(&entry.id));
+        models.push(ParsedCatalogEntry {
+            id: entry.id,
+            name,
+            context_window: entry.context_length.unwrap_or(default_context_window).max(1),
+        });
+    }
+    if models.is_empty() {
+        return Err(ProviderError::invalid(format!(
+            "{label} catalog has no models"
+        )));
+    }
+    Ok(models)
+}
+
 fn build_catalog_request(
     client: &reqwest::Client,
     url: &str,
