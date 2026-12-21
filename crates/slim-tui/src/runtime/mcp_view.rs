@@ -20,7 +20,7 @@ use crate::picker::truncate_cells;
 use crate::theme::Capabilities;
 
 use super::overlays::{
-    picker_sheet_area, picker_top_rule, render_picker_sheet, SheetChrome,
+    picker_sheet_area, picker_top_rule, render_picker_sheet, sheet_title_line, SheetChrome,
 };
 use super::{horizontal_inset, set_cursor_in_rect, Palette};
 
@@ -322,24 +322,12 @@ fn render_list(
         lines.push(Line::default());
     }
     if screen.height >= 4 {
-        let title = "  Servidores MCP";
         let pos = if servers.is_empty() {
             "0/0".to_owned()
         } else {
             format!("{}/{}", overlay.selected.saturating_add(1), servers.len())
         };
-        let label_w = UnicodeWidthStr::width(title);
-        let pos_w = UnicodeWidthStr::width(pos.as_str());
-        let mut title_spans = vec![Span::styled(
-            truncate_cells(title, width),
-            palette.text.add_modifier(Modifier::BOLD),
-        )];
-        if width >= label_w + pos_w + 2 {
-            let gap = width.saturating_sub(label_w + pos_w).max(1);
-            title_spans.push(Span::styled(" ".repeat(gap), palette.text));
-            title_spans.push(Span::styled(pos, palette.muted));
-        }
-        lines.push(Line::from(title_spans));
+        lines.push(sheet_title_line("  Servidores MCP", &pos, width, palette));
         if chrome.mid_spacer {
             lines.push(Line::default());
         }

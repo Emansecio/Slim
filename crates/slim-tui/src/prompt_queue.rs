@@ -208,6 +208,21 @@ struct ActivePrompt {
     run_id: Option<u64>,
 }
 
+impl ActivePrompt {
+    fn matches_prompt_run(&self, admission: PromptAdmission, run_id: u64) -> bool {
+        self.admission == Some(admission)
+            && self
+                .run_id
+                .is_none_or(|active_run_id| active_run_id == run_id)
+    }
+}
+
+fn clear_active_prompt(active: &mut Option<ActivePrompt>, snapshot: &mut PromptQueueSnapshot) {
+    *active = None;
+    snapshot.in_flight = None;
+    snapshot.recovery_draft = None;
+}
+
 impl PersistentQueue {
     pub fn with_initial_prompt_and_bridge(
         prompt: Option<String>,
@@ -537,9 +552,7 @@ impl PersistentQueue {
                     .as_ref()
                     .is_some_and(|active| active.admission == Some(*admission))
                 {
-                    self.active = None;
-                    snapshot.in_flight = None;
-                    snapshot.recovery_draft = None;
+                    clear_active_prompt(&mut self.active, &mut snapshot);
                 }
             }
             Some(UiEvent::PromptRunStarted {
@@ -558,33 +571,19 @@ impl PersistentQueue {
                 | UiEvent::PromptRunStopped {
                     admission, run_id, ..
                 }
-                | UiEvent::PromptRunCancelled { admission, run_id },
+                | UiEvent::PromptRunCancelled { admission, run_id }
+                | UiEvent::PromptRunFailed {
+                    admission,
+                    run_id: Some(run_id),
+                    ..
+                },
             ) => {
-                if self.active.as_ref().is_some_and(|active| {
-                    active.admission == Some(*admission)
-                        && active
-                            .run_id
-                            .is_none_or(|active_run_id| active_run_id == *run_id)
-                }) {
-                    self.active = None;
-                    snapshot.in_flight = None;
-                    snapshot.recovery_draft = None;
-                }
-            }
-            Some(UiEvent::PromptRunFailed {
-                admission,
-                run_id: Some(run_id),
-                ..
-            }) => {
-                if self.active.as_ref().is_some_and(|active| {
-                    active.admission == Some(*admission)
-                        && active
-                            .run_id
-                            .is_none_or(|active_run_id| active_run_id == *run_id)
-                }) {
-                    self.active = None;
-                    snapshot.in_flight = None;
-                    snapshot.recovery_draft = None;
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.matches_prompt_run(*admission, *run_id))
+                {
+                    clear_active_prompt(&mut self.active, &mut snapshot);
                 }
             }
             Some(UiEvent::RunStarted { run_id, .. }) => {
@@ -599,35 +598,24 @@ impl PersistentQueue {
             Some(
                 UiEvent::RunCompleted { run_id }
                 | UiEvent::RunStopped { run_id, .. }
-                | UiEvent::RunCancelled { run_id },
-            ) => {
-                if self.active.as_ref().is_some_and(|active| {
-                    active.admission.is_none() && active.run_id == Some(*run_id)
-                }) {
-                    self.active = None;
-                    snapshot.in_flight = None;
-                    snapshot.recovery_draft = None;
-                }
-            }
-            Some(UiEvent::RunFailed {
-                run_id: Some(run_id),
-                ..
-            }) if self.active.as_ref().is_some_and(|active| {
-                active.admission.is_none() && active.run_id == Some(*run_id)
-            }) =>
+                | UiEvent::RunCancelled { run_id }
+                | UiEvent::RunFailed {
+                    run_id: Some(run_id),
+                    ..
+                },
+            ) if self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.admission.is_none() && active.run_id == Some(*run_id)) =>
             {
-                self.active = None;
-                snapshot.in_flight = None;
-                snapshot.recovery_draft = None;
+                clear_active_prompt(&mut self.active, &mut snapshot);
             }
             Some(UiEvent::RunFailed { run_id: None, .. })
                 if self.active.as_ref().is_some_and(|active| {
                     active.admission.is_none() && active.run_id.is_none()
                 }) =>
             {
-                self.active = None;
-                snapshot.in_flight = None;
-                snapshot.recovery_draft = None;
+                clear_active_prompt(&mut self.active, &mut snapshot);
             }
             Some(UiEvent::FatalError { run_id, .. })
                 if self.active.as_ref().is_some_and(|active| match run_id {
@@ -635,9 +623,7 @@ impl PersistentQueue {
                     None => active.admission.is_none(),
                 }) =>
             {
-                self.active = None;
-                snapshot.in_flight = None;
-                snapshot.recovery_draft = None;
+                clear_active_prompt(&mut self.active, &mut snapshot);
             }
             _ => {}
         }

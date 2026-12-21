@@ -351,7 +351,6 @@ fn clipboard_image_failures_are_visible_notifications() {
     );
 }
 
-
 /// Positions the model overlay on the row matched by `predicate`, because
 /// group headers are rows and counting Downs is brittle.
 fn select_model_row(state: &mut AppState, predicate: impl Fn(&ModelRow) -> bool) {
@@ -623,7 +622,6 @@ fn model_overlay_lists_open_design_as_its_own_group() {
         EffortTarget::OpenDesign("deepseek-v4.1-flash".into())
     );
 }
-
 
 #[test]
 fn gateway_picker_preserves_effort_and_escape_discards_inline_choice() {
@@ -1128,8 +1126,6 @@ fn ctrl_c_idle_with_draft_clears_before_exit() {
     assert!(second.contains(&Effect::Send(UiCommand::Shutdown)));
 }
 
-
-
 #[test]
 fn mode_switch_is_refused_while_a_run_is_active() {
     let mut state = AppState::new();
@@ -1144,8 +1140,6 @@ fn mode_switch_is_refused_while_a_run_is_active() {
             .any(|effect| matches!(effect, Effect::Send(UiCommand::SetMode(_)))));
     }
 }
-
-
 
 #[test]
 fn model_picker_survives_an_empty_result() {
@@ -2042,7 +2036,6 @@ fn todo_dock_preference_survives_todo_updates() {
     assert!(!state.todo_dock_open);
     assert_eq!(state.todo_dock_user_preference, Some(false));
 }
-
 
 #[test]
 fn notification_coalescing_preserves_priority_and_history() {

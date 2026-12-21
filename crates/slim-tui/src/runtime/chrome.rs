@@ -92,7 +92,6 @@ pub(super) fn session_rail_spans(
         .collect()
 }
 
-
 pub(super) fn render_todo_dock(
     frame: &mut ratatui::Frame,
     area: ratatui::layout::Rect,
@@ -236,7 +235,6 @@ pub(super) fn render_todo_dock(
     frame.render_widget(Paragraph::new(rows).style(palette.surface_alt), area);
 }
 
-
 pub(super) fn render_welcome(
     frame: &mut ratatui::Frame,
     area: ratatui::layout::Rect,
@@ -272,7 +270,13 @@ pub(super) fn render_welcome(
             )));
         }
         lines
-    } else if area.height <= 5 {
+    } else {
+        let compact = area.height <= 5;
+        let status = if compact {
+            "Não conectado · /login"
+        } else {
+            "Não conectado"
+        };
         let mut lines = vec![
             Line::from(vec![
                 Span::styled("◆ ", palette.accent),
@@ -281,36 +285,23 @@ pub(super) fn render_welcome(
             ]),
             Line::from(vec![
                 Span::styled("○ ", palette.muted),
-                Span::styled("Não conectado · /login", palette.accent),
+                if compact {
+                    Span::styled(status, palette.accent)
+                } else {
+                    Span::styled(
+                        truncate_display_width(status, block_width.saturating_sub(2)),
+                        palette.muted,
+                    )
+                },
             ]),
         ];
-        if area.height >= 3 {
+        if !compact || area.height >= 3 {
             lines.push(Line::from(Span::styled(
                 truncate_display_width("Use /login para conectar", block_width),
                 palette.accent,
             )));
         }
-        lines
-    } else {
-        let mut lines = vec![
-            Line::from(vec![
-                Span::styled("◆ ", palette.accent),
-                Span::styled("SLIM", title_style),
-                Span::styled(concat!("  v", env!("CARGO_PKG_VERSION")), palette.muted),
-            ]),
-            Line::from(vec![
-                Span::styled("○ ", palette.muted),
-                Span::styled(
-                    truncate_display_width("Não conectado", block_width.saturating_sub(2)),
-                    palette.muted,
-                ),
-            ]),
-            Line::from(Span::styled(
-                truncate_display_width("Use /login para conectar", block_width),
-                palette.accent,
-            )),
-        ];
-        if area.height >= 7 && !is_trivial_cwd(&state.cwd) {
+        if !compact && area.height >= 7 && !is_trivial_cwd(&state.cwd) {
             lines.push(Line::from(Span::styled(
                 truncate_display_width(&display_cwd(&state.cwd), block_width),
                 palette.muted,
@@ -333,7 +324,6 @@ pub(super) fn render_welcome(
     );
 }
 
-
 pub(super) fn render_divider(frame: &mut ratatui::Frame, area: ratatui::layout::Rect, style: Style) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -346,7 +336,6 @@ pub(super) fn render_divider(frame: &mut ratatui::Frame, area: ratatui::layout::
         area,
     );
 }
-
 
 pub(super) fn composer_label(state: &AppState, area_width: u16, total_lines: usize) -> String {
     let lines = (total_lines > 1).then(|| format!("{total_lines} linhas"));
@@ -1131,5 +1120,3 @@ pub(super) fn truncate_search_query(query: &str, max_width: usize) -> String {
     }
     format!("…{tail}")
 }
-
-

@@ -112,53 +112,35 @@ impl ReasoningEffort {
         Self::Ultra,
     ];
 
-    pub fn id(self) -> &'static str {
+    fn meta(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::Off => "off",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::XHigh => "xhigh",
-            Self::Max => "max",
-            Self::Ultra => "ultra",
+            Self::Off => ("off", "Off", "Raciocínio desligado quando o modelo permite"),
+            Self::Low => ("low", "Low", "Respostas rápidas, raciocínio leve"),
+            Self::Medium => ("medium", "Medium", "Equilíbrio entre velocidade e profundidade"),
+            Self::High => ("high", "High", "Raciocínio estendido para problemas complexos"),
+            Self::XHigh => ("xhigh", "XHigh", "Raciocínio extra para os problemas difíceis"),
+            Self::Max => ("max", "Max", "Profundidade máxima de raciocínio"),
+            Self::Ultra => ("ultra", "Ultra", "Raciocínio máximo com delegação automática"),
         }
+    }
+
+    pub fn id(self) -> &'static str {
+        self.meta().0
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::Low => "Low",
-            Self::Medium => "Medium",
-            Self::High => "High",
-            Self::XHigh => "XHigh",
-            Self::Max => "Max",
-            Self::Ultra => "Ultra",
-        }
+        self.meta().1
     }
 
     pub fn description(self) -> &'static str {
-        match self {
-            Self::Off => "Raciocínio desligado quando o modelo permite",
-            Self::Low => "Respostas rápidas, raciocínio leve",
-            Self::Medium => "Equilíbrio entre velocidade e profundidade",
-            Self::High => "Raciocínio estendido para problemas complexos",
-            Self::XHigh => "Raciocínio extra para os problemas difíceis",
-            Self::Max => "Profundidade máxima de raciocínio",
-            Self::Ultra => "Raciocínio máximo com delegação automática",
-        }
+        self.meta().2
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(Self::Off),
-            "low" => Some(Self::Low),
-            "medium" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            "xhigh" => Some(Self::XHigh),
-            "max" => Some(Self::Max),
-            "ultra" => Some(Self::Ultra),
-            _ => None,
-        }
+        let trimmed = value.trim();
+        Self::ALL
+            .into_iter()
+            .find(|level| level.id().eq_ignore_ascii_case(trimmed))
     }
 
     pub fn index(self) -> usize {
@@ -987,6 +969,17 @@ impl UiEvent {
     }
 
     pub fn from_core(event: slim_core::SessionEvent) -> Option<Self> {
+        macro_rules! usage_variant {
+            ($variant:ident, $usage:expr) => {
+                Self::$variant {
+                    uncached_input_tokens: $usage.uncached_input_tokens,
+                    cache_read_tokens: $usage.cache_read_tokens,
+                    cache_write_tokens: $usage.cache_write_tokens,
+                    output_tokens: $usage.output_tokens,
+                    reasoning_tokens: $usage.reasoning_tokens,
+                }
+            };
+        }
         let request_id = event.seq;
         match event.kind {
             slim_core::EventKind::ShellJobChanged { .. } => None,
@@ -1228,13 +1221,9 @@ impl UiEvent {
                     duration_ms,
                 })
             }
-            slim_core::EventKind::UsageBreakdown { usage } => Some(Self::UsageBreakdown {
-                uncached_input_tokens: usage.uncached_input_tokens,
-                cache_read_tokens: usage.cache_read_tokens,
-                cache_write_tokens: usage.cache_write_tokens,
-                output_tokens: usage.output_tokens,
-                reasoning_tokens: usage.reasoning_tokens,
-            }),
+            slim_core::EventKind::UsageBreakdown { usage } => {
+                Some(usage_variant!(UsageBreakdown, usage))
+            }
             slim_core::EventKind::ContextUsage {
                 used_tokens,
                 window_tokens,
@@ -1242,13 +1231,9 @@ impl UiEvent {
                 used_tokens,
                 window_tokens,
             }),
-            slim_core::EventKind::CumulativeUsage { usage } => Some(Self::CumulativeUsage {
-                uncached_input_tokens: usage.uncached_input_tokens,
-                cache_read_tokens: usage.cache_read_tokens,
-                cache_write_tokens: usage.cache_write_tokens,
-                output_tokens: usage.output_tokens,
-                reasoning_tokens: usage.reasoning_tokens,
-            }),
+            slim_core::EventKind::CumulativeUsage { usage } => {
+                Some(usage_variant!(CumulativeUsage, usage))
+            }
             slim_core::EventKind::CausalProgressObserved { .. }
             | slim_core::EventKind::CausalBoundaryObserved { .. }
             | slim_core::EventKind::CausalAnomalyDetected { .. }

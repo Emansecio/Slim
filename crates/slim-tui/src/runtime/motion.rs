@@ -227,30 +227,46 @@ pub(super) fn streaming_caret_style(
     }
 }
 
+fn warm_settle_style(
+    base: Style,
+    started_ms: Option<u64>,
+    now_ms: u64,
+    duration_ms: u64,
+    max_lift: f32,
+    capabilities: Capabilities,
+) -> Style {
+    if !supports_shades(capabilities) {
+        return base;
+    }
+    let Some(at_ms) = started_ms else {
+        return base;
+    };
+    let remaining = smoothstep_remaining(now_ms.saturating_sub(at_ms), duration_ms);
+    if remaining <= 0.0 {
+        return base;
+    }
+    base.fg.and_then(color_to_rgb).map_or(base, |rgb| {
+        base.fg(to_terminal_color(
+            capabilities.color_depth,
+            mix_rgb(rgb, WARM_WHITE, remaining * max_lift),
+        ))
+    })
+}
+
 pub(super) fn focus_accent_style(
     base: Style,
     focus_at_ms: Option<u64>,
     now_ms: u64,
     capabilities: Capabilities,
 ) -> Style {
-    if !supports_shades(capabilities) {
-        return base;
-    }
-    let Some(at_ms) = focus_at_ms else {
-        return base;
-    };
-    let remaining = smoothstep_remaining(now_ms.saturating_sub(at_ms), MENU_FOCUS_FLASH_MS);
-    if remaining <= 0.0 {
-        return base;
-    }
-    base.fg
-        .and_then(color_to_rgb)
-        .map_or(base, |rgb| {
-            base.fg(to_terminal_color(
-                capabilities.color_depth,
-                mix_rgb(rgb, WARM_WHITE, remaining * 0.50),
-            ))
-        })
+    warm_settle_style(
+        base,
+        focus_at_ms,
+        now_ms,
+        MENU_FOCUS_FLASH_MS,
+        0.50,
+        capabilities,
+    )
 }
 
 pub(super) fn sheet_rule_style(
@@ -288,24 +304,14 @@ pub(super) fn answer_settle_style(
     now_ms: u64,
     capabilities: Capabilities,
 ) -> Style {
-    if !supports_shades(capabilities) {
-        return base;
-    }
-    let Some(at_ms) = ended_ms else {
-        return base;
-    };
-    let remaining = smoothstep_remaining(now_ms.saturating_sub(at_ms), SHEET_ENTRANCE_MS);
-    if remaining <= 0.0 {
-        return base;
-    }
-    base.fg
-        .and_then(color_to_rgb)
-        .map_or(base, |rgb| {
-            base.fg(to_terminal_color(
-                capabilities.color_depth,
-                mix_rgb(rgb, WARM_WHITE, remaining * 0.35),
-            ))
-        })
+    warm_settle_style(
+        base,
+        ended_ms,
+        now_ms,
+        SHEET_ENTRANCE_MS,
+        0.35,
+        capabilities,
+    )
 }
 
 #[cfg(test)]

@@ -980,6 +980,118 @@ fn approval_decision_is_blocked_when_resize_hides_the_card() {
 }
 
 #[test]
+fn approval_overlay_metrics_memoizes_and_invalidates_on_change() {
+    let mut state = AppState::new();
+    state.apply_event(UiEvent::ApprovalRequired {
+        request_id: crate::api::InteractionRequestId("approval-memo".into()),
+        summary: "rm -rf build".into(),
+        persisted: false,
+    });
+    let mut cache = WrapCache::default();
+    let first = super::approval_overlay_metrics(&state, (80, 24), &mut cache)
+        .expect("metrics at 80x24");
+    assert!(cache.approval_metrics_memo.is_some());
+    let cached = super::approval_overlay_metrics(&state, (80, 24), &mut cache)
+        .expect("cached metrics at 80x24");
+    assert_eq!(first, cached);
+
+    let resized = super::approval_overlay_metrics(&state, (40, 10), &mut cache)
+        .expect("metrics at 40x10");
+    assert_ne!(first.0, resized.0);
+
+    let mut state2 = AppState::new();
+    state2.apply_event(UiEvent::ApprovalRequired {
+        request_id: crate::api::InteractionRequestId("approval-memo-2".into()),
+        summary: "long approval summary word ".repeat(12),
+        persisted: false,
+    });
+    let changed = super::approval_overlay_metrics(&state2, (80, 24), &mut cache)
+        .expect("metrics for new approval");
+    assert!(changed.1 > first.1);
+}
+
+#[test]
+fn streaming_narration_recolors_in_place_and_reserves_caret_cell() {
+    let mut state = AppState::new();
+    state.apply_event(UiEvent::RunStarted {
+        run_id: 1,
+        max_turns: 10,
+        max_read_tool_calls: 10,
+        max_mutating_tool_calls: 10,
+    });
+    state.apply_event(UiEvent::AssistantDelta {
+        text: "Pensando no plano".into(),
+    });
+    state.apply_event(UiEvent::ToolStarted {
+        batch_id: crate::api::ToolBatchId("b1".into()),
+        call_id: crate::api::ToolCallId("c1".into()),
+        name: "read".into(),
+        arguments_summary: "README.md".into(),
+    });
+    let capabilities = Capabilities {
+        color_depth: ColorDepth::TrueColor,
+        mouse: false,
+        clipboard: false,
+        images: false,
+        reduced_motion: false,
+    };
+    let palette = Palette::of(capabilities);
+    let mut cache = WrapCache::default();
+    let backend = ratatui::backend::TestBackend::new(60, 16);
+    let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+    terminal
+        .draw(|frame| {
+            super::render_frame(frame, &state, capabilities, &mut cache);
+        })
+        .expect("draw");
+    let buffer = terminal.backend().buffer();
+    let row = (0..16)
+        .find(|&y| {
+            (0..60)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .contains("Pensando no plano")
+        })
+        .expect("narration row rendered");
+    let text_x = (0..60)
+        .find(|&x| buffer[(x, row)].symbol() == "P")
+        .expect("P column");
+    assert_eq!(Some(buffer[(text_x, row)].fg), palette.secondary.fg);
+
+    // Caret reservation test on a streaming assistant block at the end of the transcript.
+    let mut stream_state = AppState::new();
+    stream_state.apply_event(UiEvent::RunStarted {
+        run_id: 2,
+        max_turns: 10,
+        max_read_tool_calls: 10,
+        max_mutating_tool_calls: 10,
+    });
+    stream_state.apply_event(UiEvent::AssistantDelta {
+        text: "ola".into(),
+    });
+    let mut stream_cache = WrapCache::default();
+    terminal
+        .draw(|frame| {
+            super::render_frame(frame, &stream_state, capabilities, &mut stream_cache);
+        })
+        .expect("draw streaming");
+    let stream_buf = terminal.backend().buffer();
+    let s_row = (0..16)
+        .find(|&y| {
+            (0..60)
+                .map(|x| stream_buf[(x, y)].symbol())
+                .collect::<String>()
+                .contains("ola")
+        })
+        .expect("streaming row rendered");
+    let a_x = (0..60)
+        .find(|&x| stream_buf[(x, s_row)].symbol() == "a")
+        .expect("a column");
+    let caret_cell = &stream_buf[(a_x + 1, s_row)];
+    assert_eq!(caret_cell.symbol(), "\u{258f}");
+}
+
+#[test]
 fn toasts_keep_one_principal_row_and_expose_history() {
     let mut state = AppState::new();
     state.apply_event(UiEvent::UserMessageAdded {

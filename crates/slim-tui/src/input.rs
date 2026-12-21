@@ -1,5 +1,4 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use slim_core::OperatingMode;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NormalizedKey {
@@ -106,10 +105,6 @@ pub fn classify_enter(key: NormalizedKey, run_active: bool) -> EnterIntent {
         return EnterIntent::Newline;
     }
     EnterIntent::Submit
-}
-
-pub fn cycle_mode(mode: OperatingMode) -> OperatingMode {
-    mode.next()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

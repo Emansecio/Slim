@@ -30,6 +30,29 @@ impl SheetChrome {
             + usize::from(self.detail)
             + usize::from(self.hints)
     }
+
+    pub(super) fn list_budget(&self, screen_height: u16, row_count: usize) -> (usize, bool, usize) {
+        let fixed = self.fixed_rows();
+        let nominal_cap = if screen_height <= 26 {
+            8
+        } else {
+            PICKER_NOMINAL_CAPACITY
+        };
+        let max_list_rows = usize::from(screen_height)
+            .saturating_sub(fixed)
+            .min(nominal_cap);
+        let list_capacity = max_list_rows.max(1);
+        let show_scroll = row_count > list_capacity && usize::from(screen_height) >= fixed + 2;
+        let list_cap = if show_scroll {
+            usize::from(screen_height)
+                .saturating_sub(fixed + 1)
+                .min(nominal_cap)
+                .max(1)
+        } else {
+            list_capacity
+        };
+        (max_list_rows, show_scroll, list_cap)
+    }
 }
 
 pub(super) fn picker_sheet_area(
@@ -67,6 +90,139 @@ fn clear_rect_with_style(
             cell.reset();
             cell.set_style(style);
         }
+    }
+}
+
+pub(super) fn sheet_title_line(
+    title: &str,
+    pos: &str,
+    width: usize,
+    palette: &Palette,
+) -> Line<'static> {
+    let label_w = UnicodeWidthStr::width(title);
+    let pos_w = UnicodeWidthStr::width(pos);
+    let mut title_spans = vec![Span::styled(
+        truncate_cells(title, width),
+        palette.text.add_modifier(Modifier::BOLD),
+    )];
+    if !pos.is_empty() && width >= label_w + pos_w + 2 {
+        let gap = width.saturating_sub(label_w + pos_w).max(1);
+        title_spans.push(Span::styled(" ".repeat(gap), palette.text));
+        title_spans.push(Span::styled(pos.to_owned(), palette.muted));
+    }
+    Line::from(title_spans)
+}
+
+struct LoginInputSpec<'a> {
+    title: &'a str,
+    placeholder: &'a str,
+    busy_status: &'a str,
+    idle_hint: &'a str,
+    idle_status_style: Style,
+    url_line: Option<String>,
+}
+
+fn render_login_input_stage(
+    frame: &mut ratatui::Frame,
+    band: ratatui::layout::Rect,
+    screen: ratatui::layout::Rect,
+    width: usize,
+    secret: &crate::api::SensitiveText,
+    overlay: &LoginOverlay,
+    spec: LoginInputSpec<'_>,
+    palette: &Palette,
+    cursor_focused: bool,
+) {
+    let show_rules = screen.height >= 5;
+    let show_title = screen.height >= 5;
+    let show_spacers = screen.height >= 12;
+    let show_hints = screen.height >= 6;
+    let mask_budget = width.saturating_sub(2);
+    let mask = masked_api_key(secret, mask_budget);
+    let field = if mask.is_empty() {
+        spec.placeholder.to_owned()
+    } else {
+        mask.clone()
+    };
+    let status = if overlay.in_progress {
+        spec.busy_status.to_owned()
+    } else {
+        overlay
+            .progress
+            .as_ref()
+            .map(|progress| sanitize_terminal_text(progress))
+            .unwrap_or_default()
+    };
+    let status = truncate_cells(&status, width.saturating_sub(2));
+    let field = truncate_cells(&field, mask_budget);
+    let mut lines = Vec::<Line>::new();
+    if show_rules {
+        lines.push(picker_top_rule(width, palette));
+    }
+    if show_spacers {
+        lines.push(Line::default());
+    }
+    if show_title {
+        lines.push(Line::from(Span::styled(
+            truncate_cells(&format!("  {}", spec.title), width),
+            palette.text.add_modifier(Modifier::BOLD),
+        )));
+        if show_spacers {
+            lines.push(Line::default());
+        }
+    }
+    if let Some(url_line) = spec.url_line {
+        lines.push(Line::from(Span::styled(
+            truncate_cells(&url_line, width),
+            palette.muted,
+        )));
+    }
+    let input_y = lines.len() as u16;
+    lines.push(Line::from(vec![
+        Span::styled("> ", palette.accent),
+        Span::styled(
+            field.clone(),
+            if mask.is_empty() {
+                palette.muted
+            } else {
+                palette.text
+            },
+        ),
+    ]));
+    if !status.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("  {status}"),
+            if overlay.in_progress {
+                palette.warning
+            } else {
+                spec.idle_status_style
+            },
+        )));
+    }
+    if show_spacers {
+        lines.push(Line::default());
+    }
+    if show_hints {
+        lines.push(Line::from(Span::styled(
+            if overlay.in_progress {
+                "  Esc cancelar · Ctrl+C cancelar".to_owned()
+            } else {
+                spec.idle_hint.to_owned()
+            },
+            palette.muted,
+        )));
+    }
+    let (clear_strip, inner) = picker_sheet_area(screen, band, lines.len() as u16);
+    render_picker_sheet(frame, clear_strip, inner, lines, palette);
+    if cursor_focused && !overlay.in_progress && input_y < inner.height {
+        let caret = 2usize
+            .saturating_add(if mask.is_empty() {
+                0
+            } else {
+                UnicodeWidthStr::width(field.as_str())
+            })
+            .min(width.saturating_sub(1));
+        set_cursor_in_rect(frame, inner, caret, input_y.into());
     }
 }
 
@@ -251,26 +407,7 @@ pub(super) fn render_model_overlay(
     let keys = hint_keys(capabilities);
     let group_size = |group: usize| catalogs.group_size(group);
     let chrome = SheetChrome::for_height(screen.height, true);
-    let fixed = chrome.fixed_rows();
-    let nominal_cap = if screen.height <= 26 {
-        8
-    } else {
-        PICKER_NOMINAL_CAPACITY
-    };
-    let max_list_rows = usize::from(screen.height)
-        .saturating_sub(fixed)
-        .min(nominal_cap);
-    let list_capacity = max_list_rows.max(1);
-    let overflow = rows.len() > list_capacity;
-    let show_scroll = overflow && usize::from(screen.height) >= fixed + 2;
-    let list_cap = if show_scroll {
-        usize::from(screen.height)
-            .saturating_sub(fixed + 1)
-            .min(nominal_cap)
-            .max(1)
-    } else {
-        list_capacity
-    };
+    let (max_list_rows, show_scroll, list_cap) = chrome.list_budget(screen.height, rows.len());
     let window = visible_window(rows.len(), overlay.selected, list_cap, overlay.viewport_start);
     let choices = rows
         .iter()
@@ -595,27 +732,9 @@ pub(super) fn render_session_picker(
     let keys = hint_keys(capabilities);
     let rewind = picker.kind == PickerKind::Rewind;
     let chrome = SheetChrome::for_height(screen.height, true);
-    let fixed = chrome.fixed_rows();
-    let nominal_cap = if screen.height <= 26 {
-        8
-    } else {
-        PICKER_NOMINAL_CAPACITY
-    };
-    let max_list_rows = usize::from(screen.height)
-        .saturating_sub(fixed)
-        .min(nominal_cap);
     let rows = picker.rows();
     let (shown, total) = picker.counts();
-    let list_capacity = max_list_rows.max(1);
-    let show_scroll = rows.len() > list_capacity && usize::from(screen.height) >= fixed + 2;
-    let list_cap = if show_scroll {
-        usize::from(screen.height)
-            .saturating_sub(fixed + 1)
-            .min(nominal_cap)
-            .max(1)
-    } else {
-        list_capacity
-    };
+    let (max_list_rows, show_scroll, list_cap) = chrome.list_budget(screen.height, rows.len());
     let window =
         crate::picker::visible_window(rows.len(), picker.selected, list_cap, picker.viewport_start);
     let position = if shown == 0 {
@@ -922,19 +1041,7 @@ pub(super) fn render_jobs_overlay(
                 format!("{}/{}", overlay.selected.saturating_add(1), state.jobs.len())
             };
             if screen.height >= 4 {
-                let label = "  Jobs da sessão";
-                let label_w = UnicodeWidthStr::width(label);
-                let pos_w = UnicodeWidthStr::width(pos.as_str());
-                let mut title_spans = vec![Span::styled(
-                    truncate_cells(label, width),
-                    palette.text.add_modifier(Modifier::BOLD),
-                )];
-                if !pos.is_empty() && width >= label_w + pos_w + 2 {
-                    let gap = width.saturating_sub(label_w + pos_w).max(1);
-                    title_spans.push(Span::styled(" ".repeat(gap), palette.text));
-                    title_spans.push(Span::styled(pos, palette.muted));
-                }
-                lines.push(Line::from(title_spans));
+                lines.push(sheet_title_line("  Jobs da sessão", &pos, width, palette));
                 if chrome.mid_spacer {
                     lines.push(Line::default());
                 }
@@ -1184,101 +1291,32 @@ pub(super) fn render_login_overlay(
     let screen = frame.area();
     let width = usize::from(horizontal_inset(band).width);
     if let LoginStage::ManualCode(code) = &overlay.stage {
-        let title = "Antigravity CLI — cole o código ou URL de callback";
-        let show_rules = screen.height >= 5;
-        let show_title = screen.height >= 5;
-        let show_spacers = screen.height >= 12;
-        let show_hints = screen.height >= 6;
-        let mask_budget = width.saturating_sub(2);
-        let mask = masked_api_key(code, mask_budget);
-        let field = if mask.is_empty() {
-            "Cole o código de autorização ou a URL do navegador…".to_owned()
-        } else {
-            mask.clone()
-        };
-        let status = if overlay.in_progress {
-            "Concluindo login…".to_owned()
-        } else {
-            overlay
-                .progress
-                .as_ref()
-                .map(|progress| sanitize_terminal_text(progress))
-                .unwrap_or_default()
-        };
-        let status = truncate_cells(&status, width.saturating_sub(2));
-        let field = truncate_cells(&field, mask_budget);
-        let mut lines = Vec::<Line>::new();
-        if show_rules {
-            lines.push(picker_top_rule(width, palette));
-        }
-        if show_spacers {
-            lines.push(Line::default());
-        }
-        if show_title {
-            lines.push(Line::from(Span::styled(
-                truncate_cells(&format!("  {title}"), width),
-                palette.text.add_modifier(Modifier::BOLD),
-            )));
-            if show_spacers {
-                lines.push(Line::default());
-            }
-        }
-        if screen.height >= 7 {
-            if let Some(url) = &overlay.auth_url {
-                let url_line = truncate_cells(
-                    &format!("  URL: {}", sanitize_terminal_text(url.expose())),
-                    width,
-                );
-                lines.push(Line::from(Span::styled(url_line, palette.muted)));
-            }
-        }
-        let input_y = lines.len() as u16;
-        lines.push(Line::from(vec![
-            Span::styled("> ", palette.accent),
-            Span::styled(
-                field.clone(),
-                if mask.is_empty() {
-                    palette.muted
-                } else {
-                    palette.text
-                },
-            ),
-        ]));
-        if !status.is_empty() {
-            lines.push(Line::from(Span::styled(
-                format!("  {status}"),
-                if overlay.in_progress {
-                    palette.warning
-                } else {
-                    palette.muted
-                },
-            )));
-        }
-        if show_spacers {
-            lines.push(Line::default());
-        }
-        if show_hints {
-            lines.push(Line::from(Span::styled(
-                if overlay.in_progress {
-                    "  Esc cancelar · Ctrl+C cancelar"
-                } else {
-                    "  Enter enviar · Esc cancelar"
-                },
-                palette.muted,
-            )));
-        }
-        let (clear_strip, inner) = picker_sheet_area(screen, band, lines.len() as u16);
-        render_picker_sheet(frame, clear_strip, inner, lines, palette);
-        if cursor_focused && !overlay.in_progress && input_y < inner.height {
-            let caret = 2usize
-                .saturating_add(if mask.is_empty() {
-                    0
-                } else {
-                    UnicodeWidthStr::width(field.as_str())
-                })
-                .min(width.saturating_sub(1));
-            set_cursor_in_rect(frame, inner, caret, input_y.into());
-        }
+        let url_line = (screen.height >= 7)
+            .then(|| {
+                overlay
+                    .auth_url
+                    .as_ref()
+                    .map(|url| format!("  URL: {}", sanitize_terminal_text(url.expose())))
+            })
+            .flatten();
+        render_login_input_stage(
+            frame,
+            band,
+            screen,
+            width,
+            code,
+            overlay,
+            LoginInputSpec {
+                title: "Antigravity CLI — cole o código ou URL de callback",
+                placeholder: "Cole o código de autorização ou a URL do navegador…",
+                busy_status: "Concluindo login…",
+                idle_hint: "  Enter enviar · Esc cancelar",
+                idle_status_style: palette.muted,
+                url_line,
+            },
+            palette,
+            cursor_focused,
+        );
         return;
     }
     if let LoginStage::ApiKey(key) = &overlay.stage {
@@ -1296,95 +1334,29 @@ pub(super) fn render_login_overlay(
             LoginProvider::QoderCli => "Qoder CLI token",
             LoginProvider::GoogleVertex => "Google Vertex AI — API key ou Enter vazio para ADC",
         };
-        let show_rules = screen.height >= 5;
-        let show_title = screen.height >= 5;
-        let show_spacers = screen.height >= 12;
-        let show_hints = screen.height >= 6;
-        let mask_budget = width.saturating_sub(2);
-        let mask = masked_api_key(key, mask_budget);
-        let field = if mask.is_empty() {
-            if overlay.provider() == LoginProvider::GoogleVertex {
-                "API key, adc:projeto:região ou Enter vazio para gcloud ADC…".to_owned()
-            } else {
-                "Cole sua API key…".to_owned()
-            }
+        let placeholder = if overlay.provider() == LoginProvider::GoogleVertex {
+            "API key, adc:projeto:região ou Enter vazio para gcloud ADC…"
         } else {
-            mask.clone()
+            "Cole sua API key…"
         };
-        let status = if overlay.in_progress {
-            "Salvando…".to_owned()
-        } else {
-            overlay
-                .progress
-                .as_ref()
-                .map(|progress| sanitize_terminal_text(progress))
-                .unwrap_or_default()
-        };
-        let status = truncate_cells(&status, width.saturating_sub(2));
-        let field = truncate_cells(&field, mask_budget);
-        let mut lines = Vec::<Line>::new();
-        if show_rules {
-            lines.push(picker_top_rule(width, palette));
-        }
-        if show_spacers {
-            lines.push(Line::default());
-        }
-        if show_title {
-            lines.push(Line::from(Span::styled(
-                truncate_cells(&format!("  {title}"), width),
-                palette.text.add_modifier(Modifier::BOLD),
-            )));
-            if show_spacers {
-                lines.push(Line::default());
-            }
-        }
-        let input_y = lines.len() as u16;
-        lines.push(Line::from(vec![
-            Span::styled("> ", palette.accent),
-            Span::styled(
-                field.clone(),
-                if mask.is_empty() {
-                    palette.muted
-                } else {
-                    palette.text
-                },
-            ),
-        ]));
-        if !status.is_empty() {
-            lines.push(Line::from(Span::styled(
-                format!("  {status}"),
-                if overlay.in_progress {
-                    palette.warning
-                } else {
-                    palette.error
-                },
-            )));
-        }
-        if show_spacers {
-            lines.push(Line::default());
-        }
-        if show_hints {
-            lines.push(Line::from(Span::styled(
-                if overlay.in_progress {
-                    "  Esc cancelar · Ctrl+C cancelar"
-                } else {
-                    "  Enter salvar · Esc voltar"
-                },
-                palette.muted,
-            )));
-        }
-        let (clear_strip, inner) = picker_sheet_area(screen, band, lines.len() as u16);
-        render_picker_sheet(frame, clear_strip, inner, lines, palette);
-        if cursor_focused && !overlay.in_progress && input_y < inner.height {
-            let caret = 2usize
-                .saturating_add(if mask.is_empty() {
-                    0
-                } else {
-                    UnicodeWidthStr::width(field.as_str())
-                })
-                .min(width.saturating_sub(1));
-            set_cursor_in_rect(frame, inner, caret, input_y.into());
-        }
+        render_login_input_stage(
+            frame,
+            band,
+            screen,
+            width,
+            key,
+            overlay,
+            LoginInputSpec {
+                title,
+                placeholder,
+                busy_status: "Salvando…",
+                idle_hint: "  Enter salvar · Esc voltar",
+                idle_status_style: palette.error,
+                url_line: None,
+            },
+            palette,
+            cursor_focused,
+        );
         return;
     }
     let providers = [
@@ -1439,20 +1411,8 @@ pub(super) fn render_login_overlay(
         lines.push(Line::default());
     }
     if screen.height >= 4 {
-        let title = "  Conectar provedor";
         let pos = format!("{}/{}", selected.saturating_add(1), providers.len());
-        let label_w = UnicodeWidthStr::width(title);
-        let pos_w = UnicodeWidthStr::width(pos.as_str());
-        let mut title_spans = vec![Span::styled(
-            truncate_cells(title, width),
-            palette.text.add_modifier(Modifier::BOLD),
-        )];
-        if width >= label_w + pos_w + 2 {
-            let gap = width.saturating_sub(label_w + pos_w).max(1);
-            title_spans.push(Span::styled(" ".repeat(gap), palette.text));
-            title_spans.push(Span::styled(pos, palette.muted));
-        }
-        lines.push(Line::from(title_spans));
+        lines.push(sheet_title_line("  Conectar provedor", &pos, width, palette));
         if chrome.mid_spacer {
             lines.push(Line::default());
         }
@@ -1715,18 +1675,8 @@ pub(super) fn render_palette(
     let width = usize::from(horizontal_inset(band).width);
     let keys = hint_keys(capabilities);
     let chrome = SheetChrome::for_height(screen.height, false);
-    let fixed = chrome.fixed_rows();
-    let nominal_cap = if screen.height <= 26 {
-        8
-    } else {
-        PICKER_NOMINAL_CAPACITY
-    };
-    let max_list_rows = usize::from(screen.height)
-        .saturating_sub(fixed)
-        .min(nominal_cap);
     let rows = grouped_command_lines(&matches, Some(selected), width, capabilities, palette);
-    let list_capacity = max_list_rows.max(1);
-    let list_cap = list_capacity;
+    let (max_list_rows, _, list_cap) = chrome.list_budget(screen.height, 0);
     let selected_row = rows
         .iter()
         .position(|row| row.command_index == Some(selected));
@@ -1797,7 +1747,6 @@ pub(super) fn render_palette(
         set_cursor_in_rect(frame, inner, caret, input_y.into());
     }
 }
-
 
 /// Shortcut a command already has outside the palette, if any.
 pub(super) fn palette_command_hint(command: &str) -> &'static str {
@@ -1953,5 +1902,3 @@ pub(super) fn palette_heading(name: &str, palette: &Palette) -> PaletteRow {
         line: Line::from(Span::styled(format!("  {name}"), palette.muted)),
     }
 }
-
-

@@ -305,12 +305,7 @@ fn reduce_action(state: &mut AppState, action: Action) -> Vec<Effect> {
                         search.filter,
                     );
                     if let Some(index) = matches.first().copied() {
-                        state.scroll.mode = FollowMode::Pinned(ScrollAnchor {
-                            block_id: state.blocks()[index].id.clone(),
-                            row_offset: 0,
-                        });
-                        state.scroll.pointer = false;
-                        state.revisions.viewport += 1;
+                        pin_block_start(state, index);
                     }
                 }
                 state.search = Some(search);
@@ -408,16 +403,7 @@ fn reduce_action(state: &mut AppState, action: Action) -> Vec<Effect> {
             // The login API-key field is a text target: an image on the
             // clipboard must not steal its paste. Model/effort overlays and a
             // pending interaction keep the historical no-op.
-            let modal = state.login_overlay.is_some()
-                || state.model_overlay.is_some()
-                || state.effort_overlay.is_some()
-                || state.mcp_overlay.is_some()
-                || state.jobs_overlay.is_some()
-                || state.job_exit_confirm.is_some()
-                || state.session_picker.is_some()
-                || state.search.is_some()
-                || state.palette_query.is_some()
-                || paste_blocked(state);
+            let modal = blocking_modal_open(state) || state.search.is_some() || paste_blocked(state);
             if let (Some(path), false) = (image, modal) {
                 return vec![
                     Effect::Send(UiCommand::AttachImage(path)),
@@ -975,29 +961,71 @@ fn reduce_slash_key(state: &mut AppState, key: KeyEvent) -> Option<Vec<Effect>> 
     Some(effects)
 }
 
-/// G244 (§7.4): while a run is active, Submit/Steer deliver the draft to
-/// the live run at the next turn boundary; the worker shows it as a user
-/// message (`UserMessageAdded`) and refunds it to the queue if the run
-/// ended first.
-fn steer_active(state: &mut AppState) -> Vec<Effect> {
+/// A modal surface owns the screen: nothing behind it takes the mouse, the
+/// keyboard, or the motion clock while it is open.
+pub(crate) fn blocking_modal_open(state: &AppState) -> bool {
+    state.login_overlay.is_some()
+        || state.model_overlay.is_some()
+        || state.effort_overlay.is_some()
+        || state.mcp_overlay.is_some()
+        || state.jobs_overlay.is_some()
+        || state.job_exit_confirm.is_some()
+        || state.session_picker.is_some()
+        || state.palette_query.is_some()
+}
+
+fn pin_block_start(state: &mut AppState, index: usize) {
+    state.scroll.mode = FollowMode::Pinned(ScrollAnchor {
+        block_id: state.blocks()[index].id.clone(),
+        row_offset: 0,
+    });
+    state.scroll.pointer = false;
+    state.revisions.viewport += 1;
+}
+
+fn cancel_prompt_preparation_effects(state: &mut AppState) -> Vec<Effect> {
+    state.cancel_prompt_preparation().map_or_else(
+        || vec![Effect::RequestRender],
+        |admission| {
+            vec![
+                Effect::Send(UiCommand::CancelPromptPreparation { admission }),
+                Effect::RequestRender,
+            ]
+        },
+    )
+}
+
+fn take_validated_active_prompt(state: &mut AppState) -> Result<String, Vec<Effect>> {
     let prompt = state.composer.payload();
     if prompt.trim().is_empty() {
-        return vec![];
+        return Err(vec![]);
     }
     if session_command(prompt.trim()) {
         state.push_notification(
             "Comandos de sessão exigem uma execução inativa; aguarde ou cancele".into(),
         );
         state.revisions.status += 1;
-        return vec![Effect::RequestRender];
+        return Err(vec![Effect::RequestRender]);
     }
     if user_shell_body(prompt.trim()).is_some() {
         state.push_notification(
             "Comandos com ! rodam só sem execução ativa; aguarde ou cancele".into(),
         );
         state.revisions.status += 1;
-        return vec![Effect::RequestRender];
+        return Err(vec![Effect::RequestRender]);
     }
+    Ok(prompt)
+}
+
+/// G244 (§7.4): while a run is active, Submit/Steer deliver the draft to
+/// the live run at the next turn boundary; the worker shows it as a user
+/// message (`UserMessageAdded`) and refunds it to the queue if the run
+/// ended first.
+fn steer_active(state: &mut AppState) -> Vec<Effect> {
+    let prompt = match take_validated_active_prompt(state) {
+        Ok(prompt) => prompt,
+        Err(effects) => return effects,
+    };
     state.remember_prompt(&prompt);
     state.composer.clear();
     state.slash_suggestions = None;
@@ -1009,24 +1037,10 @@ fn steer_active(state: &mut AppState) -> Vec<Effect> {
 /// recovery) enqueues the draft as a visible `QueuedUser` block (FIFO).
 /// Drained one-prompt-per-run by `UiEventReceived`.
 fn enqueue_queued(state: &mut AppState) -> Vec<Effect> {
-    let prompt = state.composer.payload();
-    if prompt.trim().is_empty() {
-        return vec![];
-    }
-    if session_command(prompt.trim()) {
-        state.push_notification(
-            "Comandos de sessão exigem uma execução inativa; aguarde ou cancele".into(),
-        );
-        state.revisions.status += 1;
-        return vec![Effect::RequestRender];
-    }
-    if user_shell_body(prompt.trim()).is_some() {
-        state.push_notification(
-            "Comandos com ! rodam só sem execução ativa; aguarde ou cancele".into(),
-        );
-        state.revisions.status += 1;
-        return vec![Effect::RequestRender];
-    }
+    let prompt = match take_validated_active_prompt(state) {
+        Ok(prompt) => prompt,
+        Err(effects) => return effects,
+    };
     if state.queued_prompts.len() >= MAX_QUEUED_PROMPTS {
         state.push_notification_with_priority(
             format!("Fila de prompts cheia ({MAX_QUEUED_PROMPTS})."),
@@ -1141,15 +1155,7 @@ fn reduce_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
             return vec![Effect::RequestRender];
         }
         if state.prompt_is_busy() {
-            return state.cancel_prompt_preparation().map_or_else(
-                || vec![Effect::RequestRender],
-                |admission| {
-                    vec![
-                        Effect::Send(UiCommand::CancelPromptPreparation { admission }),
-                        Effect::RequestRender,
-                    ]
-                },
-            );
+            return cancel_prompt_preparation_effects(state);
         }
         if state.working {
             state.request_cancel_active_run();
@@ -1342,15 +1348,7 @@ fn reduce_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
         return effects;
     }
     if key.code == KeyCode::Esc && state.prompt_is_busy() {
-        return state.cancel_prompt_preparation().map_or_else(
-            || vec![Effect::RequestRender],
-            |admission| {
-                vec![
-                    Effect::Send(UiCommand::CancelPromptPreparation { admission }),
-                    Effect::RequestRender,
-                ]
-            },
-        );
+        return cancel_prompt_preparation_effects(state);
     }
     if key.code == KeyCode::Esc && state.working {
         state.request_cancel_active_run();
@@ -1619,6 +1617,22 @@ fn reduce_inspector_key(state: &mut AppState, key: KeyEvent) -> Option<Vec<Effec
     Some(vec![Effect::RequestRender])
 }
 
+fn apply_bounded_scroll(
+    scroll: &mut crate::inspector::InspectorScroll,
+    intent: ScrollIntent,
+    total_rows: usize,
+    capacity: usize,
+) {
+    match intent {
+        ScrollIntent::Up => scroll.up_bounded(1, total_rows, capacity),
+        ScrollIntent::Down => scroll.down_bounded(1, total_rows, capacity),
+        ScrollIntent::PageUp => scroll.up_bounded(PICKER_NOMINAL_CAPACITY, total_rows, capacity),
+        ScrollIntent::PageDown => scroll.down_bounded(PICKER_NOMINAL_CAPACITY, total_rows, capacity),
+        ScrollIntent::Top => scroll.top(),
+        ScrollIntent::LiveEdge => scroll.end(),
+    }
+}
+
 fn reduce_inspector_scroll(
     state: &mut AppState,
     intent: ScrollIntent,
@@ -1628,24 +1642,7 @@ fn reduce_inspector_scroll(
     if state.inspector.active.is_none() {
         return Vec::new();
     }
-    match intent {
-        ScrollIntent::Up => state.inspector.scroll.up_bounded(1, total_rows, capacity),
-        ScrollIntent::Down => state.inspector.scroll.down_bounded(1, total_rows, capacity),
-        ScrollIntent::PageUp => {
-            state
-                .inspector
-                .scroll
-                .up_bounded(PICKER_NOMINAL_CAPACITY, total_rows, capacity)
-        }
-        ScrollIntent::PageDown => {
-            state
-                .inspector
-                .scroll
-                .down_bounded(PICKER_NOMINAL_CAPACITY, total_rows, capacity)
-        }
-        ScrollIntent::Top => state.inspector.scroll.top(),
-        ScrollIntent::LiveEdge => state.inspector.scroll.end(),
-    }
+    apply_bounded_scroll(&mut state.inspector.scroll, intent, total_rows, capacity);
     state.revisions.focus += 1;
     vec![Effect::RequestRender]
 }
@@ -1659,22 +1656,7 @@ fn reduce_approval_scroll(
     if state.pending_interaction().is_none() {
         return Vec::new();
     }
-    match intent {
-        ScrollIntent::Up => state.approval_scroll.up_bounded(1, total_rows, capacity),
-        ScrollIntent::Down => state.approval_scroll.down_bounded(1, total_rows, capacity),
-        ScrollIntent::PageUp => {
-            state
-                .approval_scroll
-                .up_bounded(PICKER_NOMINAL_CAPACITY, total_rows, capacity)
-        }
-        ScrollIntent::PageDown => {
-            state
-                .approval_scroll
-                .down_bounded(PICKER_NOMINAL_CAPACITY, total_rows, capacity)
-        }
-        ScrollIntent::Top => state.approval_scroll.top(),
-        ScrollIntent::LiveEdge => state.approval_scroll.end(),
-    }
+    apply_bounded_scroll(&mut state.approval_scroll, intent, total_rows, capacity);
     state.revisions.focus += 1;
     vec![Effect::RequestRender]
 }
@@ -1722,12 +1704,7 @@ fn reduce_search_key(state: &mut AppState, key: KeyEvent) -> Vec<Effect> {
         search.selected = matches.len() - 1;
     }
     if let Some(index) = matches.get(search.selected).copied() {
-        state.scroll.mode = FollowMode::Pinned(ScrollAnchor {
-            block_id: state.blocks()[index].id.clone(),
-            row_offset: 0,
-        });
-        state.scroll.pointer = false;
-        state.revisions.viewport += 1;
+        pin_block_start(state, index);
     }
     state.search = Some(search);
     state.revisions.focus += 1;

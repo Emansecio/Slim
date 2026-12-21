@@ -3,39 +3,60 @@ use std::num::NonZeroUsize;
 
 use lru::LruCache;
 
+#[derive(Debug)]
+struct LruCore<K: Eq + Hash, V>(Option<LruCache<K, V>>);
+
+impl<K: Eq + Hash, V> LruCore<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self(NonZeroUsize::new(capacity).map(LruCache::new))
+    }
+
+    fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, LruCache::len)
+    }
+
+    fn capacity(&self) -> usize {
+        self.0.as_ref().map_or(0, |map| map.cap().get())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.as_ref().is_none_or(LruCache::is_empty)
+    }
+}
+
 /// Capacity-bounded LRU cache with O(1) reads, updates, and evictions.
 #[derive(Debug)]
 pub struct BoundedCache<K: Eq + Hash, V> {
-    map: Option<LruCache<K, V>>,
+    map: LruCore<K, V>,
 }
 
 impl<K: Eq + Hash, V> BoundedCache<K, V> {
     pub fn new(capacity: usize) -> Self {
         Self {
-            map: NonZeroUsize::new(capacity).map(LruCache::new),
+            map: LruCore::new(capacity),
         }
     }
 
     pub fn insert(&mut self, key: K, value: V) {
-        if let Some(map) = &mut self.map {
+        if let Some(map) = &mut self.map.0 {
             map.put(key, value);
         }
     }
 
     pub fn get(&mut self, key: &K) -> Option<&V> {
-        self.map.as_mut()?.get(key)
+        self.map.0.as_mut()?.get(key)
     }
 
     pub fn len(&self) -> usize {
-        self.map.as_ref().map_or(0, LruCache::len)
+        self.map.len()
     }
 
     pub fn capacity(&self) -> usize {
-        self.map.as_ref().map_or(0, |map| map.cap().get())
+        self.map.capacity()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.as_ref().is_none_or(LruCache::is_empty)
+        self.map.is_empty()
     }
 }
 
@@ -46,7 +67,7 @@ impl<K: Eq + Hash, V> BoundedCache<K, V> {
 /// bytes up to ~128 KiB each.
 #[derive(Debug)]
 pub struct WeightedCache<K: Eq + Hash, V> {
-    map: Option<LruCache<K, (V, usize)>>,
+    map: LruCore<K, (V, usize)>,
     retained_bytes: usize,
     max_bytes: usize,
     evictions: u64,
@@ -55,7 +76,7 @@ pub struct WeightedCache<K: Eq + Hash, V> {
 impl<K: Eq + Hash, V> WeightedCache<K, V> {
     pub fn new(capacity: usize, max_bytes: usize) -> Self {
         Self {
-            map: NonZeroUsize::new(capacity).map(LruCache::new),
+            map: LruCore::new(capacity),
             retained_bytes: 0,
             max_bytes,
             evictions: 0,
@@ -68,7 +89,7 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
         if bytes > self.max_bytes {
             return false;
         }
-        let Some(map) = &mut self.map else {
+        let Some(map) = &mut self.map.0 else {
             return false;
         };
         // A replacement frees the previous entry's weight before admission:
@@ -94,15 +115,15 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
     }
 
     pub fn get(&mut self, key: &K) -> Option<&V> {
-        self.map.as_mut()?.get(key).map(|(value, _)| value)
+        self.map.0.as_mut()?.get(key).map(|(value, _)| value)
     }
 
     pub fn len(&self) -> usize {
-        self.map.as_ref().map_or(0, LruCache::len)
+        self.map.len()
     }
 
     pub fn capacity(&self) -> usize {
-        self.map.as_ref().map_or(0, |map| map.cap().get())
+        self.map.capacity()
     }
 
     pub fn retained_bytes(&self) -> usize {
@@ -114,11 +135,11 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.as_ref().is_none_or(LruCache::is_empty)
+        self.map.is_empty()
     }
 
     pub fn clear(&mut self) {
-        if let Some(map) = &mut self.map {
+        if let Some(map) = &mut self.map.0 {
             map.clear();
         }
         self.retained_bytes = 0;

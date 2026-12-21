@@ -185,10 +185,6 @@ fn symbol_width(symbol: &str) -> u16 {
         .min(usize::from(u16::MAX)) as u16
 }
 
-fn has_text(symbol: &str) -> bool {
-    symbol.chars().any(|character| !character.is_whitespace())
-}
-
 /// Return grapheme cells for one row. Ratatui stores the continuation cells of a wide grapheme
 /// as spaces, so the scan must advance by the lead cell's display width instead of treating each
 /// cell independently.
@@ -213,7 +209,7 @@ fn row_glyphs(buffer: &Buffer, area: Rect, y: u16) -> Vec<GlyphSpan> {
             glyphs.push(GlyphSpan {
                 start: x,
                 end,
-                has_text: has_text(symbol),
+                has_text: has_copyable_text(symbol),
             });
         }
         if end == buffer_last_x {

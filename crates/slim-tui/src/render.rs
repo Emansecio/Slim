@@ -1280,6 +1280,10 @@ pub struct WrapCache {
     /// Footer/status rows keyed by their explicit inputs — the candidate
     /// strings are built once per state change, not per frame.
     footer_memo: Option<(FooterKey, Arc<Vec<String>>)>,
+    /// Approval overlay metrics keyed by request identity, summary, pending
+    /// flag, and geometry so pre-draw/input checks skip re-wrapping lines.
+    pub(crate) approval_metrics_memo:
+        Option<(ApprovalMetricsKey, (ratatui::layout::Rect, usize, usize))>,
     body_hits: u64,
     body_misses: u64,
     body_bypasses: u64,
@@ -1300,6 +1304,18 @@ type BlockLinesKey = (u64, u64, u8, u16);
 /// Footer inputs that decide the rendered rows. Values, not just revisions,
 /// so the memo can never go stale when a field changes without a revision
 /// bump (lifecycle/fold-style direct writes exist elsewhere in the state).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ApprovalMetricsKey {
+    pub(crate) request_id: crate::api::InteractionRequestId,
+    pub(crate) response_pending: bool,
+    pub(crate) summary: String,
+    pub(crate) x: u16,
+    pub(crate) bottom_y: u16,
+    pub(crate) width: u16,
+    pub(crate) inner_width: usize,
+    pub(crate) max_height: u16,
+}
+
 #[derive(Clone, Eq, PartialEq)]
 struct FooterKey {
     working: bool,
@@ -1537,7 +1553,8 @@ impl WrapCache {
     ) -> &[u64] {
         let live = |stamp: &u64| stamp.saturating_add(window_ms) > now_ms;
         match &mut self.transition_stamps_memo {
-            Some(memo) if memo.content_rev == content_rev && memo.now_ms <= now_ms => {
+            Some(memo) if memo.content_rev == content_rev && memo.now_ms == now_ms => {}
+            Some(memo) if memo.content_rev == content_rev && memo.now_ms < now_ms => {
                 memo.stamps.retain(live);
                 memo.now_ms = now_ms;
             }
@@ -2503,6 +2520,7 @@ impl Default for WrapCache {
             sheet_opened_ms: None,
             block_line_memos: WeightedCache::new(MAX_BLOCK_LINE_MEMOS, MAX_BLOCK_LINE_MEMO_BYTES),
             footer_memo: None,
+            approval_metrics_memo: None,
             inspector_memo: None,
             body_hits: 0,
             body_misses: 0,
@@ -3149,5 +3167,32 @@ mod height_cache_tests {
         let (_, _, first) = cache.streaming_body_parts(&block, text, 40, styles, indent.clone());
         let (_, _, second) = cache.streaming_body_parts(&block, text, 40, styles, indent);
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn transition_stamps_incremental_reuses_same_ms_and_prunes_on_advance() {
+        let mut cache = WrapCache::default();
+        let mut block = Block::new(
+            "t-1".to_owned(),
+            BlockKind::Assistant("ok".to_owned()),
+            BlockLifecycle::Complete,
+        );
+        block.ended_ms = Some(100);
+        let blocks = [block];
+
+        let first = cache
+            .transition_stamps_incremental(&blocks, 1, 0, 0, 150, 200)
+            .to_vec();
+        assert_eq!(first, vec![100]);
+
+        let same_ms = cache
+            .transition_stamps_incremental(&blocks, 1, 0, 0, 150, 200)
+            .to_vec();
+        assert_eq!(same_ms, vec![100]);
+
+        let expired = cache
+            .transition_stamps_incremental(&blocks, 1, 0, 0, 300, 200)
+            .to_vec();
+        assert!(expired.is_empty());
     }
 }

@@ -16,44 +16,85 @@ use crate::block::{
 use crate::composer::Composer;
 use crate::inspector::{InspectorScroll, InspectorState, SearchState};
 
+fn parse_reasoning_levels(levels: &[&str]) -> Vec<ReasoningEffort> {
+    levels
+        .iter()
+        .filter_map(|level| ReasoningEffort::parse(level))
+        .collect()
+}
+
+fn model_view(
+    id: &str,
+    name: &str,
+    context_window_tokens: u64,
+    max_output_tokens: u64,
+    reasoning_levels: &[&str],
+    accepts_images: bool,
+) -> OpenCodeModelView {
+    OpenCodeModelView {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        context_window_tokens,
+        max_output_tokens,
+        reasoning_levels: parse_reasoning_levels(reasoning_levels),
+        accepts_images,
+    }
+}
+
+fn gateway_model_view(
+    kind: slim_core::provider::ProviderKind,
+    id: &str,
+    name: &str,
+    context_window_tokens: u64,
+    max_output_tokens: u64,
+    accepts_images: bool,
+) -> OpenCodeModelView {
+    model_view(
+        id,
+        name,
+        context_window_tokens,
+        max_output_tokens,
+        slim_core::provider::gateway_reasoning_levels(kind, id),
+        accepts_images,
+    )
+}
+
+fn open_code_model_views(models: &[slim_core::provider::OpenCodeModel]) -> Vec<OpenCodeModelView> {
+    models
+        .iter()
+        .map(|model| {
+            model_view(
+                model.id,
+                model.name,
+                model.context_window.unwrap_or_default(),
+                model.max_output_tokens.unwrap_or_default() as u64,
+                model.reasoning_levels,
+                model.accepts_images,
+            )
+        })
+        .collect()
+}
+
 /// Immediate offline fallback for the OpenCode Go picker. The live catalog
 /// still replaces it after refresh, so the picker is never Codex-only while
 /// the network request is pending or unavailable.
 fn default_open_code_models() -> Vec<OpenCodeModelView> {
-    slim_core::provider::open_code_models()
-        .iter()
-        .map(|model| OpenCodeModelView {
-            id: model.id.to_owned(),
-            name: model.name.to_owned(),
-            context_window_tokens: model.context_window.unwrap_or_default(),
-            max_output_tokens: model.max_output_tokens.unwrap_or_default() as u64,
-            reasoning_levels: model
-                .reasoning_levels
-                .iter()
-                .filter_map(|level| ReasoningEffort::parse(level))
-                .collect(),
-            accepts_images: model.accepts_images,
-        })
-        .collect()
+    open_code_model_views(slim_core::provider::open_code_models())
 }
 
 /// Populates a vec of `OpenCodeModelView` from the static ClinePass model catalog.
 fn default_clinepass_models() -> Vec<OpenCodeModelView> {
     slim_core::provider::clinepass_models()
         .iter()
-        .map(|m| OpenCodeModelView {
-            id: m.id.to_owned(),
-            name: m.name.to_owned(),
-            context_window_tokens: m.context_window,
-            max_output_tokens: m.max_output_tokens as u64,
-            reasoning_levels: slim_core::provider::gateway_reasoning_levels(
+        .map(|m| {
+            gateway_model_view(
                 slim_core::provider::ProviderKind::ClinePass,
                 m.id,
+                m.name,
+                m.context_window,
+                u64::from(m.max_output_tokens),
+                m.accepts_images,
             )
-            .iter()
-            .filter_map(|level| ReasoningEffort::parse(level))
-            .collect(),
-            accepts_images: m.accepts_images,
         })
         .collect()
 }
@@ -61,19 +102,15 @@ fn default_clinepass_models() -> Vec<OpenCodeModelView> {
 fn default_command_code_models() -> Vec<OpenCodeModelView> {
     slim_core::provider::command_code_models()
         .iter()
-        .map(|m| OpenCodeModelView {
-            id: m.id.to_owned(),
-            name: m.name.to_owned(),
-            context_window_tokens: m.context_window,
-            max_output_tokens: 0,
-            reasoning_levels: slim_core::provider::gateway_reasoning_levels(
+        .map(|m| {
+            gateway_model_view(
                 slim_core::provider::ProviderKind::CommandCode,
                 m.id,
+                m.name,
+                m.context_window,
+                0,
+                false,
             )
-            .iter()
-            .filter_map(|level| ReasoningEffort::parse(level))
-            .collect(),
-            accepts_images: false,
         })
         .collect()
 }
@@ -81,19 +118,15 @@ fn default_command_code_models() -> Vec<OpenCodeModelView> {
 fn default_open_design_models() -> Vec<OpenCodeModelView> {
     slim_core::provider::open_design_models()
         .iter()
-        .map(|m| OpenCodeModelView {
-            id: m.id.to_owned(),
-            name: m.name.to_owned(),
-            context_window_tokens: m.context_window,
-            max_output_tokens: u64::from(m.max_output_tokens),
-            reasoning_levels: slim_core::provider::gateway_reasoning_levels(
+        .map(|m| {
+            gateway_model_view(
                 slim_core::provider::ProviderKind::OpenDesign,
                 m.id,
+                m.name,
+                m.context_window,
+                u64::from(m.max_output_tokens),
+                m.accepts_images,
             )
-            .iter()
-            .filter_map(|level| ReasoningEffort::parse(level))
-            .collect(),
-            accepts_images: m.accepts_images,
         })
         .collect()
 }
@@ -101,19 +134,15 @@ fn default_open_design_models() -> Vec<OpenCodeModelView> {
 fn default_devin_models() -> Vec<OpenCodeModelView> {
     slim_core::provider::devin_models()
         .iter()
-        .map(|m| OpenCodeModelView {
-            id: m.id.to_owned(),
-            name: m.name.to_owned(),
-            context_window_tokens: m.context_window,
-            max_output_tokens: u64::from(m.max_output_tokens),
-            reasoning_levels: slim_core::provider::gateway_reasoning_levels(
+        .map(|m| {
+            gateway_model_view(
                 slim_core::provider::ProviderKind::Devin,
                 m.id,
+                m.name,
+                m.context_window,
+                u64::from(m.max_output_tokens),
+                m.accepts_images,
             )
-            .iter()
-            .filter_map(|level| ReasoningEffort::parse(level))
-            .collect(),
-            accepts_images: m.accepts_images,
         })
         .collect()
 }
@@ -121,17 +150,15 @@ fn default_devin_models() -> Vec<OpenCodeModelView> {
 fn default_antigravity_models() -> Vec<OpenCodeModelView> {
     slim_core::provider::antigravity_models()
         .iter()
-        .map(|m| OpenCodeModelView {
-            id: m.id.to_owned(),
-            name: m.display_name.to_owned(),
-            context_window_tokens: m.context_window,
-            max_output_tokens: u64::from(m.max_output_tokens),
-            reasoning_levels: m
-                .reasoning_levels
-                .iter()
-                .filter_map(|level| ReasoningEffort::parse(level))
-                .collect(),
-            accepts_images: true,
+        .map(|m| {
+            model_view(
+                m.id,
+                m.display_name,
+                m.context_window,
+                u64::from(m.max_output_tokens),
+                m.reasoning_levels,
+                true,
+            )
         })
         .collect()
 }
@@ -139,17 +166,15 @@ fn default_antigravity_models() -> Vec<OpenCodeModelView> {
 fn default_qoder_models() -> Vec<OpenCodeModelView> {
     slim_core::provider::qoder_models()
         .iter()
-        .map(|m| OpenCodeModelView {
-            id: m.id.to_owned(),
-            name: m.display_name.to_owned(),
-            context_window_tokens: m.context_window,
-            max_output_tokens: u64::from(m.max_output_tokens),
-            reasoning_levels: m
-                .reasoning_levels
-                .iter()
-                .filter_map(|level| ReasoningEffort::parse(level))
-                .collect(),
-            accepts_images: true,
+        .map(|m| {
+            model_view(
+                m.id,
+                m.display_name,
+                m.context_window,
+                u64::from(m.max_output_tokens),
+                m.reasoning_levels,
+                true,
+            )
         })
         .collect()
 }
@@ -157,17 +182,15 @@ fn default_qoder_models() -> Vec<OpenCodeModelView> {
 fn default_vertex_models() -> Vec<OpenCodeModelView> {
     slim_core::provider::vertex_models()
         .iter()
-        .map(|m| OpenCodeModelView {
-            id: m.id.to_owned(),
-            name: m.name.to_owned(),
-            context_window_tokens: m.context_window,
-            max_output_tokens: u64::from(m.max_output_tokens),
-            reasoning_levels: m
-                .reasoning_levels
-                .iter()
-                .filter_map(|level| ReasoningEffort::parse(level))
-                .collect(),
-            accepts_images: m.accepts_images,
+        .map(|m| {
+            model_view(
+                m.id,
+                m.name,
+                m.context_window,
+                u64::from(m.max_output_tokens),
+                m.reasoning_levels,
+                m.accepts_images,
+            )
         })
         .collect()
 }
@@ -177,37 +200,21 @@ fn default_vertex_models() -> Vec<OpenCodeModelView> {
 fn default_codex_models() -> Vec<OpenCodeModelView> {
     slim_core::provider::codex_models()
         .iter()
-        .map(|m| OpenCodeModelView {
-            id: m.id.to_owned(),
-            name: m.name.to_owned(),
-            context_window_tokens: m.context_window,
-            max_output_tokens: u64::from(m.max_output_tokens),
-            reasoning_levels: m
-                .reasoning_levels
-                .iter()
-                .filter_map(|level| ReasoningEffort::parse(level))
-                .collect(),
-            accepts_images: true,
+        .map(|m| {
+            model_view(
+                m.id,
+                m.name,
+                m.context_window,
+                u64::from(m.max_output_tokens),
+                m.reasoning_levels,
+                true,
+            )
         })
         .collect()
 }
 
 fn default_zen_models() -> Vec<OpenCodeModelView> {
-    slim_core::provider::zen_models()
-        .iter()
-        .map(|m| OpenCodeModelView {
-            id: m.id.to_owned(),
-            name: m.name.to_owned(),
-            context_window_tokens: m.context_window.unwrap_or_default(),
-            max_output_tokens: m.max_output_tokens.unwrap_or_default() as u64,
-            reasoning_levels: m
-                .reasoning_levels
-                .iter()
-                .filter_map(|level| ReasoningEffort::parse(level))
-                .collect(),
-            accepts_images: m.accepts_images,
-        })
-        .collect()
+    open_code_model_views(slim_core::provider::zen_models())
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -667,22 +674,59 @@ impl<'a> ModelCatalogs<'a> {
     }
 }
 
+const MODEL_GROUP_BUILDERS: [(fn(usize) -> ModelRow, fn(String) -> EffortTarget); 10] = [
+    (ModelRow::Codex, EffortTarget::Codex),
+    (ModelRow::Catalog, EffortTarget::OpenCodeGo),
+    (ModelRow::ClinePass, EffortTarget::ClinePass),
+    (ModelRow::CommandCode, EffortTarget::CommandCode),
+    (ModelRow::Zen, EffortTarget::Zen),
+    (ModelRow::OpenDesign, EffortTarget::OpenDesign),
+    (ModelRow::Devin, EffortTarget::Devin),
+    (ModelRow::Antigravity, EffortTarget::Antigravity),
+    (ModelRow::Qoder, EffortTarget::Qoder),
+    (ModelRow::Vertex, EffortTarget::Vertex),
+];
+
+fn provider_group(provider: LoginProvider) -> Option<usize> {
+    match provider {
+        LoginProvider::OpenAiCodex => Some(0),
+        LoginProvider::OpenCodeGo => Some(1),
+        LoginProvider::ClinePass => Some(2),
+        LoginProvider::CommandCode => Some(3),
+        LoginProvider::OpenCodeZen => Some(4),
+        LoginProvider::OpenDesign => Some(5),
+        LoginProvider::Devin => Some(6),
+        LoginProvider::AntigravityCli => Some(7),
+        LoginProvider::QoderCli => Some(8),
+        LoginProvider::GoogleVertex => Some(9),
+        // Anthropic and xAI do not have dedicated groups in `/models`; fallback uses group 0.
+        LoginProvider::Anthropic | LoginProvider::Xai => None,
+    }
+}
+
 impl ModelRow {
+    fn group_index(&self) -> Option<(usize, usize)> {
+        match *self {
+            Self::Header(_) => None,
+            Self::Codex(index) => Some((0, index)),
+            Self::Catalog(index) => Some((1, index)),
+            Self::ClinePass(index) => Some((2, index)),
+            Self::CommandCode(index) => Some((3, index)),
+            Self::Zen(index) => Some((4, index)),
+            Self::OpenDesign(index) => Some((5, index)),
+            Self::Devin(index) => Some((6, index)),
+            Self::Antigravity(index) => Some((7, index)),
+            Self::Qoder(index) => Some((8, index)),
+            Self::Vertex(index) => Some((9, index)),
+        }
+    }
+
     pub fn choice(&self, catalogs: &ModelCatalogs<'_>) -> Option<ModelChoice> {
-        let ModelCatalogs {
-            codex,
-            opencode,
-            clinepass,
-            command_code,
-            zen,
-            open_design,
-            devin,
-            antigravity,
-            qoder,
-            vertex,
-        } = *catalogs;
-        let catalog_choice = |model: &OpenCodeModelView, target| ModelChoice {
-            target,
+        let (group, index) = self.group_index()?;
+        let model = catalogs.groups()[group].get(index)?;
+        let (_, target) = MODEL_GROUP_BUILDERS[group];
+        Some(ModelChoice {
+            target: target(model.id.clone()),
             name: model.name.clone(),
             id: model.id.clone(),
             levels: model.reasoning_levels.clone(),
@@ -690,40 +734,7 @@ impl ModelRow {
                 .then_some(model.context_window_tokens),
             max_output_tokens: (model.max_output_tokens > 0).then_some(model.max_output_tokens),
             accepts_images: Some(model.accepts_images),
-        };
-        match self {
-            Self::Header(_) => None,
-            Self::Codex(index) => codex
-                .get(*index)
-                .map(|model| catalog_choice(model, EffortTarget::Codex(model.id.clone()))),
-            Self::Catalog(index) => opencode
-                .get(*index)
-                .map(|model| catalog_choice(model, EffortTarget::OpenCodeGo(model.id.clone()))),
-            Self::ClinePass(index) => clinepass
-                .get(*index)
-                .map(|model| catalog_choice(model, EffortTarget::ClinePass(model.id.clone()))),
-            Self::CommandCode(index) => command_code
-                .get(*index)
-                .map(|model| catalog_choice(model, EffortTarget::CommandCode(model.id.clone()))),
-            Self::Zen(index) => zen
-                .get(*index)
-                .map(|model| catalog_choice(model, EffortTarget::Zen(model.id.clone()))),
-            Self::OpenDesign(index) => open_design
-                .get(*index)
-                .map(|model| catalog_choice(model, EffortTarget::OpenDesign(model.id.clone()))),
-            Self::Devin(index) => devin
-                .get(*index)
-                .map(|model| catalog_choice(model, EffortTarget::Devin(model.id.clone()))),
-            Self::Antigravity(index) => antigravity
-                .get(*index)
-                .map(|model| catalog_choice(model, EffortTarget::Antigravity(model.id.clone()))),
-            Self::Qoder(index) => qoder
-                .get(*index)
-                .map(|model| catalog_choice(model, EffortTarget::Qoder(model.id.clone()))),
-            Self::Vertex(index) => vertex
-                .get(*index)
-                .map(|model| catalog_choice(model, EffortTarget::Vertex(model.id.clone()))),
-        }
+        })
     }
 }
 
@@ -733,28 +744,26 @@ impl ModelOverlay {
     /// Groups left empty by the filter are dropped entirely; an empty result is
     /// the signal the overlay renders as "no model".
     pub fn rows(&self, catalogs: &ModelCatalogs<'_>) -> Vec<ModelRow> {
-        let ModelCatalogs {
-            codex: codex_models,
-            opencode: opencode_models,
-            clinepass: clinepass_models,
-            command_code: command_code_models,
-            zen: zen_models,
-            open_design: open_design_models,
-            devin: devin_models,
-            antigravity: antigravity_models,
-            qoder: qoder_models,
-            vertex: vertex_models,
-        } = *catalogs;
         let query = self.filter.to_lowercase();
         let mut out = Vec::new();
-        let keep = |id: &str, name: &str| {
-            query.is_empty()
-                || id.to_lowercase().contains(&query)
-                || name.to_lowercase().contains(&query)
-        };
-        let push_group = |out: &mut Vec<ModelRow>, group: usize, rows: Vec<ModelRow>| {
+        for (group, (models, (row, _))) in catalogs
+            .groups()
+            .into_iter()
+            .zip(MODEL_GROUP_BUILDERS)
+            .enumerate()
+        {
+            let rows: Vec<ModelRow> = models
+                .iter()
+                .enumerate()
+                .filter(|(_, model)| {
+                    query.is_empty()
+                        || model.id.to_lowercase().contains(&query)
+                        || model.name.to_lowercase().contains(&query)
+                })
+                .map(|(index, _)| row(index))
+                .collect();
             if rows.is_empty() {
-                return;
+                continue;
             }
             if query.is_empty() {
                 out.push(ModelRow::Header(group));
@@ -762,128 +771,7 @@ impl ModelOverlay {
             if !(self.collapsed[group] && query.is_empty()) {
                 out.extend(rows);
             }
-        };
-
-        // Group 0: OpenAI Codex models of the signed-in account
-        push_group(
-            &mut out,
-            0,
-            codex_models
-                .iter()
-                .enumerate()
-                .filter(|(_, model)| keep(&model.id, &model.name))
-                .map(|(index, _)| ModelRow::Codex(index))
-                .collect(),
-        );
-
-        // Group 1: OpenCode Go catalog
-        push_group(
-            &mut out,
-            1,
-            opencode_models
-                .iter()
-                .enumerate()
-                .filter(|(_, model)| keep(&model.id, &model.name))
-                .map(|(index, _)| ModelRow::Catalog(index))
-                .collect(),
-        );
-
-        // Group 2: ClinePass catalog
-        push_group(
-            &mut out,
-            2,
-            clinepass_models
-                .iter()
-                .enumerate()
-                .filter(|(_, model)| keep(&model.id, &model.name))
-                .map(|(index, _)| ModelRow::ClinePass(index))
-                .collect(),
-        );
-
-        // Group 3: Command Code catalog
-        push_group(
-            &mut out,
-            3,
-            command_code_models
-                .iter()
-                .enumerate()
-                .filter(|(_, model)| keep(&model.id, &model.name))
-                .map(|(index, _)| ModelRow::CommandCode(index))
-                .collect(),
-        );
-
-        // Group 4: OpenCode Zen free-tier catalog
-        push_group(
-            &mut out,
-            4,
-            zen_models
-                .iter()
-                .enumerate()
-                .filter(|(_, model)| keep(&model.id, &model.name))
-                .map(|(index, _)| ModelRow::Zen(index))
-                .collect(),
-        );
-
-        // Group 5: Open Design catalog
-        push_group(
-            &mut out,
-            5,
-            open_design_models
-                .iter()
-                .enumerate()
-                .filter(|(_, model)| keep(&model.id, &model.name))
-                .map(|(index, _)| ModelRow::OpenDesign(index))
-                .collect(),
-        );
-
-        // Group 6: Devin catalog
-        push_group(
-            &mut out,
-            6,
-            devin_models
-                .iter()
-                .enumerate()
-                .filter(|(_, model)| keep(&model.id, &model.name))
-                .map(|(index, _)| ModelRow::Devin(index))
-                .collect(),
-        );
-
-        // Group 7: Antigravity CLI catalog
-        push_group(
-            &mut out,
-            7,
-            antigravity_models
-                .iter()
-                .enumerate()
-                .filter(|(_, model)| keep(&model.id, &model.name))
-                .map(|(index, _)| ModelRow::Antigravity(index))
-                .collect(),
-        );
-
-        // Group 8: Qoder CLI catalog
-        push_group(
-            &mut out,
-            8,
-            qoder_models
-                .iter()
-                .enumerate()
-                .filter(|(_, model)| keep(&model.id, &model.name))
-                .map(|(index, _)| ModelRow::Qoder(index))
-                .collect(),
-        );
-
-        // Group 9: Google Vertex AI catalog
-        push_group(
-            &mut out,
-            9,
-            vertex_models
-                .iter()
-                .enumerate()
-                .filter(|(_, model)| keep(&model.id, &model.name))
-                .map(|(index, _)| ModelRow::Vertex(index))
-                .collect(),
-        );
-
+        }
         out
     }
 
@@ -932,130 +820,13 @@ impl ModelOverlay {
         active_provider: Option<LoginProvider>,
         catalogs: &ModelCatalogs<'_>,
     ) -> Self {
-        let ModelCatalogs {
-            codex: codex_models,
-            opencode: opencode_models,
-            clinepass: clinepass_models,
-            command_code: command_code_models,
-            zen: zen_models,
-            open_design: open_design_models,
-            devin: devin_models,
-            antigravity: antigravity_models,
-            qoder: qoder_models,
-            vertex: vertex_models,
-        } = *catalogs;
-        let provider_group = active_provider.and_then(|provider| match provider {
-            LoginProvider::OpenAiCodex
-                if codex_models.iter().any(|model| model.id == current_model) =>
-            {
-                Some(0)
-            }
-            LoginProvider::OpenCodeGo
-                if opencode_models
-                    .iter()
-                    .any(|model| model.id == current_model) =>
-            {
-                Some(1)
-            }
-            LoginProvider::ClinePass
-                if clinepass_models
-                    .iter()
-                    .any(|model| model.id == current_model) =>
-            {
-                Some(2)
-            }
-            LoginProvider::CommandCode
-                if command_code_models
-                    .iter()
-                    .any(|model| model.id == current_model) =>
-            {
-                Some(3)
-            }
-            LoginProvider::OpenCodeZen
-                if zen_models.iter().any(|model| model.id == current_model) =>
-            {
-                Some(4)
-            }
-            LoginProvider::OpenDesign
-                if open_design_models
-                    .iter()
-                    .any(|model| model.id == current_model) =>
-            {
-                Some(5)
-            }
-            LoginProvider::Devin if devin_models.iter().any(|model| model.id == current_model) => {
-                Some(6)
-            }
-            LoginProvider::AntigravityCli
-                if antigravity_models
-                    .iter()
-                    .any(|model| model.id == current_model) =>
-            {
-                Some(7)
-            }
-            LoginProvider::QoderCli if qoder_models.iter().any(|model| model.id == current_model) => {
-                Some(8)
-            }
-            LoginProvider::GoogleVertex
-                if vertex_models.iter().any(|model| model.id == current_model) =>
-            {
-                Some(9)
-            }
-            _ => None,
-        });
-        let active_group = if let Some(group) = provider_group {
-            group
-        } else if codex_models.iter().any(|model| model.id == current_model) {
-            0
-        } else if opencode_models
-            .iter()
-            .any(|model| model.id == current_model)
-        {
-            1
-        } else if clinepass_models
-            .iter()
-            .any(|model| model.id == current_model)
-        {
-            2
-        } else if command_code_models
-            .iter()
-            .any(|model| model.id == current_model)
-        {
-            3
-        } else if zen_models.iter().any(|model| model.id == current_model) {
-            4
-        } else if open_design_models
-            .iter()
-            .any(|model| model.id == current_model)
-        {
-            5
-        } else if devin_models.iter().any(|model| model.id == current_model) {
-            6
-        } else if antigravity_models
-            .iter()
-            .any(|model| model.id == current_model)
-        {
-            7
-        } else if qoder_models.iter().any(|model| model.id == current_model) {
-            8
-        } else if vertex_models.iter().any(|model| model.id == current_model) {
-            9
-        } else {
-            active_provider.map_or(0, |provider| match provider {
-                LoginProvider::OpenAiCodex | LoginProvider::Anthropic => 0,
-                LoginProvider::OpenCodeGo => 1,
-                LoginProvider::ClinePass => 2,
-                LoginProvider::CommandCode => 3,
-                LoginProvider::OpenCodeZen => 4,
-                LoginProvider::OpenDesign => 5,
-                // xAI tem grupo próprio adiado no /models; cai no grupo 0.
-                LoginProvider::Xai => 0,
-                LoginProvider::Devin => 6,
-                LoginProvider::AntigravityCli => 7,
-                LoginProvider::QoderCli => 8,
-                LoginProvider::GoogleVertex => 9,
-            })
-        };
+        let groups = catalogs.groups();
+        let has_model = |group: usize| groups[group].iter().any(|model| model.id == current_model);
+        let active_group = active_provider
+            .and_then(provider_group)
+            .filter(|&group| has_model(group))
+            .or_else(|| (0..groups.len()).find(|&group| has_model(group)))
+            .unwrap_or_else(|| active_provider.and_then(provider_group).unwrap_or(0));
         let mut overlay = Self {
             collapsed: [true; 10],
             ..Self::default()
@@ -1791,9 +1562,7 @@ impl AppState {
         self.revisions.content += 1;
     }
 
-    pub fn apply_snapshot(&mut self, session_id: SessionId, cwd: String, skill_names: Vec<String>) {
-        self.session_id = Some(session_id);
-        self.set_workspace(cwd, skill_names);
+    fn reset_run_telemetry(&mut self) {
         self.thinking_open = false;
         self.snapshot_resync_needed = false;
         self.last_provider_content_ms = None;
@@ -1808,6 +1577,86 @@ impl AppState {
         self.approval_content_accessible = true;
         self.last_execution = None;
         self.execution_history.clear();
+    }
+
+    fn apply_tool_output(
+        &mut self,
+        batch_id: &ToolBatchId,
+        call_id: &ToolCallId,
+        preview: String,
+        content_handle: Option<crate::api::ContentHandle>,
+        merge_progress: bool,
+    ) {
+        let found =
+            if let Some((index, block)) = tool_block_index_mut(&mut self.blocks, batch_id, call_id)
+            {
+                let next_preview = if merge_progress {
+                    match block.kind() {
+                        BlockKind::Tool(state) => {
+                            merge_tool_progress_preview(&state.preview, &preview)
+                        }
+                        _ => preview,
+                    }
+                } else {
+                    preview
+                };
+                block.set_tool_preview(next_preview);
+                if let Some(state) = block.tool_state_mut() {
+                    // Process summaries are projected through the same progress
+                    // lane after ToolOutput. A missing handle means "leave the
+                    // existing inspector attachment"; only a newly supplied
+                    // handle replaces it. A shell job can publish its final
+                    // output through the same handle as its launch
+                    // acknowledgment, so discard any page already loaded.
+                    if content_handle.is_some() {
+                        state.materialized_output.clear();
+                        state.next_cursor = None;
+                        state.pending_page = None;
+                        state.content_handle = content_handle;
+                    }
+                }
+                self.mark_blocks_dirty_from(index);
+                true
+            } else {
+                false
+            };
+        if !found {
+            self.lifecycle_anomaly("Progresso órfão do ciclo de vida da ferramenta ignorado");
+        } else {
+            self.last_tool_progress_ms = Some(self.clock.elapsed_ms);
+        }
+        self.revisions.content += 1;
+    }
+
+    fn find_pending_content_page(
+        &self,
+        handle: &crate::api::ContentHandle,
+        request_id: ContentRequestId,
+        cursor: Option<crate::api::PageCursor>,
+    ) -> Option<usize> {
+        self.blocks.iter().rposition(|block| {
+            matches!(block.kind(), BlockKind::Tool(state)
+                if state.content_handle.as_ref() == Some(handle)
+                    && state.pending_page.as_ref().is_some_and(|pending|
+                        pending.request_id == request_id && pending.cursor == cursor))
+        })
+    }
+
+    fn fail_content_page(&mut self, block_index: usize, message: String) {
+        if let Some(state) = self.blocks[block_index].tool_state_mut() {
+            state.pending_page = None;
+        }
+        self.blocks[block_index].touch_tool_content();
+        self.mark_blocks_dirty_from(block_index);
+        self.revisions.content += 1;
+        self.push_notification_with_priority(message, NotificationPriority::Error);
+        self.revisions.status += 1;
+    }
+
+    pub fn apply_snapshot(&mut self, session_id: SessionId, cwd: String, skill_names: Vec<String>) {
+        self.session_id = Some(session_id);
+        self.set_workspace(cwd, skill_names);
+        self.reset_run_telemetry();
         self.scroll = ScrollState::default();
         self.last_tok_per_sec = None;
         self.last_tok_per_sec_estimated = false;
@@ -1861,22 +1710,9 @@ impl AppState {
         self.active_run_id = None;
         self.latest_run_assistant = None;
         self.terminal_tail = None;
-        self.thinking_open = false;
-        self.snapshot_resync_needed = false;
         self.run_started_ms = None;
         self.activity = None;
-        self.last_provider_content_ms = None;
-        self.last_tool_progress_ms = None;
-        self.retry = None;
-        self.cancellation = None;
-        self.reasoning_classification = None;
-        self.confirmed_setting = None;
-        self.activity_timeline.clear();
-        self.admitted_tool_calls.clear();
-        self.approval_scroll = InspectorScroll::default();
-        self.approval_content_accessible = true;
-        self.last_execution = None;
-        self.execution_history.clear();
+        self.reset_run_telemetry();
         self.input_tokens = 0;
         self.output_tokens = 0;
         self.input_tokens_overflowed = false;
@@ -2177,9 +2013,13 @@ impl AppState {
         found
     }
 
-    pub(crate) fn mark_interaction_response_pending(
+    fn update_interaction_block(
         &mut self,
         request_id: &InteractionRequestId,
+        require_pending: bool,
+        require_unacknowledged: bool,
+        bump_status: bool,
+        update: impl FnOnce(&mut Block) -> bool,
     ) -> bool {
         let changed_index = self
             .blocks
@@ -2187,17 +2027,29 @@ impl AppState {
             .enumerate()
             .rev()
             .find(|(_, block)| {
-                block.lifecycle == BlockLifecycle::Pending
+                (!require_pending || block.lifecycle == BlockLifecycle::Pending)
                     && matches!(block.kind(), BlockKind::InteractionRequest(state)
-                        if &state.request_id == request_id && state.acknowledgement.is_none())
+                        if &state.request_id == request_id
+                            && (!require_unacknowledged || state.acknowledgement.is_none()))
             })
-            .and_then(|(index, block)| block.mark_interaction_response_pending().then_some(index));
+            .and_then(|(index, block)| update(block).then_some(index));
         if let Some(index) = changed_index {
             self.mark_blocks_dirty_from(index);
             self.revisions.content += 1;
-            self.revisions.status += 1;
+            if bump_status {
+                self.revisions.status += 1;
+            }
         }
         changed_index.is_some()
+    }
+
+    pub(crate) fn mark_interaction_response_pending(
+        &mut self,
+        request_id: &InteractionRequestId,
+    ) -> bool {
+        self.update_interaction_block(request_id, true, true, true, |block| {
+            block.mark_interaction_response_pending()
+        })
     }
 
     pub(crate) fn move_question_selection(
@@ -2205,21 +2057,9 @@ impl AppState {
         request_id: &InteractionRequestId,
         forward: bool,
     ) -> bool {
-        let changed_index = self
-            .blocks
-            .iter_mut()
-            .enumerate()
-            .rev()
-            .find(|(_, block)| {
-                matches!(block.kind(), BlockKind::InteractionRequest(state)
-                if &state.request_id == request_id && state.acknowledgement.is_none())
-            })
-            .and_then(|(index, block)| block.move_question_selection(forward).then_some(index));
-        if let Some(index) = changed_index {
-            self.mark_blocks_dirty_from(index);
-            self.revisions.content += 1;
-        }
-        changed_index.is_some()
+        self.update_interaction_block(request_id, false, true, false, |block| {
+            block.move_question_selection(forward)
+        })
     }
 
     pub(crate) fn select_question_option(
@@ -2227,65 +2067,27 @@ impl AppState {
         request_id: &InteractionRequestId,
         index: usize,
     ) -> bool {
-        let changed_index = self
-            .blocks
-            .iter_mut()
-            .enumerate()
-            .rev()
-            .find(|(_, block)| {
-                matches!(block.kind(), BlockKind::InteractionRequest(state)
-                if &state.request_id == request_id && state.acknowledgement.is_none())
-            })
-            .and_then(|(block_index, block)| {
-                block.select_question_option(index).then_some(block_index)
-            });
-        if let Some(block_index) = changed_index {
-            self.mark_blocks_dirty_from(block_index);
-            self.revisions.content += 1;
-        }
-        changed_index.is_some()
+        self.update_interaction_block(request_id, false, true, false, |block| {
+            block.select_question_option(index)
+        })
     }
 
     pub(crate) fn activate_custom_question_answer(
         &mut self,
         request_id: &InteractionRequestId,
     ) -> bool {
-        let changed_index = self
-            .blocks
-            .iter_mut()
-            .enumerate()
-            .rev()
-            .find(|(_, block)| {
-                matches!(block.kind(), BlockKind::InteractionRequest(state)
-                if &state.request_id == request_id && state.acknowledgement.is_none())
-            })
-            .and_then(|(index, block)| block.activate_custom_question_answer().then_some(index));
-        if let Some(index) = changed_index {
-            self.mark_blocks_dirty_from(index);
-            self.revisions.content += 1;
-        }
-        changed_index.is_some()
+        self.update_interaction_block(request_id, false, true, false, |block| {
+            block.activate_custom_question_answer()
+        })
     }
 
     pub(crate) fn deactivate_custom_question_answer(
         &mut self,
         request_id: &InteractionRequestId,
     ) -> bool {
-        let changed_index = self
-            .blocks
-            .iter_mut()
-            .enumerate()
-            .rev()
-            .find(|(_, block)| {
-                matches!(block.kind(), BlockKind::InteractionRequest(state)
-                if &state.request_id == request_id && state.acknowledgement.is_none())
-            })
-            .and_then(|(index, block)| block.deactivate_custom_question_answer().then_some(index));
-        if let Some(index) = changed_index {
-            self.mark_blocks_dirty_from(index);
-            self.revisions.content += 1;
-        }
-        changed_index.is_some()
+        self.update_interaction_block(request_id, false, true, false, |block| {
+            block.deactivate_custom_question_answer()
+        })
     }
 
     pub(crate) fn record_question_answer(
@@ -2293,20 +2095,9 @@ impl AppState {
         request_id: &InteractionRequestId,
         answer: String,
     ) {
-        let changed_index = self
-            .blocks
-            .iter_mut()
-            .enumerate()
-            .rev()
-            .find(|(_, block)| {
-                matches!(block.kind(), BlockKind::InteractionRequest(state)
-                if &state.request_id == request_id)
-            })
-            .and_then(|(index, block)| block.record_question_answer(answer).then_some(index));
-        if let Some(index) = changed_index {
-            self.mark_blocks_dirty_from(index);
-            self.revisions.content += 1;
-        }
+        self.update_interaction_block(request_id, false, false, false, |block| {
+            block.record_question_answer(answer)
+        });
     }
 
     /// The foldable block addressed by the stable scroll anchor. Live edge
@@ -4462,31 +4253,7 @@ impl AppState {
                 output: preview,
                 content_handle,
             } => {
-                let found = if let Some((index, block)) =
-                    tool_block_index_mut(&mut self.blocks, &batch_id, &call_id)
-                {
-                    block.set_tool_preview(preview);
-                    if let Some(state) = block.tool_state_mut() {
-                        if content_handle.is_some() {
-                            state.materialized_output.clear();
-                            state.next_cursor = None;
-                            state.pending_page = None;
-                            state.content_handle = content_handle;
-                        }
-                    }
-                    self.mark_blocks_dirty_from(index);
-                    true
-                } else {
-                    false
-                };
-                if !found {
-                    self.lifecycle_anomaly(
-                        "Progresso órfão do ciclo de vida da ferramenta ignorado",
-                    );
-                } else {
-                    self.last_tool_progress_ms = Some(self.clock.elapsed_ms);
-                }
-                self.revisions.content += 1;
+                self.apply_tool_output(&batch_id, &call_id, preview, content_handle, false);
             }
             UiEvent::ToolProgress {
                 batch_id,
@@ -4495,44 +4262,7 @@ impl AppState {
                 preview,
                 content_handle,
             } => {
-                let found = if let Some((index, block)) =
-                    tool_block_index_mut(&mut self.blocks, &batch_id, &call_id)
-                {
-                    let merged = match block.kind() {
-                        BlockKind::Tool(state) => {
-                            merge_tool_progress_preview(&state.preview, &preview)
-                        }
-                        _ => preview,
-                    };
-                    block.set_tool_preview(merged);
-                    if let Some(state) = block.tool_state_mut() {
-                        // Process summaries are projected through the same
-                        // progress lane after ToolOutput. A missing handle
-                        // means "leave the existing inspector attachment";
-                        // only a newly supplied handle replaces it.
-                        if content_handle.is_some() {
-                            // A shell job can publish its final output through
-                            // the same handle as its launch acknowledgment.
-                            // Discard any page already loaded from that handle.
-                            state.materialized_output.clear();
-                            state.next_cursor = None;
-                            state.pending_page = None;
-                            state.content_handle = content_handle;
-                        }
-                    }
-                    self.mark_blocks_dirty_from(index);
-                    true
-                } else {
-                    false
-                };
-                if !found {
-                    self.lifecycle_anomaly(
-                        "Progresso órfão do ciclo de vida da ferramenta ignorado",
-                    );
-                } else {
-                    self.last_tool_progress_ms = Some(self.clock.elapsed_ms);
-                }
-                self.revisions.content += 1;
+                self.apply_tool_output(&batch_id, &call_id, preview, content_handle, true);
             }
             UiEvent::ToolDiff {
                 batch_id,
@@ -4881,12 +4611,8 @@ impl AppState {
                 text,
                 next_cursor,
             } => {
-                let Some(block_index) = self.blocks.iter().rposition(|block| {
-                    matches!(block.kind(), BlockKind::Tool(state)
-                        if state.content_handle.as_ref() == Some(&handle)
-                            && state.pending_page.as_ref().is_some_and(|pending|
-                                pending.request_id == request_id && pending.cursor == cursor))
-                }) else {
+                let Some(block_index) = self.find_pending_content_page(&handle, request_id, cursor)
+                else {
                     return;
                 };
                 let cursor_start = cursor.map_or(0, |cursor| cursor.0);
@@ -4898,32 +4624,18 @@ impl AppState {
                         next.0 <= cursor_start || Some(next.0) != expected_next
                     });
                 if invalid_page {
-                    if let Some(state) = self.blocks[block_index].tool_state_mut() {
-                        state.pending_page = None;
-                    }
-                    self.blocks[block_index].touch_tool_content();
-                    self.mark_blocks_dirty_from(block_index);
-                    self.revisions.content += 1;
-                    self.push_notification_with_priority(
+                    self.fail_content_page(
+                        block_index,
                         "Limite da página de conteúdo inválido".into(),
-                        NotificationPriority::Error,
                     );
-                    self.revisions.status += 1;
                 } else if self.blocks[block_index].append_tool_page(&text, next_cursor) {
                     self.mark_blocks_dirty_from(block_index);
                     self.revisions.content += 1;
                 } else {
-                    if let Some(state) = self.blocks[block_index].tool_state_mut() {
-                        state.pending_page = None;
-                    }
-                    self.blocks[block_index].touch_tool_content();
-                    self.mark_blocks_dirty_from(block_index);
-                    self.revisions.content += 1;
-                    self.push_notification_with_priority(
+                    self.fail_content_page(
+                        block_index,
                         "A página de conteúdo excede o limite de bloco de 2 MiB".into(),
-                        NotificationPriority::Error,
                     );
-                    self.revisions.status += 1;
                 }
             }
             UiEvent::ContentPageFailed {
@@ -4932,22 +4644,11 @@ impl AppState {
                 cursor,
                 message,
             } => {
-                let Some(block_index) = self.blocks.iter().rposition(|block| {
-                    matches!(block.kind(), BlockKind::Tool(state)
-                        if state.content_handle.as_ref() == Some(&handle)
-                            && state.pending_page.as_ref().is_some_and(|pending|
-                                pending.request_id == request_id && pending.cursor == cursor))
-                }) else {
+                let Some(block_index) = self.find_pending_content_page(&handle, request_id, cursor)
+                else {
                     return;
                 };
-                if let Some(state) = self.blocks[block_index].tool_state_mut() {
-                    state.pending_page = None;
-                }
-                self.blocks[block_index].touch_tool_content();
-                self.mark_blocks_dirty_from(block_index);
-                self.revisions.content += 1;
-                self.push_notification_with_priority(message, NotificationPriority::Error);
-                self.revisions.status += 1;
+                self.fail_content_page(block_index, message);
             }
             UiEvent::Notification { message } => {
                 if message.starts_with("Connected:") {

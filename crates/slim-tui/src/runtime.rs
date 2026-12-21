@@ -10,7 +10,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as RatatuiBlock, BorderType, Borders, Clear, Paragraph, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use slim_core::runtime::mode_name;
 
@@ -33,7 +33,7 @@ use crate::markdown::{render_plain, render_prose, sanitize_terminal_text, Markdo
 use crate::picker::{
     ensure_visible_start, truncate_cells, visible_window, PICKER_NOMINAL_CAPACITY,
 };
-use crate::reducer::{reduce, Action, Effect, ScrollIntent};
+use crate::reducer::{blocking_modal_open, reduce, Action, Effect, ScrollIntent};
 use crate::render::{
     cached_lines_bytes, thinking_body_width, user_prompt_text_width, BodyKind, EventCoalescer,
     InspectorPaletteKey, ScratchRawBody, ScrollMetrics, WrapCache,
@@ -287,9 +287,9 @@ fn run_loop(
         }
         control_closed = control_drain == LaneDrain::Closed;
 
+        let frame_budget_ready =
+            last_draw_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(16));
         if let Some(stream_events) = stream_events {
-            let leading_edge_ready =
-                last_draw_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(16));
             urgent_draw |= reduce_stream_events(
                 &mut queue,
                 channels,
@@ -299,11 +299,14 @@ fn run_loop(
                 &mut dirty,
                 &clipboard_tx,
                 stream_events,
-                leading_edge_ready,
+                frame_budget_ready,
             )?;
         }
         stream_closed = stream_drain == LaneDrain::Closed;
-        if stream_closed || coalescer.window_elapsed() {
+        if stream_closed
+            || coalescer.window_elapsed()
+            || (frame_budget_ready && !coalescer.is_empty())
+        {
             for event in coalescer.flush() {
                 let effects = queue.reduce(&mut state, Action::UiEventReceived(event))?;
                 run_effects(channels, &clipboard_tx, effects)?;
@@ -346,59 +349,76 @@ fn run_loop(
             return Ok(());
         }
 
-        let (regions, motion_visible) = match frame_layout {
-            Some(layout) => layout,
-            None => {
-                let regions = plan_regions(&state, size.width, size.height, &mut render_cache);
-                let motion_visible =
-                    motion_on_screen(&state, capabilities, &mut render_cache, &regions);
-                (regions, motion_visible)
-            }
-        };
-        // The footer's activity row needs one-second semantic redraws for
-        // retry countdowns, cancellation labels and elapsed metadata. This
-        // remains a status tick (not an animation loop) and is disabled only
-        // while a blocking modal owns the frame.
-        let status_visible = status_clock_visible(&state, activity_rows(&state, &regions));
-        let toast_count = toast_row_count(&state, regions.scrollback.height);
-        let elapsed = started.elapsed();
-        let next_toast_deadline_ms = next_toast_visual_deadline_ms(
-            &state,
-            runtime_clock(elapsed).elapsed_ms,
-            toast_count,
-            !capabilities.reduced_motion,
-        );
-        let next_transition_deadline_ms = next_transition_visual_deadline_ms(
-            &state,
-            runtime_clock(elapsed).elapsed_ms,
-            capabilities,
-            &mut render_cache,
-        );
-        let next_welcome_deadline_ms: Option<u64> = None;
-        let next_expiry_ms = [
-            next_toast_deadline_ms,
-            next_transition_deadline_ms,
-            next_welcome_deadline_ms,
-        ]
-        .into_iter()
-        .flatten()
-        .min();
-        let visual_deadline = next_visual_deadline(
-            elapsed,
-            last_motion_frame,
-            last_status_second,
-            motion_visible,
-            status_visible,
-            next_expiry_ms,
-        );
-        let deadline = [
-            visual_deadline,
-            coalescer.time_until_flush(),
-            frame_budget_deadline(dirty, last_draw_at, Instant::now()),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
+        let (deadline, motion_visible, status_visible, next_expiry_ms) =
+            if frame_layout.is_none() && dirty {
+                // Already waiting for the next frame-budget slot to draw; skip
+                // redundant layout/motion/deadline scans on this pass.
+                let deadline = [
+                    coalescer.time_until_flush(),
+                    frame_budget_deadline(true, last_draw_at, Instant::now()),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
+                (deadline, false, false, None)
+            } else {
+                let (regions, motion_visible) = match frame_layout {
+                    Some(layout) => layout,
+                    None => {
+                        let regions =
+                            plan_regions(&state, size.width, size.height, &mut render_cache);
+                        let motion_visible =
+                            motion_on_screen(&state, capabilities, &mut render_cache, &regions);
+                        (regions, motion_visible)
+                    }
+                };
+                // The footer's activity row needs one-second semantic redraws for
+                // retry countdowns, cancellation labels and elapsed metadata. This
+                // remains a status tick (not an animation loop) and is disabled only
+                // while a blocking modal owns the frame.
+                let status_visible =
+                    status_clock_visible(&state, activity_rows(&state, &regions));
+                let toast_count = toast_row_count(&state, regions.scrollback.height);
+                let elapsed = started.elapsed();
+                let next_toast_deadline_ms = next_toast_visual_deadline_ms(
+                    &state,
+                    runtime_clock(elapsed).elapsed_ms,
+                    toast_count,
+                    !capabilities.reduced_motion,
+                );
+                let next_transition_deadline_ms = next_transition_visual_deadline_ms(
+                    &state,
+                    runtime_clock(elapsed).elapsed_ms,
+                    capabilities,
+                    &mut render_cache,
+                );
+                let next_welcome_deadline_ms: Option<u64> = None;
+                let next_expiry_ms = [
+                    next_toast_deadline_ms,
+                    next_transition_deadline_ms,
+                    next_welcome_deadline_ms,
+                ]
+                .into_iter()
+                .flatten()
+                .min();
+                let visual_deadline = next_visual_deadline(
+                    elapsed,
+                    last_motion_frame,
+                    last_status_second,
+                    motion_visible,
+                    status_visible,
+                    next_expiry_ms,
+                );
+                let deadline = [
+                    visual_deadline,
+                    coalescer.time_until_flush(),
+                    frame_budget_deadline(!coalescer.is_empty(), last_draw_at, Instant::now()),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
+                (deadline, motion_visible, status_visible, next_expiry_ms)
+            };
         // Arming before the probes closes the race between the last drain and
         // the wait: producers only signal while a waiter is armed, so the
         // prefetch/pending-input checks are the single place that decides.
@@ -871,19 +891,6 @@ fn dimmed_modal_open(state: &AppState) -> bool {
     state.job_exit_confirm.is_some()
 }
 
-/// A modal surface owns the screen: nothing behind it takes the mouse, the
-/// keyboard or the motion clock while it is open.
-fn blocking_modal_open(state: &AppState) -> bool {
-    state.login_overlay.is_some()
-        || state.model_overlay.is_some()
-        || state.effort_overlay.is_some()
-        || state.mcp_overlay.is_some()
-        || state.jobs_overlay.is_some()
-        || state.job_exit_confirm.is_some()
-        || state.session_picker.is_some()
-        || state.palette_query.is_some()
-}
-
 fn navigation_captured(state: &AppState) -> bool {
     mouse_navigation_captured(state) || state.inspector.active.is_some() || state.todo_focused
 }
@@ -931,13 +938,24 @@ pub fn terminal_action(
             // Re-check the painted approval card at dispatch time.  Resize
             // and Y/N can arrive in one input batch, before the dirty-frame
             // pass has synchronized the reducer's accessibility flag.
-            if approval_content_accessible(state, size, cache) == Some(false)
+            let pending_unack_approval = state.pending_interaction().is_some_and(|i| {
+                matches!(i.kind, InteractionRequestKind::Approval { .. })
+                    && i.acknowledgement.is_none()
+            });
+            let approval_metrics = if pending_unack_approval {
+                approval_overlay_metrics(state, size, cache)
+            } else {
+                None
+            };
+            if pending_unack_approval
+                && approval_metrics
+                    .is_none_or(|(_, total_rows, capacity)| total_rows == 0 || capacity == 0)
                 && key.modifiers == KeyModifiers::NONE
                 && matches!(key.code, KeyCode::Char('y' | 'Y' | 'n' | 'N'))
             {
                 return Some(Action::SetApprovalContentAccessible(false));
             }
-            if let Some((_, total_rows, capacity)) = approval_overlay_metrics(state, size, cache) {
+            if let Some((_, total_rows, capacity)) = approval_metrics {
                 if let Some(intent) = inspector_scroll_intent(key) {
                     return Some(Action::ScrollApproval {
                         intent,
@@ -1527,7 +1545,6 @@ pub fn measure_scrollback(
     let (index, _, _) = scrollback_index(state, workspace.transcript.width, viewport, cache);
     index.metrics(&state.scroll.mode, viewport)
 }
-
 
 #[cfg(test)]
 fn menu_line(
@@ -2355,32 +2372,26 @@ fn render_scrollback(
                 let (prefix_arc, gap, tail_arc) =
                     cache.streaming_body_parts(block, text, text_width, styles, indent.clone());
                 let reserved = Span::styled(" ", palette.assistant);
-                let mut prefix_len = prefix_arc.as_ref().map_or(0, |arc| arc.len());
-                let mut prefix_last_override: Option<Line<'static>> = None;
+                let prefix_len = prefix_arc.as_ref().map_or(0, |arc| arc.len());
                 let mut gap_line = gap.then(|| Line::from(vec![indent.clone()]));
-                let mut tail_len = tail_arc.len();
-                let mut tail_last_override: Option<Line<'static>> = None;
+                let tail_len = tail_arc.len();
+                let mut extra_tail_line: Option<Line<'static>> = None;
+                let mut reserve_cell: Option<(usize, usize)> = None;
                 if tail_len > 0 {
-                    let mut last = tail_arc[tail_len - 1].clone();
-                    last.spans.push(reserved);
-                    tail_len -= 1;
-                    tail_last_override = Some(last);
+                    let orig_w = tail_arc[tail_len - 1].width();
+                    reserve_cell = Some((head.len() + prefix_len + usize::from(gap_line.is_some()) + tail_len - 1, orig_w));
                 } else if let Some(gap_row) = gap_line.as_mut() {
                     gap_row.spans.push(reserved);
                 } else if let Some(arc) = prefix_arc.as_ref().filter(|arc| !arc.is_empty()) {
-                    let mut last = arc[arc.len() - 1].clone();
-                    last.spans.push(reserved);
-                    prefix_len -= 1;
-                    prefix_last_override = Some(last);
+                    let orig_w = arc[arc.len() - 1].width();
+                    reserve_cell = Some((head.len() + arc.len() - 1, orig_w));
                 } else {
-                    tail_last_override = Some(Line::from(vec![indent, reserved]));
+                    extra_tail_line = Some(Line::from(vec![indent, reserved]));
                 }
                 let head_len = head.len();
                 let gap_len = usize::from(gap_line.is_some());
-                let prefix_override_len = usize::from(prefix_last_override.is_some());
-                let tail_override_len = usize::from(tail_last_override.is_some());
-                let total_len =
-                    head_len + prefix_len + prefix_override_len + gap_len + tail_len + tail_override_len;
+                let extra_tail_len = usize::from(extra_tail_line.is_some());
+                let total_len = head_len + prefix_len + gap_len + tail_len + extra_tail_len;
                 let skip = (skip_rows as usize).min(total_len);
                 skip_rows = 0;
                 let written = total_len
@@ -2388,19 +2399,6 @@ fn render_scrollback(
                     .min(capacity.saturating_sub(rows))
                     .min(usize::from(text_area.bottom().saturating_sub(y)));
                 let (full_fg, quiet_fg) = (palette.text.fg, palette.secondary.fg);
-                let mut paint_line = |line: &Line<'static>, y_pos: u16| {
-                    if ctx.narration {
-                        let mut patched = line.clone();
-                        for span in &mut patched.spans {
-                            if span.style.fg == full_fg {
-                                span.style.fg = quiet_fg;
-                            }
-                        }
-                        buf.set_line(text_area.x, y_pos, &patched, content_width);
-                    } else {
-                        buf.set_line(text_area.x, y_pos, line, content_width);
-                    }
-                };
                 for idx_in_block in skip..skip + written {
                     let line: &Line<'static> = if idx_in_block < head_len {
                         &head[idx_in_block]
@@ -2408,29 +2406,53 @@ fn render_scrollback(
                         let rel = idx_in_block - head_len;
                         if rel < prefix_len {
                             &prefix_arc.as_ref().expect("prefix")[rel]
-                        } else if rel < prefix_len + prefix_override_len {
-                            prefix_last_override.as_ref().expect("last prefix")
-                        } else if rel < prefix_len + prefix_override_len + gap_len {
+                        } else if rel < prefix_len + gap_len {
                             gap_line.as_ref().expect("gap")
-                        } else if rel < prefix_len + prefix_override_len + gap_len + tail_len {
-                            &tail_arc[rel - prefix_len - prefix_override_len - gap_len]
+                        } else if rel < prefix_len + gap_len + tail_len {
+                            &tail_arc[rel - prefix_len - gap_len]
                         } else {
-                            tail_last_override.as_ref().expect("last tail")
+                            extra_tail_line.as_ref().expect("extra tail")
                         }
                     };
-                    paint_line(line, y);
+                    buf.set_line(text_area.x, y, line, content_width);
+                    if ctx.narration {
+                        if let (Some(full), Some(quiet)) = (full_fg, quiet_fg) {
+                            if full != quiet {
+                                let end_x = text_area
+                                    .x
+                                    .saturating_add(line.width().min(usize::from(content_width)) as u16)
+                                    .min(text_area.right());
+                                for x in text_area.x..end_x {
+                                    let cell = &mut buf[(x, y)];
+                                    if cell.fg == full {
+                                        cell.fg = quiet;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((target_row, orig_w)) = reserve_cell {
+                        if idx_in_block == target_row && orig_w < usize::from(content_width) {
+                            let rx = text_area.x.saturating_add(orig_w as u16);
+                            if rx < text_area.right() && y < text_area.bottom() {
+                                buf[(rx, y)].set_char(' ').set_style(palette.assistant);
+                            }
+                        }
+                    }
                     y += 1;
                 }
                 if written > 0 {
                     streaming_assistant_visible = true;
                 }
-                let last_width = tail_last_override
-                    .as_ref()
-                    .or_else(|| tail_arc.last())
-                    .or(gap_line.as_ref())
-                    .or(prefix_last_override.as_ref())
-                    .or_else(|| head.last())
-                    .map_or(0, Line::width);
+                let last_width = if let Some((_, orig_w)) = reserve_cell {
+                    orig_w.saturating_add(1)
+                } else {
+                    extra_tail_line
+                        .as_ref()
+                        .or(gap_line.as_ref())
+                        .or_else(|| head.last())
+                        .map_or(0, Line::width)
+                };
                 (skip, written, total_len, last_width, None)
             } else {
                 let cached_lines = cache.get_block_lines(&key, streaming_entry);
@@ -3233,7 +3255,7 @@ fn grouped_tool_lines(
     let compact = format!("{tool_count} ferramentas{duration}");
     let chrome = UnicodeWidthStr::width(marker)
         + UnicodeWidthStr::width(" ")
-        + UnicodeWidthStr::width(complete.to_string().as_str());
+        + UnicodeWidthChar::width(complete).unwrap_or(0);
     let named = (tool_count <= 2)
         .then(|| {
             named_group_detail(
@@ -3250,8 +3272,6 @@ fn grouped_tool_lines(
     } else {
         compact
     };
-    let hint = "Enter detalhes";
-    let marker_width = UnicodeWidthStr::width(marker);
     let glyph_text = format!("{complete} ");
     let completion_phase = freshest_phase(
         members
@@ -3278,34 +3298,25 @@ fn grouped_tool_lines(
     } else {
         settled_marker_style(strongest, ctx.palette)
     };
-    let header_width =
-        UnicodeWidthStr::width(glyph_text.as_str()) + UnicodeWidthStr::width(detail.as_str());
-    let hint_width = UnicodeWidthStr::width(hint);
     let content_width = ctx.width as usize;
-    let mut header_spans = vec![
-        Span::styled(marker.to_owned(), ctx.palette.muted),
-        Span::styled(glyph_text, completion_style),
-        Span::styled(
-            detail,
-            if completion_phase.is_some() {
-                settled(
-                    ctx.palette.secondary,
-                    completion_phase,
-                    ctx.capabilities.color_depth,
-                )
-            } else {
-                settled_verb_style(strongest, ctx.palette)
-            },
-        ),
-    ];
-    if !leader.group_expanded
-        && show_enter_hint
-        && marker_width + header_width + 3 + hint_width <= content_width
-    {
-        header_spans.push(Span::raw("   "));
-        header_spans.push(Span::styled(hint.to_owned(), ctx.palette.muted));
-    }
-    let mut lines = vec![Line::from(header_spans)];
+    let label_style = if completion_phase.is_some() {
+        settled(
+            ctx.palette.secondary,
+            completion_phase,
+            ctx.capabilities.color_depth,
+        )
+    } else {
+        settled_verb_style(strongest, ctx.palette)
+    };
+    let mut lines = vec![tool_group_header_line(
+        marker,
+        (glyph_text, completion_style),
+        (detail, label_style),
+        leader.group_expanded,
+        show_enter_hint,
+        content_width,
+        ctx.palette,
+    )];
     if leader.group_expanded {
         lines.extend(grouped_tool_member_lines(
             members,
@@ -3632,27 +3643,19 @@ fn grouped_failed_tool_lines(
         glyph(ctx.capabilities, '\u{2715}', 'x')
     };
     let glyph_text = format!("{failed} ");
-    let hint = "Enter detalhes";
     let marker_width = UnicodeWidthStr::width(marker);
     let content_width = ctx.width as usize;
     let occupied = marker_width + UnicodeWidthStr::width(glyph_text.as_str());
     let reason = fit_tool_detail(parts, content_width.saturating_sub(occupied));
-    let header_width =
-        UnicodeWidthStr::width(glyph_text.as_str()) + UnicodeWidthStr::width(reason.as_str());
-    let hint_width = UnicodeWidthStr::width(hint);
-    let mut header_spans = vec![
-        Span::styled(marker.to_owned(), ctx.palette.muted),
-        Span::styled(glyph_text, ctx.palette.error),
-        Span::styled(reason, ctx.palette.secondary),
-    ];
-    if !leader.group_expanded
-        && show_enter_hint
-        && marker_width + header_width + 3 + hint_width <= content_width
-    {
-        header_spans.push(Span::raw("   "));
-        header_spans.push(Span::styled(hint.to_owned(), ctx.palette.muted));
-    }
-    let mut lines = vec![Line::from(header_spans)];
+    let mut lines = vec![tool_group_header_line(
+        marker,
+        (glyph_text, ctx.palette.error),
+        (reason, ctx.palette.secondary),
+        leader.group_expanded,
+        show_enter_hint,
+        content_width,
+        ctx.palette,
+    )];
     if leader.group_expanded {
         lines.extend(grouped_tool_member_lines(
             members,
@@ -3662,6 +3665,58 @@ fn grouped_failed_tool_lines(
         ));
     }
     lines
+}
+
+fn tool_group_header_line(
+    marker: &str,
+    glyph: (String, Style),
+    label: (String, Style),
+    expanded: bool,
+    show_enter_hint: bool,
+    width: usize,
+    palette: &Palette,
+) -> Line<'static> {
+    let hint = "Enter detalhes";
+    let marker_width = UnicodeWidthStr::width(marker);
+    let header_width =
+        UnicodeWidthStr::width(glyph.0.as_str()) + UnicodeWidthStr::width(label.0.as_str());
+    let hint_width = UnicodeWidthStr::width(hint);
+    let mut spans = vec![
+        Span::styled(marker.to_owned(), palette.muted),
+        Span::styled(glyph.0, glyph.1),
+        Span::styled(label.0, label.1),
+    ];
+    if !expanded && show_enter_hint && marker_width + header_width + 3 + hint_width <= width {
+        spans.push(Span::raw("   "));
+        spans.push(Span::styled(hint.to_owned(), palette.muted));
+    }
+    Line::from(spans)
+}
+
+fn inspector_tool_row_parts(
+    lifecycle: BlockLifecycle,
+    tool_name: &str,
+    historical: bool,
+    palette: &Palette,
+    symbols: (&'static str, &'static str, &'static str, &'static str),
+) -> (&'static str, Style, String, Style) {
+    if historical {
+        (
+            "-",
+            palette.muted,
+            format!("{tool_name} · histórico"),
+            palette.muted,
+        )
+    } else {
+        let (done, failed, cancelled, active) = symbols;
+        let (status, status_style) = match lifecycle {
+            BlockLifecycle::Complete => (done, palette.success),
+            BlockLifecycle::Failed => (failed, palette.error),
+            BlockLifecycle::Cancelled => (cancelled, palette.warning),
+            BlockLifecycle::Pending | BlockLifecycle::Streaming => (active, palette.tool),
+        };
+        (status, status_style, tool_name.to_owned(), palette.text)
+    }
 }
 
 fn grouped_tool_member_lines(
@@ -5024,7 +5079,7 @@ fn work_lines(
         "Enter expandir"
     });
     let mut used =
-        UnicodeWidthStr::width(marker) + UnicodeWidthStr::width(indicator.to_string().as_str());
+        UnicodeWidthStr::width(marker) + UnicodeWidthChar::width(indicator).unwrap_or(0);
     used += 1;
     let mut spans = vec![
         Span::styled(marker.to_owned(), palette.muted),
@@ -5482,8 +5537,24 @@ fn approval_overlay_metrics(
     cache: &mut WrapCache,
 ) -> Option<(ratatui::layout::Rect, usize, usize)> {
     let geometry = approval_overlay_geometry_for_size(state, size, cache)?;
-    let palette = Palette::of(Capabilities::plain());
     let interaction = state.pending_interaction()?;
+    let InteractionRequestKind::Approval { summary } = &interaction.kind else {
+        return None;
+    };
+    if let Some((cached_key, cached)) = cache.approval_metrics_memo.as_ref() {
+        if cached_key.request_id == interaction.request_id
+            && cached_key.response_pending == interaction.response_pending
+            && cached_key.x == geometry.x
+            && cached_key.bottom_y == geometry.bottom_y
+            && cached_key.width == geometry.width
+            && cached_key.inner_width == geometry.inner_width
+            && cached_key.max_height == geometry.max_height
+            && cached_key.summary == *summary
+        {
+            return Some(*cached);
+        }
+    }
+    let palette = Palette::of(Capabilities::plain());
     let mut lines = interaction_overlay_lines(interaction, geometry.inner_width, &palette);
     let bordered = |content: usize| (content as u16).saturating_add(INTERACTION_CHROME_ROWS);
     if bordered(lines.len()) > geometry.max_height {
@@ -5491,8 +5562,8 @@ fn approval_overlay_metrics(
     }
     let height = bordered(lines.len()).min(geometry.max_height);
     let inner_rows = height.saturating_sub(INTERACTION_CHROME_ROWS) as usize;
-    if inner_rows == 0 || lines.is_empty() {
-        return Some((
+    let metrics = if inner_rows == 0 || lines.is_empty() {
+        (
             ratatui::layout::Rect {
                 x: geometry.x,
                 y: geometry.bottom_y.saturating_sub(height),
@@ -5501,25 +5572,40 @@ fn approval_overlay_metrics(
             },
             lines.len(),
             0,
-        ));
-    }
-    // One row is reserved for the range hint whenever the approval needs to
-    // scroll.  The content itself is never replaced by an ellipsis.
-    let capacity = if lines.len() > inner_rows {
-        inner_rows.saturating_sub(1).max(1)
+        )
     } else {
-        inner_rows
+        // One row is reserved for the range hint whenever the approval needs to
+        // scroll.  The content itself is never replaced by an ellipsis.
+        let capacity = if lines.len() > inner_rows {
+            inner_rows.saturating_sub(1).max(1)
+        } else {
+            inner_rows
+        };
+        (
+            ratatui::layout::Rect {
+                x: geometry.x,
+                y: geometry.bottom_y.saturating_sub(height),
+                width: geometry.width,
+                height,
+            },
+            lines.len(),
+            capacity,
+        )
     };
-    Some((
-        ratatui::layout::Rect {
+    cache.approval_metrics_memo = Some((
+        crate::render::ApprovalMetricsKey {
+            request_id: interaction.request_id.clone(),
+            response_pending: interaction.response_pending,
+            summary: summary.clone(),
             x: geometry.x,
-            y: geometry.bottom_y.saturating_sub(height),
+            bottom_y: geometry.bottom_y,
             width: geometry.width,
-            height,
+            inner_width: geometry.inner_width,
+            max_height: geometry.max_height,
         },
-        lines.len(),
-        capacity,
-    ))
+        metrics,
+    ));
+    Some(metrics)
 }
 
 fn approval_content_accessible(
@@ -6206,22 +6292,13 @@ pub(crate) fn inspector_lines(
                 if !is_mutating_tool(&tool.name) {
                     continue;
                 }
-                let (status, status_style, name, name_style) = if tool.historical {
-                    (
-                        "-",
-                        palette.muted,
-                        format!("{} · histórico", tool.name),
-                        palette.muted,
-                    )
-                } else {
-                    let (status, status_style) = match block.lifecycle {
-                        BlockLifecycle::Complete => ("✓", palette.success),
-                        BlockLifecycle::Failed => ("×", palette.error),
-                        BlockLifecycle::Cancelled => ("×", palette.warning),
-                        BlockLifecycle::Pending | BlockLifecycle::Streaming => ("·", palette.tool),
-                    };
-                    (status, status_style, tool.name.clone(), palette.text)
-                };
+                let (status, status_style, name, name_style) = inspector_tool_row_parts(
+                    block.lifecycle,
+                    &tool.name,
+                    tool.historical,
+                    palette,
+                    ("✓", "×", "×", "·"),
+                );
                 lines.push(Line::from(vec![
                     Span::styled(format!(" {status} "), status_style),
                     Span::styled(truncate(&name), name_style),
@@ -6343,22 +6420,13 @@ pub(crate) fn inspector_lines(
                     .duration_ms
                     .map(|duration| format!(" · {}", duration_label(duration)))
                     .unwrap_or_default();
-                let (status, status_style, name, name_style) = if tool.historical {
-                    (
-                        "-",
-                        palette.muted,
-                        format!("{} · histórico", tool.name),
-                        palette.muted,
-                    )
-                } else {
-                    let (status, status_style) = match block.lifecycle {
-                        BlockLifecycle::Complete => ("✓", palette.success),
-                        BlockLifecycle::Failed => ("✕", palette.error),
-                        BlockLifecycle::Cancelled => ("■", palette.warning),
-                        BlockLifecycle::Pending | BlockLifecycle::Streaming => ("◌", palette.tool),
-                    };
-                    (status, status_style, tool.name.clone(), palette.text)
-                };
+                let (status, status_style, name, name_style) = inspector_tool_row_parts(
+                    block.lifecycle,
+                    &tool.name,
+                    tool.historical,
+                    palette,
+                    ("✓", "✕", "■", "◌"),
+                );
                 lines.push(Line::from(vec![
                     Span::styled(format!(" {status} "), status_style),
                     Span::styled(truncate(&name), name_style),

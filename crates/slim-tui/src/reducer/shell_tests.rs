@@ -50,7 +50,6 @@ fn bang_command_runs_in_auto_mode_and_clears_the_draft() {
     assert!(!sends_prompt(&effects), "a ! command is never a model turn");
 }
 
-
 #[test]
 fn bang_command_does_not_need_a_connected_provider() {
     let mut state = ready(OperatingMode::Auto);
@@ -59,7 +58,6 @@ fn bang_command_does_not_need_a_connected_provider() {
     assert_eq!(shell_commands(&effects).len(), 1);
     assert!(state.composer.is_empty());
 }
-
 
 #[test]
 fn double_bang_is_a_literal_prompt_and_bare_bang_shows_usage() {

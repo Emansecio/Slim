@@ -104,18 +104,22 @@ fn starts_with_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
             .all(|(h, n)| h.to_ascii_lowercase() == *n)
 }
 
-fn subsequence_score_ascii(haystack: &[u8], needle: &[u8], from: usize) -> Option<i32> {
+fn subsequence_score_by<T>(
+    haystack: &[T],
+    needle: &[T],
+    from: usize,
+    eq: impl Fn(&T, &T) -> bool,
+    is_boundary: impl Fn(&T) -> bool,
+) -> Option<i32> {
     let mut score = 0i32;
     let mut position = from;
     let mut previous_match: Option<usize> = None;
-    for &wanted in needle {
+    for wanted in needle {
         let found = haystack[position..]
             .iter()
-            .position(|byte| byte.to_ascii_lowercase() == wanted)?
+            .position(|candidate| eq(candidate, wanted))?
             + position;
-        let at_boundary = found == 0
-            || matches!(haystack[found - 1], b'/' | b'_' | b'-' | b'.' | b' ')
-            || found == from;
+        let at_boundary = found == 0 || is_boundary(&haystack[found - 1]) || found == from;
         if at_boundary {
             score += BOUNDARY_BONUS;
         }
@@ -130,6 +134,16 @@ fn subsequence_score_ascii(haystack: &[u8], needle: &[u8], from: usize) -> Optio
         position = found + 1;
     }
     Some(score)
+}
+
+fn subsequence_score_ascii(haystack: &[u8], needle: &[u8], from: usize) -> Option<i32> {
+    subsequence_score_by(
+        haystack,
+        needle,
+        from,
+        |byte, wanted| byte.to_ascii_lowercase() == *wanted,
+        |byte| matches!(byte, b'/' | b'_' | b'-' | b'.' | b' '),
+    )
 }
 
 fn score_with_scratch(path: &str, needle: &[char], haystack: &mut Vec<char>) -> Option<i32> {
@@ -167,31 +181,13 @@ fn score_with_scratch(path: &str, needle: &[char], haystack: &mut Vec<char>) -> 
 /// Greedy left-to-right subsequence match starting at `from`, rewarding
 /// segment starts and consecutive runs and charging for gaps.
 fn subsequence_score(haystack: &[char], needle: &[char], from: usize) -> Option<i32> {
-    let mut score = 0i32;
-    let mut position = from;
-    let mut previous_match: Option<usize> = None;
-    for wanted in needle {
-        let found = haystack[position..]
-            .iter()
-            .position(|character| character == wanted)?
-            + position;
-        let at_boundary = found == 0
-            || matches!(haystack[found - 1], '/' | '_' | '-' | '.' | ' ')
-            || found == from;
-        if at_boundary {
-            score += BOUNDARY_BONUS;
-        }
-        match previous_match {
-            Some(previous) if previous + 1 == found => score += CONSECUTIVE_BONUS,
-            Some(previous) => {
-                score -= i32::try_from((found - previous - 1).min(6)).unwrap_or(6);
-            }
-            None => {}
-        }
-        previous_match = Some(found);
-        position = found + 1;
-    }
-    Some(score)
+    subsequence_score_by(
+        haystack,
+        needle,
+        from,
+        |character, wanted| character == wanted,
+        |character| matches!(character, '/' | '_' | '-' | '.' | ' '),
+    )
 }
 
 /// Splits a workspace path into (directory including trailing `/`, file name).
