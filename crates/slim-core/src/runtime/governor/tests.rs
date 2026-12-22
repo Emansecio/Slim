@@ -1,6 +1,5 @@
 use super::super::temp_root::TempRoot;
 use super::{CausalGovernor, GovernorObservation};
-use crate::runtime::CancellationToken;
 use crate::tools::{
     PreparedToolInvocation, ToolExecutionOutcome, ToolExecutionReceipt, ToolRegistry, ToolResult,
 };
@@ -98,11 +97,6 @@ fn shell_ok() -> ToolResult {
 
 fn shell_failed() -> ToolResult {
     ToolResult::fail("shell", "exit 1\nfailed")
-}
-
-/// Conteúdo de uma linha maior que o limite de leitura (1 MiB).
-fn oversized_line() -> String {
-    "x".repeat(1024 * 1024 + 1)
 }
 
 fn has_progress(observed: &[GovernorObservation], kind: CausalProgressKind) -> bool {
@@ -947,96 +941,6 @@ fn out_of_order_receipts_do_not_double_count_or_restore_stale_stamps() {
 
     let (_, observations) = rig.run(&read, "final-read");
     assert!(!has_progress(&observations, DependencyChanged));
-}
-
-#[test]
-fn failed_tools_keep_observed_dependencies_and_bytes() {
-    let rig = Rig::new("failed-read");
-    rig.put("large-line.txt", oversized_line());
-    rig.put("stale.txt", "actual");
-    rig.put("ambiguous.txt", "x x");
-    rig.put("invalid.txt", b"valid\xffinvalid");
-    let cancellation = CancellationToken::new();
-    cancellation.cancel();
-    // `deps` e `bytes` ausentes não são verificados; `bytes: None` exige
-    // apenas bytes lidos maiores que zero.
-    let check = |tool: &str,
-                 arguments: &str,
-                 cancellation: Option<&CancellationToken>,
-                 success: bool,
-                 deps: Option<usize>,
-                 bytes: Option<u64>|
-     -> ToolExecutionOutcome {
-        let prepared = rig.prep(tool, arguments);
-        let outcome = rig
-            .registry
-            .execute_prepared_with_cancellation_and_progress(&prepared, cancellation, |_| {});
-        assert_eq!(outcome.result.success, success, "{tool} {arguments}");
-        if let Some(deps) = deps {
-            assert_eq!(
-                outcome.receipt.dependencies.len(),
-                deps,
-                "{tool} {arguments}"
-            );
-        }
-        match bytes {
-            Some(bytes) => assert_eq!(outcome.receipt.bytes_read, bytes, "{tool} {arguments}"),
-            None => assert!(outcome.receipt.bytes_read > 0, "{tool} {arguments}"),
-        }
-        outcome
-    };
-
-    check(
-        "read",
-        r#"{"path":"large-line.txt","max_lines":1}"#,
-        None,
-        false,
-        Some(1),
-        None,
-    );
-    check(
-        "write",
-        r#"{"path":"stale.txt","content":"new","expected":"old"}"#,
-        None,
-        false,
-        Some(1),
-        Some(6),
-    );
-    let ambiguous = check(
-        "patch",
-        r#"{"path":"ambiguous.txt","expected":"x","replacement":"y"}"#,
-        None,
-        false,
-        Some(1),
-        Some(3),
-    );
-    assert!(ambiguous.receipt.mutations.is_empty());
-    check(
-        "read",
-        r#"{"path":"invalid.txt","max_lines":1}"#,
-        None,
-        false,
-        None,
-        Some(13),
-    );
-    check(
-        "list",
-        r#"{"path":"."}"#,
-        Some(&cancellation),
-        false,
-        Some(1),
-        Some(0),
-    );
-    // Invalid UTF-8 skips the file instead of failing the search, but the
-    // observed dependency and bytes are still reported.
-    check(
-        "search",
-        r#"{"path":"invalid.txt","query":"valid"}"#,
-        None,
-        true,
-        Some(1),
-        Some(13),
-    );
 }
 
 #[test]

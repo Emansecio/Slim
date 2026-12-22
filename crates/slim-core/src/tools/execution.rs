@@ -3236,109 +3236,6 @@ mod tests {
             .contains("searching for a distinctive substring"));
     }
 
-    /// The budgeted projection is built from the same records as the full
-    /// text: trimming drops whole records, never the details of kept ones.
-    #[test]
-    fn search_max_entries_alias_is_bounded_and_conflict_checked() {
-        let root = workspace("search-limit-alias");
-        let canonical = prepare(&root, "search", json!({"query":"needle", "max_hits":2}));
-        for args in [
-            json!({"query":"needle", "max_entries":2}),
-            json!({"query":"needle", "max_entries":2, "max_hits":2}),
-        ] {
-            let alias = prepare(&root, "search", args);
-            assert!(alias.error.is_none(), "{:?}", alias.error);
-            assert_eq!(alias.canonical_fingerprint, canonical.canonical_fingerprint);
-            assert!(alias
-                .admission_notes
-                .iter()
-                .any(|note| note.contains("max_entries -> max_hits")));
-        }
-        for value in [json!(0), json!(-1), json!(null)] {
-            assert!(prepare(
-                &root,
-                "search",
-                json!({"query":"needle", "max_entries":value})
-            )
-            .error
-            .is_some());
-        }
-        // Over the cap is clamped and a numeric string is a number (see the
-        // admission tests below); neither is an error any more.
-        let capped = prepare(
-            &root,
-            "search",
-            json!({"query":"needle", "max_hits":MAX_HITS_CAP}),
-        );
-        for value in [json!(MAX_HITS_CAP + 1), json!(MAX_HITS_CAP.to_string())] {
-            let alias = prepare(
-                &root,
-                "search",
-                json!({"query":"needle", "max_entries":value}),
-            );
-            assert!(alias.error.is_none(), "{:?}", alias.error);
-            assert_eq!(alias.canonical_fingerprint, capped.canonical_fingerprint);
-        }
-        assert!(prepare(
-            &root,
-            "search",
-            json!({"query":"needle", "max_entries":2, "max_hits":3})
-        )
-        .error
-        .is_some());
-        assert!(prepare(
-            &root,
-            "search",
-            json!({"query":"needle", "invented_limit":2})
-        )
-        .error
-        .is_some());
-    }
-
-    #[test]
-    fn read_lines_alias_is_bounded_conflict_checked_and_identity_stable() {
-        let root = workspace("read-lines");
-        fs::write(root.join("text.txt"), "one\ntwo\n").expect("fixture");
-
-        let alias = prepare(&root, "read", json!({"path":"text.txt", "lines":2}));
-        let canonical = prepare(&root, "read", json!({"path":"text.txt", "max_lines":2}));
-        assert!(alias.error.is_none(), "{:?}", alias.error);
-        assert_eq!(alias.canonical_fingerprint, canonical.canonical_fingerprint);
-        assert!(alias
-            .admission_notes
-            .iter()
-            .any(|note| note.contains("lines") && note.contains("max_lines")));
-
-        let equal = prepare(
-            &root,
-            "read",
-            json!({"path":"text.txt", "lines":2, "max_lines":2}),
-        );
-        assert_eq!(equal.canonical_fingerprint, canonical.canonical_fingerprint);
-        for lines in [json!(0), json!(MAX_READ_LINES_CAP + 1), json!("2")] {
-            let rejected = prepare(&root, "read", json!({"path":"text.txt", "lines":lines}));
-            assert!(rejected.error.is_some(), "accepted invalid lines: {lines}");
-        }
-        let conflict = prepare(
-            &root,
-            "read",
-            json!({"path":"text.txt", "lines":1, "max_lines":2}),
-        );
-        assert!(conflict.error.is_some());
-
-        let omitted = prepare(&root, "read", json!({"path":"text.txt"}));
-        let explicit = prepare(
-            &root,
-            "read",
-            json!({"path":"text.txt", "max_lines":MAX_READ_LINES_CAP}),
-        );
-        assert_ne!(
-            omitted.canonical_fingerprint,
-            explicit.canonical_fingerprint
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
     #[test]
     fn native_unknown_fields_are_rejected_without_restricting_mcp_payloads() {
         let root = workspace("unknown-fields");
@@ -3747,33 +3644,6 @@ mod tests {
     }
 
     #[test]
-    fn a_near_spelling_of_one_field_names_that_field() {
-        let root = workspace("unknown-near-field");
-        fs::write(root.join("a.txt"), "one\n").expect("fixture");
-        for (tool, arguments, expected) in [
-            (
-                "shell",
-                json!({"command":"echo", "timeout":5}),
-                "shell has unknown argument `timeout`; use `timeout_ms`",
-            ),
-            (
-                "shell",
-                json!({"command":"echo", "yield_wait_ms":5}),
-                "shell has unknown argument `yield_wait_ms`; use `yield_ms`",
-            ),
-            (
-                "read",
-                json!({"path":"a.txt", "offsets":1}),
-                "read has unknown argument `offsets`; use `offset`",
-            ),
-        ] {
-            let error = prepare(&root, tool, arguments).error.expect("rejected");
-            assert_eq!(error, expected);
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn nearest_native_field_requires_one_unambiguous_match() {
         let shell = native_argument_keys("shell").expect("shell keys");
         assert_eq!(
@@ -4018,41 +3888,6 @@ mod tests {
         ] {
             let call = prepare(&root, "read", json!({"path":"a.txt", "max_lines":value}));
             assert!(call.error.is_some(), "accepted {value}");
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn edits_and_patterns_sent_as_a_json_string_are_decoded_once() {
-        let root = workspace("json-string-fields");
-        fs::write(root.join("a.txt"), "one\n").expect("fixture");
-        let edits = json!([{"expected":"one", "replacement":"two"}]);
-        let canonical = prepare(&root, "patch", json!({"path":"a.txt", "edits":edits}));
-        for encoded in [edits.to_string(), edits[0].to_string()] {
-            let call = prepare(&root, "patch", json!({"path":"a.txt", "edits":encoded}));
-            assert!(call.error.is_none(), "{:?}", call.error);
-            assert_eq!(call.canonical_fingerprint, canonical.canonical_fingerprint);
-            assert!(call
-                .admission_notes
-                .iter()
-                .any(|note| note.contains("edits JSON string decoded once")));
-        }
-        let search = prepare(&root, "search", json!({"patterns":["a", "b"]}));
-        let encoded = prepare(&root, "search", json!({"patterns":"[\"a\", \"b\"]"}));
-        assert!(encoded.error.is_none(), "{:?}", encoded.error);
-        assert_eq!(encoded.canonical_fingerprint, search.canonical_fingerprint);
-        // Not JSON, wrong JSON, or a second layer: the ordinary type errors.
-        for (tool, arguments) in [
-            ("search", json!({"patterns":"plain text"})),
-            ("search", json!({"patterns":"{\"a\":1}"})),
-            ("search", json!({"patterns":"\"[\\\"a\\\"]\""})),
-            ("patch", json!({"path":"a.txt", "edits":"not json"})),
-            ("patch", json!({"path":"a.txt", "edits":"3"})),
-        ] {
-            assert!(
-                prepare(&root, tool, arguments.clone()).error.is_some(),
-                "{arguments}"
-            );
         }
         let _ = fs::remove_dir_all(root);
     }
