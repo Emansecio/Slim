@@ -600,6 +600,9 @@ pub struct ProviderRunOptions {
     /// Optional deterministic verification command executed after code edits
     /// before concluding (`None` checks `SLIM_VERIFY_COMMAND`).
     pub verify_command: Option<String>,
+    /// Prompt once per unvalidated mutation wave before concluding
+    /// (`None` checks `SLIM_VERIFY_BEFORE_FINISH`, defaulting to `false`).
+    pub verify_before_finish: Option<bool>,
     /// Optional session-scoped sticky routing (`x-codex-turn-state` and
     /// `previous_response_id` delta chain) persisted across user turns.
     pub turn_routing: Option<SharedTurnRouting>,
@@ -698,6 +701,11 @@ impl ProviderRunOptions {
         let cmd = command.into();
         let trimmed = cmd.trim();
         self.verify_command = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
+    pub fn with_verify_before_finish(mut self, enabled: bool) -> Self {
+        self.verify_before_finish = Some(enabled);
         self
     }
 
@@ -2704,8 +2712,12 @@ pub(crate) async fn execute_provider_turn_async(
     } else {
         resolve_context_window_tokens(options.context_window_tokens)?
     };
-    let max_output_tokens =
-        resolve_max_output_tokens(options.max_output_tokens, request.kind, &request.model)?;
+    let max_output_tokens = resolve_max_output_tokens(
+        options.max_output_tokens,
+        request.kind,
+        &request.model,
+        Some(context_window_tokens),
+    )?;
     let reasoning_effort = options.reasoning_effort.clone();
     if let Some(model) = open_code_spec {
         if model
@@ -2861,7 +2873,7 @@ pub(crate) async fn execute_provider_turn_async(
     loop_config.max_result_bytes = max_result_bytes;
     loop_config.adaptive_reasoning = resolve_adaptive_reasoning(options.adaptive_reasoning);
     loop_config.stable_tool_envelope = resolve_stable_tool_envelope(options.stable_tool_envelope);
-    loop_config.verify_before_finish = resolve_verify_before_finish();
+    loop_config.verify_before_finish = resolve_verify_before_finish(options.verify_before_finish);
     runtime.set_verify_command(resolve_verify_command(options.verify_command.as_deref()));
     let tool_limits = ToolLoopLimits {
         max_mutating_tool_calls: loop_config.max_mutating_tool_calls,
@@ -3223,8 +3235,12 @@ pub(crate) async fn execute_speculative_compaction(
     else {
         return Ok(None);
     };
-    let max_output_tokens =
-        resolve_max_output_tokens(options.max_output_tokens, request.kind, &request.model)?;
+    let max_output_tokens = resolve_max_output_tokens(
+        options.max_output_tokens,
+        request.kind,
+        &request.model,
+        Some(context_window_tokens),
+    )?;
     let cwd = resolve_workspace_cwd(options.workspace_root.clone())?;
     let (mut runtime, loop_config) = build_aux_runtime_and_loop(
         &request,
@@ -3272,10 +3288,14 @@ pub(crate) async fn run_keep_alive_ping_with_options(
     let cwd = resolve_workspace_cwd(options.workspace_root.clone())?;
     options.workspace_root = Some(cwd.clone());
     let (local_mcp, _warnings) = attach_local_mcp(&mut options);
-    let max_output_tokens =
-        resolve_max_output_tokens(options.max_output_tokens, request.kind, &request.model)?;
     let context_window_tokens = context_window_for_request(&request, options.context_window_tokens)
         .unwrap_or_else(|| AgentLoopConfig::default().context_window_tokens);
+    let max_output_tokens = resolve_max_output_tokens(
+        options.max_output_tokens,
+        request.kind,
+        &request.model,
+        Some(context_window_tokens),
+    )?;
     let (mut runtime, loop_config) = build_aux_runtime_and_loop(
         &request,
         &options,
@@ -4345,6 +4365,7 @@ pub(crate) fn resolve_max_output_tokens(
     explicit: Option<u32>,
     kind: ProviderKind,
     model: &str,
+    context_window: Option<u64>,
 ) -> Result<u32, ProviderError> {
     let (value, is_explicit) = if let Some(value) = explicit {
         if value == 0 {
@@ -4358,7 +4379,13 @@ pub(crate) fn resolve_max_output_tokens(
             .map_err(|message| ProviderError::InvalidResponse { message })?;
         match value {
             Some(value) => (value, true),
-            None => return Ok(catalog_default_max_output_tokens(kind, model)),
+            None => {
+                return Ok(catalog_default_max_output_tokens(
+                    kind,
+                    model,
+                    context_window,
+                ))
+            }
         }
     };
 
@@ -4426,22 +4453,36 @@ fn context_reserve_floor_tokens(
     }
 }
 
-fn catalog_default_max_output_tokens(kind: ProviderKind, model: &str) -> u32 {
-    let Some(catalog) = known_model_max_output_tokens(kind, model)
+/// Default output limit for unlisted non-reasoning OpenAI-compatible models
+/// when a larger context window is configured.
+const OPENAI_COMPAT_DEFAULT_MAX_OUTPUT_TOKENS: u32 = 16_384;
+
+fn catalog_default_max_output_tokens(
+    kind: ProviderKind,
+    model: &str,
+    context_window: Option<u64>,
+) -> u32 {
+    let catalog = known_model_max_output_tokens(kind, model)
         .or_else(|| reasoning_chat_default_max_output_tokens(kind, model))
-    else {
+        .or_else(|| {
+            (kind == ProviderKind::OpenAiCompatible)
+                .then_some(OPENAI_COMPAT_DEFAULT_MAX_OUTPUT_TOKENS)
+        });
+    let Some(catalog) = catalog else {
         return DEFAULT_MAX_OUTPUT_TOKENS;
     };
-    let window = match kind {
-        ProviderKind::OpenCodeGo => crate::opencode_go_catalog::resolve_model(model)
-            .and_then(|model| model.context_window)
-            .unwrap_or(AgentLoopConfig::default().context_window_tokens),
-        ProviderKind::OpenCodeZen => zen_model(model)
-            .and_then(|model| model.context_window)
-            .unwrap_or(AgentLoopConfig::default().context_window_tokens),
-        _ => known_model_context_window(kind, model, None)
-            .unwrap_or(AgentLoopConfig::default().context_window_tokens),
-    };
+    let window = context_window
+        .filter(|&w| w > 0)
+        .unwrap_or_else(|| match kind {
+            ProviderKind::OpenCodeGo => crate::opencode_go_catalog::resolve_model(model)
+                .and_then(|model| model.context_window)
+                .unwrap_or(AgentLoopConfig::default().context_window_tokens),
+            ProviderKind::OpenCodeZen => zen_model(model)
+                .and_then(|model| model.context_window)
+                .unwrap_or(AgentLoopConfig::default().context_window_tokens),
+            _ => known_model_context_window(kind, model, None)
+                .unwrap_or(AgentLoopConfig::default().context_window_tokens),
+        });
     let usable = window
         .saturating_sub(8_192)
         .min(window / 2)
@@ -4495,9 +4536,10 @@ fn known_model_max_output_tokens(kind: ProviderKind, model: &str) -> Option<u32>
     }
 }
 
-/// Output room of a reasoning model without metadata. OpenAI advises leaving
-/// at least 25k tokens for reasoning and answer.
-const REASONING_DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32_768;
+/// Output room of a reasoning model without metadata. Leaderboard trajectories
+/// show single-turn reasoning + code generation reaching ~46k tokens, so 64k
+/// avoids mid-answer truncation when the configured window allows it.
+const REASONING_DEFAULT_MAX_OUTPUT_TOKENS: u32 = 65_536;
 
 /// The default limit of a Chat Completions model without metadata (on a
 /// compatible endpoint, or a Command Code model that is not Claude) that
@@ -4656,11 +4698,11 @@ pub(crate) fn resolve_adaptive_reasoning(explicit: Option<bool>) -> bool {
 }
 
 pub(crate) fn resolve_stable_tool_envelope(explicit: Option<bool>) -> bool {
-    explicit.unwrap_or_else(|| env_bool("SLIM_STABLE_TOOL_ENVELOPE", false))
+    explicit.unwrap_or_else(|| env_bool("SLIM_STABLE_TOOL_ENVELOPE", true))
 }
 
-pub(crate) fn resolve_verify_before_finish() -> bool {
-    env_bool("SLIM_VERIFY_BEFORE_FINISH", false)
+pub(crate) fn resolve_verify_before_finish(explicit: Option<bool>) -> bool {
+    explicit.unwrap_or_else(|| env_bool("SLIM_VERIFY_BEFORE_FINISH", false))
 }
 
 pub(crate) fn resolve_verify_command(explicit: Option<&str>) -> Option<String> {
@@ -5352,5 +5394,60 @@ mod batch_d_tests {
         assert!(started.elapsed() < Duration::from_millis(100));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_default_max_output_tokens_uses_resolved_window_for_openai_compat() {
+        // Reasoning model on 200k window gets full 65,536 instead of 32k-window clamp (16k).
+        assert_eq!(
+            catalog_default_max_output_tokens(
+                ProviderKind::OpenAiCompatible,
+                "zai-org/GLM-5.3-Flash",
+                Some(200_000)
+            ),
+            65_536
+        );
+        assert_eq!(
+            catalog_default_max_output_tokens(
+                ProviderKind::OpenAiCompatible,
+                "deepseek-r1",
+                Some(128_000)
+            ),
+            64_000
+        );
+        // Unlisted non-reasoning OpenAI-compatible model gets 16,384 on 128k instead of 4,096.
+        assert_eq!(
+            catalog_default_max_output_tokens(
+                ProviderKind::OpenAiCompatible,
+                "custom/open-coder",
+                Some(128_000)
+            ),
+            16_384
+        );
+        // Small window clamps safely.
+        assert_eq!(
+            catalog_default_max_output_tokens(
+                ProviderKind::OpenAiCompatible,
+                "custom/open-coder",
+                Some(16_000)
+            ),
+            7_808
+        );
+    }
+
+    #[test]
+    fn verify_before_finish_cli_and_toml_parse_and_resolve() {
+        let on = crate::cli::parse_cli_args(&["--verify-before-finish".into()]).unwrap();
+        assert_eq!(on.verify_before_finish, Some(true));
+        let off = crate::cli::parse_cli_args(&["--no-verify-before-finish".into()]).unwrap();
+        assert_eq!(off.verify_before_finish, Some(false));
+        assert!(resolve_verify_before_finish(Some(true)));
+        assert!(!resolve_verify_before_finish(Some(false)));
+
+        let cfg = crate::config::FileConfig::parse("verify_before_finish = true\n").unwrap();
+        assert_eq!(cfg.verify_before_finish, Some(true));
+        let mut layered = crate::config::LayeredConfig::default();
+        crate::config::merge_layer(&mut layered, cfg);
+        assert_eq!(layered.verify_before_finish, Some(true));
     }
 }

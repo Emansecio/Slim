@@ -1,17 +1,26 @@
 use crate::tools::hash_fields;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Detects a model repeating a failed call.
 ///
-/// `shell`, `write` and `patch` are serial: only an immediate identical
-/// repetition is blocked (`last_serial`). Any other tool is blocked on a
-/// repeated (arguments, error) pair, remembered as a digest.
+/// `shell`, `write` and `patch` are serial: an immediate identical repetition
+/// is blocked (`last_serial`), and repeating the exact same failing serial call
+/// 4 times without an intervening successful mutation/shell (e.g. an
+/// alternating `patch -> read -> patch` cycle) is also blocked. Any other tool
+/// is blocked on a repeated (arguments, error) pair, remembered as a digest.
 #[derive(Debug, Default)]
 pub struct LoopGuard {
     failed_calls: HashSet<String>,
     /// `tool\narguments` of the previous failed serial call.
     last_serial: Option<String>,
+    /// Counts repeated failures of the same serial call across alternating turns
+    /// since the last successful serial/interactive tool call.
+    serial_failure_counts: HashMap<String, u32>,
 }
+
+/// Number of identical non-consecutive serial failures allowed before stopping
+/// an alternating failure cycle (`patch -> read -> patch -> read -> ...`).
+const ALTERNATING_SERIAL_FAILURE_LIMIT: u32 = 4;
 
 fn canonical_arguments(tool: &str, arguments: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments) else {
@@ -39,6 +48,11 @@ impl LoopGuard {
             if self.last_serial.as_deref() == Some(key.as_str()) {
                 return false;
             }
+            let count = self.serial_failure_counts.entry(key.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+            if *count >= ALTERNATING_SERIAL_FAILURE_LIMIT {
+                return false;
+            }
             self.last_serial = Some(key);
             true
         } else {
@@ -54,6 +68,7 @@ impl LoopGuard {
     pub fn record_success(&mut self, tool: &str) {
         if matches!(tool, "shell" | "write" | "patch" | "ask_question") {
             self.last_serial = None;
+            self.serial_failure_counts.clear();
             self.failed_calls.clear();
         }
     }
@@ -69,6 +84,8 @@ impl LoopGuard {
         {
             self.last_serial = None;
         }
+        self.serial_failure_counts
+            .retain(|entry, _| !entry.starts_with(&prefix));
     }
 }
 
@@ -113,5 +130,25 @@ mod tests {
         assert!(!guard.accept("read", "{}", &error));
         assert!(guard.accept("read", "{}", "another error"));
         assert!(guard.failed_calls.iter().all(|entry| entry.len() == 64));
+    }
+
+    #[test]
+    fn alternating_serial_failure_cycle_blocks_on_fourth_repeat() {
+        let mut guard = LoopGuard::default();
+        assert!(guard.accept("patch", r#"{"path":"a"}"#, "no match"));
+        assert!(guard.accept("read", r#"{"path":"a"}"#, "err1"));
+        assert!(guard.accept("patch", r#"{"path":"a"}"#, "no match"));
+        assert!(guard.accept("read", r#"{"path":"a"}"#, "err2"));
+        assert!(guard.accept("patch", r#"{"path":"a"}"#, "no match"));
+        assert!(guard.accept("read", r#"{"path":"a"}"#, "err3"));
+        assert!(
+            !guard.accept("patch", r#"{"path":"a"}"#, "no match"),
+            "fourth alternating failure of the same patch must stop the cycle"
+        );
+        guard.record_success("patch");
+        assert!(
+            guard.accept("patch", r#"{"path":"a"}"#, "no match"),
+            "successful mutation resets alternating failure history"
+        );
     }
 }

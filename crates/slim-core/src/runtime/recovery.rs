@@ -94,6 +94,8 @@ pub(super) struct RecoveryBudget {
     pub(super) provider_recoveries: u32,
     pub(super) truncation_recoveries: u32,
     pub(super) recovery_output_limit: Option<u64>,
+    pub(super) strict_clamp_retry_used: bool,
+    pub(super) strict_clamped_output_limit: Option<u64>,
     pub(super) compaction_recoveries: u32,
     pub(super) argument_repairs: u32,
     pub(super) provider_recovery_wait: std::time::Duration,
@@ -112,6 +114,8 @@ impl RecoveryBudget {
             provider_recoveries: 0,
             truncation_recoveries: 0,
             recovery_output_limit: None,
+            strict_clamp_retry_used: false,
+            strict_clamped_output_limit: None,
             compaction_recoveries: 0,
             argument_repairs: 0,
             provider_recovery_wait: std::time::Duration::ZERO,
@@ -132,6 +136,8 @@ impl RecoveryBudget {
         self.argument_repairs = 0;
         self.overflow_retry_used = false;
         self.overflow_shrink_step = 0;
+        self.strict_clamp_retry_used = false;
+        self.strict_clamped_output_limit = None;
     }
 
     /// Another retry fits under the given consecutive counter's limit and the
@@ -401,9 +407,119 @@ pub(super) fn has_causal_provider_output(app: &AppHandle, event_start: usize) ->
         })
 }
 
+/// Safety margin and floor for strict-window `max_tokens` clamping (aligned
+/// with Harness Leaderboard `meter.py`: `window - server_input - 256`, min 1024).
+const STRICT_CLAMP_MARGIN: u64 = 256;
+const STRICT_CLAMP_MIN_TOKENS: u64 = 1_024;
+
+fn parse_first_u64(text: &str) -> Option<u64> {
+    let start = text.find(|c: char| c.is_ascii_digit())?;
+    let digits: String = text[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ',')
+        .filter(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u64>().ok()
+}
+
+fn parse_u64_before(text: &str, needle: &str) -> Option<u64> {
+    let pos = text.find(needle)?;
+    let prefix = text[..pos].trim_end();
+    let start = prefix
+        .rfind(|c: char| !c.is_ascii_digit() && c != ',')
+        .map_or(0, |idx| idx + 1);
+    let digits: String = prefix[start..]
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u64>().ok()
+}
+
+/// Computes a safe clamped `max_tokens` ceiling when a strict route rejects a
+/// turn with HTTP 400/422 because `input + max_tokens > window` or because the
+/// requested `max_tokens` exceeds a gateway ceiling.
+pub(super) fn strict_clamp_output_limit(
+    error: &ProviderError,
+    configured_window: u64,
+    current_output_limit: Option<u64>,
+) -> Option<u64> {
+    if !matches!(error.status(), Some(400 | 422)) {
+        return None;
+    }
+    let current = current_output_limit?;
+    if current <= STRICT_CLAMP_MIN_TOKENS {
+        return None;
+    }
+    let message = error.message()?;
+    let lower = message.to_ascii_lowercase();
+
+    // 1. Strict `input + max_tokens > context_limit` messages reporting exact input count.
+    let server_window = lower
+        .find("maximum context length is ")
+        .and_then(|i| parse_first_u64(&lower[i + 26..]))
+        .or_else(|| {
+            lower
+                .find("context limit: ")
+                .and_then(|i| {
+                    let tail = &lower[i + 15..];
+                    tail.find('>').and_then(|gt| parse_first_u64(&tail[gt + 1..]))
+                })
+        })
+        .unwrap_or(configured_window);
+    let server_input = parse_u64_before(&lower, " in the messages")
+        .or_else(|| {
+            lower
+                .find("messages resulted in ")
+                .and_then(|i| parse_first_u64(&lower[i + 21..]))
+        })
+        .or_else(|| {
+            lower
+                .find("prompt is too long: ")
+                .and_then(|i| parse_first_u64(&lower[i + 20..]))
+        })
+        .or_else(|| {
+            lower
+                .find("context limit: ")
+                .and_then(|i| parse_first_u64(&lower[i + 15..]))
+        });
+    if let Some(input) = server_input {
+        let effective_window = if configured_window > 0 {
+            server_window.min(configured_window)
+        } else {
+            server_window
+        };
+        let room = effective_window
+            .saturating_sub(input)
+            .saturating_sub(STRICT_CLAMP_MARGIN);
+        if room >= STRICT_CLAMP_MIN_TOKENS && room < current {
+            return Some(room);
+        }
+        return None;
+    }
+
+    // 2. Gateway rejected our default `max_tokens` ceiling directly: prefer any
+    // explicit ceiling stated in the error message, otherwise halve safely.
+    if is_output_limit_rejection(error) && current > 4_096 {
+        let parsed_cap = ["<= ", "at most ", "cannot exceed ", "limit of ", "maximum is ", "max is "]
+            .iter()
+            .find_map(|needle| {
+                lower
+                    .find(needle)
+                    .and_then(|i| parse_first_u64(&lower[i + needle.len()..]))
+            })
+            .filter(|&cap| cap >= STRICT_CLAMP_MIN_TOKENS && cap < current);
+        let capped = parsed_cap.unwrap_or_else(|| (current / 2).max(4_096));
+        if capped < current {
+            return Some(capped);
+        }
+    }
+    None
+}
+
 /// What the loop knows about the provider attempt being settled.
 pub(super) struct AttemptCtx {
     pub(super) event_start: usize,
+    pub(super) current_output_limit: Option<u64>,
 }
 
 /// The phase and attempt counters a scheduled retry announces.
@@ -449,6 +565,7 @@ impl Runtime {
             Ok(turn) => {
                 st.recovery.provider_recoveries = 0;
                 st.recovery.empty_recovery_used = false;
+                st.recovery.strict_clamped_output_limit = None;
                 return Ok(ProviderAttempt::Completed(turn));
             }
             Err(error) => error,
@@ -473,6 +590,33 @@ impl Runtime {
             && self.pending_argument_repair.is_some()
         {
             return self.settle_argument_repair(st, attempt).await;
+        }
+        if !st.recovery.strict_clamp_retry_used
+            && st.recovery.can_retry(st.recovery.provider_recoveries)
+            && !has_causal_provider_output(&self.app, event_start)
+        {
+            if let Some(clamped) = strict_clamp_output_limit(
+                &error,
+                st.config.context_window_tokens,
+                attempt.current_output_limit,
+            ) {
+                st.recovery.strict_clamp_retry_used = true;
+                st.recovery.strict_clamped_output_limit = Some(clamped);
+                st.recovery.automatic_recoveries += 1;
+                self.uncommitted_event_start = None;
+                push_runtime_event(
+                    &mut self.app,
+                    &mut st.next_seq,
+                    crate::EventKind::ProviderPhase {
+                        phase: ProviderPhase::Connecting,
+                        elapsed_ms: 0,
+                        detail: Some(format!(
+                            "Clamped max_tokens to {clamped} for strict context window"
+                        )),
+                    },
+                )?;
+                return Ok(ProviderAttempt::Retry);
+            }
         }
         let overflow = is_context_overflow_error(&error)
             && !has_causal_provider_output(&self.app, event_start);
@@ -866,7 +1010,10 @@ mod tests {
             None,
             super::super::mode::ChannelFrame::default(),
         );
-        let attempt = AttemptCtx { event_start: 0 };
+        let attempt = AttemptCtx {
+            event_start: 0,
+            current_output_limit: None,
+        };
         let error = ProviderError::Transport {
             safe_to_retry: true,
             message: "connection reset".into(),
@@ -877,6 +1024,58 @@ mod tests {
         assert!(
             matches!(outcome, Err(ProviderError::Cancelled)),
             "cancelled wait must return Err(Cancelled) instead of retrying"
+        );
+    }
+
+    #[test]
+    fn strict_clamp_output_limit_handles_sglang_anthropic_and_gateway_caps() {
+        let sglang_err = ProviderError::Http {
+            status: 400,
+            retry_after: None,
+            message: "This model's maximum context length is 262144 tokens. However, you requested 270000 tokens (200000 in the messages, 70000 in the completion).".into(),
+        };
+        assert_eq!(
+            strict_clamp_output_limit(&sglang_err, 262_144, Some(65_536)),
+            Some(262_144 - 200_000 - 256)
+        );
+
+        let anthropic_err = ProviderError::Http {
+            status: 400,
+            retry_after: None,
+            message: "input length and max_tokens exceed context limit: 190000 + 20000 > 200000".into(),
+        };
+        assert_eq!(
+            strict_clamp_output_limit(&anthropic_err, 200_000, Some(20_000)),
+            Some(200_000 - 190_000 - 256)
+        );
+
+        // When room is below STRICT_CLAMP_MIN_TOKENS (1024), return None so compaction runs instead.
+        let full_err = ProviderError::Http {
+            status: 400,
+            retry_after: None,
+            message: "This model's maximum context length is 131072 tokens. However, your messages resulted in 130500 tokens.".into(),
+        };
+        assert_eq!(strict_clamp_output_limit(&full_err, 131_072, Some(16_384)), None);
+
+        // Generic max_tokens ceiling rejection parses explicit ceiling directly.
+        let cap_err = ProviderError::Http {
+            status: 400,
+            retry_after: None,
+            message: "max_tokens must be <= 16384".into(),
+        };
+        assert_eq!(
+            strict_clamp_output_limit(&cap_err, 200_000, Some(65_536)),
+            Some(16_384)
+        );
+        // Without a stated ceiling, halves down safely.
+        let generic_cap_err = ProviderError::Http {
+            status: 400,
+            retry_after: None,
+            message: "max_tokens value is too large".into(),
+        };
+        assert_eq!(
+            strict_clamp_output_limit(&generic_cap_err, 200_000, Some(65_536)),
+            Some(32_768)
         );
     }
 }

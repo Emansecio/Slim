@@ -35,6 +35,11 @@ pub(crate) enum SpeculativeOutcome {
         fingerprint: String,
         outcome: ToolExecutionOutcome,
     },
+    ExternalReadOnly {
+        raw_arguments: String,
+        outcome: ToolExecutionOutcome,
+        extra_artifacts: Vec<crate::context::ArtifactHandle>,
+    },
 }
 
 pub(crate) struct SpeculativeReadEntry {
@@ -219,6 +224,11 @@ pub(crate) struct StreamSpeculatorConfig {
     pub(crate) max_read_calls: usize,
     pub(crate) tools: ToolRegistry,
     pub(crate) mcp: Option<Arc<super::McpManager>>,
+    pub(crate) artifact_store: Option<crate::context::ArtifactStore>,
+    pub(crate) accepts_tool_result_images: bool,
+    pub(crate) known_artifact_ids: Arc<HashSet<String>>,
+    pub(crate) subagents: Option<super::SubagentRegistry>,
+    pub(crate) session_history_archive: Option<PathBuf>,
     pub(crate) spec_cancel: CancellationToken,
     pub(crate) run_cancel: Option<CancellationToken>,
     pub(crate) sensitive_values: Vec<String>,
@@ -618,10 +628,173 @@ impl StreamSpeculator {
         if !self.dispatched_ids.insert(id.to_owned()) {
             return;
         }
-        if matches!(name, "history_recall" | "todo" | "artifact_read") {
+        if name == "todo" {
+            return;
+        }
+        if matches!(name, "artifact_read" | "history_recall") {
+            if self.dispatched.len() >= self.cfg.max_read_calls
+                || self.hazards.hard_barrier
+                || !self.hazards.open_non_readonly.is_empty()
+            {
+                return;
+            }
+            let revision_before = self.cfg.tools.workspace_revision();
+            let tools_clone = self.cfg.tools.clone();
+            let raw_args = arguments.to_owned();
+            let spec_cancel = self.cfg.spec_cancel.clone();
+            let run_cancel = self.cfg.run_cancel.clone();
+            let handle = if name == "artifact_read" {
+                let Some(store) = self.cfg.artifact_store.clone() else {
+                    return;
+                };
+                let accepts_images = self.cfg.accepts_tool_result_images;
+                let known_ids = Arc::clone(&self.cfg.known_artifact_ids);
+                let subagents = self.cfg.subagents.clone();
+                spawn_speculative_read(run_cancel, spec_cancel, move || {
+                    let started_at = Instant::now();
+                    let outcome = match super::native_artifact::read_artifact_standalone(
+                        Some(&store),
+                        accepts_images,
+                        &known_ids,
+                        subagents.as_ref(),
+                        &raw_args,
+                        16 * 1024,
+                    ) {
+                        Ok((output, media)) => ToolExecutionOutcome {
+                            result: ToolResult {
+                                name: "artifact_read".to_owned(),
+                                success: true,
+                                output,
+                                artifact: None,
+                                media,
+                            },
+                            receipt: ToolExecutionReceipt::unobserved(
+                                revision_before,
+                                tools_clone.workspace_revision(),
+                                u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+                            ),
+                        },
+                        Err(_) => return None,
+                    };
+                    Some(SpeculativeOutcome::ExternalReadOnly {
+                        raw_arguments: raw_args,
+                        outcome,
+                        extra_artifacts: Vec::new(),
+                    })
+                })
+            } else {
+                let Some(archive) = self.cfg.session_history_archive.clone() else {
+                    return;
+                };
+                spawn_speculative_read(run_cancel, spec_cancel, move || {
+                    let started_at = Instant::now();
+                    let outcome = match super::native_history::run_history_recall_from_archive(
+                        Some(archive.as_path()),
+                        &raw_args,
+                    ) {
+                        Ok(output) => ToolExecutionOutcome {
+                            result: ToolResult::ok("history_recall", output),
+                            receipt: ToolExecutionReceipt::unobserved(
+                                revision_before,
+                                tools_clone.workspace_revision(),
+                                u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+                            ),
+                        },
+                        Err(_) => return None,
+                    };
+                    Some(SpeculativeOutcome::ExternalReadOnly {
+                        raw_arguments: raw_args,
+                        outcome,
+                        extra_artifacts: Vec::new(),
+                    })
+                })
+            };
+            self.dispatched.push((
+                id.to_owned(),
+                SpeculativeReadEntry {
+                    fingerprint: String::new(),
+                    revision_before,
+                    fs_epoch_before: 0,
+                    git_dirty_epoch_before: 0,
+                    handle,
+                },
+            ));
             return;
         }
         if self.is_readonly_direct_mcp(name) {
+            if self.dispatched.len() >= self.cfg.max_read_calls
+                || self.hazards.hard_barrier
+                || !self.hazards.open_non_readonly.is_empty()
+                || !self.hazards.mutated_paths.is_empty()
+            {
+                return;
+            }
+            let revision_before = self.cfg.tools.workspace_revision();
+            let fs_epoch_before = self
+                .cfg
+                .canonical_workspace
+                .as_ref()
+                .and_then(|root| crate::project_index::existing_for_workspace(root))
+                .map_or(0, |d| d.fs_epoch());
+            let tools_clone = self.cfg.tools.clone();
+            let mcp = self.cfg.mcp.clone();
+            let store = self.cfg.artifact_store.clone();
+            let secrets = self.cfg.sensitive_values.clone();
+            let accepts_images = self.cfg.accepts_tool_result_images;
+            let name_owned = name.to_owned();
+            let raw_args = arguments.to_owned();
+            let spec_cancel = self.cfg.spec_cancel.clone();
+            let run_cancel = self.cfg.run_cancel.clone();
+            let handle = tokio::spawn(async move {
+                if run_cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                    || spec_cancel.is_cancelled()
+                {
+                    return None;
+                }
+                let started_at = Instant::now();
+                let cancellation = spec_cancel.mcp_cancellation();
+                let render_env = super::native_mcp::render::RenderEnv {
+                    store: store.as_ref(),
+                    secrets: &secrets,
+                    accepts_tool_result_images: accepts_images,
+                };
+                let (result, extra_artifacts) = super::native_mcp_direct::run_mcp_route(
+                    mcp,
+                    &name_owned,
+                    &raw_args,
+                    cancellation,
+                    None,
+                    &render_env,
+                )
+                .await;
+                if !result.success || spec_cancel.is_cancelled() {
+                    return None;
+                }
+                Some(SpeculativeOutcome::ExternalReadOnly {
+                    raw_arguments: raw_args,
+                    outcome: ToolExecutionOutcome {
+                        result,
+                        receipt: ToolExecutionReceipt::unobserved(
+                            revision_before,
+                            tools_clone.workspace_revision(),
+                            u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+                        ),
+                    },
+                    extra_artifacts,
+                })
+            });
+            self.dispatched.push((
+                id.to_owned(),
+                SpeculativeReadEntry {
+                    fingerprint: String::new(),
+                    revision_before,
+                    fs_epoch_before,
+                    git_dirty_epoch_before: 0,
+                    handle,
+                },
+            ));
             return;
         }
 
@@ -1053,9 +1226,51 @@ mod tests {
             max_read_calls: 16,
             tools: ToolRegistry::default(),
             mcp: None,
+            artifact_store: None,
+            accepts_tool_result_images: false,
+            known_artifact_ids: Arc::new(HashSet::new()),
+            subagents: None,
+            session_history_archive: None,
             spec_cancel: CancellationToken::new(),
             run_cancel: None,
             sensitive_values: vec!["TOP_SECRET_CRED".to_owned()],
+        }
+    }
+
+    #[tokio::test]
+    async fn speculates_artifact_read_during_sse_streaming() {
+        let root = TempRoot::new("spec-artifact-read");
+        let store = crate::context::ArtifactStore::new(root.join("artifacts")).unwrap();
+        let handle = store.put("test-log", b"line1\nline2\nline3\n").unwrap();
+        let mut known = HashSet::new();
+        known.insert(handle.id.clone());
+        let mut cfg = make_cfg(&root, crate::OperatingMode::Auto);
+        cfg.artifact_store = Some(store);
+        cfg.known_artifact_ids = Arc::new(known);
+        let mut spec = StreamSpeculator::new(cfg);
+        let args = serde_json::json!({"id": handle.id}).to_string();
+        spec.on_event(&ProviderEvent::ToolCallComplete {
+            index: 0,
+            id: "call_art_1".into(),
+            name: "artifact_read".into(),
+            arguments: args.clone(),
+        });
+        let (dispatched, _) = spec.finish(true);
+        assert_eq!(dispatched.len(), 1);
+        let (id, entry) = dispatched.into_iter().next().unwrap();
+        assert_eq!(id, "call_art_1");
+        let outcome = entry.handle.await.unwrap().expect("speculative artifact_read");
+        match outcome {
+            SpeculativeOutcome::ExternalReadOnly {
+                raw_arguments,
+                outcome,
+                ..
+            } => {
+                assert_eq!(raw_arguments, args);
+                assert!(outcome.result.success);
+                assert!(outcome.result.output.contains("line2"));
+            }
+            _ => panic!("expected ExternalReadOnly outcome"),
         }
     }
 

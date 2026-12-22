@@ -53,6 +53,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub max_result_bytes: Option<usize>,
     #[serde(default)]
+    pub verify_before_finish: Option<bool>,
+    #[serde(default)]
     pub compaction: Option<FileCompactionConfig>,
     pub shell_jobs: Option<FileShellJobConfig>,
     #[serde(default)]
@@ -387,6 +389,7 @@ pub struct LayeredConfig {
     pub timeout_secs: Option<u64>,
     pub time_budget_secs: Option<u64>,
     pub max_result_bytes: Option<usize>,
+    pub verify_before_finish: Option<bool>,
     pub compaction: FileCompactionConfig,
     pub shell_jobs: slim_core::runtime::ShellJobLimits,
     pub mcp: McpConfig,
@@ -1223,6 +1226,8 @@ fn load_layered_with_project(project: PathBuf) -> Result<LayeredConfig, String> 
     config.timeout_secs = file_default(config.timeout_secs, "SLIM_TIMEOUT_SECS");
     config.time_budget_secs = file_default(config.time_budget_secs, "SLIM_TIME_BUDGET_SECS");
     config.max_result_bytes = file_default(config.max_result_bytes, "SLIM_MAX_RESULT_BYTES");
+    config.verify_before_finish =
+        file_default(config.verify_before_finish, "SLIM_VERIFY_BEFORE_FINISH");
     config.mcp.validate()?;
     Ok(config)
 }
@@ -1492,7 +1497,7 @@ pub(crate) fn merge_layer_as(target: &mut LayeredConfig, source: FileConfig, ori
     } else if source.endpoint.is_some() {
         target.endpoint = source.endpoint;
     }
-    overlay_option!(target, source; model, effort, codex_fast, max_mutating_tool_calls, max_read_tool_calls, max_total_tool_calls, max_turns, max_output_tokens, timeout_secs, time_budget_secs, max_result_bytes);
+    overlay_option!(target, source; model, effort, codex_fast, max_mutating_tool_calls, max_read_tool_calls, max_total_tool_calls, max_turns, max_output_tokens, timeout_secs, time_budget_secs, max_result_bytes, verify_before_finish);
     if let Some(jobs) = source.shell_jobs {
         overlay_value!(
             target.shell_jobs, jobs;

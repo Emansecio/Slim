@@ -36,6 +36,8 @@ Provider:
   --normal           Use normal Codex speed
   --anthropic-fast   Enable Anthropic fast mode (higher usage)
   --adaptive-reasoning  Lower reasoning effort after clean verification
+  --verify-before-finish  Prompt once to verify unvalidated code edits before stopping
+  --no-verify-before-finish  Disable the pre-finish verification prompt
   --endpoint URL     Override the provider endpoint
 
 Input and sessions:
@@ -81,6 +83,7 @@ pub(crate) struct ParsedArgs {
     pub effort: Option<String>,
     pub thinking_display: Option<ThinkingDisplay>,
     pub adaptive_reasoning: Option<bool>,
+    pub verify_before_finish: Option<bool>,
     pub codex_fast: Option<bool>,
     pub anthropic_fast: bool,
     pub endpoint: Option<String>,
@@ -111,6 +114,7 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, CliOutput> {
         effort: None,
         thinking_display: None,
         adaptive_reasoning: None,
+        verify_before_finish: None,
         codex_fast: None,
         anthropic_fast: false,
         endpoint: None,
@@ -142,6 +146,8 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, CliOutput> {
                 "--normal" => parsed.codex_fast = Some(false),
                 "--anthropic-fast" => parsed.anthropic_fast = true,
                 "--adaptive-reasoning" => parsed.adaptive_reasoning = Some(true),
+                "--verify-before-finish" => parsed.verify_before_finish = Some(true),
+                "--no-verify-before-finish" => parsed.verify_before_finish = Some(false),
                 "--verbose" => parsed.verbose = true,
                 "--trust-project" => parsed.trust_project = true,
                 "--jsonl" => parsed.format = OutputFormat::Jsonl,
@@ -244,6 +250,8 @@ const FLAG_OPTIONS: &[&str] = &[
     "--normal",
     "--anthropic-fast",
     "--adaptive-reasoning",
+    "--verify-before-finish",
+    "--no-verify-before-finish",
     "--trust-project",
 ];
 
@@ -349,6 +357,7 @@ where
         effort,
         thinking_display,
         adaptive_reasoning,
+        verify_before_finish,
         codex_fast,
         anthropic_fast,
         endpoint,
@@ -462,6 +471,7 @@ where
             || effort.is_some()
             || thinking_display.is_some()
             || adaptive_reasoning.is_some()
+            || verify_before_finish.is_some()
             || codex_fast.is_some()
             || anthropic_fast
             || session_path.is_some()
@@ -699,6 +709,9 @@ where
         }
         if let Some(adaptive) = adaptive_reasoning {
             options = options.with_adaptive_reasoning(adaptive);
+        }
+        if let Some(verify) = verify_before_finish.or(layered_config.verify_before_finish) {
+            options = options.with_verify_before_finish(verify);
         }
         options.codex_fast = codex_fast;
         options.anthropic_fast = anthropic_fast;

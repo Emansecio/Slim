@@ -95,7 +95,7 @@ fn deduplicate_descriptions(tools: &mut [Value]) {
                     "Run in workspace. No args: bash -c (use &&/set -e/pipefail); with args: literal exec. Prefer command+args."
                 };
                 tool["description"] = Value::String(format!(
-                    "{interp} Use file tools for edits. Past yield_ms (background=true: at once; last pending call awaits <=30s) it becomes a job whose completion arrives automatically; use shell_job to inspect/read/wait/cancel, never poll or detach child processes. stdin=true pipes stdin (feed via shell_job input, eof closes)."
+                    "{interp} Use file tools for edits. Past yield_ms (background=true: at once; last pending call awaits <=30s) it becomes a job whose completion arrives automatically; use shell_job to inspect/read/wait/cancel, never poll. For persistent servers/daemons, start with `nohup CMD > /tmp/name.log 2>&1 &`. stdin=true pipes stdin (feed via shell_job input, eof closes)."
                 ));
                 strip_property_descriptions(&mut tool["input_schema"]);
             }
@@ -303,7 +303,7 @@ mod tests {
                     "background=true",
                     "shell_job",
                     "never poll",
-                    "detach child processes",
+                    "nohup",
                     "Use file tools for edits",
                     "stdin=true",
                 ][..],

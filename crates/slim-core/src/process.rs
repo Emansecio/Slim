@@ -433,7 +433,7 @@ impl ProcessRunner {
             )
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // UTF-8 pipes for Python plus anti-noise CLI defaults; preserve explicit overrides.
+        // UTF-8 pipes for Python plus anti-noise / non-interactive CLI defaults; preserve explicit overrides.
         for (key, default) in [
             ("PYTHONIOENCODING", "utf-8"),
             ("NO_COLOR", "1"),
@@ -441,6 +441,7 @@ impl ProcessRunner {
             ("GIT_PAGER", "cat"),
             ("PAGER", "cat"),
             ("CARGO_TERM_PROGRESS_WHEN", "never"),
+            ("DEBIAN_FRONTEND", "noninteractive"),
         ] {
             if std::env::var_os(key).is_none() {
                 command.env(key, default);
@@ -969,8 +970,10 @@ fn run_unix_observed(
                     if !done_by_eof {
                         capture_may_be_incomplete = true;
                     }
-                    // Disarm & clean up PGID BEFORE reaping `pid` so the kernel cannot recycle `pid`.
-                    let _ = tree.terminate_and_disarm();
+                    // Disarm PGID BEFORE reaping `pid` so the kernel cannot recycle `pid`,
+                    // without killing background daemons (`nohup ... &`) spawned by a normally
+                    // completed command.
+                    tree.disarm_without_kill();
                     return wait_for_exit(child, Duration::from_millis(500))?.ok_or_else(|| {
                         io::Error::other("child exited without wait status")
                     });
@@ -1001,8 +1004,13 @@ fn run_unix_observed(
             if cancelled || timed_out || interrupt_escalated {
                 interrupt_escalated |= interrupt_started.is_some();
                 capture_may_be_incomplete = !out_state.eof || !err_state.eof;
-                // Terminate group BEFORE reaping leader PID so PGID is never reused early.
-                let tree_result = tree.terminate_and_disarm();
+                // Explicit cancel/interrupt kills the entire process group; timeout stops only
+                // foreground processes so `nohup ... &` background services survive.
+                let tree_result = if cancelled || interrupt_escalated {
+                    tree.terminate_and_disarm()
+                } else {
+                    tree.stop_foreground_and_disarm(child)
+                };
                 if let Some(status) = child.try_wait()? {
                     let _ = status;
                     // Status reaped after PGID termination.
@@ -1208,11 +1216,27 @@ impl UnixTree {
         }
     }
 
+    fn disarm_without_kill(&self) {
+        if !self.disarmed.swap(true, Ordering::AcqRel) {
+            live_groups::unregister(self.pid as i32);
+        }
+    }
+
     fn terminate_and_disarm(&self) -> io::Result<()> {
         if !self.disarmed.swap(true, Ordering::AcqRel) {
             let res = terminate_process_tree(self.pid);
             // Unregistered only after the kill: a fatal signal arriving between
             // the two must still find the group in the table.
+            live_groups::unregister(self.pid as i32);
+            res
+        } else {
+            Ok(())
+        }
+    }
+
+    fn stop_foreground_and_disarm(&self, child: &mut std::process::Child) -> io::Result<()> {
+        if !self.disarmed.swap(true, Ordering::AcqRel) {
+            let res = stop_foreground_process_tree(self.pid, child);
             live_groups::unregister(self.pid as i32);
             res
         } else {
@@ -1714,6 +1738,148 @@ pub(crate) fn terminate_process_tree(pid: u32) -> io::Result<()> {
     }
 }
 
+/// Stops foreground members of process group `pgid` on timeout while preserving
+/// background jobs (`nohup ... &` or `&` in non-interactive shells, which ignore
+/// `SIGINT` across exec).
+#[cfg(unix)]
+fn stop_foreground_process_tree(pgid: u32, child: &mut std::process::Child) -> io::Result<()> {
+    // Send SIGINT to the group first: foreground processes exit, while
+    // asynchronous background jobs (`&` / `nohup`) ignore SIGINT.
+    let _ = unsafe { libc::kill(-(pgid as i32), libc::SIGINT) };
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < deadline {
+        if child_exited_without_reap(pgid).unwrap_or(false) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let members = unix_group_members(pgid);
+    if members.is_empty() {
+        // Fallback when group enumeration is unavailable: kill the direct child
+        // and try group SIGKILL only if no background detection is supported.
+        let _ = child.kill();
+        return Ok(());
+    }
+    for member in members {
+        if member == pgid || !unix_ignores_sigint(member) {
+            let _ = unsafe { libc::kill(member as i32, libc::SIGKILL) };
+        }
+    }
+    let _ = unsafe { libc::kill(pgid as i32, libc::SIGKILL) };
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn unix_group_members(pgid: u32) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(after_comm) = stat.rfind(')').and_then(|idx| stat.get(idx + 2..)) else {
+            continue;
+        };
+        let mut fields = after_comm.split_whitespace();
+        // Fields after comm: state (0), ppid (1), pgrp (2)
+        if fields.nth(2).and_then(|s| s.parse::<u32>().ok()) == Some(pgid) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+#[cfg(target_os = "linux")]
+fn unix_ignores_sigint(pid: u32) -> bool {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    for line in status.lines() {
+        if let Some(hex) = line.strip_prefix("SigIgn:") {
+            if let Ok(mask) = u64::from_str_radix(hex.trim(), 16) {
+                return (mask & (1u64 << 1)) != 0;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unix_group_members(pgid: u32) -> Vec<u32> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-A", "-o", "pid=,pgid="])
+        .output()
+        .or_else(|_| {
+            std::process::Command::new("ps")
+                .args(["-A", "-o", "pid=,pgid="])
+                .output()
+        });
+    let Ok(out) = out else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid = parts.next()?.parse::<u32>().ok()?;
+            let group = parts.next()?.parse::<u32>().ok()?;
+            (group == pgid && pid > 0).then_some(pid)
+        })
+        .collect()
+}
+
+#[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+fn unix_ignores_sigint(pid: u32) -> bool {
+    // Stable 64-bit Darwin `struct kinfo_proc` ABI (<sys/sysctl.h>):
+    // sizeof(kinfo_proc) == 648, offsetof(kp_proc.p_sigignore) == 232 (u32 sigset_t).
+    const KINFO_PROC_SIZE: usize = 648;
+    const P_SIGIGNORE_OFFSET: usize = 232;
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        pid as libc::c_int,
+    ];
+    let mut buf = [0u8; KINFO_PROC_SIZE];
+    let mut size = KINFO_PROC_SIZE;
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size != KINFO_PROC_SIZE {
+        return false;
+    }
+    let mask = u32::from_ne_bytes([
+        buf[P_SIGIGNORE_OFFSET],
+        buf[P_SIGIGNORE_OFFSET + 1],
+        buf[P_SIGIGNORE_OFFSET + 2],
+        buf[P_SIGIGNORE_OFFSET + 3],
+    ]);
+    let sigint_bit = 1u32 << (libc::SIGINT - 1);
+    (mask & sigint_bit) != 0
+}
+
+#[cfg(all(
+    unix,
+    not(target_os = "linux"),
+    not(all(target_os = "macos", target_pointer_width = "64"))
+))]
+fn unix_ignores_sigint(_pid: u32) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1997,6 +2163,70 @@ mod tests {
         assert!(!result.timed_out);
         assert!(result.output.status.success());
         assert!(result.capture_may_be_incomplete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_exit_and_timeout_preserve_nohup_background_daemon() {
+        // 1. Normal exit keeps `nohup ... &` daemon alive after `ProcessRunner::run` returns.
+        let result = ProcessRunner::default()
+            .run(ProcessRequest {
+                cwd: std::env::current_dir().unwrap(),
+                program: OsString::from("sh").into(),
+                args: vec![
+                    OsString::from("-c"),
+                    OsString::from("nohup sleep 30 >/dev/null 2>&1 & echo $!"),
+                ],
+                timeout: Duration::from_secs(5),
+                cancellation: None,
+                output_budget: ProcessOutputBudget::per_stream(1024),
+            })
+            .expect("spawn daemon");
+        assert!(result.output.status.success());
+        let daemon_pid: i32 = String::from_utf8_lossy(&result.output.stdout)
+            .trim()
+            .parse()
+            .expect("daemon pid");
+        let alive_after_normal = unsafe { libc::kill(daemon_pid, 0) } == 0;
+        let _ = unsafe { libc::kill(daemon_pid, libc::SIGKILL) };
+        assert!(
+            alive_after_normal,
+            "nohup background daemon {daemon_pid} was killed on normal shell exit"
+        );
+
+        // 2. Timeout stops foreground sleep while keeping `nohup ... &` daemon alive.
+        let pid_file = std::env::temp_dir().join(format!(
+            "slim-daemon-timeout-{}-{}.pid",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let script = format!(
+            "nohup sleep 30 >/dev/null 2>&1 & echo $! > '{}' ; sleep 30",
+            pid_file.display()
+        );
+        let timed = ProcessRunner::default()
+            .run(ProcessRequest {
+                cwd: std::env::current_dir().unwrap(),
+                program: OsString::from("sh").into(),
+                args: vec![OsString::from("-c"), OsString::from(script)],
+                timeout: Duration::from_millis(250),
+                cancellation: None,
+                output_budget: ProcessOutputBudget::per_stream(1024),
+            })
+            .expect("timeout run");
+        assert!(timed.timed_out);
+        let pid_text = fs::read_to_string(&pid_file).expect("pid file written");
+        let _ = fs::remove_file(&pid_file);
+        let bg_pid: i32 = pid_text.trim().parse().expect("bg pid");
+        let alive_after_timeout = unsafe { libc::kill(bg_pid, 0) } == 0;
+        let _ = unsafe { libc::kill(bg_pid, libc::SIGKILL) };
+        assert!(
+            alive_after_timeout,
+            "nohup background daemon {bg_pid} was killed on foreground timeout"
+        );
     }
 
     #[cfg(unix)]

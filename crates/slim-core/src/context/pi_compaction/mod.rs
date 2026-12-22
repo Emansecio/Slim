@@ -66,7 +66,7 @@ pub struct CompactionSettings {
 pub const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = CompactionSettings {
     enabled: true,
     reserve_tokens: 16_384,
-    keep_recent_tokens: 10_000,
+    keep_recent_tokens: 20_000,
 };
 
 impl Default for CompactionSettings {

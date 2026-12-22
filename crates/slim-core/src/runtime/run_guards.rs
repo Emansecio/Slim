@@ -122,6 +122,8 @@ pub(super) struct RunGuards {
     consecutive_single_read_turns: u32,
     patch_health_advised: bool,
     read_batch_health_advised: bool,
+    /// Progressive soft repeat nudges (at 3 / 5 / 8 repeated failures of any tool).
+    repeated_tool_failures: HashMap<String, u32>,
 }
 
 impl RunGuards {
@@ -210,6 +212,7 @@ impl RunGuards {
         calls: &[crate::provider::ProviderToolCall],
         results: &[crate::tools::ToolResult],
     ) -> Option<String> {
+        let mut repeat_nudge: Option<(&str, u32)> = None;
         for (call, result) in calls.iter().zip(results.iter()) {
             if call.name == "patch" {
                 if result.success {
@@ -217,6 +220,18 @@ impl RunGuards {
                 } else {
                     self.consecutive_patch_failures =
                         self.consecutive_patch_failures.saturating_add(1);
+                }
+            }
+            if result.success {
+                self.repeated_tool_failures.remove(&call.name);
+            } else {
+                let count = self
+                    .repeated_tool_failures
+                    .entry(call.name.clone())
+                    .or_insert(0);
+                *count = count.saturating_add(1);
+                if matches!(*count, 3 | 5 | 8) {
+                    repeat_nudge = Some((call.name.as_str(), *count));
                 }
             }
         }
@@ -233,6 +248,11 @@ impl RunGuards {
                 "[harness advisory] 3+ consecutive patch failures — read the exact target lines (or use read with outline/ranges) before patching again, or use write if edits span most of the file."
                     .into(),
             );
+        }
+        if let Some((tool_name, count)) = repeat_nudge {
+            return Some(format!(
+                "[harness advisory] `{tool_name}` has failed {count} times without an intervening success — change strategy, inspect the exact error or target state, and avoid repeating the same failing step."
+            ));
         }
         if !self.read_batch_health_advised && self.consecutive_single_read_turns >= 4 {
             self.read_batch_health_advised = true;
@@ -1250,6 +1270,33 @@ mod tests {
         assert!(read_adv.contains("4+ consecutive single-read turns"));
         assert!(guards
             .observe_batch_health(&[read_call], &[ok_read])
+            .is_none());
+
+        // Escalating repeat nudges for non-patch tool failures at 3, 5, and 8.
+        let shell_call = crate::provider::ProviderToolCall {
+            id: "s".into(),
+            name: "shell".into(),
+            arguments: r#"{"command":"false"}"#.into(),
+        };
+        let fail_shell = crate::tools::ToolResult::fail("shell", "exit 1");
+        let ok_shell = crate::tools::ToolResult::ok("shell", "ok");
+        for step in 1..=8u32 {
+            let adv = guards.observe_batch_health(
+                std::slice::from_ref(&shell_call),
+                std::slice::from_ref(&fail_shell),
+            );
+            if matches!(step, 3 | 5 | 8) {
+                let text = adv.expect("escalating repeat nudge");
+                assert!(text.contains(&format!("failed {step} times")), "{text}");
+            } else {
+                assert!(adv.is_none(), "unexpected advisory at step {step}: {adv:?}");
+            }
+        }
+        assert!(guards
+            .observe_batch_health(&[shell_call.clone()], &[ok_shell])
+            .is_none());
+        assert!(guards
+            .observe_batch_health(&[shell_call], &[fail_shell])
             .is_none());
     }
 }

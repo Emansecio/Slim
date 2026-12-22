@@ -1373,6 +1373,12 @@ fn prepare_tui_in(
     if let Some(adaptive) = parsed.adaptive_reasoning {
         options = options.with_adaptive_reasoning(adaptive);
     }
+    if let Some(verify) = parsed
+        .verify_before_finish
+        .or(layered_config.verify_before_finish)
+    {
+        options = options.with_verify_before_finish(verify);
+    }
     let endpoint_override = endpoint_override.map(|url| EndpointOverride {
         provider: request.as_ref().map(|r| r.kind).or(explicit_provider_kind),
         url,

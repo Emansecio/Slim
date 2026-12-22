@@ -319,51 +319,57 @@ pub(crate) fn present_unstructured(
             "[tool result omitted by aggregate presentation budget; raw result retained separately]",
         );
     }
-    if matches!(name, "shell" | "codemode" | "batch_code") {
-        // Account for the truncation marker bytes up front so the presented
-        // output never exceeds `budget.max_bytes`.
-        let max_marker_len = format!(
-            "\n[truncated {}B (lines {}-{} of {}); kept first {}B and last {}B; use artifact_read for full output]\n",
-            output.len(),
-            output.len(),
-            output.len(),
-            output.len(),
-            budget.max_bytes,
-            budget.max_bytes
-        )
-        .len();
-        let content_budget = budget.max_bytes.saturating_sub(max_marker_len);
-        if content_budget == 0 {
-            const SHORT_NOTICE: &str = "[truncated by result limit]";
-            if SHORT_NOTICE.len() <= budget.max_bytes || output.len() <= SHORT_NOTICE.len() {
-                return ToolPresentation::bounded(SHORT_NOTICE.to_owned(), 0, false);
-            }
-            return ToolPresentation::bounded(truncate_utf8(output, budget.max_bytes).to_owned(), 0, false);
-        }
-        let (head_end, tail_start, line_info) = line_aligned_head_tail_bounds(output, content_budget);
-        let tail_bytes = output.len().saturating_sub(tail_start);
-        let discarded_bytes = output
-            .len()
-            .saturating_sub(head_end.saturating_add(tail_bytes));
-        let lines_part = match line_info {
-            Some((first, last, total)) => format!(" (lines {first}-{last} of {total})"),
-            None => String::new(),
-        };
-        let sep = if head_end > 0 && !output[..head_end].ends_with('\n') {
-            "\n"
+    // Keep 1/3 head + 2/3 tail on line boundaries for ALL unstructured tool outputs
+    // (shell, MCP, subagent, patch, search overflow) so trailing errors and summaries
+    // are never lost.
+    let is_shell = matches!(name, "shell" | "codemode" | "batch_code");
+    let budget_note = if is_shell {
+        ""
+    } else {
+        " by aggregate presentation budget"
+    };
+    let max_marker_len = format!(
+        "\n[truncated {}B (lines {}-{} of {}){budget_note}; kept first {}B and last {}B; use artifact_read for full output]\n",
+        output.len(),
+        output.len(),
+        output.len(),
+        output.len(),
+        budget.max_bytes,
+        budget.max_bytes
+    )
+    .len();
+    let content_budget = budget.max_bytes.saturating_sub(max_marker_len);
+    if content_budget == 0 {
+        let short_notice = if is_shell {
+            "[truncated by result limit]"
         } else {
-            ""
+            "[tool result truncated by aggregate presentation budget]"
         };
-        let text = format!(
-            "{}{sep}[truncated {discarded_bytes}B{lines_part}; kept first {head_end}B and last {tail_bytes}B; use artifact_read for full output]\n{}",
-            &output[..head_end],
-            &output[tail_start..]
-        );
-        return ToolPresentation::bounded(text, 0, false);
+        if short_notice.len() <= budget.max_bytes || output.len() <= short_notice.len() {
+            return ToolPresentation::bounded(short_notice.to_owned(), 0, false);
+        }
+        return ToolPresentation::bounded(truncate_utf8(output, budget.max_bytes).to_owned(), 0, false);
     }
-    let marker = "\n[tool result truncated by aggregate presentation budget; omitted content is not a complete record]";
-    let end = utf8_floor_boundary(output, budget.max_bytes.saturating_sub(marker.len()));
-    ToolPresentation::bounded(format!("{}{marker}", &output[..end]), 0, false)
+    let (head_end, tail_start, line_info) = line_aligned_head_tail_bounds(output, content_budget);
+    let tail_bytes = output.len().saturating_sub(tail_start);
+    let discarded_bytes = output
+        .len()
+        .saturating_sub(head_end.saturating_add(tail_bytes));
+    let lines_part = match line_info {
+        Some((first, last, total)) => format!(" (lines {first}-{last} of {total})"),
+        None => String::new(),
+    };
+    let sep = if head_end > 0 && !output[..head_end].ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    let text = format!(
+        "{}{sep}[truncated {discarded_bytes}B{lines_part}{budget_note}; kept first {head_end}B and last {tail_bytes}B; use artifact_read for full output]\n{}",
+        &output[..head_end],
+        &output[tail_start..]
+    );
+    ToolPresentation::bounded(text, 0, false)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1496,7 +1502,9 @@ fn normalize_argument_aliases(
                     admission_notes.push("start_line+end_line -> ranges".into());
                 }
             } else {
-                rename_argument(object, "start_line", "offset", admission_notes)?;
+                for alias in ["start_line", "line"] {
+                    rename_argument(object, alias, "offset", admission_notes)?;
+                }
             }
         }
         "list" => {
@@ -1519,7 +1527,7 @@ fn normalize_argument_aliases(
             rename_argument(object, "context", "context_lines", admission_notes)?;
         }
         "write" => {
-            for alias in ["text", "contents", "body"] {
+            for alias in ["text", "contents", "body", "data"] {
                 rename_argument(object, alias, "content", admission_notes)?;
             }
         }
@@ -1530,7 +1538,9 @@ fn normalize_argument_aliases(
             // A free-text label that never changes what runs.
             object.remove("description");
             // Codex `exec_command` and common harness spellings of the same fields.
-            rename_argument(object, "cmd", "command", admission_notes)?;
+            for alias in ["cmd", "script"] {
+                rename_argument(object, alias, "command", admission_notes)?;
+            }
             rename_argument(object, "yield_time_ms", "yield_ms", admission_notes)?;
             rename_argument(object, "timeout", "timeout_ms", admission_notes)?;
             for alias in ["timeoutSeconds", "timeout_seconds", "timeout_s"] {
@@ -1572,6 +1582,32 @@ fn normalize_argument_aliases(
     Ok(())
 }
 
+fn native_arg_type_hint(tool_name: &str, key: &str) -> &'static str {
+    match (tool_name, key) {
+        (_, "path") => "string",
+        ("read", "offset" | "max_lines") => "int",
+        ("read", "outline" | "references" | "raw") => "bool",
+        ("read", "symbols") => "string[]",
+        ("read", "ranges") => "[[start,end]]",
+        ("list", "max_entries") => "int",
+        ("list", "cursor") => "string",
+        ("search", "query" | "glob" | "cursor") => "string",
+        ("search", "patterns") => "string[]",
+        ("search", "context_lines" | "max_hits") => "int",
+        ("search", "files_only") => "bool",
+        ("write", "content" | "expected") => "string",
+        ("write" | "patch", "then_run") => "{command,args?,final?}",
+        ("patch", "edits") => "[{expected,replacement,replace_all?}]",
+        ("patch", "files") => "[{path,edits}]",
+        ("patch", "rollback_on_check_fail") => "bool",
+        ("shell", "command") => "string",
+        ("shell", "args") => "string[]",
+        ("shell", "timeout_ms" | "yield_ms") => "int",
+        ("shell", "background" | "stdin") => "bool",
+        _ => "any",
+    }
+}
+
 fn missing_required_arg_error(tool_name: &str, _field: &str, base_msg: String) -> String {
     let Some(keys) = native_argument_keys(tool_name) else {
         return base_msg;
@@ -1586,10 +1622,11 @@ fn missing_required_arg_error(tool_name: &str, _field: &str, base_msg: String) -
     let formatted: Vec<String> = keys
         .iter()
         .map(|k| {
+            let ty = native_arg_type_hint(tool_name, k);
             if required.contains(k) {
-                format!("{k} (required)")
+                format!("{k} (required): {ty}")
             } else {
-                (*k).to_owned()
+                format!("{k}: {ty}")
             }
         })
         .collect();
@@ -4289,6 +4326,23 @@ mod tests {
         let single = present_unstructured("shell", &giant, PresentationBudget { max_bytes: 300 });
         assert!(single.text.len() <= 300);
         assert!(single.text.contains("[truncated "));
+
+        // Non-shell tools (MCP, subagent, patch) also keep 1/3 head + 2/3 tail so trailing errors survive.
+        let mut mcp_out = String::from("HEADER_START\n");
+        for i in 1..=80 {
+            mcp_out.push_str(&format!("middle payload line {i:03}\n"));
+        }
+        mcp_out.push_str("FINAL_TRAILING_ERROR: exit status 1\n");
+        let mcp_presented = present_unstructured(
+            "mcp__github__search",
+            &mcp_out,
+            PresentationBudget { max_bytes: 600 },
+        );
+        assert!(!mcp_presented.complete);
+        assert!(mcp_presented.text.len() <= 600);
+        assert!(mcp_presented.text.contains("HEADER_START"));
+        assert!(mcp_presented.text.contains("FINAL_TRAILING_ERROR: exit status 1"));
+        assert!(mcp_presented.text.contains("aggregate presentation budget"));
     }
 
     #[test]
@@ -4300,12 +4354,13 @@ mod tests {
 
         for (tool, args) in [
             ("read", json!({"filePath": "a.rs"})),
-            ("read", json!({"filename": "a.rs"})),
+            ("read", json!({"filename": "a.rs", "line": 3})),
             ("read", json!({"absolute_path": "a.rs"})),
+            ("write", json!({"path": "a.rs", "data": "hello\n"})),
             ("patch", json!({"path": "a.rs", "edits": [{"oldText": "x", "newText": "y"}]})),
             ("patch", json!({"path": "a.rs", "edits": [{"oldString": "x", "newString": "y"}]})),
             ("patch", json!({"path": "a.rs", "edits": [{"expected": "a", "replacement": "b"}], "files": [{"filePath": "b.rs", "edits": [{"oldText": "c", "newText": "d"}]}]})),
-            ("shell", json!({"command": "echo hi", "timeoutSeconds": 12})),
+            ("shell", json!({"script": "echo hi", "timeoutSeconds": 12})),
         ] {
             let prep = registry.prepare_invocation(OperatingMode::Auto, &canon, tool, &args.to_string());
             assert!(prep.error.is_none(), "{tool} {args} failed: {:?}", prep.error);

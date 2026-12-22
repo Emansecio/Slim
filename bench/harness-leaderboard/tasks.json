@@ -1,0 +1,22 @@
+{
+  "source": "huggingface.co/spaces/harness-hub/harness-leaderboard (v0.1.20)",
+  "attempts_per_task": 3,
+  "recommended_models": [
+    {"id": "zai-org/GLM-5.3-Flash", "effort": "high", "context_window": 200000},
+    {"id": "deepseek-ai/DeepSeek-V4.1-Flash", "effort": "high", "context_window": 131072}
+  ],
+  "tasks": [
+    {"benchmark": "terminal-bench-2.1", "task": "pypi-server", "difficulty": "medium", "focus": "daemon_survival"},
+    {"benchmark": "terminal-bench-2.1", "task": "kv-store-grpc", "difficulty": "medium", "focus": "daemon_survival"},
+    {"benchmark": "terminal-bench-2.1", "task": "hf-model-inference", "difficulty": "medium", "focus": "daemon_survival"},
+    {"benchmark": "terminal-bench-2.1", "task": "mailman", "difficulty": "medium", "focus": "daemon_pipe_drain"},
+    {"benchmark": "terminal-bench-2.1", "task": "caffe-cifar-10", "difficulty": "medium", "focus": "long_build_and_verification"},
+    {"benchmark": "terminal-bench-2.1", "task": "adaptive-rejection-sampler", "difficulty": "medium", "focus": "high_output_tokens_and_tuning"},
+    {"benchmark": "terminal-bench-2.1", "task": "financial-document-processor", "difficulty": "medium", "focus": "prompt_conciseness_and_tools"},
+    {"benchmark": "deep-swe", "task": "textual-kitty-key-phases", "language": "python", "focus": "edit_ergonomics_and_verification"},
+    {"benchmark": "deep-swe", "task": "testem-bail-on-test-failure", "language": "javascript", "focus": "adjacent_suite_verification"},
+    {"benchmark": "deep-swe", "task": "pebble-durability-wait-apis", "language": "go", "focus": "long_horizon_compaction_and_build_timeout"},
+    {"benchmark": "deep-swe", "task": "katex-multicolumn-array-spans", "language": "typescript", "focus": "multi_file_edit_accuracy"},
+    {"benchmark": "deep-swe", "task": "tengo-destructuring-bindings", "language": "go", "focus": "reasoning_replay_and_tests"}
+  ]
+}

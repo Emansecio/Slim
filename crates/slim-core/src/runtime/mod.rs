@@ -325,6 +325,7 @@ struct ToolDefinitionSetKey {
     mcp_enabled: bool,
     skills_enabled: bool,
     subagents_enabled: bool,
+    todo_enabled: bool,
 }
 
 static TOOL_DEFINITION_SETS: LazyLock<
@@ -694,7 +695,7 @@ impl Runtime {
         mcp_enabled: bool,
         subagents_enabled: bool,
     ) -> Arc<[Value]> {
-        let key = ToolDefinitionSetKey {
+        Self::advertised_tool_definitions_for_key(ToolDefinitionSetKey {
             mode,
             artifact_enabled,
             history_recall_enabled,
@@ -702,13 +703,17 @@ impl Runtime {
             interaction_enabled,
             mcp_enabled,
             subagents_enabled,
-        };
+            todo_enabled: true,
+        })
+    }
+
+    fn advertised_tool_definitions_for_key(key: ToolDefinitionSetKey) -> Arc<[Value]> {
         let mut sets = lock_mutex(&TOOL_DEFINITION_SETS);
         if let Some(definitions) = sets.get(&key) {
             return Arc::clone(definitions);
         }
         let mut tools = ToolRegistry::default()
-            .definitions_for_mode_shared(mode)
+            .definitions_for_mode_shared(key.mode)
             .as_ref()
             .to_vec();
         if key.artifact_enabled {
@@ -725,7 +730,9 @@ impl Runtime {
             tools.push(native_subagent::subagent_control_definition());
         }
         tools.push(shell_jobs::definition());
-        tools.push(todo_tool_definition());
+        if key.todo_enabled {
+            tools.push(todo_tool_definition());
+        }
         if key.skills_enabled {
             tools.push(skill_tool_definition());
         }
@@ -739,22 +746,31 @@ impl Runtime {
     }
 
     fn base_tool_definition_set(&self, mode: crate::OperatingMode) -> Arc<[Value]> {
-        Self::advertised_tool_definitions_for_flags(
+        let hide_todo = std::env::var("SLIM_HIDE_TODO").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+        Self::advertised_tool_definitions_for_key(ToolDefinitionSetKey {
             mode,
-            self.artifact_store.is_some(),
-            self.session_history_archive.is_some(),
-            self.skill_discovery_cache
+            artifact_enabled: self.artifact_store.is_some(),
+            history_recall_enabled: self.session_history_archive.is_some(),
+            skills_enabled: self
+                .skill_discovery_cache
                 .as_ref()
                 .and_then(|(_, discovery)| discovery.as_ref())
                 .is_none_or(|discovery| {
                     !discovery.active_entries().is_empty() || !discovery.warnings.is_empty()
                 }),
-            self.can_ask(mode),
-            self.mcp
+            interaction_enabled: self.can_ask(mode),
+            mcp_enabled: self
+                .mcp
                 .as_ref()
                 .is_some_and(|manager| manager.has_enabled_servers()),
-            self.subagent_depth == 0 && self.subagents.is_some(),
-        )
+            subagents_enabled: self.subagent_depth == 0 && self.subagents.is_some(),
+            todo_enabled: !hide_todo,
+        })
     }
 
     fn provider_tool_definitions(&self, mode: crate::OperatingMode) -> Arc<[Value]> {

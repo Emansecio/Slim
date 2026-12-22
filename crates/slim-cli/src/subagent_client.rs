@@ -116,23 +116,25 @@ impl SubagentClientFactory for CliSubagentClientFactory {
             };
 
             let endpoint = default_provider_endpoint(kind).to_owned();
-            let max_output_tokens = match resolve_max_output_tokens(None, kind, &model) {
-                Ok(tokens) => tokens,
-                Err(err) => {
-                    return SubagentClientRunOutcome::FallbackToParent {
-                        reason: format_provider_error(&err),
-                        args,
-                    };
-                }
-            };
-            if let Some(window) = subagent_context_window(
+            let resolved_window = subagent_context_window(
                 kind,
                 &endpoint,
                 &model,
                 auth.account_id.as_deref(),
                 auth.oauth,
                 timeout,
-            ) {
+            );
+            let max_output_tokens =
+                match resolve_max_output_tokens(None, kind, &model, resolved_window) {
+                    Ok(tokens) => tokens,
+                    Err(err) => {
+                        return SubagentClientRunOutcome::FallbackToParent {
+                            reason: format_provider_error(&err),
+                            args,
+                        };
+                    }
+                };
+            if let Some(window) = resolved_window {
                 ctx.set_context_window_tokens(window);
             }
 

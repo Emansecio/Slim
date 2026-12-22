@@ -1199,3 +1199,23 @@ fn observed_dependency_saturation_evicts_fifo_and_suppresses_new_evidence_resets
         "evicted miss on saturated ledger must not claim NewEvidence: {observed:?}"
     );
 }
+
+#[test]
+fn passing_validation_resets_tuning_loop_counter() {
+    let mut rig = Rig::new("tuning-validation-reset");
+    rig.put("scene.js", "glow(0.10);\n");
+    patch_turn(&mut rig, "t1", "glow(0.10);", "glow(0.11);");
+    patch_turn(&mut rig, "t2", "glow(0.11);", "glow(0.12);");
+    // A passing validation check proves the numeric edit was verified cleanly.
+    let check = rig.prep("shell", r#"{"command":"cargo","args":["check"]}"#);
+    let receipt = synthetic_receipt(rig.registry.workspace_revision());
+    let obs = rig.feed(&check, "chk", &shell_ok(), &receipt);
+    assert!(has_progress(&obs, ValidationGreen));
+    rig.governor.finish_turn();
+    let observed = patch_turn(&mut rig, "t3", "glow(0.12);", "glow(0.13);");
+    assert!(
+        !has_anomaly(&observed, CausalAnomalyKind::TuningLoop),
+        "passing validation should reset tuning count: {observed:?}"
+    );
+    assert!(!rig.governor.stop_requested());
+}

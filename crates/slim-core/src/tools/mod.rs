@@ -3175,6 +3175,18 @@ impl ToolRegistry {
                  with background=true and follow it with shell_job, or raise timeout_ms]",
             );
         }
+        if !result.timed_out && !result.cancelled {
+            let elapsed = started_at.elapsed();
+            if elapsed >= std::time::Duration::from_secs(30) {
+                let secs = elapsed.as_secs();
+                let formatted = if secs < 60 {
+                    format!("{:.1}s", elapsed.as_secs_f64())
+                } else {
+                    format!("{}m{:02}s", secs / 60, secs % 60)
+                };
+                output.push_str(&format!("\n[took {formatted}]"));
+            }
+        }
         if result.output.status.code().is_some_and(|code| code != 0)
             && !result.timed_out
             && !result.cancelled

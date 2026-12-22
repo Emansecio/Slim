@@ -147,12 +147,14 @@ impl CompactionPolicy {
                 .keep_recent_tokens
                 .min(context_window_tokens / 3);
         } else if is_default_window_budget && context_window_tokens >= 200_000 {
-            // Cap effective context before compaction at <=70% of window and
-            // <=120k tokens so quadratic multi-turn input cost stays bounded.
-            let target_ceiling = (context_window_tokens.saturating_mul(70) / 100).min(120_000);
+            // Scale compaction proportionally to large windows (85% fullness trigger,
+            // 12% recent tail clamped to 20k..48k) instead of forcing premature 120k cuts.
+            let target_ceiling = context_window_tokens.saturating_mul(85) / 100;
             settings.reserve_tokens = settings
                 .reserve_tokens
                 .max(context_window_tokens.saturating_sub(target_ceiling));
+            settings.keep_recent_tokens =
+                (context_window_tokens.saturating_mul(12) / 100).clamp(20_000, 48_000);
         } else if context_window_tokens >= 400_000 {
             settings.reserve_tokens = settings.reserve_tokens.max(context_window_tokens / 5);
         }
@@ -1644,5 +1646,24 @@ a.rs",
             canonical_prefix_fingerprint(&elided),
             canonical_prefix_fingerprint(&original)
         );
+    }
+
+    #[test]
+    fn effective_settings_for_window_scales_large_windows_without_120k_cap() {
+        let policy = CompactionPolicy::default();
+        let w200 = policy.effective_settings_for_window(200_000);
+        assert_eq!(200_000 - w200.reserve_tokens, 170_000);
+        assert_eq!(w200.keep_recent_tokens, 24_000);
+
+        let w1m = policy.effective_settings_for_window(1_000_000);
+        assert_eq!(1_000_000 - w1m.reserve_tokens, 850_000);
+        assert_eq!(w1m.keep_recent_tokens, 48_000);
+
+        let w128 = policy.effective_settings_for_window(128_000);
+        assert_eq!(w128.reserve_tokens, 16_384);
+        assert_eq!(w128.keep_recent_tokens, 20_000);
+
+        let w16 = policy.effective_settings_for_window(16_000);
+        assert!(w16.reserve_tokens + w16.keep_recent_tokens < 16_000);
     }
 }

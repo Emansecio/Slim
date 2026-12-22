@@ -155,6 +155,65 @@ fn speculative_fs_epoch_matches(before: u64, now: u64) -> bool {
     before == 0 || now == 0 || before == now
 }
 
+async fn try_consume_external_speculative(
+    env: &PoolEnv,
+    _name: &str,
+    raw_arguments: &str,
+    prepared: &PreparedToolInvocation,
+    revision_before: u64,
+    speculative: Option<SpeculativeReadEntry>,
+    check_fs_epoch: bool,
+) -> Option<(ToolExecutionOutcome, Vec<crate::context::ArtifactHandle>)> {
+    let entry = speculative?;
+    let daemon = check_fs_epoch
+        .then(|| crate::project_index::existing_for_workspace(&prepared.canonical_workspace))
+        .flatten();
+    let current_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
+    if prepared.error.is_some()
+        || entry.revision_before != revision_before
+        || env.tools.workspace_revision() != revision_before
+        || (check_fs_epoch && !speculative_fs_epoch_matches(entry.fs_epoch_before, current_fs_epoch))
+    {
+        entry.handle.abort();
+        return None;
+    }
+    let mut handle = entry.handle;
+    let awaited = tokio::select! {
+        res = &mut handle => Some(res),
+        _ = CancellationToken::cancelled_or_pending(env.cancellation.clone()) => {
+            handle.abort();
+            None
+        }
+    };
+    let is_cancelled = env
+        .cancellation
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled);
+    if is_cancelled {
+        return None;
+    }
+    match awaited {
+        Some(Ok(Some(SpeculativeOutcome::ExternalReadOnly {
+            raw_arguments: spec_args,
+            outcome,
+            extra_artifacts,
+        }))) if spec_args == raw_arguments
+            && env.tools.workspace_revision() == revision_before
+            && outcome.receipt.revision_before == revision_before
+            && outcome.result.success =>
+        {
+            if check_fs_epoch {
+                let post_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());
+                if !speculative_fs_epoch_matches(entry.fs_epoch_before, post_fs_epoch) {
+                    return None;
+                }
+            }
+            Some((outcome, extra_artifacts))
+        }
+        _ => None,
+    }
+}
+
 /// Announces the start, runs the call and stamps its duration.
 async fn run_pool_job(
     env: &PoolEnv,
@@ -206,25 +265,115 @@ async fn run_pool_job(
     let mut outcome = if name == "skill" {
         skill_pool_outcome(env, &prepared, raw_arguments, started_at, revision_before).await
     } else if name == "artifact_read" {
-        artifact_read_pool_outcome(env, &prepared, raw_arguments, started_at, revision_before).await
-    } else if name == "history_recall" {
-        history_recall_pool_outcome(env, &prepared, raw_arguments, started_at, revision_before)
-            .await
-    } else if name == "mcp" || super::native_mcp_direct::is_direct_mcp_call(&name) {
-        let (mcp_outcome, blobs) = mcp_pool_outcome(
+        if let Some((spec_outcome, _)) = try_consume_external_speculative(
             env,
-            index,
             &name,
             &raw_arguments,
-            parsed_args.as_deref(),
-            mcp_allowed,
             &prepared,
-            started_at,
             revision_before,
+            speculative,
+            false,
         )
-        .await;
-        extra_artifacts = blobs;
-        mcp_outcome
+        .await
+        {
+            spec_outcome
+        } else {
+            artifact_read_pool_outcome(env, &prepared, raw_arguments, started_at, revision_before)
+                .await
+        }
+    } else if name == "history_recall" {
+        if let Some((spec_outcome, _)) = try_consume_external_speculative(
+            env,
+            &name,
+            &raw_arguments,
+            &prepared,
+            revision_before,
+            speculative,
+            false,
+        )
+        .await
+        {
+            spec_outcome
+        } else {
+            history_recall_pool_outcome(env, &prepared, raw_arguments, started_at, revision_before)
+                .await
+        }
+    } else if name == "mcp" || super::native_mcp_direct::is_direct_mcp_call(&name) {
+        let can_reuse_mcp = mcp_allowed
+            && super::native_mcp_direct::is_direct_mcp_call(&name)
+            && env
+                .mcp
+                .as_ref()
+                .is_some_and(|m| m.is_direct_tool_read_only(&name));
+        if can_reuse_mcp {
+            if let Some((spec_outcome, blobs)) = try_consume_external_speculative(
+                env,
+                &name,
+                &raw_arguments,
+                &prepared,
+                revision_before,
+                speculative,
+                true,
+            )
+            .await
+            {
+                extra_artifacts = blobs;
+                if spec_outcome.result.success {
+                    super::native_mcp::register_mcp_image_paths_async(
+                        &env.tools,
+                        &spec_outcome.result.output,
+                    )
+                    .await;
+                }
+                spec_outcome
+            } else if env
+                .cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                ToolExecutionOutcome {
+                    result: ToolResult::fail(name.clone(), "cancelled"),
+                    receipt: ToolExecutionReceipt::unobserved(
+                        revision_before,
+                        env.tools.workspace_revision(),
+                        elapsed_micros(started_at),
+                    ),
+                }
+            } else {
+                let (mcp_outcome, blobs) = mcp_pool_outcome(
+                    env,
+                    index,
+                    &name,
+                    &raw_arguments,
+                    parsed_args.as_deref(),
+                    mcp_allowed,
+                    &prepared,
+                    started_at,
+                    revision_before,
+                )
+                .await;
+                extra_artifacts = blobs;
+                mcp_outcome
+            }
+        } else {
+            if let Some(entry) = speculative {
+                entry.handle.abort();
+            }
+            let (mcp_outcome, blobs) = mcp_pool_outcome(
+                env,
+                index,
+                &name,
+                &raw_arguments,
+                parsed_args.as_deref(),
+                mcp_allowed,
+                &prepared,
+                started_at,
+                revision_before,
+            )
+            .await;
+            extra_artifacts = blobs;
+            mcp_outcome
+        }
     } else if let Some(entry) = speculative {
         let daemon = crate::project_index::existing_for_workspace(&prepared.canonical_workspace);
         let current_fs_epoch = daemon.as_ref().map_or(0, |d| d.fs_epoch());

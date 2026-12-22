@@ -2275,6 +2275,35 @@ fn verify_before_finish_ignores_docs_only_edits_and_recognizes_local_scripts() {
         arguments: json!({"command": "ls -la"}).to_string(),
     };
     assert!(!agent_loop::is_verification_check_call(&non_check));
+
+    // Command + args form (preferred by Slim's own schema) must also be detected.
+    for (name, args) in [
+        (
+            "shell",
+            r#"{"command":"cargo","args":["test","-p","slim-core"]}"#,
+        ),
+        ("shell", r#"{"command":"npm","args":["run","test"]}"#),
+        (
+            "patch",
+            r#"{"path":"src/lib.rs","edits":[{"expected":"a","replacement":"b"}],"then_run":{"command":"go","args":["test","./..."]}}"#,
+        ),
+    ] {
+        let call = ProviderToolCall {
+            id: "check-args".into(),
+            name: name.into(),
+            arguments: args.into(),
+        };
+        assert!(
+            agent_loop::is_verification_check_call(&call),
+            "expected command+args verification call to match: {name} {args}"
+        );
+    }
+    let non_check_args = ProviderToolCall {
+        id: "ver".into(),
+        name: "shell".into(),
+        arguments: r#"{"command":"cargo","args":["--version"]}"#.into(),
+    };
+    assert!(!agent_loop::is_verification_check_call(&non_check_args));
 }
 
 #[test]

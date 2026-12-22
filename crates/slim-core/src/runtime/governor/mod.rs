@@ -671,9 +671,15 @@ impl CausalGovernor {
         }
         self.mark_progress();
         let kind = match outcome {
-            EvidenceOutcome::ValidationGreen => CausalProgressKind::ValidationGreen,
+            EvidenceOutcome::ValidationGreen => {
+                // A passing check breaks a blind numeric retuning loop.
+                self.ledger.tuning_turns = 0;
+                CausalProgressKind::ValidationGreen
+            }
             EvidenceOutcome::Failure => CausalProgressKind::DistinctFailure,
             _ if pending.diagnostics && recording == EvidenceRecording::Changed => {
+                // Changing diagnostics prove iterative tuning is moving the needle.
+                self.ledger.tuning_turns = 0;
                 CausalProgressKind::DiagnosticsChanged
             }
             _ => CausalProgressKind::NewEvidence,

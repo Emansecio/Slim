@@ -507,6 +507,7 @@ impl Runtime {
             .map_or_else(CancellationToken::new, CancellationToken::child);
         let mut speculator = early_dispatch.filter(|_| speculative_v2_enabled()).map(
             |(mode, cwd, max_read_calls)| {
+                self.sync_known_artifact_ids_state();
                 let canonical_workspace = crate::tools::canonical_workspace(&cwd).ok();
                 StreamSpeculator::new(StreamSpeculatorConfig {
                     mode,
@@ -515,6 +516,11 @@ impl Runtime {
                     max_read_calls,
                     tools: self.tools.clone(),
                     mcp: self.mcp.clone(),
+                    artifact_store: self.artifact_store.clone(),
+                    accepts_tool_result_images: adapter.accepts_tool_result_images(),
+                    known_artifact_ids: Arc::new(self.known_artifact_ids.clone()),
+                    subagents: self.subagents.clone(),
+                    session_history_archive: self.session_history_archive.clone(),
                     spec_cancel: spec_cancel.clone(),
                     run_cancel: run_cancellation.clone(),
                     sensitive_values: stream_secrets,
@@ -1447,12 +1453,18 @@ impl Runtime {
             if let Some(limit) = st.recovery.recovery_output_limit {
                 request = ctx.client.with_recovery_output_limit(request, limit)?;
             }
+            if let Some(limit) = st.recovery.strict_clamped_output_limit {
+                request = ctx.client.with_output_limit_ceiling(request, limit)?;
+            }
             let mut current_output_limit = request.output_token_limit();
             // The estimate counts an image as a fixed figure, not as its base64.
             let estimated_chars = request
                 .serialized_chars
                 .saturating_sub(image_payload_discount_chars(st.messages));
-            if !st.compaction_applied && st.recovery.recovery_output_limit.is_none() {
+            if !st.compaction_applied
+                && st.recovery.recovery_output_limit.is_none()
+                && st.recovery.strict_clamped_output_limit.is_none()
+            {
                 debug_assert!(estimated_chars <= preflight_chars);
             }
             let estimated_tokens =
@@ -1461,7 +1473,9 @@ impl Runtime {
             // A window nearly full leaves the answer the room that is left
             // instead of compacting for a limit the answer rarely reaches;
             // the output limit on the wire follows the shrunk reserve.
-            let reserve = st.output_reserve(estimated_tokens);
+            let reserve = st
+                .output_reserve(estimated_tokens)
+                .min(st.recovery.strict_clamped_output_limit.unwrap_or(u64::MAX));
             if reserve < st.config.context_reserve_tokens
                 && current_output_limit.is_some_and(|limit| limit > reserve)
             {
@@ -1806,12 +1820,11 @@ impl Runtime {
         };
         let expected_remaining_turns = 6;
         let window = st.config.context_window_tokens;
-        let effective_fallback_window = window.min(100_000);
         let current_tokens =
             super::presentation::estimate_base_tokens_fast(st.messages, st.usage_anchor);
         let prune_start = if free_prune || !self.prompt_cache_active || penalty <= 1 {
-                let (savings_chars, earliest_pruned) =
-                    estimate_micro_prune_plan(st.messages, cut_index);
+            let (savings_chars, earliest_pruned) =
+                estimate_micro_prune_plan(st.messages, cut_index);
             if savings_chars / 4 < min_saved_tokens {
                 return Ok(false);
             }
@@ -1827,12 +1840,11 @@ impl Runtime {
         {
             start_idx
         } else {
-                let (savings_chars, earliest_pruned) =
-                    estimate_micro_prune_plan(st.messages, cut_index);
+            let (savings_chars, earliest_pruned) =
+                estimate_micro_prune_plan(st.messages, cut_index);
             let saved_tokens = savings_chars / 4;
-            let emergency = effective_fallback_window > 0
-                    && current_tokens.saturating_mul(100)
-                        >= effective_fallback_window.saturating_mul(75)
+            let emergency = window > 0
+                && current_tokens.saturating_mul(100) >= window.saturating_mul(82)
                 && saved_tokens.saturating_mul(100) >= current_tokens.saturating_mul(20)
                 && saved_tokens >= 4_000;
             if !emergency {
@@ -1917,7 +1929,14 @@ impl Runtime {
             return Err(self.cancel_loop(ctx, st, Vec::new()));
         }
         let provider_turn = match self
-            .settle_provider_attempt(provider_result, st, &AttemptCtx { event_start })
+            .settle_provider_attempt(
+                provider_result,
+                st,
+                &AttemptCtx {
+                    event_start,
+                    current_output_limit,
+                },
+            )
             .await?
         {
             ProviderAttempt::Completed(provider_turn) => provider_turn,
@@ -3853,19 +3872,31 @@ fn build_final_verification_nudge(touched_files: &[String]) -> String {
     message
 }
 
+fn extract_command_line(obj: &Value) -> Option<String> {
+    let cmd = obj.get("command").and_then(Value::as_str)?;
+    let args = obj.get("args").and_then(Value::as_array);
+    let Some(args) = args else {
+        return Some(cmd.to_owned());
+    };
+    let mut joined = String::from(cmd);
+    for arg in args {
+        if let Some(s) = arg.as_str() {
+            joined.push(' ');
+            joined.push_str(s);
+        }
+    }
+    Some(joined)
+}
+
 pub(super) fn is_verification_check_call(call: &ProviderToolCall) -> bool {
     let command = match call.name.as_str() {
         "shell" => serde_json::from_str::<Value>(&call.arguments)
             .ok()
-            .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_owned)),
+            .as_ref()
+            .and_then(extract_command_line),
         "write" | "patch" => serde_json::from_str::<Value>(&call.arguments)
             .ok()
-            .and_then(|v| {
-                v.get("then_run")
-                    .and_then(|tr| tr.get("command"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            }),
+            .and_then(|v| v.get("then_run").and_then(extract_command_line)),
         _ => None,
     };
     let Some(cmd) = command else {

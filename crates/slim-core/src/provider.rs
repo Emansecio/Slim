@@ -5115,14 +5115,33 @@ fn uses_thinking_toggle(model: &str) -> bool {
 }
 
 /// Chat models that always think and need their reasoning back on every
-/// assistant message: Kimi K3 and K2.7 Code, and MiniMax, whose interleaved
-/// thinking must be kept whole.
+/// assistant message as `reasoning_content`: Kimi K3 and K2.7 Code, MiniMax,
+/// DeepSeek R1/Reasoner, QwQ, and Qwen thinking variants.
 fn is_always_thinking_chat_model(model: &str) -> bool {
     let name = model_name(model).to_ascii_lowercase();
     name == "kimi-k3"
         || name.starts_with("kimi-k3-")
         || name == "kimi-k2.7-code"
         || name.starts_with("minimax-")
+        || name == "deepseek-r1"
+        || name.starts_with("deepseek-r1-")
+        || name == "deepseek-reasoner"
+        || name == "qwq"
+        || name.starts_with("qwq-")
+        || (name.starts_with("qwen") && name.contains("thinking"))
+}
+
+/// OpenAI o-series reasoning models: they spend output budget on internal
+/// reasoning (`chat_model_reasons_by_default`), but official OpenAI Chat
+/// Completions rejects unknown `reasoning_content` fields on assistant turns.
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let name = model_name(model).to_ascii_lowercase();
+    name == "o1"
+        || name.starts_with("o1-")
+        || name == "o3"
+        || name.starts_with("o3-")
+        || name == "o4-mini"
+        || name.starts_with("o4-mini-")
 }
 
 /// Qwen streams its usage only when asked for it.
@@ -5135,7 +5154,9 @@ fn is_qwen_model(model: &str) -> bool {
 /// Whether a Chat Completions model reasons unless told not to, and so
 /// spends its output limit on thinking before the answer.
 pub fn chat_model_reasons_by_default(model: &str) -> bool {
-    uses_thinking_toggle(model) || is_always_thinking_chat_model(model)
+    uses_thinking_toggle(model)
+        || is_always_thinking_chat_model(model)
+        || is_openai_reasoning_model(model)
 }
 
 fn collect_request_sensitive_values(
@@ -11053,6 +11074,7 @@ fn chat_input_fingerprint(adapter: &OpenAiCompatibleAdapter, message: &ProviderM
     let mut h = std::collections::hash_map::DefaultHasher::new();
     u8::from(adapter.tool_result_images).hash(&mut h);
     u8::from(adapter.uses_chat_thinking()).hash(&mut h);
+    u8::from(adapter.replays_chat_reasoning()).hash(&mut h);
     hash_message_identity(&mut h, message);
     if message.role == "assistant" {
         if let Some(state) = message
@@ -11134,16 +11156,23 @@ pub struct OpenAiCompatibleAdapter {
 
 impl OpenAiCompatibleAdapter {
     /// Whether the reasoning travels back as `reasoning_content` on every
-    /// assistant message: DeepSeek V4 rejects a tool turn without it, and
-    /// Kimi and MiniMax lose the thread of their interleaved thinking.
+    /// assistant message (even when empty): DeepSeek V4/R1, GLM-5.x, Kimi, and
+    /// MiniMax lose interleaved thinking or reject tool turns without it.
     fn uses_chat_thinking(&self) -> bool {
         let model = &self.config.model;
-        if is_deepseek_model(model) || is_kimi_thinking_toggle(model) {
+        if is_deepseek_model(model) || is_glm_thinking_toggle(model) || is_kimi_thinking_toggle(model) {
             // Thinking is on unless switched off, an absent effort included.
             self.config.reasoning_effort() != Some("none")
         } else {
             is_always_thinking_chat_model(model)
         }
+    }
+
+    /// Whether captured `reasoning_content` from any OpenAI-compatible model
+    /// should be recorded and replayed on subsequent turns (dynamic fallback
+    /// for open/custom models not listed by name).
+    fn replays_chat_reasoning(&self) -> bool {
+        self.config.reasoning_effort() != Some("none")
     }
 
     pub fn new(config: ProviderConfig) -> Result<Self, ProviderError> {
@@ -11263,15 +11292,20 @@ impl OpenAiCompatibleAdapter {
             "role": message.role,
             "content": content,
         });
-        if self.uses_chat_thinking() && message.role == "assistant" {
-            value["reasoning_content"] = Value::String(
-                message
-                    .chat_reasoning
-                    .as_ref()
-                    .filter(|state| state.belongs_to(self))
-                    .map(|state| state.content.clone())
-                    .unwrap_or_default(),
-            );
+        if message.role == "assistant" {
+            let captured_reasoning = message
+                .chat_reasoning
+                .as_ref()
+                .filter(|state| state.belongs_to(self))
+                .map(|state| state.content.as_str());
+            if self.uses_chat_thinking() {
+                value["reasoning_content"] =
+                    Value::String(captured_reasoning.unwrap_or_default().to_owned());
+            } else if self.replays_chat_reasoning() {
+                if let Some(reasoning) = captured_reasoning.filter(|text| !text.is_empty()) {
+                    value["reasoning_content"] = Value::String(reasoning.to_owned());
+                }
+            }
         }
         let mut google_signatures: Vec<&Value> = Vec::new();
         if message.role == "assistant" {
@@ -11635,7 +11669,7 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
             .filter(|text| !text.is_empty());
         if let Some(reasoning) = plain_reasoning {
             events.push(ProviderEvent::ReasoningDelta(reasoning.clone()));
-            if self.uses_chat_thinking() {
+            if self.replays_chat_reasoning() {
                 events.push(ProviderEvent::ChatReasoning(ChatReasoning {
                     scope_id: self
                         .response_cache_scope_id()
@@ -11730,7 +11764,7 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
                 });
             if let Some(reasoning) = plain_reasoning {
                 events.push(ProviderEvent::ReasoningDelta(reasoning.into()));
-                if self.uses_chat_thinking() {
+                if self.replays_chat_reasoning() {
                     events.push(ProviderEvent::ChatReasoning(ChatReasoning {
                         scope_id: self
                             .response_cache_scope_id()
@@ -14967,7 +15001,14 @@ mod finalization_tests {
             ("kimi-k2.7-code", None),
             ("opencode-go/minimax-m3", None),
             ("deepseek-v4-pro", None),
+            ("deepseek-r1", None),
+            ("deepseek-reasoner", None),
+            ("glm-5.3", None),
+            ("zai-org/GLM-5.3-Flash", Some("high")),
             ("kimi-k2.6", Some("high")),
+            ("qwq-32b", None),
+            ("qwen3-32b-thinking", None),
+            ("custom/unknown-thinking-model", None),
         ] {
             let body = chat_body(model, effort, &messages);
             assert_eq!(body["messages"][2]["reasoning_content"], "why", "{model}");
@@ -14980,16 +15021,55 @@ mod finalization_tests {
             chat_body("kimi-k2.6", Some("high"), &messages)["thinking"],
             json!({"type": "enabled"})
         );
-        // Switched off, or a model that does not think: nothing goes back.
-        for (model, effort) in [("deepseek-v4-pro", Some("none")), ("glm-5.3", None)] {
+        // Switched off via effort="none": nothing goes back.
+        for (model, effort) in [
+            ("deepseek-v4-pro", Some("none")),
+            ("glm-5.3", Some("none")),
+            ("custom/unknown-thinking-model", Some("none")),
+        ] {
             let body = chat_body(model, effort, &messages);
             assert!(
                 body["messages"][2].get("reasoning_content").is_none(),
                 "{model}"
             );
         }
+        // Non-thinking model (and OpenAI o-series) with no captured reasoning omits `reasoning_content`.
+        for model in ["gpt-4o", "o3", "o4-mini"] {
+            let plain_adapter = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
+                "https://api.openai.com/v1/chat/completions",
+                model,
+                "k",
+            ))
+            .unwrap();
+            let plain_body = plain_adapter.messages_body(&messages, &[]);
+            assert!(
+                plain_body["messages"][2].get("reasoning_content").is_none(),
+                "{model} must not emit empty reasoning_content on official OpenAI"
+            );
+        }
+
+        // Dynamic capture: an unlisted open model streaming `reasoning_content` records ChatReasoning.
+        let unlisted = OpenAiCompatibleAdapter::new(ProviderConfig::openai(
+            "https://gateway.test/v1/chat/completions",
+            "RecursiveSI/flint",
+            "k",
+        ))
+        .unwrap();
+        let hot = unlisted
+            .parse_hot_event(r#"{"choices":[{"delta":{"reasoning_content":"step 1"}}]}"#)
+            .expect("hot chunk");
+        assert!(hot
+            .iter()
+            .any(|ev| matches!(ev, ProviderEvent::ChatReasoning(r) if r.content == "step 1")));
+
         assert!(chat_model_reasons_by_default("kimi-k3"));
         assert!(chat_model_reasons_by_default("deepseek-flash"));
+        assert!(chat_model_reasons_by_default("deepseek-r1"));
+        assert!(chat_model_reasons_by_default("deepseek-reasoner"));
+        assert!(chat_model_reasons_by_default("qwq-32b"));
+        assert!(chat_model_reasons_by_default("qwen3-235b-a22b-thinking"));
+        assert!(chat_model_reasons_by_default("o3"));
+        assert!(chat_model_reasons_by_default("o4-mini"));
         assert!(!chat_model_reasons_by_default("qwen3.7-max"));
     }
 
